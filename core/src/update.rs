@@ -22,8 +22,6 @@ fn asset_name(tag: &str, kind: &str) -> Result<String, String> {
     if !valid_tag(tag) { return Err("Invalid Mustela VPN release version.".into()); }
     match kind {
         #[cfg(unix)]
-        "service" => Ok(format!("MustelaService-{tag}-x86_64.tar.gz")),
-        #[cfg(unix)]
         "appimage" => Ok(format!("MustelaVPN-{tag}-x86_64.AppImage")),
         #[cfg(windows)]
         "windows" => Ok(format!("MustelaVPN-{}-windows-x64.exe", &tag[1..])),

@@ -17,14 +17,14 @@
 
 ### AppImage
 
-Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the separately downloaded system service. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
+Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v0.9.18-x86_64.AppImage
-./MustelaVPN-v0.9.18-x86_64.AppImage
+chmod +x MustelaVPN-v0.9.19-x86_64.AppImage
+./MustelaVPN-v0.9.19-x86_64.AppImage
 ```
 
-The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. First setup needs internet access to fetch the matching service package. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. If FUSE is unavailable, set `APPIMAGE_EXTRACT_AND_RUN=1` when opening the download.
+The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 ### Build from source
 
@@ -67,9 +67,9 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW
 
 ### Update or uninstall
 
-On Linux, **Check for updates** can verify and download a new AppImage to a location you choose. Automatic checks are on by default. You can also update through your package manager. Opening the new AppImage asks for approval to update the matching system service.
+On Linux, **Check for updates** verifies the new AppImage and replaces the running AppImage at its existing path. When running a source build, choose where to save the AppImage. Automatic checks are on by default. You can also update through your package manager. Reopen the updated AppImage to approve installation of its bundled system service.
 
-Update checks and downloads use the VPN when connected. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception. Initial service setup needs an internet connection. If upgrading from a service older than v0.9.18 with the kill switch on, connect the VPN in the old app before opening the new AppImage.
+Update checks and downloads use the VPN when connected. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception.
 
 On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
 
@@ -79,7 +79,7 @@ Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source 
 
 | Directory | Contents |
 | --- | --- |
-| `$XDG_DATA_HOME/mustela` (usually `~/.local/share/mustela`) | Desktop settings, logs and public provider cache |
+| `$XDG_DATA_HOME/mustela` (usually `~/.local/share/mustela`) | Desktop settings, logs, public provider cache and the extracted AppImage cache |
 | `/usr/local/mustela` | Service executable, libraries and unit. The root-only `state/` directory holds WARP WireGuard and MASQUE identities, Proton profiles, Riseup credentials, Tor state and firewall preferences. |
 
 systemd links to the service unit. Sockets, status and the active DNS configuration live under `/run` until reboot.
