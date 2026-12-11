@@ -11,6 +11,7 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDebug>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QElapsedTimer>
@@ -163,6 +164,7 @@ static QString appImage() {
     return qEnvironmentVariable("APPIMAGE");
 }
 
+#ifndef _WIN32
 static QProcessEnvironment hostEnvironment() {
     auto environment=QProcessEnvironment::systemEnvironment();
     for (const auto *name : {"LD_LIBRARY_PATH","LD_PRELOAD","QT_PLUGIN_PATH","APPIMAGE","APPDIR","TARGET_APPIMAGE","MUSTELA_APPIMAGE","APPIMAGE_EXTRACT_AND_RUN","OWD","ARGV0"}) {
@@ -171,13 +173,14 @@ static QProcessEnvironment hostEnvironment() {
     return environment;
 }
 
-static bool installAppImage(QWidget *parent,const QString &image,const QStringList &arguments) {
+static bool installAppImage(QWidget *parent) {
     QProcess process;
     auto environment=hostEnvironment();
-    environment.insert(QStringLiteral("APPIMAGE_EXTRACT_AND_RUN"),QStringLiteral("1"));
+    environment.insert(QStringLiteral("APPIMAGE"),appImage());
     process.setProcessEnvironment(environment);
     process.setProcessChannelMode(QProcess::MergedChannels);
-    process.start(image,arguments);
+    const auto launcher=QDir(qEnvironmentVariable("APPDIR")).filePath(QStringLiteral("AppRun"));
+    process.start(launcher,{QStringLiteral("--install-gui"),QStringLiteral("--disconnect")});
     if (!process.waitForStarted()) {
         prompt(parent,QStringLiteral("Couldn’t start installation"),process.errorString());
         return false;
@@ -205,6 +208,8 @@ static bool installAppImage(QWidget *parent,const QString &image,const QStringLi
         message.isEmpty()?QStringLiteral("Installation was cancelled or administrator authorization was unavailable."):message.right(1200));
     return false;
 }
+
+#endif
 
 static bool animateUi() {
     return QGuiApplication::platformName()!=QStringLiteral("offscreen") &&
@@ -1263,12 +1268,12 @@ private:
         return page;
     }
 
-    bool saveUpdate(const QString &source, const QString &destination) {
+    bool saveUpdate(const QString &source, const QString &destination, QFileDevice::Permissions permissions={}) {
         QFile file(source);
         QSaveFile output(destination);
         if (file.open(QIODevice::ReadOnly) && output.open(QIODevice::WriteOnly)) {
-            bool complete=true;
-            while (!file.atEnd()) {
+            bool complete=!permissions || output.setPermissions(permissions);
+            while (complete && !file.atEnd()) {
                 const auto block=file.read(256*1024);
                 if (block.isEmpty() || output.write(block)!=block.size()) {complete=false;break;}
             }
@@ -1279,32 +1284,42 @@ private:
     }
 #ifndef _WIN32
     void downloadAppImage(const QString &release) {
+        const auto image=appImage();
+        const bool replace=!image.isEmpty();
+        const QFileInfo installed(image);
         const auto filename=QStringLiteral("MustelaVPN-%1-x86_64.AppImage").arg(release);
-        const auto destination=QFileDialog::getSaveFileName(this,QStringLiteral("Save Mustela VPN update"),
-            QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).filePath(filename),
-            QStringLiteral("AppImage (*.AppImage)"));
-        if (destination.isEmpty()) return;
-        if (!appImage().isEmpty() && QFileInfo(destination).canonicalFilePath()==QFileInfo(appImage()).canonicalFilePath()) {
-            error(QStringLiteral("Choose a new path for the update. Your package manager controls the installed AppImage."));
+        const auto destination=replace?installed.canonicalFilePath():
+            QFileDialog::getSaveFileName(this,QStringLiteral("Save Mustela VPN update"),
+                QDir(QStandardPaths::writableLocation(QStandardPaths::DownloadLocation)).filePath(filename),
+                QStringLiteral("AppImage (*.AppImage)"));
+        if (destination.isEmpty()) {
+            if (replace) error(QStringLiteral("The installed AppImage could not be found."));
             return;
         }
+        const auto previousSize=installed.size();
+        const auto previousTime=installed.lastModified();
+        const auto permissions=replace?installed.permissions():
+            QFileDevice::Permissions(QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner);
         updates->setEnabled(false);
         updates->setText(QStringLiteral("Downloading…"));
         background([release]{return invoke(QStringLiteral("download_update"),release,QStringLiteral("appimage"));},
-            [this,destination](const QJsonObject &reply) {
+            [this,image,destination,replace,previousSize,previousTime,permissions](const QJsonObject &reply) {
                 updates->setEnabled(true);
                 updates->setText(QStringLiteral("Check for updates"));
                 if (!reply.value(QStringLiteral("ok")).toBool()) {
                     error(reply.value(QStringLiteral("message")).toString());
                     return;
                 }
-                if (!saveUpdate(reply.value(QStringLiteral("path")).toString(),destination)) return;
-                if (!QFile::setPermissions(destination,QFileDevice::ReadOwner|QFileDevice::WriteOwner|QFileDevice::ExeOwner)) {
-                    error(QStringLiteral("The update was saved but could not be marked executable."));
+                const QFileInfo current(image);
+                if (replace && (current.canonicalFilePath()!=destination || current.size()!=previousSize ||
+                        current.lastModified()!=previousTime)) {
+                    error(QStringLiteral("The installed AppImage changed during the download."));
                     return;
                 }
-                prompt(this,QStringLiteral("Update downloaded"),
-                    QStringLiteral("Open the new AppImage to update the system service.\n\n%1").arg(destination));
+                if (!saveUpdate(reply.value(QStringLiteral("path")).toString(),destination,permissions)) return;
+                prompt(this,QStringLiteral("Update ready"),replace?
+                    QStringLiteral("The AppImage was updated in place. Quit and reopen Mustela VPN to apply the update."):
+                    QStringLiteral("Open the AppImage to install or update the system service.\n\n%1").arg(destination));
             });
     }
 #endif
@@ -1346,8 +1361,9 @@ private:
 #else
             if (manual) {
                 if (prompt(this,QStringLiteral("Update available"),
-                    QStringLiteral("Download Mustela VPN %1? You can open the new AppImage or add it to your package manager.").arg(release.mid(1)),
-                    QStringLiteral("Download"))) downloadAppImage(release);
+                    (appImage().isEmpty()?QStringLiteral("Download Mustela VPN %1?"):
+                        QStringLiteral("Update to Mustela VPN %1? The current AppImage will keep its name and location.")).arg(release.mid(1)),
+                    appImage().isEmpty()?QStringLiteral("Download"):QStringLiteral("Update"))) downloadAppImage(release);
             } else updates->setText(QStringLiteral("Update available"));
 #endif
         });
@@ -1896,19 +1912,7 @@ int main(int argc,char **argv) {
     }
 #else
     if(geteuid()==0) {std::fputs("Run Mustela VPN as your regular user.\n",stderr);return 1;}
-    if (argc==4 && !std::strcmp(argv[1],"--stage-service")) {
-        QFile version(QStringLiteral("/run/mustela-dns-version"));
-        if (!version.open(QIODevice::ReadOnly) ||
-            QVersionNumber::fromString(QString::fromLatin1(version.read(32).trimmed()))<QVersionNumber(0,9,18)) return 2;
-        const auto reply=invoke(QStringLiteral("download_update"),QString::fromLocal8Bit(argv[2]),QStringLiteral("service"));
-        const auto source=reply.value(QStringLiteral("path")).toString();
-        if (reply.value(QStringLiteral("ok")).toBool() && !source.isEmpty() &&
-            QFile::copy(source,QString::fromLocal8Bit(argv[3]))) return 0;
-        const auto error=reply.value(QStringLiteral("message")).toString(QStringLiteral("Could not stage the verified service package."));
-        std::fputs(error.toLocal8Bit().constData(),stderr);
-        std::fputc('\n',stderr);
-        return 1;
-    }
+
 #endif
     QApplication app(argc,argv);
     QApplication::setWindowIcon(brand("mustela"));
@@ -1946,8 +1950,8 @@ int main(int argc,char **argv) {
         }
     }
     const auto settingsPath=location+QStringLiteral("/settings.ini");
-    const auto image=qEnvironmentVariable("APPIMAGE");
-    if (!smoke && !image.isEmpty()) {
+#ifndef _WIN32
+    if (!smoke && !appImage().isEmpty()) {
         QFile serviceVersion(QStringLiteral("/run/mustela-dns-version"));
         const bool registered=serviceVersion.open(QIODevice::ReadOnly) &&
             serviceVersion.read(32).trimmed()==MUSTELA_VERSION;
@@ -1957,9 +1961,10 @@ int main(int argc,char **argv) {
                 QStringLiteral("Install the separate system service for connections, DNS, and the kill switch.");
             if (!prompt(nullptr,upgrade?QStringLiteral("Update VPN service"):QStringLiteral("Set up Mustela VPN"),
                         detail,upgrade?QStringLiteral("Update"):QStringLiteral("Set up"))) return 0;
-            if (!installAppImage(nullptr,image,{QStringLiteral("--install-gui"),QStringLiteral("--disconnect")})) return 1;
+            if (!installAppImage(nullptr)) return 1;
         }
     }
+#endif
     if (!smoke) {
         QSettings previous;
         const auto previousFile=previous.fileName();

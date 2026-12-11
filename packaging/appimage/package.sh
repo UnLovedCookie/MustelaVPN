@@ -22,9 +22,10 @@ share=$appdir/usr/share/mustela
 plugins=$appdir/usr/plugins
 install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib" "$plugins/platforms"
 install -m 0755 uninstall.sh "$share/"
-install -m 0644 packaging/dns-routing-install.sh packaging/mustela.service "$share/packaging/"
-install -m 0644 packaging/mustela.desktop build/release-repository.txt packaging/appimage/release-download.sh "$share/"
-printf '%s\n' "$version" > "$share/release-version.txt"
+install -m 0755 packaging/dns-routing-install.sh "$share/packaging/"
+install -m 0644 packaging/mustela.service "$share/packaging/"
+install -m 0644 packaging/mustela.desktop "$share/"
+cat /proc/sys/kernel/random/uuid > "$share/appimage-build-id"
 install -m 0644 ui/assets/mustela.png "$appdir/"
 install -m 0755 build/mustela "$appdir/usr/bin/"
 install -m 0755 packaging/appimage/AppRun "$appdir/"
@@ -73,12 +74,13 @@ mkdir -p dist
 image=MustelaVPN-v$version-x86_64.AppImage
 service=MustelaService-v$version-x86_64.tar.gz
 tar -C "$service_layout" -czf "dist/$service" mustela-service lib
+install -m 0644 "dist/$service" "$share/service.tar.gz"
 # Embed zsync update information so AppImageUpdate and similar tools can fetch only changed blocks
 # from the latest GitHub release. appimagetool writes the .zsync file when zsyncmake is available.
 repository=$(cat build/release-repository.txt)
 update="gh-releases-zsync|${repository%%/*}|${repository#*/}|latest|MustelaVPN-*-x86_64.AppImage.zsync"
 rm -f -- "$image.zsync" "dist/$image.zsync"
-export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64
+export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 XDG_DATA_HOME="$tools/smoke-data"
 "$tools/appimagetool-x86_64.AppImage" --runtime-file "$tools/runtime-x86_64" \
     --updateinformation "$update" "$appdir" "dist/$image"
 # zsyncmake writes the .zsync file to the current directory.

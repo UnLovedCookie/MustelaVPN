@@ -1,38 +1,22 @@
-#!/bin/sh
+#!/bin/bash
 set -eu
 APPDIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+share=$APPDIR/usr/share/mustela
 case ${1-} in
     --install|--install-gui)
         [ -n "${APPIMAGE:-}" ] || { echo 'Run installation from the AppImage file.' >&2; exit 1; }
         case ${2-} in
             '') approval=keep;;
             --disconnect) approval=disconnect;;
-            --replace) echo 'Update the desktop AppImage through your package manager or open a new download.' >&2; exit 1;;
             *) echo 'Unknown service installation option.' >&2; exit 1;;
         esac
+        # Root cannot read the user's FUSE mount. Stage the files with the
+        # desktop user's permissions before invoking the installer.
         scratch=$(mktemp -d)
         trap 'rm -rf -- "$scratch"' EXIT
-        share=$APPDIR/usr/share/mustela
-        repo=$(cat "$share/release-repository.txt")
-        tag=v$(cat "$share/release-version.txt")
-        staged=0
-        LD_LIBRARY_PATH="$APPDIR/usr/lib" "$APPDIR/usr/bin/mustela" \
-            --stage-service "$tag" "$scratch/service.tar.gz" || staged=$?
-        case $staged in
-            0) ;;
-            2)
-                if [ "$(cat /run/mustela-killswitch-armed 2>/dev/null || :)" = offline ]; then
-                    echo 'The installed service predates in-app downloads. Connect using your existing Mustela app, then reopen the new AppImage. The kill switch can stay enabled.' >&2
-                    exit 1
-                fi
-                . "$share/release-download.sh"
-                release_download "$repo" "$tag" "MustelaService-$tag-x86_64.tar.gz" "$scratch/service.tar.gz" ||
-                    { echo 'Could not verify or download the Mustela VPN system service.' >&2; exit 1; }
-                ;;
-            *) exit "$staged" ;;
-        esac
         install -m 0700 "$share/packaging/dns-routing-install.sh" "$scratch/install-service"
         install -m 0600 "$share/packaging/mustela.service" "$scratch/mustela.service"
+        install -m 0600 "$share/service.tar.gz" "$scratch/service.tar.gz"
         if [ "$1" = --install-gui ]; then
             command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to authorize service setup from the desktop.' >&2; exit 1; }
             pkexec --disable-internal-agent "$scratch/install-service" "$scratch/service.tar.gz" "$approval"
@@ -41,16 +25,65 @@ case ${1-} in
         fi
         exit
         ;;
-    --update-gui)
-        echo 'Update the desktop AppImage through your package manager or open a new download.' >&2
-        exit 1
-        ;;
     --uninstall)
         shift
         export MUSTELA_UNINSTALL_IMAGE="${APPIMAGE:-}"
-        exec /bin/bash "$APPDIR/usr/share/mustela/uninstall.sh" "$@"
+        exec /bin/bash "$share/uninstall.sh" "$@"
         ;;
 esac
-export LD_LIBRARY_PATH="$APPDIR/usr/lib"
-export QT_PLUGIN_PATH="$APPDIR/usr/plugins"
+
+mounted=false
+if [ -n "${APPIMAGE:-}" ]; then
+    if [ "$(readlink -- "/proc/$$/fd/1023" || :)" = "$APPDIR" ]; then mounted=true; fi
+    # Run the desktop from the local cache, so the FUSE mount can go away as
+    # soon as the launcher execs it. The original AppImage stays in place.
+    data=${XDG_DATA_HOME:-"$HOME/.local/share"}/mustela
+    cache=$data/appimage-cache
+    [ ! -L "$data" ] && [ ! -L "$cache" ] ||
+        { echo 'Unsafe Mustela VPN cache directory.' >&2; exit 1; }
+    install -d -m 0700 -- "$data" "$cache"
+    [ -O "$data" ] && [ -O "$cache" ] ||
+        { echo 'The Mustela VPN cache must be owned by your account.' >&2; exit 1; }
+    chmod 0700 -- "$data" "$cache"
+    read -r id < "$share/appimage-build-id"
+    [[ $id =~ ^[a-f0-9-]{36}$ ]] || { echo 'Invalid Mustela VPN package identifier.' >&2; exit 1; }
+    bundle=$cache/bundle-$id
+    exec 8<"$cache"
+    flock -x 8
+    if [ ! -d "$bundle" ]; then
+        stage=$(mktemp -d "$cache/.stage.XXXXXXXX")
+        trap 'rm -rf -- "$stage"' EXIT
+        cp -a -- "$APPDIR/AppRun" "$APPDIR/usr" "$stage/"
+        mv -T -- "$stage" "$bundle"
+        trap - EXIT
+    fi
+    [ ! -L "$bundle" ] || { echo 'Unsafe Mustela VPN cached bundle.' >&2; exit 1; }
+    # The desktop inherits this lock. Leave an older bundle alone if its app
+    # is still running, including while its AppImage is being updated.
+    exec 9<"$bundle"
+    flock -s 9
+    for previous in "$cache"/bundle-*; do
+        if [[ $previous != "$bundle" && -d $previous && ! -L $previous ]]; then
+            flock -xn "$previous" rm -rf -- "$previous" || :
+        fi
+    done
+    exec 8<&-
+    APPDIR=$bundle
+fi
+
+export APPDIR LD_LIBRARY_PATH="$APPDIR/usr/lib" QT_PLUGIN_PATH="$APPDIR/usr/plugins"
+if $mounted; then
+    # The Type 2 runtime passes its mount and keepalive descriptors across
+    # exec. Release those once all files are available outside the mount.
+    exec /bin/bash -c '
+        for file in /proc/$$/fd/*; do
+            fd=${file##*/}
+            [[ $fd =~ ^[0-9]+$ && $fd -gt 2 && $fd != 9 && $fd != "${WAYLAND_SOCKET:-}" ]] || continue
+            if [[ $fd == 1023 || $(readlink -- "$file") == pipe:* ]]; then
+                exec {fd}<&-
+            fi
+        done
+        exec "$APPDIR/usr/bin/mustela" "$@"
+    ' mustela "$@"
+fi
 exec "$APPDIR/usr/bin/mustela" "$@"
