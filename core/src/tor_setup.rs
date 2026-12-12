@@ -1,8 +1,8 @@
 //! Only Arti's relay sockets receive the offline firewall mark.
-use std::{io, net::SocketAddr, pin::Pin, task::{Context, Poll}};
+use std::{io, net::SocketAddr, pin::Pin, sync::Arc, task::{Context, Poll}, time::{Duration, Instant}};
 use arti_client::{config::TorClientConfigBuilder, TorClient};
 use futures::io::{AsyncRead, AsyncWrite};
-use tokio::{net::{TcpSocket, TcpStream}, sync::OnceCell};
+use tokio::{net::{TcpSocket, TcpStream}, sync::Mutex};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tor_rtcompat::{CompoundRuntime, NetStreamListener, NetStreamProvider, PreferredRuntime,
     RuntimeSubstExt, StreamOps, TcpConnectOptions, TcpListenOptions};
@@ -68,17 +68,39 @@ impl NetStreamProvider for RelaySockets {
 
 type Runtime = CompoundRuntime<PreferredRuntime, PreferredRuntime, PreferredRuntime,
     RelaySockets, PreferredRuntime, PreferredRuntime, PreferredRuntime>;
-static CLIENT: OnceCell<std::sync::Arc<TorClient<Runtime>>> = OnceCell::const_new();
+struct CachedClient {
+    client: Arc<TorClient<Runtime>>,
+    used: Instant,
+}
+static CLIENT: Mutex<Option<CachedClient>> = Mutex::const_new(None);
+
+pub(crate) fn release_idle() {
+    if let Ok(mut cached) = CLIENT.try_lock() {
+        // Requests time out after 40 seconds, including Tor bootstrap.
+        if cached.as_ref().is_some_and(|state| state.used.elapsed() >= Duration::from_secs(60)) {
+            *cached = None;
+        }
+    }
+}
+
+async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
+    let mut cached = CLIENT.lock().await;
+    if let Some(state) = cached.as_mut() {
+        state.used = Instant::now();
+        return Ok(Arc::clone(&state.client));
+    }
+    let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
+    let config = TorClientConfigBuilder::from_directories(
+        crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"),
+    ).build().map_err(|error| error.to_string())?;
+    let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
+        .config(config).create_unbootstrapped().map_err(|error| error.to_string())?;
+    *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now()});
+    Ok(client)
+}
 
 pub(crate) async fn connect(host: &str) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, String> {
-    let client = CLIENT.get_or_try_init(|| async {
-        let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
-        let config = TorClientConfigBuilder::from_directories(
-            crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"),
-        ).build().map_err(|error| error.to_string())?;
-        TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
-            .config(config).create_unbootstrapped().map_err(|error| error.to_string())
-    }).await?;
+    let client = client().await?;
     client.bootstrap().await.map_err(|error| format!("Tor bootstrap failed: {error}"))?;
     client.connect((host, 443)).await.map(FuturesAsyncReadCompatExt::compat)
         .map_err(|error| format!("Tor connection to {host} failed: {error}"))

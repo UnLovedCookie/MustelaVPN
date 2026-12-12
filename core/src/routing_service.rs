@@ -278,6 +278,7 @@ pub fn serve() -> Result<(),String> {
                 }
             }
             if last_report.elapsed() >= Duration::from_secs(30) {
+                crate::tor_setup::release_idle();
                 if let Some(resolver) = &resolver { resolver.report_stats(&mut reported_queries); }
                 last_report=Instant::now();
             }
