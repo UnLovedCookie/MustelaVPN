@@ -26,6 +26,8 @@ pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
 }
 
 pub(crate) fn interface_exists(name: &str) -> bool { Path::new("/sys/class/net").join(name).exists() }
+/// Linux links do not outlive their owner, so a lingering one is still in use.
+pub(crate) fn remove_stale_tunnel(_: &str) -> Result<bool, String> { Ok(false) }
 
 pub(crate) fn owned_by_user(metadata: &Metadata) -> bool { metadata.uid() == unsafe { geteuid() } }
 pub(crate) fn shared_writable(metadata: &Metadata) -> bool { metadata.mode() & 0o022 != 0 }

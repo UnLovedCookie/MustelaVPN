@@ -133,8 +133,13 @@ pub fn start(request: &str) -> Result<(), String> {
     if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
     let iface = provider.interface();
     let mut active = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?;
-    if active.is_some() || crate::openvpn::active().is_some() || crate::masque::active().is_some()
-        || !crate::tunnel_released(iface) {
+    let busy = if active.is_some() { Some("a WireGuard tunnel is running") }
+        else if crate::openvpn::active().is_some() { Some("an OpenVPN tunnel is running") }
+        else if crate::masque::active().is_some() { Some("a MASQUE tunnel is running") }
+        else if !crate::tunnel_released(iface) { Some("the tunnel adapter is still present") }
+        else { None };
+    if let Some(reason) = busy {
+        eprintln!("Mustela VPN WireGuard: not starting because {reason}");
         return Err("Disconnect the existing tunnel first.".into());
     }
     crate::ensure_nm_clear(&System)?;
@@ -277,6 +282,12 @@ pub fn stop() -> Result<(), String> {
             let _ = tokio::time::timeout(Duration::from_secs(5), session.device.stop()).await;
         });
         session.runtime.shutdown_timeout(Duration::from_secs(1));
+        // Wait for Windows to delete the adapter, so a service that stops
+        // next, as during an upgrade, does not leave it behind.
+        #[cfg(windows)]
+        if !crate::wait_for_release(crate::TUNNEL, Duration::from_secs(3)) {
+            eprintln!("Mustela VPN WireGuard: adapter {} still present after stop", crate::TUNNEL);
+        }
     }
     Ok(())
 }

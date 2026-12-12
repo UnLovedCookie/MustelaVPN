@@ -42,16 +42,40 @@ pub const TUNNEL: &str = "mustela0";
 pub const TUNNEL: &str = "MustelaVPN";
 const SHORT: u64 = 5;
 
-/// True once no adapter named `name` exists. Windows deletes an adapter
-/// asynchronously, so one from a tunnel that just stopped can linger for a
-/// moment; wait up to two seconds before treating it as in use.
-pub(crate) fn tunnel_released(name: &str) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(2);
+fn wait_for_release(name: &str, limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
     while sys::interface_exists(name) {
         if Instant::now() >= deadline { return false; }
         std::thread::sleep(Duration::from_millis(50));
     }
     true
+}
+
+/// True once no adapter named `name` exists. Callers check first that none
+/// of this service's tunnels is running.
+///
+/// Windows deletes an adapter asynchronously, so one from a tunnel that just
+/// stopped can linger for a moment. An adapter left by a service that exited
+/// with its tunnel up, as during an upgrade, can stay much longer, and
+/// nothing else would remove it. After two seconds such an adapter is
+/// removed.
+pub(crate) fn tunnel_released(name: &str) -> bool {
+    if wait_for_release(name, Duration::from_secs(2)) { return true; }
+    if openvpn::holds_adapter() {
+        eprintln!("Mustela VPN: adapter {name} still belongs to the OpenVPN session");
+        return false;
+    }
+    match sys::remove_stale_tunnel(name) {
+        Ok(true) => eprintln!("Mustela VPN: removed stale adapter {name} left by an earlier tunnel"),
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Mustela VPN: adapter {name} is still in use: {error}");
+            return false;
+        }
+    }
+    let released = wait_for_release(name, Duration::from_secs(5));
+    if !released { eprintln!("Mustela VPN: adapter {name} did not go away"); }
+    released
 }
 const OUTPUT_LIMIT: usize = 65536;
 

@@ -230,7 +230,18 @@ pub fn serve() -> Result<(),String> {
     let r=System;
     // Windows: a leftover from a crash must not keep the service from starting.
     #[cfg(windows)]
-    if let Err(error) = recover_network() { eprintln!("Mustela VPN network recovery at startup: {error}"); }
+    {
+        if let Err(error) = recover_network() { eprintln!("Mustela VPN network recovery at startup: {error}"); }
+        // A service that exited with its tunnel up, as during an upgrade,
+        // can leave its adapter behind for a long time, and the first
+        // connect would find the name taken. No tunnel runs yet, so any
+        // Wintun adapter with the tunnel's name is stale.
+        match crate::sys::remove_stale_tunnel(crate::TUNNEL) {
+            Ok(true) => eprintln!("Mustela VPN: removed stale adapter {} at startup", crate::TUNNEL),
+            Ok(false) => {}
+            Err(error) => eprintln!("Mustela VPN stale adapter cleanup at startup: {error}"),
+        }
+    }
     #[cfg(unix)]
     recover_network()?;
     let mut resolver: Option<dns::Forwarder> = None;

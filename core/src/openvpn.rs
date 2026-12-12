@@ -29,6 +29,14 @@ const PROFILE_END: &str = "</mustela-profile>";
 #[cfg(windows)]
 static ADAPTER: Mutex<Option<std::sync::Arc<wintun_bindings::Adapter>>> = Mutex::new(None);
 
+/// True while this service keeps the Riseup adapter, even between sessions.
+pub(crate) fn holds_adapter() -> bool {
+    #[cfg(windows)]
+    { ADAPTER.try_lock().map_or(true, |adapter| adapter.is_some()) }
+    #[cfg(unix)]
+    { false }
+}
+
 pub fn active() -> Option<(String, String)> {
     if !crate::sys::interface_exists(DEVICE) { return None; }
     let state = fs::read_to_string(crate::sys::path(STATUS)).ok()?;

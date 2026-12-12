@@ -3,6 +3,7 @@
 //! Service state that Linux keeps in /run and /usr/local/mustela lives in
 //! %ProgramData%\MustelaVPN, which the service restricts to SYSTEM and
 //! administrators for writing. Desktop state lives in %LOCALAPPDATA%\MustelaVPN.
+pub(crate) mod adapter;
 pub(crate) mod dns;
 pub(crate) mod ipc;
 pub(crate) mod net;
@@ -144,6 +145,8 @@ pub(crate) fn random_uuid() -> Result<String, String> {
 }
 
 pub(crate) fn interface_exists(name: &str) -> bool { net::interface_exists(name) }
+/// Removes a tunnel adapter that no running tunnel owns. True when one was removed.
+pub(crate) fn remove_stale_tunnel(name: &str) -> Result<bool, String> { adapter::remove_wintun(name) }
 
 // %LOCALAPPDATA% is private to the signed-in user, so files need no extra mode.
 pub(crate) fn owned_by_user(_: &Metadata) -> bool { true }
