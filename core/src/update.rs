@@ -1,8 +1,6 @@
 //! Downloads release assets from the configured repository and verifies the
 //! digest published by GitHub before making them available to the desktop.
 use crate::{json, kill_switch, sys};
-#[cfg(unix)]
-use crate::{checked, System};
 use std::{fs, path::PathBuf, sync::Mutex};
 #[cfg(unix)]
 use std::path::Path;
@@ -35,9 +33,24 @@ fn repository() -> &'static str { option_env!("MUSTELA_RELEASE_REPOSITORY").unwr
 
 #[cfg(unix)]
 fn sha256_file(path: &Path) -> Result<String, String> {
-    let path = path.to_str().ok_or("Invalid update package path.")?;
-    checked(&System, "sha256sum", &[path], 10)?.split_whitespace().next()
-        .map(str::to_owned).ok_or("Missing update checksum.".into())
+    let file = fs::File::open(path).map_err(|error| format!("Could not open the update for verification: {error}"))?;
+    sha256(file).map_err(|error| format!("Could not read the update for verification: {error}"))
+}
+
+#[cfg(unix)]
+fn sha256(mut input: impl std::io::Read) -> std::io::Result<String> {
+    use rustls::{crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256, SupportedCipherSuite};
+    let SupportedCipherSuite::Tls13(suite) = TLS13_AES_128_GCM_SHA256 else {
+        return Err(std::io::Error::other("SHA-256 is unavailable"));
+    };
+    let mut hash = suite.common.hash_provider.start();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        let size = input.read(&mut buffer)?;
+        if size == 0 { break; }
+        hash.update(&buffer[..size]);
+    }
+    Ok(hash.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(windows)]
@@ -99,6 +112,14 @@ pub(crate) fn download(tag: &str, kind: &str) -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn hashes_release_data_across_multiple_reads() {
+        let input = vec![b'a'; 100_000];
+        let digest = sha256(input.as_slice()).unwrap();
+        assert_eq!(digest, "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee");
+    }
 
     #[test]
     fn validates_release_tags_before_building_paths() {
