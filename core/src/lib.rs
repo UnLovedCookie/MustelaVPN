@@ -390,19 +390,29 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         if custom {
             match session::wait_for_service(&uuid, mode) {
                 Ok(()) => {
-                    if provider == "riseup" { riseup::remember_gateway(&uuid, region, protocol, mode); }
+                    if provider == "riseup" {
+                        riseup::remember_gateway(&uuid, region, protocol, mode);
+                        riseup::record_dns(&uuid, true);
+                    }
                     Ok(success(&format!("{message} Mustela VPN DNS service applied {mode}.")))
                 }
                 // Staying connected would send lookups to the network's own
                 // resolver, outside the tunnel. Disconnect and say why.
                 Err(error) => {
                     static RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    let other_gateway = provider == "riseup" && riseup::avoid(&uuid);
+                    let other_gateway = provider == "riseup" && riseup::record_dns(&uuid, false);
                     let _ = change(runner, false, provider, value);
-                    // Try one other Riseup gateway before giving up.
+                    // Try up to three more Riseup gateways, each avoiding the
+                    // gateways and cities that already failed.
                     if other_gateway && !RETRYING.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        crate::diagnostic("WARN", &format!("{error} Retrying on another Riseup gateway."));
-                        let retry = change(runner, true, provider, value);
+                        let mut retry = Err(error.clone());
+                        for _ in 0..3 {
+                            crate::diagnostic("WARN", &format!("{} Retrying on another Riseup gateway.",
+                                retry.as_ref().err().map_or("", String::as_str)));
+                            retry = change(runner, true, provider, value);
+                            if retry.is_ok() { break; }
+                            if !retry.as_ref().err().is_some_and(|e| e.contains("so your DNS lookups stay private")) { break; }
+                        }
                         RETRYING.store(false, std::sync::atomic::Ordering::SeqCst);
                         if retry.is_ok() { return retry; }
                     }
