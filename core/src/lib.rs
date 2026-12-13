@@ -71,7 +71,9 @@ pub(crate) fn tunnel_released(name: &str) -> bool {
         Ok(false) => {}
         Err(error) => eprintln!("Mustela VPN: could not remove stale adapter {name}: {error}"),
     }
-    if wait_for_release(name, Duration::from_secs(3)) { return true; }
+    // An adapter Windows is still deleting has no device left to remove; it
+    // usually disappears within a few seconds.
+    if wait_for_release(name, Duration::from_secs(8)) { return true; }
     if cfg!(windows) {
         eprintln!("Mustela VPN: stale adapter {name} remains; the new tunnel will take its name");
         return true;

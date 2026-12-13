@@ -63,8 +63,15 @@ pub(crate) fn create_wintun(alias: &str) -> Result<std::sync::Arc<wintun_binding
     let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("wintun.dll");
     let wintun = unsafe { wintun_bindings::load_from_path(&path) }
         .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
-    wintun_bindings::Adapter::create(&wintun, alias, "MustelaVPN", None)
-        .map_err(|error| format!("Could not create the {alias} adapter: {error}"))
+    let adapter = wintun_bindings::Adapter::create(&wintun, alias, "MustelaVPN", None)
+        .map_err(|error| format!("Could not create the {alias} adapter: {error}"))?;
+    // Tunnels find their adapter by name, so a new adapter that Windows gave
+    // another name would leave them on the stale one.
+    match adapter.get_name() {
+        Ok(name) if name == alias => Ok(adapter),
+        Ok(name) => Err(format!("Windows named the new adapter {name} because {alias} is still in use. Try again in a few seconds.")),
+        Err(error) => Err(format!("Could not read the new adapter's name: {error}")),
+    }
 }
 
 /// Removes the Wintun adapter named `alias`. Returns false when no adapter
