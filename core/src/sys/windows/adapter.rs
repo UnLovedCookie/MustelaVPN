@@ -63,15 +63,21 @@ pub(crate) fn create_wintun(alias: &str) -> Result<std::sync::Arc<wintun_binding
     let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("wintun.dll");
     let wintun = unsafe { wintun_bindings::load_from_path(&path) }
         .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
-    let adapter = wintun_bindings::Adapter::create(&wintun, alias, "MustelaVPN", None)
-        .map_err(|error| format!("Could not create the {alias} adapter: {error}"))?;
-    // Tunnels find their adapter by name, so a new adapter that Windows gave
-    // another name would leave them on the stale one.
-    match adapter.get_name() {
-        Ok(name) if name == alias => Ok(adapter),
-        Ok(name) => Err(format!("Windows named the new adapter {name} because {alias} is still in use. Try again in a few seconds.")),
-        Err(error) => Err(format!("Could not read the new adapter's name: {error}")),
+    // Windows can keep a just-deleted adapter's name reserved for a moment,
+    // and then names the new adapter "MustelaVPN 1". Tunnels find their
+    // adapter by name, so drop such an adapter and try again.
+    let mut last = String::new();
+    for attempt in 0..6 {
+        if attempt != 0 { std::thread::sleep(std::time::Duration::from_secs(1)); }
+        let adapter = wintun_bindings::Adapter::create(&wintun, alias, "MustelaVPN", None)
+            .map_err(|error| format!("Could not create the {alias} adapter: {error}"))?;
+        match adapter.get_name() {
+            Ok(name) if name == alias => return Ok(adapter),
+            Ok(name) => last = name,
+            Err(error) => return Err(format!("Could not read the new adapter's name: {error}")),
+        }
     }
+    Err(format!("Windows named the new adapter {last} because {alias} is still in use. Try again in a few seconds."))
 }
 
 /// Removes the Wintun adapter named `alias`. Returns false when no adapter
