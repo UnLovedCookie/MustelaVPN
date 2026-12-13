@@ -29,10 +29,28 @@ const PROFILE_END: &str = "</mustela-profile>";
 #[cfg(windows)]
 static ADAPTER: Mutex<Option<std::sync::Arc<wintun_bindings::Adapter>>> = Mutex::new(None);
 
-/// True while this service keeps the Riseup adapter, even between sessions.
+/// Removes the Riseup adapter. A failed lock still releases it.
+#[cfg(windows)]
+fn release_adapter() {
+    drop(ADAPTER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take());
+}
+
+/// True while a Riseup session uses the service's Riseup adapter. An adapter
+/// left without a client, as after a failed connect, is released here.
 pub(crate) fn holds_adapter() -> bool {
     #[cfg(windows)]
-    { ADAPTER.try_lock().map_or(true, |adapter| adapter.is_some()) }
+    {
+        let held = ADAPTER.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_some();
+        if !held { return false; }
+        match PROCESS.try_lock() {
+            Ok(process) if process.is_none() => {
+                eprintln!("Mustela VPN: releasing the Riseup adapter left by an earlier session");
+                release_adapter();
+                false
+            }
+            _ => true,
+        }
+    }
     #[cfg(unix)]
     { false }
 }
@@ -79,14 +97,10 @@ fn provider_dns(servers: &str) -> Result<(), String> {
     crate::sys::dns::route_all(&servers)
 }
 
-/// Creates the adapter for the client, using the signed wintun.dll next to the service.
+/// Creates the adapter for the client.
 #[cfg(windows)]
 fn create_adapter() -> Result<(), String> {
-    let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("wintun.dll");
-    let wintun = unsafe { wintun_bindings::load_from_path(&path) }
-        .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
-    let adapter = wintun_bindings::Adapter::create(&wintun, DEVICE, "MustelaVPN", None)
-        .map_err(|error| format!("Could not create the {DEVICE} adapter: {error}"))?;
+    let adapter = crate::sys::adapter::create_wintun(DEVICE)?;
     *ADAPTER.lock().map_err(|_| "OpenVPN adapter state unavailable")? = Some(adapter);
     if let Err(error) = crate::sys::net::skip_duplicate_address_detection(DEVICE) {
         eprintln!("Mustela VPN OpenVPN adapter: {error}");
@@ -123,6 +137,9 @@ pub fn start(request: &str) -> Result<(), String> {
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
 
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
+    // No client runs, so an adapter left by an earlier session is unused.
+    #[cfg(windows)]
+    if process.is_none() { release_adapter(); }
     if crate::gota::active().is_some() || process.is_some() || crate::masque::active().is_some() ||
         !crate::tunnel_released(DEVICE) {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
@@ -208,6 +225,14 @@ pub fn start(request: &str) -> Result<(), String> {
 }
 
 fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
+    // Remove the adapter however stopping ends, even on an early error.
+    // Removing it also removes any route the client left on it.
+    #[cfg(windows)]
+    struct Release;
+    #[cfg(windows)]
+    impl Drop for Release { fn drop(&mut self) { release_adapter(); } }
+    #[cfg(windows)]
+    let _release = Release;
     #[cfg(windows)]
     if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS cleanup: {error}"); }
     if let Some(mut child) = process.take() {
@@ -239,9 +264,8 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
         let runtime = fs::remove_dir_all(crate::sys::path(DIRECTORY)).map_err(|error| error.to_string());
         removed.and(runtime)
     } else { Ok(()) };
-    // Removing the adapter also removes any route the client left on it.
     #[cfg(windows)]
-    drop(ADAPTER.lock().map_err(|_| "OpenVPN adapter state unavailable")?.take());
+    release_adapter();
     links.and(ipv6::sync(&System, &[]))
 }
 

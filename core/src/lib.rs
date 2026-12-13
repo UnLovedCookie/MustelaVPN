@@ -51,14 +51,15 @@ fn wait_for_release(name: &str, limit: Duration) -> bool {
     true
 }
 
-/// True once no adapter named `name` exists. Callers check first that none
-/// of this service's tunnels is running.
+/// True when a new tunnel may take the adapter name `name`. Callers check
+/// first that none of this service's tunnels is running.
 ///
 /// Windows deletes an adapter asynchronously, so one from a tunnel that just
-/// stopped can linger for a moment. An adapter left by a service that exited
-/// with its tunnel up, as during an upgrade, can stay much longer, and
-/// nothing else would remove it. After two seconds such an adapter is
-/// removed.
+/// stopped can linger for a moment, and one left by a service that exited
+/// with its tunnel up, or whose removal Windows holds back, can stay for
+/// minutes. After two seconds such an adapter is removed. If it still holds
+/// the name, the new tunnel goes ahead anyway: on Windows each tunnel creates
+/// its own adapter, and Wintun renames a stale one with the same name aside.
 pub(crate) fn tunnel_released(name: &str) -> bool {
     if wait_for_release(name, Duration::from_secs(2)) { return true; }
     if openvpn::holds_adapter() {
@@ -68,14 +69,14 @@ pub(crate) fn tunnel_released(name: &str) -> bool {
     match sys::remove_stale_tunnel(name) {
         Ok(true) => eprintln!("Mustela VPN: removed stale adapter {name} left by an earlier tunnel"),
         Ok(false) => {}
-        Err(error) => {
-            eprintln!("Mustela VPN: adapter {name} is still in use: {error}");
-            return false;
-        }
+        Err(error) => eprintln!("Mustela VPN: could not remove stale adapter {name}: {error}"),
     }
-    let released = wait_for_release(name, Duration::from_secs(5));
-    if !released { eprintln!("Mustela VPN: adapter {name} did not go away"); }
-    released
+    if wait_for_release(name, Duration::from_secs(3)) { return true; }
+    if cfg!(windows) {
+        eprintln!("Mustela VPN: stale adapter {name} remains; the new tunnel will take its name");
+        return true;
+    }
+    false
 }
 const OUTPUT_LIMIT: usize = 65536;
 

@@ -56,6 +56,17 @@ fn remove(devices: &DeviceList, device: &SP_DEVINFO_DATA) -> Result<(), String> 
     if removed { Ok(()) } else { Err(format!("Windows refused to remove the adapter (error {}).", unsafe { GetLastError() })) }
 }
 
+/// Creates a Wintun adapter named `alias` with the signed wintun.dll installed
+/// next to the service. Dropping the last reference removes the adapter. When
+/// a stale adapter still holds the name, Wintun renames that one aside.
+pub(crate) fn create_wintun(alias: &str) -> Result<std::sync::Arc<wintun_bindings::Adapter>, String> {
+    let path = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("wintun.dll");
+    let wintun = unsafe { wintun_bindings::load_from_path(&path) }
+        .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
+    wintun_bindings::Adapter::create(&wintun, alias, "MustelaVPN", None)
+        .map_err(|error| format!("Could not create the {alias} adapter: {error}"))
+}
+
 /// Removes the Wintun adapter named `alias`. Returns false when no adapter
 /// has that name, and an error when the adapter is not a Wintun adapter or
 /// Windows refuses to remove it.
@@ -67,10 +78,14 @@ pub(crate) fn remove_wintun(alias: &str) -> Result<bool, String> {
         return Ok(false);
     }
     let wanted = guid_text(&guid);
+    let mut seen = Vec::new();
     for enumerator in ENUMERATORS {
         let handle = unsafe { SetupDiGetClassDevsExW(&GUID_DEVCLASS_NET, wide(enumerator).as_ptr(), std::ptr::null_mut(), 0,
             0, std::ptr::null(), std::ptr::null()) };
-        if handle == -1 { continue; }
+        if handle == -1 {
+            seen.push(format!("{enumerator}: error {}", unsafe { GetLastError() }));
+            continue;
+        }
         let devices = DeviceList(handle);
         for index in 0.. {
             let mut device = SP_DEVINFO_DATA { cbSize: std::mem::size_of::<SP_DEVINFO_DATA>() as u32, ..Default::default() };
@@ -78,14 +93,19 @@ pub(crate) fn remove_wintun(alias: &str) -> Result<bool, String> {
                 if unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS { break; }
                 continue;
             }
-            if instance_id(&devices, &device).is_some_and(|id| id.eq_ignore_ascii_case(&wanted)) {
-                remove(&devices, &device)?;
-                return Ok(true);
+            match instance_id(&devices, &device) {
+                Some(id) if id.eq_ignore_ascii_case(&wanted) => {
+                    remove(&devices, &device)?;
+                    return Ok(true);
+                }
+                Some(id) => seen.push(id),
+                None => seen.push(format!("{enumerator} #{index}: no NetCfgInstanceId")),
             }
         }
     }
     if luid(alias).is_none() { return Ok(false); }
-    Err(format!("{alias} is not a Wintun adapter, so Mustela VPN left it in place."))
+    Err(format!("no Wintun device has the interface GUID {wanted} of {alias} (found: {})",
+        if seen.is_empty() { "none".to_owned() } else { seen.join(", ") }))
 }
 
 #[cfg(test)]

@@ -236,10 +236,15 @@ pub fn serve() -> Result<(),String> {
         // can leave its adapter behind for a long time, and the first
         // connect would find the name taken. No tunnel runs yet, so any
         // Wintun adapter with the tunnel's name is stale.
-        match crate::sys::remove_stale_tunnel(crate::TUNNEL) {
-            Ok(true) => eprintln!("Mustela VPN: removed stale adapter {} at startup", crate::TUNNEL),
-            Ok(false) => {}
-            Err(error) => eprintln!("Mustela VPN stale adapter cleanup at startup: {error}"),
+        // Wintun renames a stale adapter aside when a tunnel needs its name.
+        let names = std::iter::once(crate::TUNNEL.to_owned())
+            .chain((1..=3).map(|n| format!("{} {n}", crate::TUNNEL)));
+        for name in names {
+            match crate::sys::remove_stale_tunnel(&name) {
+                Ok(true) => eprintln!("Mustela VPN: removed stale adapter {name} at startup"),
+                Ok(false) => {}
+                Err(error) => eprintln!("Mustela VPN stale adapter cleanup at startup ({name}): {error}"),
+            }
         }
     }
     #[cfg(unix)]

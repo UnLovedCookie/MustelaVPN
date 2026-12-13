@@ -28,6 +28,10 @@ struct Session {
     runtime: tokio::runtime::Runtime,
     device: Device<Transports>,
     routes: Routes,
+    /// The service creates and owns the Windows adapter, so dropping this
+    /// removes it even if GotaTun keeps its own handle open a while longer.
+    #[cfg(windows)]
+    adapter: std::sync::Arc<wintun_bindings::Adapter>,
 }
 
 pub fn active() -> Option<(Provider, String, String)> {
@@ -145,6 +149,10 @@ pub fn start(request: &str) -> Result<(), String> {
     crate::ensure_nm_clear(&System)?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
         .build().map_err(|error| error.to_string())?;
+    // GotaTun opens an adapter that already has the name instead of creating
+    // one, and an opened adapter outlives the tunnel. Create it here first.
+    #[cfg(windows)]
+    let adapter = crate::sys::adapter::create_wintun(iface)?;
     let device = runtime.block_on(async {
         #[cfg(unix)]
         let tun = TunDevice::from_name(iface);
@@ -267,7 +275,7 @@ pub fn start(request: &str) -> Result<(), String> {
         runtime.block_on(device.stop());
         return Err(error);
     }
-    *active = Some(Session {runtime, device, routes});
+    *active = Some(Session {runtime, device, routes, #[cfg(windows)] adapter});
     eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun");
     Ok(())
 }
@@ -282,6 +290,8 @@ pub fn stop() -> Result<(), String> {
             let _ = tokio::time::timeout(Duration::from_secs(5), session.device.stop()).await;
         });
         session.runtime.shutdown_timeout(Duration::from_secs(1));
+        #[cfg(windows)]
+        drop(session.adapter);
         // Wait for Windows to delete the adapter, so a service that stops
         // next, as during an upgrade, does not leave it behind.
         #[cfg(windows)]
