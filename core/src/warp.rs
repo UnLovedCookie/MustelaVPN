@@ -1,6 +1,4 @@
 //! Cloudflare WARP enrollment for WireGuard and MASQUE.
-#[cfg(unix)]
-use crate::checked;
 use crate::{json::{self, Json}, quote, user, Runner};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use gotatun::x25519::{PublicKey, StaticSecret};
@@ -10,18 +8,12 @@ use std::path::Path;
 const API: &str = "/v0a5641/reg";
 const ERR: &str = "Cloudflare returned an invalid WARP registration or profile.";
 
-/// The enrollment timestamp, as `date -u +%Y-%m-%dT%H:%M:%S.000Z` prints it.
-#[cfg(unix)]
-fn utc_timestamp<R: Runner>(r: &R) -> Result<String, String> {
-    checked(r, "date", &["-u", "+%Y-%m-%dT%H:%M:%S.000Z"], 5)
-}
-#[cfg(windows)]
+/// The enrollment timestamp in the form `date -u +%Y-%m-%dT%H:%M:%S.000Z` prints.
 fn utc_timestamp<R: Runner>(_: &R) -> Result<String, String> {
     let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_err(|error| error.to_string())?.as_secs() as i64;
     Ok(format_utc(seconds))
 }
-#[cfg(any(windows, test))]
 pub(crate) fn format_utc(seconds: i64) -> String {
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let (days, time) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
@@ -203,7 +195,8 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
 }
 
 /// The tunnel addresses Cloudflare assigned to the saved MASQUE identity.
-#[cfg(windows)]
+/// Linux lets the Go transport read them itself.
+#[cfg_attr(all(unix, not(target_os = "android")), allow(dead_code))]
 pub(crate) fn masque_addresses() -> Result<(Ipv4Addr, Ipv6Addr), String> {
     let stored = std::fs::read_to_string(crate::sys::path(MASQUE_IDENTITY))
         .map_err(|error| format!("Could not read the saved MASQUE identity: {error}"))?;

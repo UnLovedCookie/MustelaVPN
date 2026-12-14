@@ -1,0 +1,5 @@
+/* libmustela.so exports only what the Java VM looks up. */
+{
+  global: JNI_OnLoad;
+  local: *;
+};

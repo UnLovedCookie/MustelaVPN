@@ -56,7 +56,7 @@ async fn exchange(
     Ok((response, driver))
 }
 
-async fn send(
+pub(crate) async fn send(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     host: &str,
     request: Request<Full<Bytes>>,

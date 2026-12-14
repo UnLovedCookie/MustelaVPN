@@ -200,6 +200,71 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - run: exit 1
+  android:
+    # The Android app (android/): its Rust library's tests, then a release
+    # APK for arm64 phones, signed with the debug key unless a release key
+    # is configured. Not part of publish-release yet.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.3'
+          cache-dependency-path: transport/go.sum
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --component clippy --target aarch64-linux-android
+          rustup override set 1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/native -> target
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+      - name: Test the Android library on Linux
+        run: |
+          cargo test --manifest-path android/native/Cargo.toml
+          cargo clippy --manifest-path android/native/Cargo.toml --all-targets -- -D warnings
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Build the APK
+        working-directory: android
+        run: gradle --no-daemon --stacktrace assembleRelease
+      - name: Check the APK
+        run: |
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          unzip -l "$apk" | tee apk-contents.txt
+          for library in libmustela.so libmustela_transport.so; do
+            grep -q "lib/arm64-v8a/$library" apk-contents.txt
+          done
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          # Uncompressed native libraries aligned for 16 KiB pages.
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          "$tools/apksigner" verify "$apk"
+          mkdir -p apk-check && unzip -q -o "$apk" 'lib/arm64-v8a/*' -d apk-check
+          ndk="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # libmustela.so exports JNI_OnLoad only, and finds the transport.
+          "$ndk/llvm-nm" -D --defined-only apk-check/lib/arm64-v8a/libmustela.so | tee exports.txt
+          grep -q ' JNI_OnLoad$' exports.txt
+          "$ndk/llvm-readelf" -d apk-check/lib/arm64-v8a/libmustela.so | grep -q 'libmustela_transport.so'
+          cp "$apk" "MustelaVPN-android-arm64.apk"
+          sha256sum MustelaVPN-android-arm64.apk > MustelaVPN-android-arm64.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: |
+            MustelaVPN-android-arm64.apk
+            MustelaVPN-android-arm64.apk.sha256
+          if-no-files-found: error
   windows:
     runs-on: windows-latest
     env:

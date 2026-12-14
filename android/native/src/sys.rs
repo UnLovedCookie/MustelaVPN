@@ -1,0 +1,106 @@
+//! The system layer the shared modules expect, for an Android app.
+//!
+//! Desktop paths name the root-only service state. Android keeps the same
+//! files in the app's private storage, which only this app's user can read.
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets the app's private files directory. Called once, before any request.
+pub(crate) fn set_root(path: &Path) -> Result<(), String> {
+    if !path.is_absolute() { return Err("The app storage path must be absolute.".into()); }
+    let _ = ROOT.set(path.to_path_buf());
+    for directory in [root().join("state"), root().join("run")] {
+        create_dir_private(&directory)?;
+    }
+    Ok(())
+}
+
+fn root() -> PathBuf {
+    ROOT.get().cloned().unwrap_or_else(|| std::env::temp_dir().join(format!("mustela-android-{}", std::process::id())))
+}
+
+fn create_dir_private(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    restrict_dir(path)
+}
+
+/// Desktop state lives in /usr/local/mustela/state and runtime files in /run.
+pub(crate) fn path(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("/usr/local/mustela/state/") { return root().join("state").join(rest); }
+    if let Some(rest) = path.strip_prefix("/run/") { return root().join("run").join(rest); }
+    root().join(path.trim_start_matches('/'))
+}
+
+/// `user::data_dir()` appends "mustela" to this, as on Linux.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn data_root() -> Result<PathBuf, String> { Ok(root().join("data")) }
+
+pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
+    File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(buffer))
+}
+
+
+fn uid() -> u32 { unsafe { libc::geteuid() } }
+pub(crate) fn owned_by_user(metadata: &Metadata) -> bool { metadata.uid() == uid() }
+pub(crate) fn shared_writable(metadata: &Metadata) -> bool { metadata.mode() & 0o022 != 0 }
+pub(crate) fn restrict_dir(path: &Path) -> Result<(), String> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
+}
+pub(crate) fn restrict_file(path: &Path) -> Result<(), String> {
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())
+}
+pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
+}
+#[allow(dead_code)]
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> { fs::DirBuilder::new().mode(0o700).create(path) }
+
+/// The desktop marks setup and Tor sockets so its firewall lets them past the
+/// kill switch. On Android the same sockets are excluded from the tunnel.
+/// Serializes the shared code's user::lock, which Android does not call.
+#[allow(dead_code)]
+pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
+    let file = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(io::Error::last_os_error().to_string()); }
+    Ok(file)
+}
+
+pub(crate) fn mark_socket(socket: socket2::SockRef<'_>, _mark: u32) -> io::Result<()> {
+    protect(socket.as_raw_fd())
+}
+
+/// Excludes a socket from the VPN so it reaches the network directly.
+pub(crate) fn protect(fd: std::os::fd::RawFd) -> io::Result<()> {
+    if crate::bridge::protect(fd) { Ok(()) }
+    else { Err(io::Error::other("Android refused to exclude the socket from the VPN")) }
+}
+
+/// Encrypted DNS sockets are left unprotected, so Android routes them into
+/// the tunnel like any other app traffic. Nothing to bind.
+pub(crate) fn bind_device(_: socket2::SockRef<'_>, _: &str, _: bool) -> io::Result<()> { Ok(()) }
+
+/// Cancellation comes from the app through attempt::cancel. A request on a
+/// socket counts as abandoned once its peer hung up, as on Linux.
+pub(crate) mod ipc {
+    pub(crate) fn abandoned(fd: std::ffi::c_int) -> bool {
+        let mut poll = libc::pollfd { fd, events: 0, revents: 0 };
+        (unsafe { libc::poll(&mut poll, 1, 0) }) > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn maps_service_paths_into_private_storage() {
+        let state = path("/usr/local/mustela/state/masque.json");
+        assert!(state.ends_with("state/masque.json"));
+        assert!(path("/run/mustela-exit").ends_with("run/mustela-exit"));
+    }
+}

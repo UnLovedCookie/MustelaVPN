@@ -1,0 +1,396 @@
+package net.mustela.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.VpnService
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.util.Log
+import org.json.JSONObject
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * The VPN service. The Rust library does the tunnelling; this class owns
+ * what only Android code can do: the VPN interface (establishTunnel), the
+ * kill switch's blocking interface (blockTraffic), protecting sockets (the
+ * inherited protect), the foreground notification and network changes.
+ *
+ * The library calls establishTunnel, blockTraffic, protect and onTunnelDown
+ * from its own threads. They must not block on the main thread.
+ */
+class MustelaVpnService : VpnService() {
+    companion object {
+        const val ACTION_CONNECT = "net.mustela.vpn.CONNECT"
+        const val ACTION_DISCONNECT = "net.mustela.vpn.DISCONNECT"
+        /** Applies a kill switch change while disconnected. */
+        const val ACTION_SETTINGS = "net.mustela.vpn.SETTINGS"
+        private const val CHANNEL = "vpn"
+        private const val NOTIFICATION = 1
+        private const val TAG = "MustelaVPN"
+        // Kill switch interface: private addresses and the tunnel resolver's
+        // address, with every route, so nothing leaves while it is up.
+        private const val BLOCK_IPV4 = "10.111.0.1"
+        private const val BLOCK_IPV6 = "fd6d:7573:7465:6c61::1"
+        private const val TUNNEL_DNS = "198.18.53.53"
+
+        fun start(context: Context, action: String) {
+            val intent = Intent(context, MustelaVpnService::class.java).setAction(action)
+            context.startForegroundService(intent)
+        }
+    }
+
+    /** Connects and disconnects run here, one at a time, in order. */
+    private val worker: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "mustela-control")
+    }
+    private val main = Handler(Looper.getMainLooper())
+    private val lock = Any()
+    /** The kill switch's interface while it blocks traffic. */
+    private var blocking: ParcelFileDescriptor? = null
+    private var retries = 0
+    private var retryPending: Runnable? = null
+    private var callback: ConnectivityManager.NetworkCallback? = null
+    private lateinit var settings: Settings
+
+    override fun onCreate() {
+        super.onCreate()
+        settings = Settings(this)
+        Native.ready(this)
+        createChannel()
+        watchNetwork()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Every start must call startForeground promptly.
+        foreground(getString(R.string.notification_starting))
+        when (intent?.action) {
+            ACTION_DISCONNECT -> {
+                settings.wanted = false
+                cancelRetry()
+                Native.cancel()
+                background { stopTunnel() }
+            }
+            ACTION_SETTINGS -> background { if (!settings.wanted) stopTunnel() }
+            // A restart after the system stopped the service: back to what
+            // the user last chose.
+            null -> background { if (settings.wanted) connect(fallback = true) else stopTunnel() }
+            // ACTION_CONNECT, or an always-on start (SERVICE_INTERFACE).
+            else -> {
+                settings.wanted = true
+                cancelRetry()
+                Native.cancel()
+                background { connect(fallback = true) }
+            }
+        }
+        return START_STICKY
+    }
+
+    override fun onRevoke() {
+        // Another VPN app took over, or the user turned this VPN off in
+        // Settings. Android already removed the interface.
+        Log.w(TAG, "VPN permission revoked")
+        settings.wanted = false
+        cancelRetry()
+        Native.cancel()
+        background {
+            Native.disconnect()
+            synchronized(lock) { blocking?.close(); blocking = null }
+            main.post { stopForeground(STOP_FOREGROUND_REMOVE); stopSelf() }
+        }
+    }
+
+    override fun onDestroy() {
+        callback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+        cancelRetry()
+        Native.cancel()
+        background { Native.detach() }
+        worker.shutdown()
+        synchronized(lock) { blocking?.close(); blocking = null }
+        super.onDestroy()
+    }
+
+    // Called by the library -------------------------------------------------
+
+    /**
+     * Creates the VPN interface described by [json] (see tun.rs Config).
+     * Returns its file descriptor, which the caller then owns, or -1.
+     */
+    @Suppress("unused")
+    fun establishTunnel(json: String): Int {
+        return try {
+            val config = JSONObject(json)
+            val builder = Builder()
+                .setSession(config.getString("session"))
+                .setMtu(config.getInt("mtu"))
+                .setBlocking(false)
+                .setMetered(false)
+                .setUnderlyingNetworks(null)
+                .setConfigureIntent(openApp())
+            forEach(config, "addresses") { address, prefix -> builder.addAddress(address, prefix) }
+            forEach(config, "routes") { address, prefix -> builder.addRoute(address, prefix) }
+            val dns = config.getJSONArray("dns")
+            for (index in 0 until dns.length()) builder.addDnsServer(dns.getString(index))
+            synchronized(lock) {
+                // Replaces any earlier interface of this app, including the
+                // kill switch's, without a gap.
+                val interfaceFd = builder.establish() ?: return -1
+                blocking?.close()
+                blocking = null
+                interfaceFd.detachFd()
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not create the VPN interface", error)
+            -1
+        }
+    }
+
+    /** Puts the kill switch's interface in place: every route, nothing read. */
+    @Suppress("unused")
+    fun blockTraffic(): Boolean = synchronized(lock) {
+        try {
+            val interfaceFd = Builder()
+                .setSession(getString(R.string.session_blocked))
+                .addAddress(BLOCK_IPV4, 32)
+                .addAddress(BLOCK_IPV6, 128)
+                .addRoute("0.0.0.0", 0)
+                .addRoute("::", 0)
+                .addDnsServer(TUNNEL_DNS)
+                .setBlocking(false)
+                .setConfigureIntent(openApp())
+                .establish() ?: return@synchronized false
+            blocking?.close()
+            blocking = interfaceFd
+            true
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not block traffic", error)
+            false
+        }
+    }
+
+    /** The tunnel stopped on its own after it was connected. */
+    @Suppress("unused")
+    fun onTunnelDown(reason: String) {
+        Log.w(TAG, "Tunnel down: $reason")
+        main.post {
+            if (settings.wanted) scheduleRetry(reason) else background { stopTunnel() }
+        }
+    }
+
+    // Connecting -------------------------------------------------------------
+
+    /** Queues [task] for the control thread, unless the service is ending. */
+    private fun background(task: () -> Unit) {
+        try { worker.execute(task) } catch (_: java.util.concurrent.RejectedExecutionException) {}
+    }
+
+    private fun applySettings() {
+        Native.request("settings", if (settings.killSwitch) "on" else "off", if (settings.torSetup) "on" else "off")
+    }
+
+    /** Runs on [worker]. */
+    private fun connect(fallback: Boolean, provider: String = settings.provider, options: String = settings.options()) {
+        if (!settings.wanted) return
+        applySettings()
+        // With the kill switch on, nothing leaves while the tunnel is set up;
+        // setup requests use protected sockets (or Tor).
+        if (settings.killSwitch && !blockTraffic()) Log.w(TAG, "Kill switch interface unavailable")
+        foreground(getString(R.string.notification_connecting, providerName(provider)))
+        val reply = JSONObject(Native.connect(this, provider, options))
+        if (reply.optBoolean("ok")) {
+            retries = 0
+            showConnected()
+            return
+        }
+        val message = reply.optString("message")
+        if (!settings.wanted || message == "Connection cancelled.") return
+        // The desktop app's fallbacks: Riseup over TCP when UDP is blocked,
+        // WARP over MASQUE when WireGuard cannot get through.
+        if (fallback && provider == "riseup" && options.contains("/udp/") && message.startsWith("OpenVPN") &&
+            settings.riseupTcpFallback) {
+            Log.i(TAG, "Riseup UDP failed; retrying over TCP")
+            return connect(false, provider, settings.options(riseupProtocol = "tcp"))
+        }
+        if (fallback && provider == "warp" && options.contains("/wireguard/") && settings.warpMasqueFallback &&
+            (message.contains("handshake") || message.contains("egress"))) {
+            Log.i(TAG, "WARP WireGuard failed; retrying over MASQUE")
+            return connect(false, provider, settings.options(masque = true))
+        }
+        main.post { scheduleRetry(message) }
+    }
+
+    /**
+     * Tries again later while the user wants the VPN on. With the kill
+     * switch on, traffic stays blocked meanwhile. Without it, a failure the
+     * user can fix (a missing profile) stops the service instead of retrying.
+     */
+    private fun scheduleRetry(reason: String) {
+        if (!settings.wanted) return
+        val needsSetup = reason.startsWith("Import") || reason.startsWith("Accept") || reason.contains("Choose")
+        if (needsSetup && !settings.killSwitch) {
+            settings.wanted = false
+            foreground(reason)
+            background { stopTunnel(keepNotice = reason) }
+            return
+        }
+        cancelRetry()
+        val delay = (2_000L shl retries.coerceAtMost(5)).coerceAtMost(60_000L)
+        retries++
+        foreground(getString(R.string.notification_retrying, reason))
+        val retry = Runnable { retryPending = null; background { connect(fallback = true) } }
+        retryPending = retry
+        main.postDelayed(retry, delay)
+    }
+
+    private fun cancelRetry() {
+        retryPending?.let { main.removeCallbacks(it) }
+        retryPending = null
+    }
+
+    /**
+     * Runs on [worker]. Stops the tunnel. With the kill switch on, the
+     * blocking interface stays (the library puts it in place first); the
+     * service then keeps running so it does. Otherwise the service stops.
+     */
+    private fun stopTunnel(keepNotice: String? = null) {
+        Native.disconnect()
+        applySettings()
+        if (settings.killSwitch) {
+            if (synchronized(lock) { blocking == null } && !blockTraffic()) Log.w(TAG, "Kill switch interface unavailable")
+            foreground(getString(R.string.notification_blocked))
+            return
+        }
+        synchronized(lock) { blocking?.close(); blocking = null }
+        main.post {
+            stopForeground(if (keepNotice == null) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
+            stopSelf()
+        }
+    }
+
+    // Network changes --------------------------------------------------------
+
+    /**
+     * Follows the network the tunnel's own sockets use. This app's default
+     * network is its own VPN, so the callback watches non-VPN networks and
+     * picks the one Android prefers: validated, Wi-Fi or Ethernet first.
+     */
+    private fun watchNetwork() {
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        val watcher = object : ConnectivityManager.NetworkCallback() {
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                networks[network] = capabilities
+                update()
+            }
+            override fun onLost(network: Network) {
+                networks.remove(network)
+                update()
+            }
+        }
+        manager.registerNetworkCallback(request, watcher, main)
+        callback = watcher
+    }
+
+    private val networks = HashMap<Network, NetworkCapabilities>()
+    private var underlying: Network? = null
+    private var watching = false
+
+    private fun rank(capabilities: NetworkCapabilities): Int = when {
+        !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> 10
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> 1
+        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 2
+        else -> 3
+    }
+
+    /** Runs on the main thread, where the callback is delivered. */
+    private fun update() {
+        val best = networks.entries.minByOrNull { rank(it.value) }?.key
+        if (best == underlying) return
+        underlying = best
+        // The first network seen is the one the service started on.
+        if (!watching) { watching = true; return }
+        if (best == null) return
+        // A paused OpenVPN session resumes, MASQUE restarts, gateway
+        // rankings are measured again; a pending retry runs now.
+        Thread({ Native.networkChanged() }, "mustela-network").start()
+        if (retryPending != null) {
+            cancelRetry()
+            background { connect(fallback = true) }
+        }
+    }
+
+    // Notification -----------------------------------------------------------
+
+    private fun createChannel() {
+        val channel = NotificationChannel(CHANNEL, getString(R.string.channel_name), NotificationManager.IMPORTANCE_LOW)
+        channel.setShowBadge(false)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+    }
+
+    private fun openApp(): PendingIntent = PendingIntent.getActivity(this, 0,
+        Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+
+    private fun foreground(text: String) {
+        val stop = PendingIntent.getService(this, 1,
+            Intent(this, MustelaVpnService::class.java).setAction(ACTION_DISCONNECT),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val notification = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setContentIntent(openApp())
+            .setOngoing(true)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .addAction(Notification.Action.Builder(null, getString(R.string.disconnect), stop).build())
+            .build()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+            } else {
+                startForeground(NOTIFICATION, notification)
+            }
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not show the VPN notification", error)
+        }
+    }
+
+    private fun showConnected() {
+        val status = JSONObject(Native.status())
+        val place = listOf(status.optString("city"), status.optString("country"), status.optString("colo"))
+            .filter { it.isNotEmpty() }.joinToString(" · ")
+        val name = providerName(status.optString("provider"))
+        foreground(if (place.isEmpty()) getString(R.string.notification_connected, name)
+            else getString(R.string.notification_connected_at, name, place))
+    }
+
+    private fun providerName(provider: String) = getString(when (provider) {
+        "warp" -> R.string.provider_warp
+        "proton" -> R.string.provider_proton
+        else -> R.string.provider_riseup
+    })
+
+    private inline fun forEach(config: JSONObject, key: String, add: (String, Int) -> Unit) {
+        val list = config.getJSONArray(key)
+        for (index in 0 until list.length()) {
+            val (address, prefix) = list.getString(index).split('/', limit = 2)
+            add(address, prefix.toInt())
+        }
+    }
+}

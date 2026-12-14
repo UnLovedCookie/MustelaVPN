@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Mustela VPN</string>
+    <string name="channel_name">VPN status</string>
+    <string name="session_blocked">Mustela VPN · Kill switch</string>
+    <string name="notification_starting">Starting…</string>
+    <string name="notification_connecting">Connecting to %1$s…</string>
+    <string name="notification_connected">Connected to %1$s</string>
+    <string name="notification_connected_at">Connected to %1$s · %2$s</string>
+    <string name="notification_retrying">Reconnecting. %1$s</string>
+    <string name="notification_blocked">Kill switch on: all traffic is blocked until you connect.</string>
+
+    <string name="connect">Connect</string>
+    <string name="disconnect">Disconnect</string>
+    <string name="cancel">Cancel</string>
+    <string name="accept">Accept</string>
+    <string name="copy">Copy</string>
+
+    <string name="status_connected">Connected to %1$s</string>
+    <string name="status_connecting">Connecting to %1$s…</string>
+    <string name="status_reconnecting">Reconnecting…</string>
+    <string name="status_disconnected">Not connected</string>
+    <string name="status_blocked">Not connected · kill switch is blocking traffic</string>
+    <string name="status_dns">DNS: %1$s</string>
+
+    <string name="heading_provider">VPN</string>
+    <string name="provider_riseup">Riseup</string>
+    <string name="provider_warp">Cloudflare WARP</string>
+    <string name="provider_proton">Proton VPN</string>
+    <string name="protocol_udp">UDP</string>
+    <string name="protocol_tcp">TCP</string>
+    <string name="region_auto">Fastest region</string>
+    <string name="riseup_tcp_fallback">Retry over TCP when UDP is blocked</string>
+    <string name="transport_wireguard">WireGuard</string>
+    <string name="transport_masque">MASQUE</string>
+    <string name="warp_masque_fallback">Retry over MASQUE when WireGuard is blocked</string>
+    <string name="warp_note">MASQUE carries WARP over HTTP/3 on port 443, which networks rarely block.</string>
+    <string name="warp_terms_title">Cloudflare WARP</string>
+    <string name="warp_terms">Mustela VPN registers a free WARP device with Cloudflare for you. Using WARP means you accept Cloudflare\'s terms of service and privacy policy (cloudflare.com/application/terms and cloudflare.com/application/privacypolicy).</string>
+    <string name="warp_enrolling">Registering with Cloudflare…</string>
+    <string name="proton_import">Import WireGuard profile</string>
+    <string name="proton_importing">Saving profile…</string>
+    <string name="proton_saved">A Proton VPN profile is saved.</string>
+    <string name="proton_missing">Import a Proton VPN WireGuard profile first.</string>
+    <string name="proton_unreadable">Could not read that file. Choose a WireGuard .conf file of at most 16 KB.</string>
+    <string name="proton_note">Download a WireGuard configuration from account.protonvpn.com, then import it here. It stays in this app\'s private storage.</string>
+
+    <string name="heading_dns">Encrypted DNS</string>
+    <string name="dns_quad9">Quad9</string>
+    <string name="dns_adguard">AdGuard</string>
+    <string name="dns_provider">VPN provider</string>
+    <string name="dns_h3">DoH3</string>
+    <string name="dns_doq">DoQ</string>
+    <string name="dns_fallback">Fall back to DNS over HTTP/2</string>
+    <string name="dns_note">Lookups are answered inside the tunnel and sent encrypted through it. If encrypted DNS does not work, Mustela VPN disconnects instead of using unencrypted DNS.</string>
+
+    <string name="heading_protection">Protection</string>
+    <string name="kill_switch">Kill switch</string>
+    <string name="kill_switch_note">Blocks all traffic whenever the VPN is not connected, including while it connects or reconnects. Turn it off to use the network without the VPN.</string>
+    <string name="tor_setup">Use Tor for setup requests</string>
+    <string name="always_on_note">To stay protected when this app is not running, open Android\'s VPN settings, tap the gear next to Mustela VPN, and turn on Always-on VPN and Block connections without VPN.</string>
+    <string name="always_on_settings">Open VPN settings</string>
+    <string name="show_logs">Logs</string>
+    <string name="no_logs">No log entries yet.</string>
+    <string name="vpn_permission_denied">Mustela VPN needs permission to set up a VPN.</string>
+</resources>

@@ -90,9 +90,16 @@ async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
         return Ok(Arc::clone(&state.client));
     }
     let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
-    let config = TorClientConfigBuilder::from_directories(
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    let mut builder = TorClientConfigBuilder::from_directories(
         crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"),
-    ).build().map_err(|error| error.to_string())?;
+    );
+    // Android's app sandbox, not Unix permissions on /data, keeps the app's
+    // private storage from other apps; Arti's ownership walk up to / would
+    // otherwise reject the system-owned, group-writable /data.
+    #[cfg(target_os = "android")]
+    builder.storage().permissions().dangerously_trust_everyone();
+    let config = builder.build().map_err(|error| error.to_string())?;
     let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
         .config(config).create_unbootstrapped().map_err(|error| error.to_string())?;
     *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now()});

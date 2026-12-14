@@ -4,13 +4,13 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn home() -> Result<PathBuf, String> {
     let p = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is not set")?;
     if !p.is_absolute() { return Err("HOME must be an absolute path".into()); }
     Ok(p)
 }
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn base(variable: &str, fallback: &str) -> Result<PathBuf, String> {
     match std::env::var_os(variable).filter(|v| !v.is_empty()) {
         Some(v) => {
@@ -21,7 +21,7 @@ fn base(variable: &str, fallback: &str) -> Result<PathBuf, String> {
         None => Ok(home()?.join(fallback)),
     }
 }
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn data_root() -> Result<PathBuf, String> { base("XDG_DATA_HOME", ".local/share") }
 /// %LOCALAPPDATA% holds per-user application data on Windows.
 #[cfg(windows)]
@@ -30,6 +30,9 @@ fn data_root() -> Result<PathBuf, String> {
     if !root.is_absolute() { return Err("LOCALAPPDATA must be an absolute path".into()); }
     Ok(root)
 }
+/// Android apps keep data in the app's private storage, which the app names at start-up.
+#[cfg(target_os = "android")]
+fn data_root() -> Result<PathBuf, String> { crate::sys::data_root() }
 pub fn data_dir() -> Result<PathBuf, String> {
     // Windows keeps the desktop log in the same folder (ui/diagnostics.cpp).
     Ok(data_root()?.join(if cfg!(windows) { "MustelaVPN" } else { "mustela" }))

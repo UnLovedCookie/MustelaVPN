@@ -1,6 +1,6 @@
 // WARP CONNECT-IP transport linked into the Mustela VPN service. The tunnel
 // device and the outer socket's interface binding are platform specific:
-// see masque_linux.go and masque_windows.go.
+// see masque_linux.go, masque_windows.go and masque_android.go.
 package main
 
 /*
@@ -75,7 +75,7 @@ func start(fd C.int) error {
     pending.Lock();pending.cancel=cancel;pending.Unlock()
     defer func(){pending.Lock();pending.cancel=nil;pending.Unlock()}()
     if fd >= 0 { defer watchCancel(fd, cancel)() }
-    udp,tr,tunnel,rsp,err:=api.ConnectTunnel(ctx,tlsConfig,&quic.Config{EnableDatagrams:true,KeepAlivePeriod:25*time.Second},"https://cloudflareaccess.com",&net.UDPAddr{IP:peer,Port:443},false)
+    udp,tr,tunnel,rsp,err:=connectTunnel(ctx,tlsConfig,&quic.Config{EnableDatagrams:true,KeepAlivePeriod:25*time.Second},&net.UDPAddr{IP:peer,Port:443})
     handshakeTimer.Stop()
     keep:=false
     defer func(){if !keep {cancel();if udp!=nil{udp.Close()};if tunnel!=nil{tunnel.Close()};if tr!=nil{tr.Close()}}}()

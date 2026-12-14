@@ -1,3 +1,5 @@
+//go:build linux && !android
+
 // Linux tunnel device, addresses and routes for the WARP CONNECT-IP transport.
 package main
 
