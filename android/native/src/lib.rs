@@ -37,6 +37,7 @@ mod openvpn;
 mod packet;
 mod riseup;
 mod sys;
+mod tcp_dns;
 mod tun;
 mod wireguard;
 

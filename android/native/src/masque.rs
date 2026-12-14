@@ -184,6 +184,8 @@ impl Session {
 
     pub(crate) fn stop(mut self) {
         self.stopping.store(true, Ordering::Release);
+        // A restart may be in its handshake; abandon it rather than wait.
+        unsafe { native::mustela_masque_cancel() };
         if let Some(monitor) = self.monitor.take() { let _ = monitor.join(); }
         unsafe { native::mustela_masque_stop() };
         if let Some(resolver) = self.resolver.take() { resolver.stop(); }

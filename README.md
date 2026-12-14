@@ -84,6 +84,26 @@ Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source 
 
 systemd links to the service unit. Sockets, status and the active DNS configuration live under `/run` until reboot.
 
+## Install on Android
+
+Android 10 or later. The Android app supports **Riseup** (OpenVPN UDP or TCP), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN** (import a WireGuard profile from your Proton account), with encrypted DNS (Quad9 or AdGuard over DoH3 or DoQ, with HTTP/2 fallback), the kill switch and Tor for setup requests. It uses the same Rust, Go and OpenVPN 3 code as the desktop, inside Android's VPN service.
+
+Install the APK from the `android` build job (`android-apk` artifact). CI signs it with a throwaway debug key so it installs for testing. Set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` to sign a release with your own key.
+
+How the Android app maps the desktop design:
+
+| Desktop | Android |
+| --- | --- |
+| Privileged service | The app's `VpnService`; no root needed |
+| Firewall kill switch | While no tunnel is up, the app keeps a VPN interface that takes every route and forwards nothing. Tunnels hand over to it without a gap. For protection while the app is not running, turn on **Always-on VPN** and **Block connections without VPN** in Android's VPN settings |
+| Socket marks for tunnel and setup traffic | `VpnService.protect()` on the tunnel transports and setup sockets |
+| Local DNS forwarder | Android's resolver points at an address inside the tunnel, 198.18.53.53. Its queries are answered in the app, over UDP and TCP, from the same encrypted upstreams, and never leave unencrypted |
+| Riseup IPv6 guard | Riseup sessions get no IPv6 address or route, so Android blocks IPv6 for them |
+| OpenVPN 3 subprocess with `ovpn` offload | OpenVPN 3 Core in the app, on the VPN interface through its TunBuilder |
+| `libmasque.a` | `libmustela_transport.so` (Android has no cgo archive mode) |
+
+To build it yourself, install JDK 17, the Android SDK with NDK 27.2.12479018 and CMake 3.22.1, Rust 1.95+ with the `aarch64-linux-android` target, Go 1.26.3+ and Perl, then run `gradle assembleRelease` in `android/` with Gradle 8.11+. Set `mustela.abis` in `android/gradle.properties` to build other ABIs. The Rust library's tests run on Linux with `cargo test --manifest-path android/native/Cargo.toml`.
+
 ## DNS and traffic protection
 
 - **Quad9** with DoH3 and encrypted fallbacks is the default for new installations. **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. Mustela VPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.

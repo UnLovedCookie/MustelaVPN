@@ -50,7 +50,7 @@ static BUSY: Mutex<()> = Mutex::new(());
 static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
 /// The provider being connected, for status.
 static CONNECTING: Mutex<Option<String>> = Mutex::new(None);
-/// Why the last tunnel stopped on its own.
+/// Why the last connection failed or stopped on its own.
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
 static IDS: AtomicU64 = AtomicU64::new(1);
 
@@ -257,6 +257,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
                 crate::attempt::CANCELLED.to_owned()
             } else { error };
             crate::log::warn(&error);
+            *lock(&LAST_ERROR) = Some(error.clone());
             failure(&error)
         }
     }

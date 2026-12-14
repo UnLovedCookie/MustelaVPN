@@ -38,6 +38,7 @@ class MustelaVpnService : VpnService() {
         const val ACTION_SETTINGS = "net.mustela.vpn.SETTINGS"
         private const val CHANNEL = "vpn"
         private const val NOTIFICATION = 1
+        private const val FAILURE = 2
         private const val TAG = "MustelaVPN"
         // Kill switch interface: private addresses and the tunnel resolver's
         // address, with every route, so nothing leaves while it is up.
@@ -60,6 +61,8 @@ class MustelaVpnService : VpnService() {
     /** The kill switch's interface while it blocks traffic. */
     private var blocking: ParcelFileDescriptor? = null
     private var retries = 0
+    /** A tunnel came up since the user last asked to connect. */
+    @Volatile private var connectedOnce = false
     private var retryPending: Runnable? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
     private lateinit var settings: Settings
@@ -89,6 +92,8 @@ class MustelaVpnService : VpnService() {
             // ACTION_CONNECT, or an always-on start (SERVICE_INTERFACE).
             else -> {
                 settings.wanted = true
+                connectedOnce = false
+                retries = 0
                 cancelRetry()
                 Native.cancel()
                 background { connect(fallback = true) }
@@ -210,6 +215,7 @@ class MustelaVpnService : VpnService() {
         val reply = JSONObject(Native.connect(this, provider, options))
         if (reply.optBoolean("ok")) {
             retries = 0
+            connectedOnce = true
             showConnected()
             return
         }
@@ -232,16 +238,16 @@ class MustelaVpnService : VpnService() {
 
     /**
      * Tries again later while the user wants the VPN on. With the kill
-     * switch on, traffic stays blocked meanwhile. Without it, a failure the
-     * user can fix (a missing profile) stops the service instead of retrying.
+     * switch on, traffic stays blocked meanwhile.
      */
     private fun scheduleRetry(reason: String) {
         if (!settings.wanted) return
-        val needsSetup = reason.startsWith("Import") || reason.startsWith("Accept") || reason.contains("Choose")
-        if (needsSetup && !settings.killSwitch) {
+        // Without the kill switch, a connection that never came up is
+        // reported and stopped, as on the desktop; one that dropped is retried.
+        if (!settings.killSwitch && !connectedOnce) {
             settings.wanted = false
-            foreground(reason)
-            background { stopTunnel(keepNotice = reason) }
+            notifyFailure(reason)
+            background { stopTunnel() }
             return
         }
         cancelRetry()
@@ -263,7 +269,7 @@ class MustelaVpnService : VpnService() {
      * blocking interface stays (the library puts it in place first); the
      * service then keeps running so it does. Otherwise the service stops.
      */
-    private fun stopTunnel(keepNotice: String? = null) {
+    private fun stopTunnel() {
         Native.disconnect()
         applySettings()
         if (settings.killSwitch) {
@@ -273,7 +279,7 @@ class MustelaVpnService : VpnService() {
         }
         synchronized(lock) { blocking?.close(); blocking = null }
         main.post {
-            stopForeground(if (keepNotice == null) STOP_FOREGROUND_REMOVE else STOP_FOREGROUND_DETACH)
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
     }
@@ -371,7 +377,21 @@ class MustelaVpnService : VpnService() {
         }
     }
 
+    /** A dismissible notice that connecting failed. */
+    private fun notifyFailure(reason: String) {
+        val notification = Notification.Builder(this, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(getString(R.string.notification_failed))
+            .setContentText(reason)
+            .setStyle(Notification.BigTextStyle().bigText(reason))
+            .setContentIntent(openApp())
+            .setAutoCancel(true)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(FAILURE, notification)
+    }
+
     private fun showConnected() {
+        getSystemService(NotificationManager::class.java).cancel(FAILURE)
         val status = JSONObject(Native.status())
         val place = listOf(status.optString("city"), status.optString("country"), status.optString("colo"))
             .filter { it.isNotEmpty() }.joinToString(" · ")

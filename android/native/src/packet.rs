@@ -14,6 +14,8 @@ pub(crate) const DNS_V4: Ipv4Addr = Ipv4Addr::new(198, 18, 53, 53);
 pub(crate) enum Hit<'a> {
     /// A DNS query over UDP from `client`.
     Query { client: SocketAddrV4, query: &'a [u8] },
+    /// A TCP segment for port 53, for DNS over TCP (tcp_dns.rs).
+    Tcp { client: SocketAddrV4, segment: &'a [u8] },
     /// A TCP reset that refuses a connection at once, so the resolver falls
     /// back without waiting (Android probes port 853 for DNS over TLS).
     Reset(Vec<u8>),
@@ -49,7 +51,15 @@ pub(crate) fn classify(packet: &[u8]) -> Option<Hit<'_>> {
             let client = SocketAddrV4::new(source, u16_at(packet, header));
             Some(Hit::Query { client, query: &packet[header + 8..header + length] })
         }
-        6 if total >= header + 20 => Some(tcp_reset(packet, header, source).map_or(Hit::Drop, Hit::Reset)),
+        6 if total >= header + 20 => {
+            let segment = &packet[header..];
+            let offset = usize::from(segment[12] >> 4) * 4;
+            if offset < 20 || offset > segment.len() { return Some(Hit::Drop); }
+            if u16_at(segment, 2) == 53 {
+                return Some(Hit::Tcp { client: SocketAddrV4::new(source, u16_at(segment, 0)), segment });
+            }
+            Some(tcp_reset(segment, source).map_or(Hit::Drop, Hit::Reset))
+        }
         _ => Some(Hit::Drop),
     }
 }
@@ -118,36 +128,86 @@ pub(crate) fn udp_reply(client: SocketAddrV4, payload: &[u8], mtu: usize, id: u1
     packets
 }
 
-/// The reset RFC 9293 prescribes for a segment to a closed port.
-fn tcp_reset(packet: &[u8], header: usize, client: Ipv4Addr) -> Option<Vec<u8>> {
-    let tcp = &packet[header..];
-    let flags = tcp[13];
-    if flags & 0x04 != 0 { return None; }
+pub(crate) const SYN: u8 = 0x02;
+pub(crate) const RST: u8 = 0x04;
+pub(crate) const FIN: u8 = 0x01;
+pub(crate) const PSH: u8 = 0x08;
+pub(crate) const ACK: u8 = 0x10;
+
+/// The parts of a TCP segment the resolver reads.
+pub(crate) struct Segment<'a> { pub(crate) sequence: u32, pub(crate) acknowledgment: u32, pub(crate) flags: u8,
+    pub(crate) mss: Option<u16>, pub(crate) payload: &'a [u8] }
+
+/// Reads a segment that [`classify`] checked.
+pub(crate) fn segment(tcp: &[u8]) -> Segment<'_> {
     let offset = usize::from(tcp[12] >> 4) * 4;
-    if offset < 20 || offset > tcp.len() { return None; }
-    let length = (tcp.len() - offset) as u32 + u32::from(flags & 0x02 != 0) + u32::from(flags & 0x01 != 0);
-    let (sequence, acknowledgment, reply_flags) = if flags & 0x10 != 0 {
-        (u32_at(tcp, 8), 0, 0x04)
+    let mut mss = None;
+    let mut options = &tcp[20..offset];
+    while let [kind, rest @ ..] = options {
+        match kind {
+            0 => break,
+            1 => options = rest,
+            _ => {
+                let Some(&length) = rest.first() else { break };
+                let length = usize::from(length);
+                if length < 2 || length > options.len() { break; }
+                if *kind == 2 && length == 4 { mss = Some(u16_at(options, 2)); }
+                options = &options[length..];
+            }
+        }
+    }
+    Segment { sequence: u32_at(tcp, 4), acknowledgment: u32_at(tcp, 8), flags: tcp[13], mss, payload: &tcp[offset..] }
+}
+
+/// An IPv4 packet with a TCP segment from the resolver's `port` to `client`.
+pub(crate) fn tcp_packet(client: SocketAddrV4, port: u16, sequence: u32, acknowledgment: u32, flags: u8,
+                         mss: Option<u16>, payload: &[u8]) -> Vec<u8> {
+    let header = if mss.is_some() { 24 } else { 20 };
+    let length = header + payload.len();
+    let mut packet = Vec::with_capacity(20 + length);
+    packet.extend_from_slice(&ipv4_header(*client.ip(), 6, 20 + length, 0, 0x4000));
+    packet.extend_from_slice(&port.to_be_bytes());
+    packet.extend_from_slice(&client.port().to_be_bytes());
+    packet.extend_from_slice(&sequence.to_be_bytes());
+    packet.extend_from_slice(&acknowledgment.to_be_bytes());
+    packet.push((header as u8 / 4) << 4);
+    packet.push(flags);
+    packet.extend_from_slice(&u16::MAX.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 0, 0]);
+    if let Some(mss) = mss { packet.extend_from_slice(&[2, 4]); packet.extend_from_slice(&mss.to_be_bytes()); }
+    packet.extend_from_slice(payload);
+    let checksum = fold(sum(&packet[20..], pseudo_header(DNS_V4, *client.ip(), 6, length)));
+    packet[36..38].copy_from_slice(&checksum.to_be_bytes());
+    packet
+}
+
+/// The reset RFC 9293 prescribes for a segment to a closed port.
+pub(crate) fn tcp_reset(tcp: &[u8], client: Ipv4Addr) -> Option<Vec<u8>> {
+    let segment = segment(tcp);
+    if segment.flags & RST != 0 { return None; }
+    let length = segment.payload.len() as u32 + u32::from(segment.flags & SYN != 0) + u32::from(segment.flags & FIN != 0);
+    let (sequence, acknowledgment, flags) = if segment.flags & ACK != 0 {
+        (segment.acknowledgment, 0, RST)
     } else {
-        (0, u32_at(tcp, 4).wrapping_add(length), 0x14)
+        (0, segment.sequence.wrapping_add(length), RST | ACK)
     };
-    let mut segment = [0u8; 20];
-    segment[0..2].copy_from_slice(&tcp[2..4]);
-    segment[2..4].copy_from_slice(&tcp[0..2]);
-    segment[4..8].copy_from_slice(&sequence.to_be_bytes());
-    segment[8..12].copy_from_slice(&acknowledgment.to_be_bytes());
-    segment[12] = 5 << 4;
-    segment[13] = reply_flags;
-    let checksum = fold(sum(&segment, pseudo_header(DNS_V4, client, 6, 20)));
-    segment[16..18].copy_from_slice(&checksum.to_be_bytes());
-    let mut reply = ipv4_header(client, 6, 40, 0, 0x4000).to_vec();
-    reply.extend_from_slice(&segment);
-    Some(reply)
+    let client = SocketAddrV4::new(client, u16_at(tcp, 0));
+    Some(tcp_packet(client, u16_at(tcp, 2), sequence, acknowledgment, flags, None, &[]))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn tcp_query(client: SocketAddrV4, port: u16, sequence: u32, acknowledgment: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
+        // Built as a reply, then turned around: from the client to the resolver.
+        let mut packet = tcp_packet(client, port, sequence, acknowledgment, flags, None, payload);
+        packet[12..16].copy_from_slice(&client.ip().octets());
+        packet[16..20].copy_from_slice(&DNS_V4.octets());
+        packet[20..22].copy_from_slice(&client.port().to_be_bytes());
+        packet[22..24].copy_from_slice(&port.to_be_bytes());
+        packet
+    }
 
     pub(crate) fn udp_query(client: SocketAddrV4, port: u16, payload: &[u8]) -> Vec<u8> {
         let mut packet = ipv4_header(DNS_V4, 17, 28 + payload.len(), 7, 0).to_vec();

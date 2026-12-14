@@ -4,7 +4,8 @@
 //! Android cannot point its resolver at an app's socket, so the tunnel
 //! answers the queries Android sends to [`packet::DNS_V4`] itself. Answers
 //! come from the same DoH3, DoQ and HTTP/2 upstreams as on the desktop, over
-//! sockets that Android routes through the tunnel.
+//! sockets that Android routes through the tunnel. Answers too large for UDP
+//! are truncated, and the client's retry over TCP is served by tcp_dns.rs.
 use crate::dns_transport::{ProtocolKind, Upstream};
 use crate::dns_wire::{error_reply, example_query, question_end, transport, udp_limit};
 use crate::packet::{self, Hit};
@@ -27,7 +28,7 @@ const QUEUE: usize = 256;
 /// given up or retried.
 const MAX_WAIT: Duration = Duration::from_secs(2);
 
-struct Job { query: Vec<u8>, client: SocketAddrV4, created: Instant }
+struct Job { query: Vec<u8>, client: SocketAddrV4, tcp: bool, created: Instant }
 
 #[derive(Default)]
 pub(crate) struct Stats { pub(crate) queries: AtomicU64, pub(crate) errors: AtomicU64 }
@@ -38,6 +39,7 @@ pub(crate) struct Resolver {
     sink: Arc<dyn Sink>,
     mtu: usize,
     ids: AtomicU16,
+    tcp: crate::tcp_dns::Connections,
     pub(crate) stats: Arc<Stats>,
 }
 
@@ -51,7 +53,7 @@ impl Resolver {
         let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE);
         let resolver = Arc::new(Self {
             upstream, sender: Mutex::new(Some(sender)), sink, mtu,
-            ids: AtomicU16::new(1), stats: Arc::new(Stats::default()),
+            ids: AtomicU16::new(1), tcp: Default::default(), stats: Arc::new(Stats::default()),
         });
         let receiver = Arc::new(Mutex::new(receiver));
         for index in 0..WORKERS {
@@ -76,19 +78,35 @@ impl Resolver {
             Some(Hit::Drop) => true,
             Some(Hit::Reset(reply)) => { self.sink.send(&reply); true }
             Some(Hit::Query { client, query }) => {
-                if question_end(query).is_none() { return true; }
-                let job = Job { query: query.to_vec(), client, created: Instant::now() };
-                let sent = self.sender.lock().ok().and_then(|sender| sender.as_ref().map(|sender| sender.try_send(job)));
-                match sent {
-                    Some(Ok(())) => {}
-                    Some(Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job))) => {
-                        self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                        self.deliver(&job, &error_reply(&job.query, false));
+                if question_end(query).is_some() { self.submit(Job { query: query.to_vec(), client, tcp: false, created: Instant::now() }); }
+                true
+            }
+            Some(Hit::Tcp { client, segment }) => {
+                if self.stopped() { return true; }
+                let output = self.tcp.segment(client, segment, self.mtu);
+                for packet in &output.packets { self.sink.send(packet); }
+                for query in output.queries {
+                    if question_end(&query).is_some() {
+                        self.submit(Job { query, client, tcp: true, created: Instant::now() });
+                    } else {
+                        // A malformed query still gets its turn, so the
+                        // connection can close once everything is answered.
+                        for packet in self.tcp.respond(client, &[]) { self.sink.send(&packet); }
                     }
-                    None => {}
                 }
                 true
             }
+        }
+    }
+
+    fn stopped(&self) -> bool { self.sender.lock().map_or(true, |sender| sender.is_none()) }
+
+    /// Queues a query for the workers, or answers SERVFAIL when they are behind.
+    fn submit(&self, job: Job) {
+        let sent = self.sender.lock().ok().and_then(|sender| sender.as_ref().map(|sender| sender.try_send(job)));
+        if let Some(Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job))) = sent {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            self.deliver(&job, &error_reply(&job.query, false));
         }
     }
 
@@ -107,13 +125,19 @@ impl Resolver {
                 error_reply(&job.query, false)
             }
         };
-        if self.sender.lock().map_or(true, |sender| sender.is_none()) { return; }
+        if self.stopped() { return; }
         self.deliver(&job, &reply);
     }
 
     fn deliver(&self, job: &Job, reply: &[u8]) {
+        if job.tcp {
+            // Over TCP an answer may use the whole 64 KiB a message can hold.
+            for packet in self.tcp.respond(job.client, reply) { self.sink.send(&packet); }
+            return;
+        }
         let Some(end) = question_end(&job.query) else { return };
         let truncated;
+        // Larger answers are truncated, and the client asks again over TCP.
         let reply = if reply.len() > udp_limit(&job.query, end).min(packet::MAX_REPLY) {
             truncated = error_reply(&job.query, true);
             &truncated[..]
@@ -141,6 +165,7 @@ impl Resolver {
     /// Stops answering. Queued queries are dropped; the workers exit.
     pub(crate) fn stop(&self) {
         if let Ok(mut sender) = self.sender.lock() { *sender = None; }
+        self.tcp.clear();
         self.sink.close();
     }
 }
@@ -178,7 +203,7 @@ mod tests {
     fn oversized_answers_are_truncated_for_the_client() {
         let sink = Arc::new(Collect::default());
         let resolver = Resolver::start("adguard-doq", false, sink.clone(), 1280).unwrap();
-        let job = Job { query: example_query(), client: "10.0.0.2:5000".parse().unwrap(), created: Instant::now() };
+        let job = Job { query: example_query(), client: "10.0.0.2:5000".parse().unwrap(), tcp: false, created: Instant::now() };
         let mut large = example_query();
         large[2] |= 0x80;
         large.resize(600, 0);

@@ -8,6 +8,7 @@
     <string name="notification_connected">Connected to %1$s</string>
     <string name="notification_connected_at">Connected to %1$s · %2$s</string>
     <string name="notification_retrying">Reconnecting. %1$s</string>
+    <string name="notification_failed">Could not connect</string>
     <string name="notification_blocked">Kill switch on: all traffic is blocked until you connect.</string>
 
     <string name="connect">Connect</string>
