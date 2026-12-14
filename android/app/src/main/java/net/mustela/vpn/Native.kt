@@ -29,6 +29,8 @@ object Native {
 
     @JvmStatic private external fun init(files: String): String
     @JvmStatic external fun request(action: String, first: String, second: String): String
+    /** Lets the library protect sockets and create interfaces through [service]. */
+    @JvmStatic external fun attach(service: Any)
     @JvmStatic external fun connect(service: Any, provider: String, options: String): String
     @JvmStatic external fun disconnect(): String
     @JvmStatic external fun detach()

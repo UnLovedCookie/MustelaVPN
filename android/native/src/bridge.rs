@@ -50,7 +50,11 @@ mod android {
         result.ok()
     }
 
+    /// Excludes a socket from this app's VPN. Without a running service the
+    /// app has no VPN interface, so the socket needs no exclusion; the
+    /// service attaches itself as soon as it is created.
     pub(crate) fn protect(fd: RawFd) -> bool {
+        if SERVICE.lock().map_or(true, |service| service.is_none()) { return true; }
         with_service(|env, service| env.call_method(service, "protect", "(I)Z", &[JValue::Int(fd)])?.z())
             .unwrap_or(false)
     }
@@ -107,11 +111,22 @@ mod android {
         reply(&mut env, result)
     }
 
+    fn attach_service(env: &mut JNIEnv, service: &JObject) -> bool {
+        match env.new_global_ref(service) {
+            Ok(global) => SERVICE.lock().map(|mut current| *current = Some(global)).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Called when the service is created, before it creates any interface.
+    extern "system" fn attach(mut env: JNIEnv, _: JClass, service: JObject) {
+        attach_service(&mut env, &service);
+    }
+
     extern "system" fn connect(mut env: JNIEnv, _: JClass, service: JObject, provider: JString, options: JString) -> jstring {
         let (provider, options) = (text(&mut env, &provider), text(&mut env, &options));
-        match env.new_global_ref(&service) {
-            Ok(global) => if let Ok(mut current) = SERVICE.lock() { *current = Some(global); },
-            Err(_) => return reply(&mut env, crate::failure("Could not reach the VPN service.")),
+        if !attach_service(&mut env, &service) {
+            return reply(&mut env, crate::failure("Could not reach the VPN service."));
         }
         let result = guarded(|| crate::api::connect(&provider, &options));
         reply(&mut env, result)
@@ -154,6 +169,7 @@ mod android {
             env.register_native_methods(&class, &[
                 method("init", &format!("({S}){S}"), init as *mut c_void),
                 method("request", &format!("({S}{S}{S}){S}"), request as *mut c_void),
+                method("attach", "(Ljava/lang/Object;)V", attach as *mut c_void),
                 method("connect", &format!("(Ljava/lang/Object;{S}{S}){S}"), connect as *mut c_void),
                 method("disconnect", &format!("(){S}"), disconnect as *mut c_void),
                 method("detach", "()V", detach as *mut c_void),

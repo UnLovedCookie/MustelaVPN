@@ -71,6 +71,7 @@ class MustelaVpnService : VpnService() {
         super.onCreate()
         settings = Settings(this)
         Native.ready(this)
+        Native.attach(this)
         createChannel()
         watchNetwork()
     }
