@@ -11,6 +11,11 @@ use ipnetwork::IpNetwork;
 use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
 
 pub(crate) const STATUS: &str = "/run/mustela-wireguard-status";
+/// Present while the WireGuard tunnel is the entry layer of another VPN.
+const LAYER: &str = "/run/mustela-wireguard-layer";
+/// Cloudflare addresses the egress probe uses. An entry layer routes them
+/// too, so the probe can confirm the layer works.
+const PROBE: [std::net::Ipv4Addr; 2] = [std::net::Ipv4Addr::new(104, 16, 123, 96), std::net::Ipv4Addr::new(104, 16, 124, 96)];
 #[cfg(unix)] const TABLE: &str = "42427";
 #[cfg(unix)] const MARK: &str = "42427";
 #[cfg(unix)] const PRIORITY: &str = "11027";
@@ -46,13 +51,18 @@ pub fn active() -> Option<(Provider, String, String)> {
     Some((provider, uuid.into(), mode.into()))
 }
 
+/// True while the WireGuard tunnel carries only another VPN's connection.
+pub fn layered() -> bool {
+    active().is_some() && crate::sys::path(LAYER).is_file()
+}
+
 #[cfg(unix)]
 #[derive(Default)]
-struct Routes { families: Vec<&'static str> }
+struct Routes { rules: Vec<Vec<String>> }
 
 #[cfg(unix)]
 impl Routes {
-    fn add(&mut self, family: &'static str, interface: &str) -> Result<(), String> {
+    fn claim(family: &'static str, interface: &str) -> Result<(), String> {
         let rules = checked(&System, "ip", &[family, "rule", "show"], 4)?;
         if rules.lines().any(|line| line.split(':').next() == Some(PRIORITY)) {
             return Err(format!("WireGuard routing priority {PRIORITY} is in use ({family})."));
@@ -62,12 +72,36 @@ impl Routes {
             .any(|pair| pair == ("table", TABLE))) {
             return Err(format!("WireGuard routing table {TABLE} is in use ({family})."));
         }
+        checked(&System, "ip", &[family, "route", "add", "default", "dev", interface, "table", TABLE], 4).map(drop)
+    }
+
+    fn rule(&mut self, family: &'static str, selector: &[&str]) -> Result<(), String> {
+        let mut args: Vec<String> = [family, "rule", "add", "priority", PRIORITY].iter().map(|v| v.to_string()).collect();
+        args.extend(selector.iter().map(|v| v.to_string()));
+        args.extend(["lookup", TABLE, "protocol", PROTOCOL].iter().map(|v| v.to_string()));
+        checked(&System, "ip", &args.iter().map(String::as_str).collect::<Vec<_>>(), 4)?;
+        args[2] = "del".into();
+        self.rules.push(args);
+        Ok(())
+    }
+
+    fn add(&mut self, family: &'static str, interface: &str) -> Result<(), String> {
+        Self::claim(family, interface)?;
         // Only unmarked traffic enters the tunnel. GotaTun marks its UDP
         // socket, so its own transport always follows the physical network.
-        checked(&System, "ip", &[family, "route", "add", "default", "dev", interface, "table", TABLE], 4)?;
-        checked(&System, "ip", &[family, "rule", "add", "priority", PRIORITY, "not", "fwmark",
-            MARK, "lookup", TABLE, "protocol", PROTOCOL], 4)?;
-        self.families.push(family);
+        self.rule(family, &["not", "fwmark", MARK])
+    }
+
+    /// An entry layer carries only the listed addresses: the next VPN's
+    /// servers and the egress probe. Its rules come before the main table,
+    /// so they also win over the host routes the next VPN adds for its servers.
+    fn add_layer(&mut self, interface: &str, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
+        Self::claim("-4", interface)?;
+        for address in addresses {
+            // `not` would invert the whole rule, so these match by address
+            // alone. The layer's own server is never in the list.
+            self.rule("-4", &["to", &format!("{address}/32")])?;
+        }
         Ok(())
     }
 }
@@ -75,24 +109,29 @@ impl Routes {
 #[cfg(unix)]
 impl Drop for Routes {
     fn drop(&mut self) {
-        for family in self.families.drain(..) { remove_rule(family); }
+        for args in self.rules.drain(..) {
+            if let Err(error) = checked(&System, "ip", &args.iter().map(String::as_str).collect::<Vec<_>>(), 4) {
+                if !error.contains("No such file") {
+                    eprintln!("Mustela VPN WireGuard route cleanup: {error}");
+                }
+            }
+        }
     }
 }
 
+/// Removes every rule at the tunnel's priority, as left by a service that stopped.
 #[cfg(unix)]
-fn remove_rule(family: &str) {
-    if let Err(error) = checked(&System, "ip", &[family, "rule", "del", "priority", PRIORITY,
-        "not", "fwmark", MARK, "lookup", TABLE, "protocol", PROTOCOL], 4) {
-        if !error.contains("No such file") {
-            eprintln!("Mustela VPN WireGuard route cleanup ({family}): {error}");
-        }
+fn remove_rules(family: &str) {
+    for _ in 0..256 {
+        if checked(&System, "ip", &[family, "rule", "del", "priority", PRIORITY], 4).is_err() { break; }
     }
 }
 
 pub fn recover() {
     #[cfg(unix)]
-    for family in ["-4", "-6"] { remove_rule(family); }
+    for family in ["-4", "-6"] { remove_rules(family); }
     let _ = fs::remove_file(crate::sys::path(STATUS));
+    let _ = fs::remove_file(crate::sys::path(LAYER));
 }
 
 fn key(encoded: &str) -> Result<[u8; 32], String> {
@@ -105,12 +144,34 @@ fn profile_value<'a>(profile: &'a str, field: &str) -> Option<&'a str> {
         .find_map(|(name, value)| (name.trim() == field).then(|| value.trim()))
 }
 
+/// `wireguard <provider> <mode>`: a WireGuard tunnel for all traffic.
 pub fn start(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
     let provider = fields.next().and_then(Provider::from_id).ok_or("Invalid WireGuard provider")?;
     let mode = fields.next().ok_or("Missing WireGuard DNS mode")?;
     if mode != "default" && !dns::valid_mode(mode) { return Err("Invalid WireGuard DNS mode".into()); }
     if fields.next().is_some() { return Err("Invalid WireGuard request.".into()); }
+    launch(provider, mode, None)
+}
+
+/// `wireguard-layer <provider> <address,...>`: a WireGuard entry layer that
+/// carries only the connection to the next VPN's servers at those addresses.
+pub fn start_layer(request: &str) -> Result<(), String> {
+    let mut fields = request.split_ascii_whitespace();
+    let provider = fields.next().and_then(Provider::from_id).ok_or("Invalid WireGuard provider")?;
+    let (Some(list), None) = (fields.next(), fields.next()) else { return Err("Invalid layer request.".into()); };
+    let mut addresses = Vec::new();
+    for value in list.split(',') {
+        let address: std::net::Ipv4Addr = value.parse().map_err(|_| "Invalid layer address.")?;
+        if !crate::riseup::public_ipv4(address) { return Err("Invalid layer address.".into()); }
+        if !addresses.contains(&address) { addresses.push(address); }
+    }
+    if addresses.is_empty() || addresses.len() > 96 { return Err("Invalid layer request.".into()); }
+    for address in PROBE { if !addresses.contains(&address) { addresses.push(address); } }
+    launch(provider, "default", Some(addresses))
+}
+
+fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>) -> Result<(), String> {
     let (profile, _) = crate::wireguard::pinned_profile(provider, true)?;
     let get = |field| profile_value(&profile, field);
     let private_key = StaticSecret::from(key(get("PrivateKey").ok_or("Missing private key")?)?);
@@ -135,7 +196,11 @@ pub fn start(request: &str) -> Result<(), String> {
     }
     let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
     if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
-    let iface = provider.interface();
+    let iface = if layer.is_some() { crate::LAYER_TUNNEL } else { provider.interface() };
+    if layer.as_ref().is_some_and(|addresses| addresses.contains(&match endpoint.ip() {
+        IpAddr::V4(ip) => ip, IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED })) {
+        return Err("The entry layer cannot reach its own server through itself.".into());
+    }
     let mut active = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?;
     let busy = if active.is_some() { Some("a WireGuard tunnel is running") }
         else if crate::openvpn::active().is_some() { Some("an OpenVPN tunnel is running") }
@@ -181,8 +246,11 @@ pub fn start(request: &str) -> Result<(), String> {
             crate::sys::net::configure(iface, mtu, &addresses)?;
             // An armed kill switch can now admit the adapter.
             crate::kill_switch::refresh_tunnel()?;
-            routes.tunnel_all(iface, &[endpoint.ip()])?;
-            if mode == "default" {
+            match &layer {
+                Some(addresses) => routes.tunnel_only(iface, addresses)?,
+                None => routes.tunnel_all(iface, &[endpoint.ip()])?,
+            }
+            if mode == "default" && layer.is_none() {
                 if let Some(servers) = get("DNS") {
                     let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
                         .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
@@ -201,9 +269,11 @@ pub fn start(request: &str) -> Result<(), String> {
             checked(&System, "ip", &args, 4)?;
         }
         checked(&System, "ip", &["link", "set", "dev", iface, "alias", "Mustela VPN WireGuard (GotaTun)"], 4)?;
-        routes.add("-4", iface)?;
-        routes.add("-6", iface)?;
-        if mode == "default" {
+        match &layer {
+            Some(addresses) => routes.add_layer(iface, addresses)?,
+            None => { routes.add("-4", iface)?; routes.add("-6", iface)?; }
+        }
+        if mode == "default" && layer.is_none() {
             if let Some(servers) = get("DNS") {
                 let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
                     .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
@@ -250,10 +320,12 @@ pub fn start(request: &str) -> Result<(), String> {
             }
         }
         if !connected { return Err(format!("WARP WireGuard could not handshake with {} on any of {count} UDP ports. See the Mustela VPN service journal.", endpoint.ip())); }
-        crate::wireguard::verify(&System, provider).or_else(|error| {
+        let verify = || if layer.is_some() { crate::wireguard::probe(&System, provider, iface) }
+            else { crate::wireguard::verify(&System, provider) };
+        verify().or_else(|error| {
             if !crate::is_timeout(&error) { return Err(error); }
             eprintln!("Mustela VPN WireGuard {iface}: first egress probe timed out, retrying");
-            crate::wireguard::verify(&System, provider)
+            verify()
         }).inspect_err(|error| {
             eprintln!("Mustela VPN WireGuard {iface}: egress probe failed: {error}");
             #[cfg(windows)]
@@ -266,6 +338,7 @@ pub fn start(request: &str) -> Result<(), String> {
         })?;
         crate::attempt::check()?;
         let uuid = crate::sys::random_uuid()?;
+        if layer.is_some() { fs::write(crate::sys::path(LAYER), iface).map_err(|error| error.to_string())?; }
         fs::write(crate::sys::path(STATUS), format!("{} {} {mode}", provider.id(), uuid)).map_err(|error| error.to_string())
     })();
     if let Err(error) = setup {
@@ -276,12 +349,15 @@ pub fn start(request: &str) -> Result<(), String> {
         return Err(error);
     }
     *active = Some(Session {runtime, device, routes, #[cfg(windows)] adapter});
-    eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun");
+    eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun{}", if layer.is_some() { " as an entry layer" } else { "" });
     Ok(())
 }
 
 pub fn stop() -> Result<(), String> {
     let _ = fs::remove_file(crate::sys::path(STATUS));
+    let layered = fs::remove_file(crate::sys::path(LAYER)).is_ok();
+    #[cfg(unix)]
+    let _ = layered;
     if let Some(session) = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?.take() {
         drop(session.routes);
         #[cfg(windows)]
@@ -295,8 +371,11 @@ pub fn stop() -> Result<(), String> {
         // Wait for Windows to delete the adapter, so a service that stops
         // next, as during an upgrade, does not leave it behind.
         #[cfg(windows)]
-        if !crate::wait_for_release(crate::TUNNEL, Duration::from_secs(3)) {
-            eprintln!("Mustela VPN WireGuard: adapter {} still present after stop", crate::TUNNEL);
+        {
+            let iface = if layered { crate::LAYER_TUNNEL } else { crate::TUNNEL };
+            if !crate::wait_for_release(iface, Duration::from_secs(3)) {
+                eprintln!("Mustela VPN WireGuard: adapter {iface} still present after stop");
+            }
         }
     }
     Ok(())

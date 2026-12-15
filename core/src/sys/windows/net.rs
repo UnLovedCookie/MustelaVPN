@@ -209,6 +209,17 @@ impl Routes {
         }
         Ok(())
     }
+
+    /// Sends only `addresses` through the tunnel, for an entry layer that
+    /// carries another VPN. With metric 0 on a metric-0 adapter these host
+    /// routes win over the ones the next VPN adds through the physical network.
+    pub(crate) fn tunnel_only(&mut self, alias: &str, addresses: &[Ipv4Addr]) -> Result<(), String> {
+        let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
+        for address in addresses {
+            self.add(route_row(tunnel, IpAddr::V4(*address), 32, None))?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Routes {

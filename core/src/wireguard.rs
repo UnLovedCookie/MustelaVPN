@@ -169,6 +169,8 @@ pub(crate) fn validate(config: &str) -> Result<String, String> {
 
 pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
     if crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
+        // As an entry layer it carries another VPN, which reports the connection.
+        if crate::gota::layered() { return (State::Disconnected, "In use as the entry layer of a layered VPN.".into()); }
         return if crate::tunnel_has_ipv4_route(r, provider.interface()) {
             (State::Connected, "WireGuard · GotaTun".into())
         } else {
@@ -197,6 +199,11 @@ pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> R
     if !ipv6_routes_via(r, device)? {
         return Err("Missing IPv6 route through the WireGuard tunnel. Check the profile and IPv6 settings.".into());
     }
+    probe(r, provider, device)
+}
+
+/// Confirms the provider answers through `device`, whatever the default route.
+pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
     let interface = curl_interface(device)?;
     // Windows curl (Schannel) may fetch a revocation list during the handshake,
     // which can outlast the probe's time limit for the service account. The
@@ -304,10 +311,14 @@ pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
     if matches!(provider,Provider::Warp){enroll_warp(r)?;}
     prepare_endpoint(provider,false)
 }
-fn prepare_endpoint(provider: Provider, guard: bool) -> Result<(),String> {
+/// The addresses and ports the service may try for `provider`'s server.
+pub(crate) fn service_endpoints(provider: Provider) -> Result<Vec<std::net::SocketAddr>,String> {
     let endpoint=crate::kill_switch::read_service_data(&format!("wireguard-endpoint {}",provider.id()))?;
     let endpoint=endpoint.parse().map_err(|_| "Invalid WireGuard endpoint returned by the service.")?;
-    crate::kill_switch::prepare(provider.interface(),"wireguard",&endpoints(provider,endpoint),guard)
+    Ok(endpoints(provider,endpoint))
+}
+fn prepare_endpoint(provider: Provider, guard: bool) -> Result<(),String> {
+    crate::kill_switch::prepare(provider.interface(),"wireguard",&service_endpoints(provider)?,guard)
 }
 pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
     let _lock = user::lock()?;

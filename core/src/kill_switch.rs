@@ -45,7 +45,8 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint "]
+        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint ",
+            "wireguard-layer ", "openvpn-vpngate ", crate::vpngate::RESOURCE]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -60,6 +61,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 400 }
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
+        || message.starts_with("wireguard-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
         { 90 } else { 16 };
     stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
     let mut output = Vec::new();
@@ -193,8 +195,10 @@ mod windows {
     fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
         // WireGuard's transport belongs to the service, as the socket mark does on Linux.
         let endpoints: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
-            tcp: protocol == "tcp", service_only: protocol == "wireguard" }).collect();
-        wfp::block_except_tunnel(device, &endpoints)
+            tcp: protocol == "tcp", service_only: matches!(protocol, "wireguard" | "layer") }).collect();
+        // A layered VPN uses both adapters; only the entry layer's server is reached directly.
+        let tunnels: &[&str] = if protocol == "layer" { &[device, crate::LAYER_TUNNEL] } else { &[device] };
+        wfp::block_except_tunnel(tunnels, &endpoints)
     }
     pub(super) fn arm(_: &str, device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
         apply(device, protocol, endpoints)?;
@@ -232,6 +236,7 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
         "riseup-cert" => "https://api.black.riseup.net/3/cert",
         "riseup-ca" => "https://black.riseup.net/ca.crt",
+        "vpngate-servers" => "https://www.vpngate.net/api/iphone/",
         "release-mustela" => {
             static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
@@ -244,8 +249,9 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
 pub(crate) fn control_get(resource: &str) -> Result<String, String> {
     let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
-    let reply = crate::control_http::request_via(host, &format!("/{path}"), http::Method::GET,
-        &[("user-agent", "Mustela VPN")], "", resource == "release-mustela")?;
+    let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
+    let reply = crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
+        &[("user-agent", "Mustela VPN")], "", resource == "release-mustela", limit)?;
     if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
     Ok(reply.body)
 }
@@ -264,12 +270,14 @@ fn exists<R: Runner>(r: &R) -> Result<bool, String> {
 
 #[cfg_attr(windows, allow(dead_code))]
 fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
+    // A layered VPN uses both adapters; only the entry layer's server is reached directly.
+    let layer = if protocol == "layer" { format!("        oifname \"{}\" accept;\n", crate::LAYER_TUNNEL) } else { String::new() };
     let mut script = format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
         oifname "{device}" accept;
-        meta skuid 0 udp sport 68 udp dport 67 ip daddr {{ 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept;
+{layer}        meta skuid 0 udp sport 68 udp dport 67 ip daddr {{ 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept;
 "#);
     use std::fmt::Write as _;
     if endpoints.iter().any(SocketAddr::is_ipv6) {
@@ -277,7 +285,7 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     }
     for peer in endpoints {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
-        let socket = if protocol == "wireguard" { "meta mark 42427 udp" } else { protocol };
+        let socket = if matches!(protocol, "wireguard" | "layer") { "meta mark 42427 udp" } else { protocol };
         let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
     }
     let _ = write!(script, r#"    }}
@@ -309,11 +317,19 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     }
     if message == "openvpn-stop" {
         crate::openvpn::stop()?;
+        // An entry layer serves only the OpenVPN session.
+        if crate::gota::layered() { crate::gota::stop()?; }
         let firewall = after_disconnect_service();
         return firewall.and(crate::routing_service::cleanup());
     }
     if let Some(args) = message.strip_prefix("openvpn ") {
         return crate::openvpn::start(args);
+    }
+    if let Some(args) = message.strip_prefix("openvpn-vpngate ") {
+        return crate::openvpn::start_vpngate(args);
+    }
+    if let Some(args) = message.strip_prefix("wireguard-layer ") {
+        return crate::gota::start_layer(args);
     }
     if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
     if message == "masque-stop" {
@@ -384,7 +400,7 @@ fn clear<R: Runner>(r: &R) -> Result<(), String> {
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
+    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "wireguard" | "layer"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
     if device != crate::TUNNEL { return Err("Invalid firewall request.".into()); }
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
@@ -468,6 +484,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
                                 return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
                             }
+                            if message == crate::vpngate::RESOURCE {
+                                return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));
+                            }
                             if let Some(resource) = message.strip_prefix("https ") {
                                 return control_get(resource).map(|body| format!("data\n{body}"));
                             }
@@ -526,6 +545,7 @@ mod tests {
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {
         assert!(control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
+        assert!(control_url("vpngate-servers").unwrap().starts_with("https://www.vpngate.net/"));
         for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
             assert!(control_url(target).is_none());
         }
@@ -539,6 +559,17 @@ mod tests {
         assert!(script.contains("ip6 daddr 2001:db8::4 udp dport 2408 accept"));
         assert!(script.contains("oifname \"mustela0\" accept"));
         assert!(!script.contains("oifname \"wlan0\" accept"));
+        assert!(!script.contains(crate::LAYER_TUNNEL));
+    }
+
+    #[test]
+    fn layered_rules_admit_both_adapters_and_only_the_entry_server() {
+        let script = rules("mustela0", "layer", &["192.0.2.4:2408".parse().unwrap()]);
+        assert!(script.contains("oifname \"mustela0\" accept"));
+        // The rules name the platform's entry adapter, which differs on Windows.
+        assert!(script.contains(&format!("oifname \"{}\" accept", crate::LAYER_TUNNEL)));
+        assert!(script.contains("ip daddr 192.0.2.4 meta mark 42427 udp dport 2408 accept"));
+        assert_eq!(script.matches("policy drop").count(), 2);
     }
 
     #[test]

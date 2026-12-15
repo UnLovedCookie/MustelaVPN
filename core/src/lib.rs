@@ -17,6 +17,8 @@ mod wireguard;
 mod update;
 mod warp;
 mod gota;
+mod layer;
+mod vpngate;
 // Riseup credentials are checked with the libcrypto that OpenVPN 3 uses. On
 // Windows that is the static OpenSSL linked into the application, which unit
 // tests do not link.
@@ -40,6 +42,11 @@ pub const TUNNEL: &str = "mustela0";
 /// The Wintun adapter's name, shown in Windows network settings.
 #[cfg(windows)]
 pub const TUNNEL: &str = "MustelaVPN";
+/// The entry layer's adapter when one VPN runs inside another.
+#[cfg(unix)]
+pub const LAYER_TUNNEL: &str = "mustela1";
+#[cfg(windows)]
+pub const LAYER_TUNNEL: &str = "MustelaVPN-Entry";
 const SHORT: u64 = 5;
 /// The release version, shared by the desktop app and the service.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -286,19 +293,23 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
     let (state, detail) = match provider {
         "warp" if masque::active().is_some() => (State::Connected,"MASQUE · verified WARP egress".into()),
         "riseup" => riseup::status(runner)?,
+        "vpngate" => vpngate::status(),
         id => wireguard::status(runner, wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
     };
     let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
     if state == State::Connected {
-        let marker = if provider == "riseup" { openvpn::STATUS }
+        let openvpn = matches!(provider, "riseup" | "vpngate");
+        let marker = if openvpn { openvpn::STATUS }
             else if provider == "warp" && masque::active().is_some() { masque::STATUS }
             else { gota::STATUS };
         if let Ok(elapsed) = std::fs::metadata(sys::path(marker)).and_then(|meta| meta.modified())
             .map(|since| since.elapsed().unwrap_or_default()) {
             fields.push(("connected_seconds", elapsed.as_secs().to_string()));
         }
-        if provider == "riseup" {
-            if let Some(city) = riseup::location() { fields.push(("city", quote(&city))); }
+        if openvpn {
+            let place = if provider == "riseup" { riseup::location() } else { vpngate::location() };
+            if let Some(city) = place { fields.push(("city", quote(&city))); }
+            if let Some(entry) = layer::active_entry() { fields.push(("via", quote(entry.id()))); }
         } else {
             let device = if masque::active().is_some() { masque::DEVICE }
                 else { wireguard::Provider::from_id(provider).map_or(TUNNEL, |p| p.interface()) };
@@ -344,8 +355,13 @@ fn is_timeout(error: &str) -> bool {
 fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &str) -> Result<String, String> {
     if connect {
         if gota::active().is_some() { return Err("Disconnect WireGuard before connecting another tunnel.".into()); }
-        if openvpn::active().is_some() { return Err("Disconnect Riseup before connecting another tunnel.".into()); }
-        let (region, transport) = value.split_once('/').unwrap_or((value, "udp"));
+        if openvpn::active().is_some() { return Err("Disconnect OpenVPN before connecting another tunnel.".into()); }
+        let (entry, settings) = layer::split(value)?;
+        if entry.is_some() && !layer::exit_supported(provider) {
+            return Err("Only Riseup and VPN Gate can run inside an entry layer.".into());
+        }
+        let openvpn = layer::exit_supported(provider);
+        let (region, transport) = settings.split_once('/').unwrap_or((settings, "udp"));
         let (protocol,dns)=transport.split_once('/').unwrap_or((transport,"default"));
         let (mode, guard)=match dns.split_once('/') {
             Some((mode, "guard")) => (mode, true),
@@ -354,11 +370,11 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         };
         let custom=mode!="default";
         if custom && !dns::valid_mode(mode) { return Err("Invalid VPN DNS mode.".into()); }
-        let service_ready = (provider == "riseup" || custom) && dns_setup::ready(runner);
-        if provider == "riseup" && !service_ready {
-            return Err("Install or update the Mustela VPN service to block IPv6 during Riseup connections.".into());
+        let service_ready = (openvpn || custom) && dns_setup::ready(runner);
+        if openvpn && !service_ready {
+            return Err("Install or update the Mustela VPN service to block IPv6 during OpenVPN connections.".into());
         }
-        if provider == "riseup" { ipv6::nft_available(runner)?; }
+        if openvpn { ipv6::nft_available(runner)?; }
         if custom && !service_ready {
             return Err("Encrypted DNS requires the Mustela VPN service. Run install.sh.".into());
         }
@@ -383,7 +399,15 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 }
                 ensure_nm_clear(runner)?;
                 ensure_other_vpn_idle()?;
-                riseup::connect(runner, region, protocol, custom.then_some(mode), guard)?
+                riseup::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
+            }
+            "vpngate" => {
+                if !vpngate::valid_region(region) || !matches!(protocol, "auto" | "udp" | "tcp") {
+                    return Err("Choose a VPN Gate country and protocol.".into());
+                }
+                ensure_nm_clear(runner)?;
+                ensure_other_vpn_idle()?;
+                vpngate::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
             }
             id if region == "endpoint" && protocol == "wireguard" => {
                 let provider = wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
@@ -430,7 +454,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         }
     } else {
         let wireguard = wireguard::Provider::from_id(provider);
-        if provider != "riseup" && wireguard.is_none() { return Err("Unknown provider".into()); }
+        if !layer::exit_supported(provider) && wireguard.is_none() { return Err("Unknown provider".into()); }
         let message = if provider=="warp" && masque::active().is_some() {
             kill_switch::request("masque-stop")?; "MASQUE disconnected.".into()
         } else if let Some(provider) = wireguard {
@@ -446,11 +470,13 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
     // Read each independent backend concurrently; mutations remain serialized by the UI.
     std::thread::scope(|scope| {
         let riseup=scope.spawn(||status(r,"riseup").unwrap_or_else(|e|failure(&e)));
+        let vpngate=scope.spawn(||status(r,"vpngate").unwrap_or_else(|e|failure(&e)));
         let warp=scope.spawn(||status(r,"warp").unwrap_or_else(|e|failure(&e)));
         let proton=scope.spawn(||status(r,"proton").unwrap_or_else(|e|failure(&e)));
         let dns=scope.spawn(||session::status(r));
         object(&[("ok","true".into()),
             ("riseup",riseup.join().unwrap_or_else(|_|failure("Riseup status unavailable"))),
+            ("vpngate",vpngate.join().unwrap_or_else(|_|failure("VPN Gate status unavailable"))),
             ("warp",warp.join().unwrap_or_else(|_|failure("WARP status unavailable"))),
             ("proton",proton.join().unwrap_or_else(|_|failure("Proton VPN status unavailable"))),
             ("firewall_armed",kill_switch::armed().to_string()), ("offline_lock",kill_switch::locked().to_string()),
@@ -459,9 +485,10 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
     })
 }
 fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,String>{
+    let (entry, options) = layer::split(options)?;
     let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
     let protocol=tail.split('/').next().unwrap_or("");
-    if !matches!(provider, "warp" | "proton" | "riseup") { return Err("Unknown VPN provider".into()); }
+    if !matches!(provider, "warp" | "proton" | "riseup" | "vpngate") { return Err("Unknown VPN provider".into()); }
     let device = TUNNEL;
     if tunnel_has_ipv4_route(r,device) {
         if masque::active().is_some() {kill_switch::request(&format!("live-masque {device}"))?;}
@@ -475,8 +502,12 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
             return Ok(success("Kill switch is already enabled."));
         }
         ensure_nm_clear(r)?;
+        if let Some(entry) = entry {
+            wireguard::prime(r, entry).map_err(|error| format!("Could not prepare the entry layer before enabling the kill switch: {error}"))?;
+        }
         let prepared = match provider {
             "riseup" => riseup::prime(r, region, protocol),
+            "vpngate" => kill_switch::read_service_data(vpngate::RESOURCE).map(drop),
             "warp" if protocol == "masque" => kill_switch::request("masque-prepare"),
             _ => wireguard::prime(r, wireguard::Provider::from_id(provider).ok_or("Invalid WireGuard provider")?),
         };
@@ -526,6 +557,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         },
         "service_update" => update::update_service_to_desktop().map(|message| success(&message)),
         "riseup_regions" => riseup::regions(runner, arg1),
+        "vpngate_regions" => vpngate::regions(),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
@@ -536,7 +568,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
             let result = attempt::scoped(attempt::DESKTOP, || change(runner, true, arg1, arg2));
             if was_idle && attempt::scoped(attempt::DESKTOP, attempt::cancelled) {
                 let started = match arg1 {
-                    "riseup" => openvpn::active().is_some(),
+                    "riseup" | "vpngate" => openvpn::active().is_some() || gota::layered(),
                     "warp" if masque::active().is_some() => true,
                     id => gota::active().is_some_and(|(provider, _, _)| provider.id()==id),
                 };

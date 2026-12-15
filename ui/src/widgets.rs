@@ -158,7 +158,7 @@ pub struct Card<'a> {
 
 pub struct CardResponse { pub choice: Response, pub policy: Option<Response> }
 
-/// A 44-pixel provider row: logo, name, muted tags and a privacy policy link.
+/// A provider row, 44 or 36 pixels tall: logo, name, muted tags and a privacy policy link.
 pub fn card(ui: &mut Ui, rect: Rect, card: Card, palette: &Palette) -> CardResponse {
     let font_link = theme::regular(12.0);
     let link_width = text_width(ui, "Privacy Policy", font_link.clone());

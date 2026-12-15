@@ -27,7 +27,8 @@ fn wait_for_change(limit: Duration) {
 struct Selection { uuid: String, device: &'static str, mode: String }
 
 fn selected(r: &System) -> Option<Selection> {
-    let wireguard = crate::gota::active().map(|(provider, uuid, mode)| {
+    // An entry layer carries only the next VPN, whose session owns DNS.
+    let wireguard = crate::gota::active().filter(|_| !crate::gota::layered()).map(|(provider, uuid, mode)| {
         Selection { uuid, mode, device: provider.interface() }
     });
     wireguard.or_else(|| crate::masque::active().map(|(uuid, mode)| {
@@ -210,7 +211,7 @@ pub fn recover_network() -> Result<(), String> {
     crate::gota::recover();
     #[cfg(windows)]
     if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
-    let links = remove_orphan_link(crate::TUNNEL);
+    let links = remove_orphan_link(crate::TUNNEL).and(remove_orphan_link(crate::LAYER_TUNNEL));
     let tunnels = stop_tunnels();
     let dns = cleanup();
     let firewall = kill_switch::restore();
@@ -237,8 +238,8 @@ pub fn serve() -> Result<(),String> {
         // connect would find the name taken. No tunnel runs yet, so any
         // Wintun adapter with the tunnel's name is stale.
         // Wintun renames a stale adapter aside when a tunnel needs its name.
-        let names = std::iter::once(crate::TUNNEL.to_owned())
-            .chain((1..=3).map(|n| format!("{} {n}", crate::TUNNEL)));
+        let names = [crate::TUNNEL, crate::LAYER_TUNNEL].into_iter().flat_map(|tunnel|
+            std::iter::once(tunnel.to_owned()).chain((1..=3).map(move |n| format!("{tunnel} {n}"))));
         for name in names {
             match crate::sys::remove_stale_tunnel(&name) {
                 Ok(true) => eprintln!("Mustela VPN: removed stale adapter {name} at startup"),

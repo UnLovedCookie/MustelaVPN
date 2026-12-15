@@ -72,10 +72,11 @@ async fn send(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     host: &str,
     request: Request<Full<Bytes>>,
+    limit: usize,
 ) -> Result<Reply, String> {
     let (response, _driver) = exchange(stream, host, request).await?;
     let status = response.status().as_u16();
-    let bytes = Limited::new(response.into_body(), LIMIT).collect().await
+    let bytes = Limited::new(response.into_body(), limit).collect().await
         .map_err(|_| "Invalid or oversized HTTPS response")?.to_bytes();
     let body = String::from_utf8(bytes.to_vec()).map_err(|_| "HTTPS response was not UTF-8")?;
     Ok(Reply { status, body })
@@ -111,7 +112,7 @@ async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> 
         .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
     let stream = connect_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1), guarded).await
         .map_err(|error| format!("Could not reach the setup resolver: {error}"))?;
-    let response = send(stream, RESOLVER, query).await?;
+    let response = send(stream, RESOLVER, query, LIMIT).await?;
     if response.status != 200 {
         return Err(format!("Setup resolver returned HTTP {}.", response.status));
     }
@@ -142,6 +143,13 @@ pub(crate) fn request(
 pub(crate) fn request_via(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, update: bool,
 ) -> Result<Reply, String> {
+    request_limited(host, path, method, headers, body, update, LIMIT)
+}
+
+/// As `request_via`, for a response of up to `limit` bytes.
+pub(crate) fn request_limited(
+    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, update: bool, limit: usize,
+) -> Result<Reply, String> {
     if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || body.len() > LIMIT {
         return Err("Invalid HTTPS setup request.".into());
     }
@@ -165,11 +173,11 @@ pub(crate) fn request_via(
         wait(Duration::from_secs(deadline), async {
             if use_tor {
                 let stream = crate::tor_setup::connect(host).await?;
-                send(stream, host, request).await
+                send(stream, host, request, limit).await
             } else {
                 let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await
                     .map_err(|error| format!("Could not reach {host}: {error}"))?;
-                send(stream, host, request).await
+                send(stream, host, request, limit).await
             }
         }).map_err(|error| {
             if use_tor && error != crate::attempt::CANCELLED {
