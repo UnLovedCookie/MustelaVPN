@@ -54,7 +54,8 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 
 - The desktop checks the latest release (`check_updates`) and, with Auto update on, offers to install it once per release.
 - On Windows the Inno Setup installer replaces both executables and asks for administrator approval.
-- On Linux the AppImage is replaced in place. The service then updates itself: the desktop sends `service-update vX.Y.Z`, the service downloads `MustelaService-vX.Y.Z-x86_64.tar.gz` from the release, checks GitHub's SHA-256 digest, and starts `/usr/local/mustela/install-service` as a transient systemd unit (`mustela-service-update`). Only newer releases are accepted. If any of that fails, the desktop falls back to the Polkit installer.
+- On Linux the AppImage is replaced in place. The service then updates itself: the desktop sends `service-update vX.Y.Z`, the service downloads `MustelaService-vX.Y.Z-x86_64.tar.gz` from the release, checks GitHub's SHA-256 digest, and starts `/usr/local/mustela/install-service` as a transient systemd unit (`mustela-service-update`). Only newer releases are accepted, and only assets that the release workflow uploaded (`github-actions[bot]`). If any of that fails, the desktop says why and falls back to the Polkit installer.
+- CI tests that path on the runner's systemd: it installs the service, then runs `mustela-service --apply-service-update <package>` inside the unit's sandbox and waits for the service to come back replaced.
 
 ## Layered VPN
 

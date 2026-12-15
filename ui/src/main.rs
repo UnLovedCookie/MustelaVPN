@@ -150,13 +150,17 @@ fn setup_service(restarted: bool) -> Option<std::process::ExitCode> {
     }
     // A running service of an older release updates itself without an
     // administrator prompt. Otherwise the installer asks for approval.
+    let mut reason = None;
     if upgrade && platform::service_version().is_some() {
         match dialog::update_service() {
             Ok(()) => return None,
-            Err(message) => diagnostics::warn(&format!("Service self-update failed: {message}")),
+            Err(message) => {
+                diagnostics::warn(&format!("Service self-update failed: {message}"));
+                reason = Some(message);
+            }
         }
     }
-    match dialog::install() {
+    match dialog::install(reason.as_deref()) {
         Ok(()) => None,
         Err(message) => {
             let _ = dialog::show("Installation stopped", &message, None);
@@ -235,8 +239,11 @@ mod dialog {
 
     fn run(dialog: Dialog, title: &str) -> Option<bool> {
         let answer = dialog.answer.clone();
+        // About 50 characters fit on a line; grow for longer messages, such as errors.
+        let lines = dialog.body.split('\n').map(|line| line.chars().count().div_ceil(50).max(1)).sum::<usize>();
+        let height = (170.0 + lines.saturating_sub(3) as f32 * 20.0).min(360.0);
         let viewport = egui::ViewportBuilder::default().with_title(title).with_app_id("mustela")
-            .with_inner_size([384.0, 170.0]).with_resizable(false).with_maximize_button(false);
+            .with_inner_size([384.0, height]).with_resizable(false).with_maximize_button(false);
         let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
         eframe::run_native(title, options, Box::new(move |_| Ok(Box::new(dialog)))).ok()?;
         let result = *answer.lock().unwrap();
@@ -272,9 +279,14 @@ mod dialog {
 
     /// Runs the AppImage's service installer behind a progress window.
     #[cfg(not(windows))]
-    pub fn install() -> Result<(), String> {
-        progress("Setting up Mustela VPN", "Approve the system service change in your desktop’s authorization prompt.",
-            crate::platform::install_app_image)
+    pub fn install(self_update_error: Option<&str>) -> Result<(), String> {
+        let prompt = "Approve the system service change in your desktop’s authorization prompt.";
+        // Say why a password is needed when the service could not update itself.
+        let body = match self_update_error {
+            Some(error) => format!("The VPN service could not update itself: {error}\n\n{prompt}"),
+            None => prompt.to_owned(),
+        };
+        progress("Setting up Mustela VPN", &body, crate::platform::install_app_image)
             .unwrap_or_else(|| Err("Installation was cancelled or administrator authorization was unavailable.".into()))
     }
 
