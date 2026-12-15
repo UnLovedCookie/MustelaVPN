@@ -108,8 +108,9 @@ fn main() -> std::process::ExitCode {
     }
 
     let logo = theme::decode(theme::LOGO);
-    let tray = tray::Tray::new(&logo);
-    let visible = !(args.iter().any(|a| a == "--tray") && tray.is_some());
+    let in_tray = args.iter().any(|a| a == "--tray");
+    let tray = start_tray(&logo, in_tray);
+    let visible = !(in_tray && tray.is_some());
     let icon = egui::IconData { width: logo.width(), height: logo.height(), rgba: logo.into_raw() };
     let viewport = egui::ViewportBuilder::default()
         .with_title("Mustela VPN")
@@ -126,6 +127,19 @@ fn main() -> std::process::ExitCode {
     diagnostics::info(&format!("Application exiting: {}", if result.is_ok() { 0 } else { 1 }));
     if let Err(error) = result { return fail("Could not open the window", &error.to_string()); }
     std::process::ExitCode::SUCCESS
+}
+
+/// At login the desktop's tray can come up after the app, so a start in the tray waits a little for it.
+fn start_tray(logo: &image::RgbaImage, in_tray: bool) -> Option<tray::Tray> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if in_tray { 20 } else { 0 });
+    loop {
+        if let Some(tray) = tray::Tray::new(logo) { return Some(tray); }
+        if std::time::Instant::now() >= deadline {
+            diagnostics::info("No system tray is available, so the window opens.");
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 /// A small window with one message, for failures before the main window opens.

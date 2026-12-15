@@ -116,6 +116,8 @@ pub struct App {
     images: Images,
     tray: Option<Tray>,
     window_visible: bool,
+    /// Started in the tray on Wayland, where the window shows anyway until it is minimized.
+    hide_after_first_frame: bool,
     quitting: bool,
     jobs: (Sender<Job>, Receiver<Job>),
     modals: VecDeque<Modal>,
@@ -277,6 +279,7 @@ impl App {
             images,
             tray,
             window_visible: visible,
+            hide_after_first_frame: !visible && !smoke,
             quitting: false,
             jobs: channel(),
             modals: VecDeque::new(),
@@ -1162,6 +1165,13 @@ impl App {
     /// Timers, background results and tray clicks. Runs even while the window is hidden.
     pub fn tick(&mut self) {
         while let Ok(job) = self.jobs.1.try_recv() { job(self); }
+        // Wayland ignores the hidden start and maps the window with its first frame, so minimize it after that.
+        if self.hide_after_first_frame {
+            if self.ctx.cumulative_pass_nr() > 0 {
+                self.hide_after_first_frame = false;
+                if !self.window_visible { self.hide_window(); }
+            } else { self.ctx.request_repaint(); }
+        }
         let events = self.tray.as_ref().map(Tray::poll).unwrap_or_default();
         for event in events {
             match event {
