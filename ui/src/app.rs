@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 pub const VERSION: &str = mustela_core::VERSION;
 pub const WIDTH: f32 = 548.0;
-pub const HEIGHT: f32 = 450.0;
+pub const HEIGHT: f32 = 500.0;
 
 #[cfg(windows)]
 const PROTON_HINT: &str = "Generate a WireGuard configuration in your Proton account.";
@@ -1359,9 +1359,9 @@ impl App {
     fn cards(&mut self, ui: &mut Ui, page: Rect, y: &mut f32, cards: &[(&'static str, &'static str, &[&'static str], &str)], selected: &str, enabled: bool, dimmed: bool) -> Option<&'static str> {
         let palette = self.palette;
         let mut chosen = None;
+        // VPN and DNS providers share one row size so both lists look the same.
+        let (height, gap) = (44.0, 8.0);
         for (id, title, tags, tip) in cards {
-            // Four provider cards leave room for their options only when compact.
-            let (height, gap) = if cards.len() > 3 { (36.0, 4.0) } else { (44.0, 8.0) };
             let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
                 "riseup" => Some(&self.images.riseup), "warp" => Some(&self.images.warp), "proton" => Some(&self.images.proton),
@@ -1423,7 +1423,7 @@ impl App {
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
             if view.providers_enabled { self.select_provider(id); }
         }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + 4.0), pos2(page.max.x - 12.0, page.max.y));
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + 8.0), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         match self.selected_provider.as_str() {
             "riseup" => {
