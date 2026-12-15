@@ -85,7 +85,7 @@ fn offload<R:Runner>(r:&R)->String {
     remember(cache,key,text.clone()); text
 }
 #[derive(Clone, Debug, PartialEq)]
-struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16>, region: String, label: String }
+struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16>, region: String, label: String, country: String }
 
 fn gateway_region(g: &Json, directory: &Json, host: &str) -> (String, String) {
     let hostname = host.split('.').next().unwrap_or(host);
@@ -125,6 +125,10 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
             return Err("Unexpected Riseup gateway host".into());
         }
         let (id, label) = gateway_region(g, &root, host);
+        let country = g.get("location").and_then(Json::text)
+            .and_then(|location| root.get("locations")?.get(location)?.get("country_code")?.text())
+            .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
+            .unwrap_or_default().to_ascii_lowercase();
         if region != "auto" && region != id { continue; }
         let ip: Ipv4Addr = g.get("ip_address").and_then(Json::text).ok_or("Missing IPv4 gateway")?
             .parse().map_err(|_| "Invalid IPv4 gateway")?;
@@ -149,41 +153,26 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
         // Prefer the usual OpenVPN port, followed by the other advertised ports.
         ports.sort_by_key(|p| if *p == 1194 { 0u32 } else { 1 + *p as u32 });
         if !ports.is_empty() && !out.iter().any(|g: &Gateway| g.ip == ip) {
-            out.push(Gateway { host: host.into(), ip, ports, region:id , label });
+            out.push(Gateway { host: host.into(), ip, ports, region:id , label, country });
         }
     }
     if out.is_empty() { return Err("No Riseup gateways advertise this protocol in the selected region.".into()); }
     Ok(out)
 }
-/// Windows ping prints "time=23ms" or "time<1ms" on its reply line, with
-/// the word for time in the system language.
-#[cfg(any(windows, test))]
-fn windows_ping_ms(text: &str) -> Option<f64> {
-    let line = text.lines().find(|line| line.contains("TTL="))?;
-    line.split_whitespace().filter_map(|word| word.strip_suffix("ms"))
-        .find_map(|word| word.rsplit(['=', '<']).next()?.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value >= 0.0)
-}
-#[cfg(any(unix, test))]
-fn ping_ms(text: &str) -> Option<f64> {
-    let line = text.lines().find(|s| s.starts_with("rtt ") || s.starts_with("round-trip "))?;
-    let value: f64 = line.split('=').nth(1)?.trim().split('/').nth(1)?.parse().ok()?;
-    if value.is_finite() && value >= 0.0 { Some(value) } else { None }
-}
-fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64>)> {
-    let source = crate::attempt::source();
-    let mut results = std::thread::scope(|scope| {
-        let jobs: Vec<_> = list.into_iter().map(|g| scope.spawn(move || {
-            #[cfg(unix)]
-            let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "-c", "1", "-W", "0.4", &g.ip.to_string()], 2)).ok().and_then(|text| ping_ms(&text));
-            #[cfg(windows)]
-            let measured = crate::attempt::scoped(source, || checked(r, "ping", &["-n", "1", "-w", "400", "-4", &g.ip.to_string()], 2)).ok().and_then(|text| windows_ping_ms(&text));
-            (g, measured)
-        })).collect();
-        jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>()
-    });
-    results.sort_by(|a, b| a.1.unwrap_or(f64::INFINITY).total_cmp(&b.1.unwrap_or(f64::INFINITY)));
-    results
+/// Orders gateways fastest first (see `crate::fastest`): each is timed with a
+/// TCP handshake to its first OpenVPN TCP port, else 443, or, without
+/// `probe`, ordered by distance from this computer's time zone.
+fn rank(list: Vec<Gateway>, tcp: &[Gateway], probe: bool) -> Vec<(Gateway, Option<f64>)> {
+    let choices: Vec<crate::fastest::Candidate> = list.iter().map(|gateway| {
+        let port = tcp.iter().find(|other| other.ip == gateway.ip)
+            .and_then(|other| other.ports.iter().copied().min_by_key(|port| tcp_port_rank(*port))).unwrap_or(443);
+        crate::fastest::Candidate {
+            place: crate::fastest::country_place(&gateway.country),
+            ..crate::fastest::Candidate::new((gateway.ip, port).into(), gateway.region.clone())
+        }
+    }).collect();
+    crate::fastest::order(&choices, probe).into_iter()
+        .map(|(index, time)| (list[index].clone(), time.map(|time| time.as_secs_f64() * 1000.0))).collect()
 }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
     let url = crate::kill_switch::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
@@ -311,15 +300,17 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)-
     let mut hash=std::collections::hash_map::DefaultHasher::new(); metadata.hash(&mut hash);
     let order_key=format!("{region}/{protocol}/{network}/{}",hash.finish());
     let order=ORDER.get_or_init(||Mutex::new(None));
-    // Pinging gateways directly would show them the user's address, which a
-    // layered connection hides, and would bypass Tor when the Tor setting is
-    // on, so those skip ranking as the kill switch does and keep the
-    // directory's order for the chosen region.
-    let guarded=crate::kill_switch::armed() || layered || crate::kill_switch::tor_setup_enabled();
-    let ranked=if let Some(list)=cached(order,&order_key,if guarded {900} else {120}) {list} else if guarded {
-        gateways(&metadata,region,protocol)?.into_iter().map(|gateway| (gateway, None)).collect()
-    } else {
-        let list=rank(r,gateways(&metadata,region,protocol)?); remember(order,order_key,list.clone()); list
+    // Timing gateways directly would show them the user's address, which a
+    // layered connection hides, and the kill switch blocks it, so those order
+    // by geography instead. With Tor on, timing is fine: the tunnel itself
+    // connects to the gateway directly, and only Mustela's own fetches use Tor.
+    let probe=crate::fastest::can_probe(layered);
+    let ranked=if let Some(list)=cached(order,&order_key,120).filter(|_| probe) {list} else {
+        let list=gateways(&metadata,region,protocol)?;
+        let tcp=if protocol=="tcp" { list.clone() } else { gateways(&metadata,region,"tcp").unwrap_or_default() };
+        let list=rank(list,&tcp,probe);
+        if probe { remember(order,order_key,list.clone()); }
+        list
     };
     if ranked.is_empty() { return Err("No Riseup gateways available".into()); }
     Ok(ranked)
@@ -358,10 +349,12 @@ pub(crate) fn remember_gateway(uuid: &str, region: &str, protocol: &str, mode: &
 // Amsterdam gateway, never Miami or Montreal). The app remembers which
 // gateways encrypted DNS worked or failed on, in the user data folder, and
 // tries known-good gateways first and failed ones (and their cities) last.
-// This matters most with the kill switch on, when gateways cannot be ranked.
+// This matters most with the kill switch on, when gateways cannot be timed.
+// Only a refusal (rcode 5) marks a gateway bad: a timeout says nothing about
+// the gateway. Verdicts expire, since resolvers change what they refuse.
 const VERDICTS: &str = "dns-verdicts";
 const BAD_FOR: u64 = 6 * 3600;
-const GOOD_FOR: u64 = 30 * 86400;
+const GOOD_FOR: u64 = 86400;
 static VERDICT_CACHE: Mutex<Option<Vec<(Ipv4Addr, bool, u64)>>> = Mutex::new(None);
 
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
@@ -380,15 +373,20 @@ fn with_verdicts<T>(change: impl FnOnce(&mut Vec<(Ipv4Addr, bool, u64)>) -> T) -
     let path = user::data_dir().ok()?.join("riseup").join(VERDICTS);
     let mut cache = VERDICT_CACHE.lock().ok()?;
     let list = cache.get_or_insert_with(|| parse_verdicts(&fs::read_to_string(&path).unwrap_or_default(), now()));
+    // The desktop runs for days, so expire verdicts in memory as well.
+    let at = now();
+    list.retain(|(_, good, when)| at.saturating_sub(*when) < if *good { GOOD_FOR } else { BAD_FOR });
     Some(change(list))
 }
 
-/// Records whether encrypted DNS worked through this connection's gateway.
-/// Returns true when a failure is newly recorded.
+/// Records whether encrypted DNS worked through this connection's gateway:
+/// `worked` false means the resolver refused it (rcode 5). Returns true when
+/// a refusal was recorded, so another gateway is worth trying; refused
+/// gateways are retried oldest refusal first, so retries move on even when
+/// every gateway is already marked bad.
 pub(crate) fn record_dns(uuid: &str, worked: bool) -> bool {
     let Some(ip) = crate::openvpn::connected_gateway(uuid) else { return false; };
     with_verdicts(|list| {
-        let fresh = !list.iter().any(|(known, good, _)| *known == ip && *good == worked);
         list.retain(|(known, _, _)| *known != ip);
         list.push((ip, worked, now()));
         let text: String = list.iter().map(|(ip, good, when)|
@@ -396,7 +394,7 @@ pub(crate) fn record_dns(uuid: &str, worked: bool) -> bool {
         if let Err(error) = user::data_dir().and_then(|dir| user::write_private(&dir.join("riseup").join(VERDICTS), text.as_bytes())) {
             crate::diagnostic("WARN", &format!("Could not save Riseup DNS results: {error}"));
         }
-        fresh && !worked
+        !worked
     }).unwrap_or(false)
 }
 
@@ -406,14 +404,15 @@ fn order_by_dns(endpoints: &mut [std::net::SocketAddr], gateways: &[(Gateway, Op
     let verdict = |ip: &Ipv4Addr| verdicts.iter().find(|(known, _, _)| known == ip).map(|(_, good, _)| *good);
     let cities: Vec<&str> = gateways.iter().filter(|(gateway, _)| verdict(&gateway.ip) == Some(false))
         .map(|(gateway, _)| gateway.label.as_str()).collect();
+    let refused_at = |ip: &Ipv4Addr| verdicts.iter().find(|(known, good, _)| known == ip && !good).map_or(0, |(_, _, when)| *when);
     let rank = |endpoint: &std::net::SocketAddr| {
-        let std::net::SocketAddr::V4(address) = endpoint else { return 1; };
+        let std::net::SocketAddr::V4(address) = endpoint else { return (1, 0); };
         match verdict(address.ip()) {
-            Some(true) => 0,
-            Some(false) => 3,
+            Some(true) => (0, 0),
+            Some(false) => (3, refused_at(address.ip())),
             None if gateways.iter().any(|(gateway, _)|
-                gateway.ip == *address.ip() && cities.contains(&gateway.label.as_str())) => 2,
-            None => 1,
+                gateway.ip == *address.ip() && cities.contains(&gateway.label.as_str())) => (2, 0),
+            None => (1, 0),
         }
     };
     endpoints.sort_by_key(rank);
@@ -488,13 +487,18 @@ mod tests {
         let verdicts = parse_verdicts(&format!("{bad} bad 25000\n{good} good 25000\njunk\n198.51.100.11 bad 1\n"), 30000);
         assert_eq!(verdicts.len(), 2);
         let gateway = |ip, label: &str| (Gateway { host: String::new(), ip, ports: vec![1194],
-            region: String::new(), label: label.into() }, None);
+            region: String::new(), label: label.into(), country: String::new() }, None);
         let gateways = [gateway(bad, "Paris"), gateway(same_city, "Paris"), gateway(other, "Amsterdam"), gateway(good, "Miami")];
         let mut endpoints: Vec<std::net::SocketAddr> = vec![
             (bad, 1194).into(), (same_city, 1194).into(), (other, 1194).into(), (good, 1194).into(), (bad, 53).into()];
         order_by_dns(&mut endpoints, &gateways, &verdicts);
         assert_eq!(endpoints, [(good, 1194).into(), (other, 1194).into(), (same_city, 1194).into(),
             (bad, 1194).into(), (bad, 53).into()]);
+        // When every gateway was refused, the one refused longest ago comes first.
+        let verdicts = parse_verdicts(&format!("{bad} bad 29000\n{other} bad 25000\n"), 30000);
+        let mut endpoints: Vec<std::net::SocketAddr> = vec![(bad, 1194).into(), (other, 1194).into()];
+        order_by_dns(&mut endpoints, &gateways, &verdicts);
+        assert_eq!(endpoints, [(other, 1194).into(), (bad, 1194).into()]);
     }
     fn metadata(ip: &str, proto: &str) -> String {
         format!(r#"{{"gateways":[{{"host":"vpn10-mtl.riseup.net","ip_address":"{ip}","capabilities":{{"transport":[{{"type":"openvpn","protocols":["{proto}"],"ports":["53","1194","80"]}}]}}}}]}}"#)
@@ -542,13 +546,6 @@ mod tests {
         assert_eq!(cached(&cache,"network-a/par",120),None);
         cache.lock().unwrap().as_mut().unwrap().since=Instant::now()-Duration::from_secs(121);
         assert_eq!(cached(&cache,"network-a/mtl",120),None);
-    }
-    #[test] fn parses_ping_average_without_inventing_measurements() {
-        assert_eq!(ping_ms("rtt min/avg/max/mdev = 21.1/23.4/25.7/2.3 ms"), Some(23.4));
-        assert_eq!(ping_ms("100% packet loss"), None);
-        assert_eq!(windows_ping_ms("Reply from 198.51.100.7: bytes=32 time=23ms TTL=52"), Some(23.0));
-        assert_eq!(windows_ping_ms("Antwort von 198.51.100.7: Bytes=32 Zeit<1ms TTL=52"), Some(1.0));
-        assert_eq!(windows_ping_ms("Request timed out."), None);
     }
     // Uses the openssl command, which the Windows build does not need.
     #[cfg(unix)]

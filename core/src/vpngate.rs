@@ -34,6 +34,8 @@ pub(crate) struct Server {
     pub country: String,
     pub country_name: String,
     pub score: u64,
+    /// Line speed the server reported, in bits per second.
+    pub speed: u64,
 }
 
 impl Server {
@@ -57,6 +59,7 @@ fn parse_row(line: &str) -> Result<(Server, String), String> {
     let ip: Ipv4Addr = fields[1].trim().parse().map_err(|_| "Invalid VPN Gate address")?;
     if !crate::riseup::public_ipv4(ip) { return Err("VPN Gate listed a non-public address".into()); }
     let score = fields[2].trim().parse::<u64>().map_err(|_| "Invalid VPN Gate score")?;
+    let speed = fields[4].trim().parse::<u64>().unwrap_or(0);
     let country_name = printable(fields[5], 48).ok_or("Invalid VPN Gate country")?.to_owned();
     let country = fields[6].trim();
     if country.len() != 2 || !country.bytes().all(|byte| byte.is_ascii_alphabetic()) {
@@ -68,7 +71,7 @@ fn parse_row(line: &str) -> Result<(Server, String), String> {
         .map_err(|_| "Invalid VPN Gate profile encoding")?;
     let profile = String::from_utf8(profile).map_err(|_| "VPN Gate profile is not text")?;
     let (port, tcp, body) = profile_body(&profile, ip)?;
-    Ok((Server { ip, port, tcp, country: country.to_ascii_lowercase(), country_name, score }, body))
+    Ok((Server { ip, port, tcp, country: country.to_ascii_lowercase(), country_name, score, speed }, body))
 }
 
 /// Keeps the transport, cipher and inline credentials of a VPN Gate profile
@@ -166,8 +169,8 @@ fn service_list() -> Result<Vec<(Server, String)>, String> {
 
 /// The service's answer to `vpngate-servers`: one tab-separated line per server.
 pub(crate) fn service_summary() -> Result<String, String> {
-    Ok(service_list()?.iter().map(|(server, _)| format!("{}\t{}\t{}\t{}\t{}\t{}\n",
-        server.ip, server.port, server.protocol(), server.country, server.score, server.country_name)).collect())
+    Ok(service_list()?.iter().map(|(server, _)| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        server.ip, server.port, server.protocol(), server.country, server.score, server.speed, server.country_name)).collect())
 }
 
 /// The endpoint, transport and profile body of a listed server, for the service.
@@ -181,15 +184,21 @@ pub(crate) fn service_profile(ip: Ipv4Addr) -> Result<(SocketAddrV4, bool, Strin
 
 fn parse_summary(text: &str) -> Vec<Server> {
     text.lines().take(MAX_SERVERS).filter_map(|line| {
-        let mut fields = line.splitn(6, '\t');
-        let ip = fields.next()?.parse().ok()?;
-        let port = fields.next()?.parse().ok()?;
-        let tcp = match fields.next()? { "tcp" => true, "udp" => false, _ => return None };
-        let country = fields.next()?;
+        // Older services send no speed column; names never hold tabs.
+        let fields: Vec<&str> = line.split('\t').collect();
+        let (head, speed, name) = match fields.as_slice() {
+            [head @ .., speed, name] if head.len() == 5 => (head, speed.parse().ok()?, *name),
+            [head @ .., name] if head.len() == 5 => (head, 0, *name),
+            _ => return None,
+        };
+        let ip = head[0].parse().ok()?;
+        let port = head[1].parse().ok()?;
+        let tcp = match head[2] { "tcp" => true, "udp" => false, _ => return None };
+        let country = head[3];
         if country.len() != 2 || !country.bytes().all(|byte| byte.is_ascii_lowercase()) { return None; }
-        let score = fields.next()?.parse().ok()?;
-        let country_name = printable(fields.next()?, 48)?.to_owned();
-        Some(Server { ip, port, tcp, country: country.into(), country_name, score })
+        let score = head[4].parse().ok()?;
+        let country_name = printable(name, 48)?.to_owned();
+        Some(Server { ip, port, tcp, country: country.into(), country_name, score, speed })
     }).collect()
 }
 
@@ -242,21 +251,38 @@ fn dns_failed(ip: Ipv4Addr) -> bool {
     DNS_FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, when)| *known == ip && when.elapsed() < DNS_RETRY_AFTER))
 }
 
-/// Servers to try for a region and protocol (udp, tcp or auto), best score
+/// Servers to try for a region and protocol (udp, tcp or auto), fastest
 /// first, leaving out servers where encrypted DNS recently failed unless no
-/// others are left.
-fn candidates(list: Vec<Server>, region: &str, protocol: &str) -> Vec<Server> {
+/// others are left. With `probe`, servers are timed with a TCP handshake (to
+/// their OpenVPN port over TCP, else to 443, where VPN Gate's SoftEther
+/// servers also listen); otherwise they are ordered by distance from this
+/// computer's time zone. A slow listed line speed counts against a server,
+/// and the list's own score breaks ties.
+fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> Vec<Server> {
     let matching: Vec<Server> = list.into_iter().filter(|server| (region == "auto" || server.country == region)
         && (protocol == "auto" || server.protocol() == protocol)).collect();
     let working: Vec<Server> = matching.iter().filter(|server| !dns_failed(server.ip)).cloned().collect();
-    if working.is_empty() { matching } else { working }.into_iter().take(3).collect()
+    let servers = if working.is_empty() { matching } else { working };
+    let choices: Vec<crate::fastest::Candidate> = servers.iter().map(|server| crate::fastest::Candidate {
+        probe: if server.tcp { server.endpoint() } else { SocketAddrV4::new(server.ip, 443).into() },
+        group: server.country.clone(),
+        place: crate::fastest::country_place(&server.country),
+        factor: speed_factor(server.speed),
+    }).collect();
+    crate::fastest::order(&choices, probe).into_iter().take(3).map(|(index, _)| servers[index].clone()).collect()
+}
+
+/// 1.0 for a line of 50 Mbit/s or more, up to 1.5 for an unknown or very slow one.
+fn speed_factor(speed: u64) -> f64 {
+    const FULL: f64 = 50_000_000.0;
+    1.0 + 0.5 * (1.0 - (speed as f64).min(FULL) / FULL)
 }
 
 pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
     entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Choose a VPN Gate region.".into()); }
     let _lock = user::lock()?;
-    let list = candidates(servers()?, region, protocol);
+    let list = candidates(servers()?, region, protocol, crate::fastest::can_probe(entry.is_some()));
     if list.is_empty() { return Err("VPN Gate lists no servers in that region right now. Choose another region.".into()); }
     let mode = mode.unwrap_or("default");
     let exits: Vec<SocketAddr> = list.iter().map(Server::endpoint).collect();
@@ -355,15 +381,19 @@ mod tests {
     #[test]
     fn summary_round_trips_and_filters_regions() {
         let servers = vec![
-            Server { ip: "219.100.37.1".parse().unwrap(), port: 1194, tcp: false, country: "jp".into(), country_name: "Japan".into(), score: 9 },
-            Server { ip: "198.51.100.2".parse().unwrap(), port: 443, tcp: true, country: "kr".into(), country_name: "Korea Republic of".into(), score: 5 },
+            Server { ip: "219.100.37.1".parse().unwrap(), port: 1194, tcp: false, country: "jp".into(), country_name: "Japan".into(), score: 9, speed: 80_000_000 },
+            Server { ip: "198.51.100.2".parse().unwrap(), port: 443, tcp: true, country: "kr".into(), country_name: "Korea Republic of".into(), score: 5, speed: 0 },
         ];
-        let text: String = servers.iter().map(|server| format!("{}\t{}\t{}\t{}\t{}\t{}\n",
-            server.ip, server.port, server.protocol(), server.country, server.score, server.country_name)).collect();
+        let text: String = servers.iter().map(|server| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            server.ip, server.port, server.protocol(), server.country, server.score, server.speed, server.country_name)).collect();
         assert_eq!(parse_summary(&text), servers);
-        assert_eq!(candidates(servers.clone(), "kr", "auto"), vec![servers[1].clone()]);
-        assert_eq!(candidates(servers.clone(), "auto", "auto").len(), 2);
-        assert_eq!(candidates(servers.clone(), "auto", "udp"), vec![servers[0].clone()]);
+        // A service from before the speed column.
+        let old = parse_summary("219.100.37.1\t1194\tudp\tjp\t9\tJapan\n");
+        assert_eq!((old[0].speed, old[0].country_name.as_str()), (0, "Japan"));
+        assert_eq!(candidates(servers.clone(), "kr", "auto", false), vec![servers[1].clone()]);
+        assert_eq!(candidates(servers.clone(), "auto", "auto", false).len(), 2);
+        assert_eq!(candidates(servers.clone(), "auto", "udp", false), vec![servers[0].clone()]);
+        assert!(speed_factor(80_000_000) < speed_factor(10_000_000) && speed_factor(0) == 1.5);
         assert!(valid_region("jp") && valid_region("auto"));
         assert!(!valid_region("JP") && !valid_region("--config") && !valid_region("j"));
     }

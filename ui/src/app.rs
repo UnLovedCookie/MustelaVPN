@@ -730,11 +730,17 @@ impl App {
 
     /// Start a Proton guest enrollment for the selected region. Each connect
     /// re-enrolls, so the region takes effect without a saved profile.
-    fn start_proton_guest(&mut self) {
+    fn start_proton_guest(&mut self) { self.enroll_proton(false); }
+
+    /// Enroll again on a different server, after the last one failed.
+    fn start_proton_on_another_server(&mut self) { self.enroll_proton(true); }
+
+    fn enroll_proton(&mut self, another: bool) {
         self.enrolling_warp = true;
         let region = self.proton_region();
         let transport = if self.using_stealth() { "stealth" } else { "wireguard" };
-        self.run("proton_enroll", &region, transport);
+        let transport = if another { format!("{transport} another") } else { transport.to_owned() };
+        self.run("proton_enroll", &region, &transport);
     }
 
     fn set_proton_region(&mut self, index: usize) {
@@ -1028,7 +1034,7 @@ impl App {
             if self.selected_provider != provider || self.proton_retries >= 3 { return false; }
             self.proton_retries += 1;
             info(&format!("Proton server failed the connectivity check; trying another ({}/3)", self.proton_retries));
-            self.start_proton_guest();
+            self.start_proton_on_another_server();
             return true;
         }
         // Encrypted DNS can fail on one Proton server (a far or busy one) and
@@ -1039,7 +1045,7 @@ impl App {
             if std::mem::take(&mut self.proton_dns_retried) { return false; }
             self.proton_dns_retried = true;
             info("Encrypted DNS failed on this Proton server; trying another");
-            self.start_proton_guest();
+            self.start_proton_on_another_server();
             return true;
         }
         if provider == "warp" && transport == "wireguard" && (message.contains("handshake") || message.contains("egress")) {

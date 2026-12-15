@@ -20,6 +20,7 @@ mod proton;
 mod stealth;
 mod gota;
 mod layer;
+mod fastest;
 mod vpngate;
 // Riseup credentials are checked with the libcrypto that OpenVPN 3 uses. On
 // Windows that is the static OpenSSL linked into the application, which unit
@@ -435,8 +436,12 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 // resolver, outside the tunnel. Disconnect and say why.
                 Err(error) => {
                     static RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    // Only a refusal (rcode 5) says the resolver blocks this
+                    // gateway; a timeout says nothing, and through an entry
+                    // layer the failure may be the layer's, so neither is kept.
+                    let refused = error.contains("rcode 5");
                     let other_gateway = match provider {
-                        "riseup" => riseup::record_dns(&uuid, false),
+                        "riseup" => refused && entry.is_none() && riseup::record_dns(&uuid, false),
                         "vpngate" => vpngate::record_dns_failure(&uuid),
                         _ => false,
                     };
@@ -455,6 +460,11 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                         }
                         RETRYING.store(false, std::sync::atomic::Ordering::SeqCst);
                         if retry.is_ok() { return retry; }
+                        if provider == "riseup" && retry.as_ref().err().is_some_and(|e| e.contains("rcode 5")) {
+                            return Err(format!("{error} Your encrypted DNS provider refused lookups from every Riseup \
+                                gateway Mustela VPN tried, so it disconnected to keep your DNS lookups private. \
+                                Choose another DNS provider, or another region."));
+                        }
                     }
                     Err(format!("{error} Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."))
                 }
