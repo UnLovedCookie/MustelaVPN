@@ -179,7 +179,6 @@ pub struct App {
     pub(crate) offline_lock: bool,
     tor_setup: bool,
     auto_connect: bool,
-    start_login: bool,
     auto_update: bool,
     close_to_tray: bool,
     choosing_profile: bool,
@@ -338,7 +337,6 @@ impl App {
             offline_lock: false,
             tor_setup: true,
             auto_connect: settings.flag("autoConnect", false),
-            start_login: !smoke && platform::starts_at_login(),
             auto_update: settings.flag("autoUpdate", true),
             close_to_tray: settings.flag("closeToTray", true),
             choosing_profile: false,
@@ -351,12 +349,16 @@ impl App {
         if !VPN_PROVIDERS.contains(&app.selected_provider.as_str()) { app.selected_provider = default_provider().into(); }
         let provider = app.selected_provider.clone();
         app.select_provider(&provider);
-        // Auto-connect at login needs the login item.
-        app.auto_connect &= app.start_login || smoke;
-        app.auto_connect_pending &= app.auto_connect;
         if !smoke {
-            // Keep the login item pointing at this copy, for example after the AppImage moved.
-            if app.start_login { platform::set_start_at_login(true); }
+            // The login item exists only for auto-connect. If it was removed outside the app, auto-connect is off.
+            if app.auto_connect && !platform::starts_at_login() {
+                app.auto_connect = false;
+                app.settings.set_flag("autoConnect", false);
+            }
+            // Keep the login item pointing at this copy, for example after the AppImage moved. Older builds could
+            // add it without auto-connect through a separate "Start at login" setting, so remove that leftover.
+            platform::set_start_at_login(app.auto_connect);
+            app.auto_connect_pending &= app.auto_connect;
             let now = Instant::now();
             app.poll_at = Some(now + app.poll_interval);
             app.startup_at = Some(now);
@@ -1529,25 +1531,14 @@ impl App {
             "Use Tor for provider setup while the kill switch blocks traffic. Updates use the VPN when connected or a scoped HTTPS exception when blocked.") {
             self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
         }
-        if self.switch_row(ui, panel, &mut y, "Start at login", self.start_login, true, "Start Mustela VPN in the system tray when you log in.") {
-            let enabled = !self.start_login;
-            if self.smoke || platform::set_start_at_login(enabled) {
-                self.start_login = enabled;
-                if !enabled && self.auto_connect {
-                    self.auto_connect = false;
-                    self.settings.set_flag("autoConnect", false);
-                    self.cancel_auto_connect();
-                }
-            } else { self.error("Could not update the Mustela VPN autostart entry."); }
-        }
         if self.switch_row(ui, panel, &mut y, "Auto-connect at login", self.auto_connect, true,
             "Start Mustela VPN when you log in and connect to the selected VPN.") {
             let enabled = !self.auto_connect;
-            // Auto-connect needs the login item, so turning it on adds one.
-            if enabled && !self.smoke && !platform::set_start_at_login(true) {
-                self.error("Could not add Mustela VPN to the apps that start at login.");
+            // Auto-connect owns the login item: turning it on adds one and turning it off removes it.
+            if !self.smoke && !platform::set_start_at_login(enabled) {
+                self.error("Could not update the Mustela VPN login item.");
             } else {
-                if enabled { self.start_login = true; } else { self.cancel_auto_connect(); }
+                if !enabled { self.cancel_auto_connect(); }
                 self.auto_connect = enabled;
                 self.settings.set_flag("autoConnect", enabled);
             }
