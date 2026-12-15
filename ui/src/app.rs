@@ -4,6 +4,7 @@ use crate::diagnostics::{info, warn};
 use crate::settings::Settings;
 use crate::theme::{self, Images, Palette};
 use crate::tray::{self, Tray};
+use crate::wake::Waker;
 use crate::widgets::{self, Card, Phase};
 use crate::platform;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, ViewportCommand};
@@ -119,6 +120,13 @@ pub struct App {
     window_visible: bool,
     /// Started in the tray. eframe shows the window after its first frame whatever the viewport asked for.
     hide_after_first_frame: bool,
+    /// No window exists: the app runs in the tray from `run_windowless`.
+    windowless: bool,
+    /// The window is closing to go to the tray, not to quit.
+    closing_window: bool,
+    /// How long `run_windowless` may wait before the next tick.
+    next_tick: Duration,
+    waker: Waker,
     quitting: bool,
     jobs: (Sender<Job>, Receiver<Job>),
     modals: VecDeque<Modal>,
@@ -289,14 +297,10 @@ fn country_name(code: &str) -> String {
 
 impl App {
     pub fn new(ctx: &egui::Context, settings: Settings, log_path: Option<PathBuf>, tray: Option<Tray>, visible: bool, smoke: bool) -> Self {
-        theme::install_fonts(ctx);
-        if let Ok(choice) = std::env::var("MUSTELA_THEME") {
-            ctx.set_theme(if choice == "light" { egui::Theme::Light } else { egui::Theme::Dark });
-        }
-        let palette = Palette::new(ctx.theme() == egui::Theme::Dark);
-        let images = Images::load(ctx);
-        if let Some(tray) = &tray { tray.set_waker(ctx.clone()); }
-        apply_style(ctx, &palette);
+        let (palette, images) = prepare_context(ctx);
+        let waker = Waker::default();
+        waker.set_context(Some(ctx.clone()));
+        if let Some(tray) = &tray { tray.set_waker(waker.clone()); }
         let mut dns_provider = settings.text("dnsProfile", "quad9");
         if !["default", "quad9", "adguard"].contains(&dns_provider.as_str()) { dns_provider = "quad9".into(); }
         let mut app = Self {
@@ -307,7 +311,12 @@ impl App {
             images,
             tray,
             window_visible: visible,
-            hide_after_first_frame: !visible && !smoke,
+            // On Wayland a start in the tray opens no window at all, see `run_windowless`.
+            hide_after_first_frame: !visible && !smoke && !platform::wayland_window(),
+            windowless: false,
+            closing_window: false,
+            next_tick: Duration::from_secs(1),
+            waker,
             quitting: false,
             jobs: channel(),
             modals: VecDeque::new(),
@@ -572,12 +581,11 @@ impl App {
     }
 
     fn background(&self, work: impl FnOnce() -> Object + Send + 'static, done: impl FnOnce(&mut App, Object) + Send + 'static) {
-        let sender = self.jobs.0.clone();
-        let ctx = self.ctx.clone();
+        let (sender, waker) = (self.jobs.0.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let reply = work();
             let _ = sender.send(Box::new(move |app: &mut App| done(app, reply)));
-            ctx.request_repaint();
+            waker.wake();
         });
     }
 
@@ -1011,14 +1019,14 @@ impl App {
         self.choosing_profile = true;
         let provider = self.selected_provider.clone();
         let title = format!("{} setup", provider_title(&provider));
-        let (sender, ctx) = (self.jobs.0.clone(), self.ctx.clone());
+        let (sender, waker) = (self.jobs.0.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let path = rfd::FileDialog::new().set_title(title).add_filter("WireGuard profiles", &["conf"]).pick_file();
             let _ = sender.send(Box::new(move |app: &mut App| {
                 app.choosing_profile = false;
                 if let Some(path) = path { app.run("wireguard_import", &provider, &path.to_string_lossy()); }
             }));
-            ctx.request_repaint();
+            waker.wake();
         });
     }
 
@@ -1190,7 +1198,7 @@ impl App {
             return;
         }
         let filename = format!("MustelaVPN-{release}-x86_64.AppImage");
-        let (sender, ctx) = (self.jobs.0.clone(), self.ctx.clone());
+        let (sender, waker) = (self.jobs.0.clone(), self.waker.clone());
         std::thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title("Save Mustela VPN update").set_file_name(&filename)
                 .add_filter("AppImage", &["AppImage"]);
@@ -1199,7 +1207,7 @@ impl App {
             let _ = sender.send(Box::new(move |app: &mut App| {
                 if let Some(destination) = destination { app.download_to(release, destination, false); }
             }));
-            ctx.request_repaint();
+            waker.wake();
         });
     }
 
@@ -1261,6 +1269,8 @@ impl App {
 
     fn show_window(&mut self) {
         self.window_visible = true;
+        // Without a window, `run_windowless` returns and main.rs opens one.
+        if self.windowless { self.waker.wake(); return; }
         self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         self.ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
         self.ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -1268,10 +1278,11 @@ impl App {
 
     fn hide_window(&mut self) {
         self.window_visible = false;
-        // A native Wayland window cannot be hidden, so it goes to the dock instead. That happens only
-        // without XWayland: with a tray the window is opened through XWayland, see main.rs.
+        // Wayland cannot hide a window, so it is closed, and main.rs keeps the app running in the tray
+        // and opens a new window when it is wanted again.
         if platform::wayland_window() {
-            self.ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+            self.closing_window = true;
+            self.ctx.send_viewport_cmd(ViewportCommand::Close);
         } else {
             self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         }
@@ -1279,19 +1290,37 @@ impl App {
 
     pub fn quit(&mut self) {
         self.quitting = true;
-        self.ctx.send_viewport_cmd(ViewportCommand::Close);
+        if self.windowless { self.waker.wake(); } else { self.ctx.send_viewport_cmd(ViewportCommand::Close); }
+    }
+
+    pub fn window_wanted(&self) -> bool { self.window_visible }
+    pub fn quitting(&self) -> bool { self.quitting }
+    /// Whether the last window closed to go to the tray rather than to quit.
+    pub fn closed_to_tray(&self) -> bool { self.closing_window && !self.quitting }
+
+    /// Moves the app to a new window's context: textures, fonts and style belong to one context.
+    pub fn attach(&mut self, ctx: &egui::Context) {
+        (self.palette, self.images) = prepare_context(ctx);
+        self.ctx = ctx.clone();
+        self.waker.set_context(Some(ctx.clone()));
+        self.closing_window = false;
+    }
+
+    /// Runs the app in the tray with no window until one is wanted or the app quits.
+    pub fn run_windowless(&mut self) {
+        self.windowless = true;
+        self.waker.set_context(None);
+        while !self.window_visible && !self.quitting {
+            self.tick();
+            self.waker.wait(self.next_tick);
+        }
+        self.windowless = false;
     }
 
     /// Timers, background results and tray clicks. Runs even while the window is hidden.
     pub fn tick(&mut self) {
         while let Ok(job) = self.jobs.1.try_recv() { job(self); }
-        // eframe makes the window visible once its first frame is painted, so hide it again right after.
-        if self.hide_after_first_frame {
-            if self.ctx.cumulative_pass_nr() > 0 {
-                self.hide_after_first_frame = false;
-                if !self.window_visible { self.hide_window(); }
-            } else { self.ctx.request_repaint(); }
-        }
+        if !self.windowless { self.window_tick(); }
         let events = self.tray.as_ref().map(Tray::poll).unwrap_or_default();
         for event in events {
             match event {
@@ -1302,9 +1331,21 @@ impl App {
                 tray::Event::Quit => self.quit(),
             }
         }
+        self.background_tick();
+    }
+
+    /// The part of `tick` that reads the window's input.
+    fn window_tick(&mut self) {
+        // eframe makes the window visible once its first frame is painted, so hide it again right after.
+        if self.hide_after_first_frame {
+            if self.ctx.cumulative_pass_nr() > 0 {
+                self.hide_after_first_frame = false;
+                if !self.window_visible { self.hide_window(); }
+            } else { self.ctx.request_repaint(); }
+        }
         // The window came back without the tray, for example from the taskbar.
         if self.ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) { self.window_visible = true; }
-        if self.ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+        if self.ctx.input(|i| i.viewport().close_requested()) && !self.quitting && !self.closing_window {
             // Clicking the close button or pressing Alt+F4 focuses the window first, so a close request for a window
             // in the tray or in the background comes from the system: the desktop ending the session (on Wayland,
             // KWin closes every window at logout and reboot, then lists the ones that stayed open), an installer, or
@@ -1318,6 +1359,10 @@ impl App {
                 self.quitting = true;
             }
         }
+    }
+
+    /// Timers and polling, with or without a window.
+    fn background_tick(&mut self) {
         if self.smoke { return; }
         let now = Instant::now();
         if self.startup_at.is_some_and(|t| now >= t) {
@@ -1351,7 +1396,8 @@ impl App {
             .min().map_or(Duration::from_secs(60), |t| t.saturating_duration_since(now));
         // The connected-for clock ticks every second.
         if view.show_duration { next = next.min(Duration::from_millis(250)); }
-        self.ctx.request_repaint_after(next.max(Duration::from_millis(20)));
+        self.next_tick = next.max(Duration::from_millis(20));
+        if !self.windowless { self.ctx.request_repaint_after(self.next_tick); }
     }
 
     /// After a system window move the button release never arrives, so egui
@@ -1767,6 +1813,17 @@ impl App {
     }
 }
 
+fn prepare_context(ctx: &egui::Context) -> (Palette, Images) {
+    theme::install_fonts(ctx);
+    if let Ok(choice) = std::env::var("MUSTELA_THEME") {
+        ctx.set_theme(if choice == "light" { egui::Theme::Light } else { egui::Theme::Dark });
+    }
+    let palette = Palette::new(ctx.theme() == egui::Theme::Dark);
+    let images = Images::load(ctx);
+    apply_style(ctx, &palette);
+    (palette, images)
+}
+
 fn apply_style(ctx: &egui::Context, palette: &Palette) {
     let palette = *palette;
     ctx.global_style_mut(move |style| {
@@ -1810,4 +1867,16 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) { self.draw(ui); }
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) { self.release_after_drag(raw_input); }
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] { self.palette.window.to_normalized_gamma_f32() }
+}
+
+/// One window of the app. The app itself is shared, so it lives on after the window closes.
+pub struct Window(pub std::rc::Rc<std::cell::RefCell<App>>);
+
+impl eframe::App for Window {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) { self.0.borrow_mut().logic(ctx, frame); }
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) { eframe::App::ui(&mut *self.0.borrow_mut(), ui, frame); }
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        self.0.borrow_mut().raw_input_hook(ctx, raw_input);
+    }
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] { self.0.borrow().clear_color(visuals) }
 }
