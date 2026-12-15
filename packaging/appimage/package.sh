@@ -51,7 +51,9 @@ copy_dependencies "$tools/libraries" "$appdir/usr/lib"
 
 service_layout=$tools/service
 install -d "$service_layout/lib"
-install -m 0755 build/mustela-service "$service_layout/"
+install -m 0755 build/mustela-service packaging/dns-routing-install.sh "$service_layout/"
+mv -- "$service_layout/dns-routing-install.sh" "$service_layout/install-service"
+install -m 0644 packaging/mustela.service "$service_layout/"
 ldd "$service_layout/mustela-service" > "$tools/service-libraries"
 copy_dependencies "$tools/service-libraries" "$service_layout/lib"
 test "$("$service_layout/mustela-service" --version)" = "$version"
@@ -59,7 +61,7 @@ test "$("$service_layout/mustela-service" --version)" = "$version"
 mkdir -p dist
 image=MustelaVPN-v$version-x86_64.AppImage
 service=MustelaService-v$version-x86_64.tar.gz
-tar -C "$service_layout" -czf "dist/$service" mustela-service lib
+tar -C "$service_layout" -czf "dist/$service" mustela-service install-service mustela.service lib
 install -m 0644 "dist/$service" "$share/service.tar.gz"
 # Embed zsync update information so AppImageUpdate and similar tools can fetch only changed blocks
 # from the latest GitHub release. appimagetool writes the .zsync file when zsyncmake is available.

@@ -186,3 +186,8 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, ipv6: bool
 
 /// The Windows service control handler ends the loop instead of a signal.
 pub(crate) fn install_stop_handler(_: extern "C" fn(i32)) -> Result<(), String> { Ok(()) }
+
+/// The Windows installer updates the service together with the desktop.
+pub(crate) fn start_service_update(_: &Path, _: &str) -> Result<(), String> {
+    Err("The Windows installer updates the Mustela VPN service.".into())
+}

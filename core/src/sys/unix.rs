@@ -52,6 +52,27 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _ipv6: boo
     socket.bind_device(Some(device.as_bytes()))
 }
 
+/// The installer that the administrator approved at setup. The service hands
+/// it a verified service package to apply.
+const INSTALLER: &str = "/usr/local/mustela/install-service";
+const UNIT: &str = "/usr/local/mustela/mustela.service";
+
+/// Starts the approved installer as a transient systemd unit. It runs outside
+/// this service's sandbox, which cannot write /usr/local/mustela, and outlives
+/// the service when the installer stops it to replace its files.
+pub(crate) fn start_service_update(package: &Path, owner: &str) -> Result<(), String> {
+    let installer = fs::symlink_metadata(INSTALLER)
+        .map_err(|_| "This service was installed without its updater. Update it once from the desktop.")?;
+    if !installer.is_file() || installer.uid() != 0 || installer.mode() & 0o022 != 0 {
+        return Err("The Mustela VPN service updater is not owned by root.".into());
+    }
+    if owner.parse::<u32>().map_or(true, |uid| uid == 0) { return Err("Invalid Mustela VPN service owner.".into()); }
+    let package = package.to_str().ok_or("Invalid service package path.")?;
+    crate::checked(&crate::System, "systemd-run", &["--quiet", "--no-block", "--collect",
+        "--unit=mustela-service-update", "--description=Mustela VPN service update", "--",
+        INSTALLER, package, UNIT, owner, "disconnect"], 10).map(drop)
+}
+
 /// Ends the service loop on SIGTERM.
 pub(crate) fn install_stop_handler(handler: extern "C" fn(i32)) -> Result<(), String> {
     extern "C" { fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize; }

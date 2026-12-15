@@ -109,7 +109,7 @@ fn drain<R: Read>(mut stream: R) -> String {
 
 impl Runner for System {
     fn run(&self, program: &str, args: &[&str], timeout: u64) -> Result<Reply, String> {
-        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date", "powershell"].contains(&program) {
+        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date", "powershell", "systemd-run"].contains(&program) {
             return Err("Unsupported system program".into());
         }
         let cancellable = matches!(program, "curl" | "ping");
@@ -524,6 +524,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
             Err(error) => failure(&error),
         },
+        "service_update" => update::update_service_to_desktop().map(|message| success(&message)),
         "riseup_regions" => riseup::regions(runner, arg1),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
