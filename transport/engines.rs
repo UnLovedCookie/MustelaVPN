@@ -6,23 +6,18 @@ mod json;
 use std::{fs, io::ErrorKind, path::Path, process::{Command, ExitCode}};
 
 const API: &str = "https://api.github.com/repos";
-const USQUE: &str = "Diniboy1123/usque";
 const MAX_RESPONSE: usize = 256 * 1024;
-const ENGINES: [&str; 3] = ["openvpn3", "gotatun", "usque"];
+const ENGINES: [&str; 2] = ["openvpn3", "gotatun"];
 
 #[derive(Clone, Copy)]
 struct Versions<'a> {
     openvpn3: &'a str,
     gotatun: &'a str,
-    usque: &'a str,
-    usque_rev: &'a str,
 }
 
 const DEFAULTS: Versions<'static> = Versions {
     openvpn3: "4f3bdef73245d4ee9e8216c5d65baccc9568f6ef",
     gotatun: "v0.11.0",
-    usque: "v4.2.1",
-    usque_rev: "6aa03fc97d12848dce34eedbd187fb1077b5d1ea",
 };
 
 fn sha(value: &str) -> Result<&str, String> {
@@ -59,28 +54,15 @@ fn upstream(path: &str) -> Result<json::Json, String> {
     json::parse_bounded(std::str::from_utf8(&output.stdout).map_err(|error| error.to_string())?, MAX_RESPONSE)
 }
 
-fn upstream_latest(engine: &str) -> Result<(String, Option<String>), String> {
+fn upstream_latest(engine: &str) -> Result<String, String> {
     match engine {
         "openvpn3" => {
             let data = upstream("OpenVPN/openvpn3/git/ref/heads/released")?;
-            Ok((sha(field(&data, &["object", "sha"])?)?.into(), None))
+            Ok(sha(field(&data, &["object", "sha"])?)?.into())
         }
         "gotatun" => {
             let data = upstream("mullvad/gotatun/releases/latest")?;
-            Ok((tag(field(&data, &["tag_name"])?)?.into(), None))
-        }
-        "usque" => {
-            let data = upstream(&format!("{USQUE}/releases/latest"))?;
-            let release = tag(field(&data, &["tag_name"])?)?;
-            let mut reference = upstream(&format!("{USQUE}/git/ref/tags/{release}"))?;
-            if field(&reference, &["object", "type"])? == "tag" {
-                let revision = sha(field(&reference, &["object", "sha"])?)?;
-                reference = upstream(&format!("{USQUE}/git/tags/{revision}"))?;
-            }
-            if field(&reference, &["object", "type"])? != "commit" {
-                return Err("The usque release tag did not resolve to a commit".into());
-            }
-            Ok((release.into(), Some(sha(field(&reference, &["object", "sha"])?)?.into())))
+            Ok(tag(field(&data, &["tag_name"])?)?.into())
         }
         _ => Err("Unknown engine".into()),
     }
@@ -101,7 +83,7 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         [flag] if flag == "--pinned" => (Vec::new(), false),
         [flag, engine] if flag == "--update-engine" && ENGINES.contains(&engine.as_str()) =>
             (vec![engine.as_str()], true),
-        _ => return Err("Usage: ./install.sh [--pinned | --update-engine openvpn3|gotatun|usque]".into()),
+        _ => return Err("Usage: ./install.sh [--pinned | --update-engine openvpn3|gotatun]".into()),
     };
     let cache = Path::new("build/engines.json");
     let previous = match fs::read_to_string(cache) {
@@ -113,8 +95,6 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         Some(data) => Versions {
             openvpn3: sha(field(data, &["openvpn3"])?)?,
             gotatun: tag(field(data, &["gotatun"])?)?,
-            usque: tag(field(data, &["usque"])?)?,
-            usque_rev: sha(field(data, &["usque_rev"])?)?,
         },
         None => DEFAULTS,
     };
@@ -127,25 +107,17 @@ fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     });
     for (engine, result) in &updates {
         match (*engine, result) {
-            ("openvpn3", Ok((version, _))) => current.openvpn3 = version,
-            ("gotatun", Ok((version, _))) => current.gotatun = version,
-            ("usque", Ok((version, Some(revision)))) => {
-                current.usque = version;
-                current.usque_rev = revision;
-            }
+            ("openvpn3", Ok(version)) => current.openvpn3 = version,
+            ("gotatun", Ok(version)) => current.gotatun = version,
             (engine, Err(error)) if strict => return Err(format!("Could not update {engine}: {error}").into()),
             (engine, Err(error)) => eprintln!("Could not check {engine}: {error}. Keeping its saved or bundled version."),
             _ => return Err("Upstream engine response included an unexpected version".into()),
         }
     }
-    let Versions { openvpn3, gotatun, usque, usque_rev } = current;
-    save(cache, &format!(concat!(
-        "{{\n  \"gotatun\": \"{}\",\n  \"openvpn3\": \"{}\",\n",
-        "  \"usque\": \"{}\",\n  \"usque_rev\": \"{}\"\n}}\n"
-    ), gotatun, openvpn3, usque, usque_rev))?;
+    let Versions { openvpn3, gotatun } = current;
+    save(cache, &format!("{{\n  \"gotatun\": \"{gotatun}\",\n  \"openvpn3\": \"{openvpn3}\"\n}}\n"))?;
     let config = [
         ("MUSTELA_OPENVPN3_REV", openvpn3), ("MUSTELA_GOTATUN_TAG", gotatun),
-        ("MUSTELA_USQUE_TAG", usque), ("MUSTELA_USQUE_REV", usque_rev),
     ].map(|(name, version)| format!("set({name} \"{version}\" CACHE STRING \"Selected upstream engine\" FORCE)\n")).concat();
     save(Path::new("build/engines.cmake"), &config)?;
     Ok(())

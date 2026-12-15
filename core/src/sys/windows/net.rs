@@ -65,6 +65,17 @@ fn best_route(destination: IpAddr) -> Option<MIB_IPFORWARD_ROW2> {
     (code == NO_ERROR).then_some(route)
 }
 
+/// The alias of the interface Windows would use for a destination now.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn route_alias(destination: IpAddr) -> Option<String> {
+    let route = best_route(destination)?;
+    let mut alias = [0u16; 257];
+    (unsafe { ConvertInterfaceLuidToAlias(&route.InterfaceLuid, alias.as_mut_ptr(), alias.len()) } == NO_ERROR).then(|| {
+        let length = alias.iter().position(|c| *c == 0).unwrap_or(alias.len());
+        String::from_utf16_lossy(&alias[..length])
+    })
+}
+
 /// True when the system route to `destination` leaves through `alias`.
 pub(crate) fn routes_via(alias: &str, destination: IpAddr) -> bool {
     let (Some(tunnel), Some(route)) = (luid(alias), best_route(destination)) else { return false; };

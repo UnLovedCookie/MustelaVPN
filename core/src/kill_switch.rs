@@ -296,7 +296,7 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
         // An entry layer's socket belongs to the service (root). The MASQUE
         // layer's QUIC socket gets the service mark only after its handshake,
-        // because usque opens it, so the layer rule matches the owner instead.
+        // so the layer rule matches the owner instead.
         let socket = match protocol { "wireguard" => "meta mark 42427 udp", "layer" => "meta skuid 0 udp", other => other };
         let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
     }

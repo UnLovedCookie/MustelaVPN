@@ -17,7 +17,7 @@ const LAYER: &str = "/run/mustela-wireguard-layer";
 /// too, so the probe can confirm the layer works.
 const PROBE: [std::net::Ipv4Addr; 2] = [std::net::Ipv4Addr::new(104, 16, 123, 96), std::net::Ipv4Addr::new(104, 16, 124, 96)];
 #[cfg(unix)] const TABLE: &str = "42427";
-#[cfg(unix)] const MARK: &str = "42427";
+#[cfg(unix)] pub(crate) const MARK: &str = "42427";
 #[cfg(unix)] const PRIORITY: &str = "11027";
 #[cfg(unix)] const PROTOCOL: &str = "187";
 // Windows has no policy routing; the tunnel gets half-default routes instead.

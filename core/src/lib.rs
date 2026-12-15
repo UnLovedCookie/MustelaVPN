@@ -11,6 +11,7 @@ mod routing_service;
 mod ipv6;
 mod kill_switch;
 mod masque;
+mod connect_ip;
 mod openvpn;
 mod user;
 mod wireguard;

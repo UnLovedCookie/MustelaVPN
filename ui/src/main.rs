@@ -24,22 +24,6 @@ pub unsafe extern "C" fn mustela_log_backend(level: *const c_char, message: *con
     let _ = std::panic::catch_unwind(|| diagnostics::append(&level.to_string_lossy(), &message.to_string_lossy()));
 }
 
-// Only the service runs the Go MASQUE transport. These definitions satisfy the
-// shared Rust core, so the desktop process carries no Go runtime.
-#[cfg(unix)]
-mod masque_stubs {
-    use std::ffi::{c_char, c_int};
-    extern "C" { fn strdup(text: *const c_char) -> *mut c_char; }
-    #[no_mangle]
-    pub extern "C" fn mustela_masque_endpoint() -> *mut c_char { std::ptr::null_mut() }
-    #[no_mangle]
-    pub extern "C" fn mustela_masque_start(_: c_int) -> *mut c_char {
-        unsafe { strdup(c"MASQUE runs in the Mustela VPN service.".as_ptr()) }
-    }
-    #[no_mangle]
-    pub extern "C" fn mustela_masque_stop() {}
-}
-
 fn fail(title: &str, body: &str) -> std::process::ExitCode {
     diagnostics::warn(&format!("{title}: {body}"));
     std::process::ExitCode::FAILURE

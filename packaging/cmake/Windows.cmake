@@ -1,8 +1,8 @@
 # Windows build: the egui desktop app and the service, as on Linux.
 #
 # Windows ships the WireGuard providers (Cloudflare WARP and Proton VPN) on
-# GotaTun with Wintun, WARP MASQUE in the Go transport (mustela-transport.dll
-# next to the executables), and Riseup on OpenVPN 3 Core with Wintun.
+# GotaTun with Wintun, WARP MASQUE in the Rust core with Wintun, and Riseup
+# on OpenVPN 3 Core with Wintun.
 #
 # OpenVPN 3 needs Asio, JsonCpp and OpenSSL. The supported setup is vcpkg
 # with the static, dynamic-CRT triplet:
@@ -13,7 +13,6 @@ if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Mustela VPN for Windows requires a 64-bit build.")
 endif()
 include(packaging/cmake/RustCore.cmake)
-include(packaging/cmake/GoTransport.cmake)
 
 # OpenVPN 3 Core, the same release as on Linux. The Linux ovpn kernel patch
 # and OpenSSL 4 overlay do not apply: Windows uses Wintun and OpenSSL 3.
@@ -61,10 +60,6 @@ target_link_libraries(mustela_openvpn3 PRIVATE OpenSSL::SSL OpenSSL::Crypto Json
 file(STRINGS "${openvpn3_SOURCE_DIR}/openvpn/common/version.hpp" OPENVPN3_VERSION_LINE REGEX "^#define OPENVPN_VERSION ")
 string(REGEX MATCH "[0-9]+\\.[0-9]+(\\.[0-9]+)?" OPENVPN3_VERSION "${OPENVPN3_VERSION_LINE}")
 
-file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_RELEASE REGEX "^// usque release ")
-string(REPLACE "// usque release " "" USQUE_VERSION "${USQUE_RELEASE}")
-set(MUSTELA_USQUE_TAG "${USQUE_VERSION}" CACHE STRING "usque release tag")
-
 # The desktop app (ui/), built by Cargo. It embeds packaging/windows/mustela.rc.
 include(packaging/cmake/Desktop.cmake)
 # System libraries used by the Rust standard library, windows-sys and AWS-LC.
@@ -73,7 +68,7 @@ set(MUSTELA_WINDOWS_LIBRARIES ws2_32 userenv bcrypt ntdll advapi32 iphlpapi fwpu
     shell32 crypt32 secur32 ncrypt rpcrt4 synchronization)
 
 # The service, from the same entry point as on Linux. It also runs the
-# OpenVPN 3 client and loads mustela-transport.dll from its own folder.
+# OpenVPN 3 client.
 # The kill switch admits service connections by this executable's path.
 add_executable(mustela-service ui/service_main.cpp)
 target_compile_definitions(mustela-service PRIVATE UNICODE _UNICODE NOMINMAX MUSTELA_VERSION="${PROJECT_VERSION}")
@@ -81,10 +76,8 @@ if(MSVC)
     target_compile_options(mustela-service PRIVATE /W3 /utf-8)
 endif()
 target_link_libraries(mustela-service PRIVATE mustela_core mustela_openvpn3 OpenSSL::Crypto ${MUSTELA_WINDOWS_LIBRARIES})
-add_dependencies(mustela-service masque_archive)
 install(PROGRAMS "${DESKTOP_OUTPUT}" DESTINATION .)
 install(TARGETS mustela-service RUNTIME DESTINATION .)
-install(FILES "${MASQUE_LIBRARY}" DESTINATION .)
 # A clean Windows has no Visual C++ runtime, so install it next to the app.
 set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)
 include(InstallRequiredSystemLibraries)
