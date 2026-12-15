@@ -46,7 +46,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
         && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint ",
-            "wireguard-layer ", "openvpn-vpngate ", "proton-enroll ", crate::vpngate::RESOURCE]
+            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::vpngate::RESOURCE]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -61,7 +61,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 400 }
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
-        || message.starts_with("wireguard-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
+        || message.starts_with("wireguard-layer ") || message.starts_with("masque-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
         || message == crate::proton::REGIONS
         { 90 } else { 16 };
     stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
@@ -310,6 +310,8 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message == "sync" { return Ok(()); }
     if message == "wireguard-stop" {
         crate::gota::stop()?;
+        // A WireGuard exit may run inside a MASQUE entry layer.
+        crate::layer::stop_service()?;
         let firewall = after_disconnect_service();
         return firewall.and(crate::routing_service::cleanup());
     }
@@ -319,7 +321,7 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message == "openvpn-stop" {
         crate::openvpn::stop()?;
         // An entry layer serves only the OpenVPN session.
-        if crate::gota::layered() { crate::gota::stop()?; }
+        crate::layer::stop_service()?;
         let firewall = after_disconnect_service();
         return firewall.and(crate::routing_service::cleanup());
     }
@@ -331,6 +333,9 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     }
     if let Some(args) = message.strip_prefix("wireguard-layer ") {
         return crate::gota::start_layer(args);
+    }
+    if let Some(args) = message.strip_prefix("masque-layer ") {
+        return crate::masque::start_layer(args);
     }
     if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
     if message == "masque-stop" {
@@ -468,6 +473,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             }
                             if let Some(region) = message.strip_prefix("proton-enroll") {
                                 return crate::wireguard::service_enroll_proton(region.trim()).map(|()| String::from("ok"));
+                            }
+                            if message == crate::masque::ENDPOINT_REQUEST {
+                                return crate::masque::endpoint().map(|endpoint| format!("data\n{endpoint}"));
                             }
                             if let Some(id) = message.strip_prefix("wireguard-endpoint ") {
                                 let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;

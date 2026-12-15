@@ -20,6 +20,8 @@ import (
 )
 
 const device = "MustelaVPN"
+// The adapter of a MASQUE entry layer, which carries another VPN.
+const layerDevice = "MustelaVPN-Entry"
 
 // %ProgramData%\MustelaVPN\masque.json, as the service maps Linux’s state directory.
 func credentials() string {
@@ -40,8 +42,8 @@ type wintunDevice struct {
 
 var errClosed = errors.New("tunnel device closed")
 
-func openTun() (packetDevice,error) {
-    adapter,err:=wintun.CreateAdapter(device,"MustelaVPN",nil);if err!=nil{return nil,err}
+func openTun(name string) (packetDevice,error) {
+    adapter,err:=wintun.CreateAdapter(name,"MustelaVPN",nil);if err!=nil{return nil,err}
     session,err:=adapter.StartSession(0x400000)
     if err!=nil{adapter.Close();return nil,err}
     closing,err:=windows.CreateEvent(nil,1,0,nil)
@@ -90,7 +92,7 @@ func (t *wintunDevice) Close() error {
     return err
 }
 
-func configure(identity) error { return nil }
+func configure(identity, string, bool) error { return nil }
 
 // IP_UNICAST_IF from ws2ipdef.h.
 const ipUnicastIf = 31

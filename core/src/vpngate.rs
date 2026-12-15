@@ -227,23 +227,23 @@ fn candidates(list: Vec<Server>, region: &str, protocol: &str) -> Vec<Server> {
 }
 
 pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
-    entry: Option<crate::wireguard::Provider>) -> Result<(String, String), String> {
-    if !valid_region(region) { return Err("Choose a VPN Gate country.".into()); }
+    entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
+    if !valid_region(region) { return Err("Choose a VPN Gate region.".into()); }
     let _lock = user::lock()?;
     let list = candidates(servers()?, region, protocol);
-    if list.is_empty() { return Err("VPN Gate lists no servers in that country right now. Choose another country.".into()); }
+    if list.is_empty() { return Err("VPN Gate lists no servers in that region right now. Choose another region.".into()); }
     let mode = mode.unwrap_or("default");
     let exits: Vec<SocketAddr> = list.iter().map(Server::endpoint).collect();
-    crate::layer::open(entry, &exits, guard)?;
+    crate::layer::open(entry, "vpngate", &exits, guard)?;
     let mut last = String::new();
     for server in list {
         if let Err(error) = crate::attempt::check() { crate::layer::close(); return Err(error); }
-        let attempt = crate::layer::firewall(entry, server.protocol(), &[server.endpoint()], guard)
+        let attempt = crate::layer::firewall(entry, "vpngate", server.protocol(), &[server.endpoint()], guard)
             .and_then(|()| crate::kill_switch::request(&format!("openvpn-vpngate {mode} {}", server.ip)));
         match attempt {
             Ok(()) => {
                 let (uuid, _) = crate::openvpn::active().ok_or("OpenVPN stopped during activation.")?;
-                let through = entry.map(|provider| format!(" through {}", crate::layer::title(provider))).unwrap_or_default();
+                let through = entry.map(|entry| format!(" through {}", entry.title())).unwrap_or_default();
                 return Ok((format!("VPN activated. Connected{through} to a community-run VPN Gate server in {} ({}). \
                     Its operator can see traffic that is not encrypted end to end.", server.country_name, server.ip), uuid));
             }
@@ -258,7 +258,7 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
     }
     crate::layer::close();
     crate::kill_switch::after_disconnect()?;
-    Err(format!("No VPN Gate server in that country answered. Last error: {last}"))
+    Err(format!("No VPN Gate server in that region answered. Last error: {last}"))
 }
 
 pub(crate) fn status() -> (State, String) {

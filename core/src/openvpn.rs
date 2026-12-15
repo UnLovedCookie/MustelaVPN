@@ -182,7 +182,7 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     // No client runs, so an adapter left by an earlier session is unused.
     #[cfg(windows)]
     if process.is_none() { release_adapter(); }
-    // A layered session runs inside a WireGuard entry layer on its own adapter.
+    // A layered session runs inside an entry layer on its own adapter.
     let entry_busy = crate::gota::active().is_some() && !crate::gota::layered();
     if entry_busy || process.is_some() || crate::masque::active().is_some() ||
         !crate::tunnel_released(DEVICE) {
@@ -195,7 +195,7 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     match protocol { "udp" => config.push_str("server-poll-timeout 5\n"), "tcp" => config.push_str("server-poll-timeout 8\n"), _ => {} }
     // Inside a layer, keep OpenVPN's packets small enough for the entry
     // tunnel's 1280-byte MTU so they are not fragmented.
-    if crate::gota::layered() { config.push_str("mssfix 1200\n"); }
+    if crate::layer::layered() { config.push_str("mssfix 1200\n"); }
     // The service sets the resolvers and blocks IPv6 itself, as on Linux.
     // block-ipv6 also keeps the client from routing IPv6 to the adapter.
     #[cfg(windows)]
@@ -326,7 +326,7 @@ pub fn reap() -> Result<(), String> {
             kill_switch::after_disconnect_service()?;
             stop_process(&mut process)?;
             // An entry layer serves only this session.
-            if crate::gota::layered() { crate::gota::stop()?; }
+            crate::layer::stop_service()?;
         }
     }
     Ok(())

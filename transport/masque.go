@@ -55,7 +55,9 @@ var state struct {sync.Mutex; current *session}
 // The cancel function of a handshake in progress, so the service can abandon it.
 var pending struct {sync.Mutex; cancel context.CancelFunc}
 
-func start(fd C.int) error {
+// start connects and creates the tunnel adapter: the full tunnel, or with
+// layer set, an entry layer on its own adapter that carries another VPN.
+func start(fd C.int, layer bool) error {
     state.Lock();defer state.Unlock()
     if state.current!=nil{return errors.New("MASQUE is already active")}
     id,err:=loadIdentity();if err!=nil{return err}
@@ -85,8 +87,10 @@ func start(fd C.int) error {
     var bindErr error
     if err=raw.Control(func(fd uintptr){bindErr=uplink.bind(fd);if bindErr==nil{bindErr=ignoreICMPErrors(fd)}});err!=nil{return err}
     if bindErr!=nil{return bindErr}
-    tun,err:=openTun();if err!=nil{return err}
-    if err=configure(id);err!=nil{tun.Close();return err}
+    name:=device
+    if layer {name=layerDevice}
+    tun,err:=openTun(name);if err!=nil{return err}
+    if err=configure(id,name,layer);err!=nil{tun.Close();return err}
     var once sync.Once
     sess:=&session{done:make(chan struct{})}
     sess.close=func(){once.Do(func(){cancel();udp.Close();tun.Close();tunnel.Close();tr.Close()})}
@@ -103,8 +107,8 @@ func start(fd C.int) error {
 }
 
 //export mustela_masque_start
-func mustela_masque_start(fd C.int) *C.char {
-    if err:=start(fd);err!=nil{return C.CString(fmt.Sprint(err))};return nil
+func mustela_masque_start(fd C.int, layer C.int) *C.char {
+    if err:=start(fd,layer!=0);err!=nil{return C.CString(fmt.Sprint(err))};return nil
 }
 
 //export mustela_masque_cancel

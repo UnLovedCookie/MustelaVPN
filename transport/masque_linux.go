@@ -13,6 +13,11 @@ import (
 )
 
 const device = "mustela0"
+// The adapter of a MASQUE entry layer, which carries another VPN.
+const layerDevice = "mustela1"
+// The service's routing mark: the kill switch admits marked packets to the
+// layer's server, and a WireGuard tunnel's policy rules leave them alone.
+const serviceMark = 42427
 
 func credentials() string { return "/usr/local/mustela/state/masque.json" }
 
@@ -20,17 +25,19 @@ type tunFile struct { *os.File }
 func (t tunFile) ReadPacket(b []byte) (int, error) { return t.Read(b) }
 func (t tunFile) WritePacket(b []byte) error { _, err := t.Write(b); return err }
 
-func openTun() (packetDevice,error) {
-    req,err:=unix.NewIfreq(device); if err!=nil{return nil,err}
+func openTun(name string) (packetDevice,error) {
+    req,err:=unix.NewIfreq(name); if err!=nil{return nil,err}
     req.SetUint16(unix.IFF_TUN | unix.IFF_NO_PI | unix.IFF_TUN_EXCL)
     fd,err:=unix.Open("/dev/net/tun",unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC,0)
     if err!=nil{return nil,err}
     if err=unix.IoctlIfreq(fd,unix.TUNSETIFF,req);err!=nil {unix.Close(fd);return nil,err}
-    return tunFile{os.NewFile(uintptr(fd),device)},nil
+    return tunFile{os.NewFile(uintptr(fd),name)},nil
 }
 
-func configure(id identity) error {
-    link,err:=netlink.LinkByName(device); if err!=nil{return err}
+// An entry layer gets no routes here: the service routes only the next
+// VPN's servers to it.
+func configure(id identity, name string, layer bool) error {
+    link,err:=netlink.LinkByName(name); if err!=nil{return err}
     if err=netlink.LinkSetMTU(link,1280);err!=nil{return err}
     for _,cidr:=range []string{id.IPv4+"/32",id.IPv6+"/128"} {
         addr,err:=netlink.ParseAddr(cidr);if err!=nil{return err}
@@ -38,6 +45,7 @@ func configure(id identity) error {
         if err=netlink.AddrAdd(link,addr);err!=nil{return err}
     }
     if err=netlink.LinkSetUp(link);err!=nil{return err}
+    if layer {return nil}
     for _,cidr:=range []string{"0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"} {
         _,dst,_:=net.ParseCIDR(cidr)
         if err=netlink.RouteAdd(&netlink.Route{LinkIndex:link.Attrs().Index,Dst:dst});err!=nil{return err}
@@ -54,7 +62,10 @@ func uplinkFor(peer net.IP) (uplink,error) {
     return uplink{physical.Attrs().Name},nil
 }
 
-func (u uplink) bind(fd uintptr) error { return unix.BindToDevice(int(fd),u.name) }
+func (u uplink) bind(fd uintptr) error {
+    if err:=unix.SetsockoptInt(int(fd),unix.SOL_SOCKET,unix.SO_MARK,serviceMark);err!=nil{return err}
+    return unix.BindToDevice(int(fd),u.name)
+}
 
 // Linux reports ICMP errors only on connected sockets that ask for them.
 func ignoreICMPErrors(uintptr) error { return nil }

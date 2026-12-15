@@ -110,8 +110,35 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     }
     h.app.notice = None;
 
+    // Every provider shows the same rows: its regions, VPN protocol and Route through, and no fallback switches.
+    for (provider, rows) in [("riseup", 3), ("warp", 2), ("proton", 3), ("vpngate", 3)] {
+        h.app.select_provider(provider);
+        h.app.tab = 1;
+        h.frames(2);
+        let labels = h.placed("combo").len();
+        check(labels == rows && h.placed("switch").is_empty(), &format!("{provider} shows {labels} option rows"))?;
+    }
+    // Automatic and Direct are the defaults, except that VPN Gate routes through Warp MASQUE over UDP.
+    for (provider, options) in [("riseup", "auto/udp/"), ("warp", "endpoint/wireguard/"), ("proton", "endpoint/wireguard/"), ("vpngate", "masque>auto/udp/")] {
+        h.app.select_provider(provider);
+        let chosen = h.app.connection_options();
+        check(chosen.starts_with(options), &format!("{provider} default options: {chosen}"))?;
+    }
+    // Proton Stealth is listed but cannot be picked; Warp MASQUE can.
+    h.app.select_provider("proton");
+    h.frames(2);
+    let route = *h.placed("combo").last().ok_or("Route through missing")?;
+    let option = |index: f32| route.left_bottom() + egui::vec2(20.0, 4.0 + 4.0 + 16.0 + 32.0 * index);
+    h.click(route.center());
+    h.click(option(2.0));
+    check(h.app.connection_options().starts_with("endpoint/wireguard/"), "Proton Stealth could be picked")?;
+    h.click(route.center());
+    h.click(option(1.0));
+    let chosen = h.app.connection_options();
+    check(chosen.starts_with("masque>endpoint/wireguard/"), &format!("Proton through Warp MASQUE: {chosen}"))?;
+
     // Layered and VPN Gate connections name their entry layer and summarize it.
-    check(crate::app::route_summary("riseup", "warp>auto/udp/default") == "Warp → Riseup UDP - VPN Default", "layered route summary")?;
+    check(crate::app::route_summary("riseup", "masque>auto/udp/default") == "Warp Masque → Riseup UDP - VPN Default", "layered route summary")?;
     check(crate::app::route_summary("vpngate", "jp/auto/quad9-h3") == "VPN Gate - Quad9 DoH3", "VPN Gate route summary")?;
 
     // The DNS dropdown opens its menu and selects another protocol.

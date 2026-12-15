@@ -56,29 +56,39 @@ pub fn layered() -> bool {
     active().is_some() && crate::sys::path(LAYER).is_file()
 }
 
+/// Policy routes for a tunnel: a routing table that sends everything to the
+/// tunnel, and the rules that select it. The WireGuard tunnel and the MASQUE
+/// entry layer each use their own table and priority, so both can run at once.
 #[cfg(unix)]
-#[derive(Default)]
-struct Routes { rules: Vec<Vec<String>> }
+pub(crate) struct Routes { rules: Vec<Vec<String>>, table: &'static str, priority: &'static str }
+
+#[cfg(unix)]
+impl Default for Routes {
+    fn default() -> Self { Self::with(TABLE, PRIORITY) }
+}
 
 #[cfg(unix)]
 impl Routes {
-    fn claim(family: &'static str, interface: &str) -> Result<(), String> {
+    pub(crate) fn with(table: &'static str, priority: &'static str) -> Self { Self { rules: Vec::new(), table, priority } }
+
+    fn claim(&self, family: &'static str, interface: &str) -> Result<(), String> {
+        let (table, priority) = (self.table, self.priority);
         let rules = checked(&System, "ip", &[family, "rule", "show"], 4)?;
-        if rules.lines().any(|line| line.split(':').next() == Some(PRIORITY)) {
-            return Err(format!("WireGuard routing priority {PRIORITY} is in use ({family})."));
+        if rules.lines().any(|line| line.split(':').next() == Some(priority)) {
+            return Err(format!("Tunnel routing priority {priority} is in use ({family})."));
         }
         let existing = checked(&System, "ip", &[family, "route", "show", "table", "all"], 4)?;
         if existing.lines().any(|line| line.split_whitespace().zip(line.split_whitespace().skip(1))
-            .any(|pair| pair == ("table", TABLE))) {
-            return Err(format!("WireGuard routing table {TABLE} is in use ({family})."));
+            .any(|pair| pair == ("table", table))) {
+            return Err(format!("Tunnel routing table {table} is in use ({family})."));
         }
-        checked(&System, "ip", &[family, "route", "add", "default", "dev", interface, "table", TABLE], 4).map(drop)
+        checked(&System, "ip", &[family, "route", "add", "default", "dev", interface, "table", table], 4).map(drop)
     }
 
     fn rule(&mut self, family: &'static str, selector: &[&str]) -> Result<(), String> {
-        let mut args: Vec<String> = [family, "rule", "add", "priority", PRIORITY].iter().map(|v| v.to_string()).collect();
+        let mut args: Vec<String> = [family, "rule", "add", "priority", self.priority].iter().map(|v| v.to_string()).collect();
         args.extend(selector.iter().map(|v| v.to_string()));
-        args.extend(["lookup", TABLE, "protocol", PROTOCOL].iter().map(|v| v.to_string()));
+        args.extend(["lookup", self.table, "protocol", PROTOCOL].iter().map(|v| v.to_string()));
         checked(&System, "ip", &args.iter().map(String::as_str).collect::<Vec<_>>(), 4)?;
         args[2] = "del".into();
         self.rules.push(args);
@@ -86,7 +96,7 @@ impl Routes {
     }
 
     fn add(&mut self, family: &'static str, interface: &str) -> Result<(), String> {
-        Self::claim(family, interface)?;
+        self.claim(family, interface)?;
         // Only unmarked traffic enters the tunnel. GotaTun marks its UDP
         // socket, so its own transport always follows the physical network.
         self.rule(family, &["not", "fwmark", MARK])
@@ -95,8 +105,8 @@ impl Routes {
     /// An entry layer carries only the listed addresses: the next VPN's
     /// servers and the egress probe. Its rules come before the main table,
     /// so they also win over the host routes the next VPN adds for its servers.
-    fn add_layer(&mut self, interface: &str, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
-        Self::claim("-4", interface)?;
+    pub(crate) fn add_layer(&mut self, interface: &str, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
+        self.claim("-4", interface)?;
         for address in addresses {
             // `not` would invert the whole rule, so these match by address
             // alone. The layer's own server is never in the list.
@@ -119,17 +129,17 @@ impl Drop for Routes {
     }
 }
 
-/// Removes every rule at the tunnel's priority, as left by a service that stopped.
+/// Removes every rule at a tunnel's priority, as left by a service that stopped.
 #[cfg(unix)]
-fn remove_rules(family: &str) {
+pub(crate) fn remove_rules(family: &str, priority: &str) {
     for _ in 0..256 {
-        if checked(&System, "ip", &[family, "rule", "del", "priority", PRIORITY], 4).is_err() { break; }
+        if checked(&System, "ip", &[family, "rule", "del", "priority", priority], 4).is_err() { break; }
     }
 }
 
 pub fn recover() {
     #[cfg(unix)]
-    for family in ["-4", "-6"] { remove_rules(family); }
+    for family in ["-4", "-6"] { remove_rules(family, PRIORITY); }
     let _ = fs::remove_file(crate::sys::path(STATUS));
     let _ = fs::remove_file(crate::sys::path(LAYER));
 }
@@ -160,6 +170,12 @@ pub fn start_layer(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
     let provider = fields.next().and_then(Provider::from_id).ok_or("Invalid WireGuard provider")?;
     let (Some(list), None) = (fields.next(), fields.next()) else { return Err("Invalid layer request.".into()); };
+    launch(provider, "default", Some(layer_addresses(list)?))
+}
+
+/// The exit servers an entry layer carries, from a request's comma-separated
+/// list, plus the egress probe's addresses.
+pub(crate) fn layer_addresses(list: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
     let mut addresses = Vec::new();
     for value in list.split(',') {
         let address: std::net::Ipv4Addr = value.parse().map_err(|_| "Invalid layer address.")?;
@@ -168,7 +184,7 @@ pub fn start_layer(request: &str) -> Result<(), String> {
     }
     if addresses.is_empty() || addresses.len() > 96 { return Err("Invalid layer request.".into()); }
     for address in PROBE { if !addresses.contains(&address) { addresses.push(address); } }
-    launch(provider, "default", Some(addresses))
+    Ok(addresses)
 }
 
 fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>) -> Result<(), String> {

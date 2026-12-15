@@ -318,6 +318,7 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
                 fields.push(("country", quote(&country)));
                 fields.push(("colo", quote(&colo)));
             }
+            if let Some(entry) = layer::active_entry() { fields.push(("via", quote(entry.id()))); }
         }
     }
     Ok(object(&fields))
@@ -358,10 +359,11 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         if gota::active().is_some() { return Err("Disconnect WireGuard before connecting another tunnel.".into()); }
         if openvpn::active().is_some() { return Err("Disconnect OpenVPN before connecting another tunnel.".into()); }
         let (entry, settings) = layer::split(value)?;
-        if entry.is_some() && !layer::exit_supported(provider) {
-            return Err("Only Riseup and VPN Gate can run inside an entry layer.".into());
+        if entry.is_some_and(|entry| !layer::exit_supported(provider, entry)) {
+            return Err(if provider == "warp" { "Cloudflare WARP cannot run inside Warp MASQUE.".into() }
+                else { "This provider cannot run inside that entry layer.".into() });
         }
-        let openvpn = layer::exit_supported(provider);
+        let openvpn = matches!(provider, "riseup" | "vpngate");
         let (region, transport) = settings.split_once('/').unwrap_or((settings, "udp"));
         let (protocol,dns)=transport.split_once('/').unwrap_or((transport,"default"));
         let (mode, guard)=match dns.split_once('/') {
@@ -404,7 +406,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
             }
             "vpngate" => {
                 if !vpngate::valid_region(region) || !matches!(protocol, "auto" | "udp" | "tcp") {
-                    return Err("Choose a VPN Gate country and protocol.".into());
+                    return Err("Choose a VPN Gate region and protocol.".into());
                 }
                 ensure_nm_clear(runner)?;
                 ensure_other_vpn_idle()?;
@@ -413,7 +415,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
             id if region == "endpoint" && protocol == "wireguard" => {
                 let provider = wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
                 ensure_other_vpn_idle()?;
-                wireguard::connect(runner, provider, custom.then_some(mode), guard)?
+                wireguard::connect(runner, provider, custom.then_some(mode), guard, entry)?
             }
             _ => return Err("Unsupported VPN provider or protocol.".into()),
         };
@@ -455,7 +457,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         }
     } else {
         let wireguard = wireguard::Provider::from_id(provider);
-        if !layer::exit_supported(provider) && wireguard.is_none() { return Err("Unknown provider".into()); }
+        if !matches!(provider, "riseup" | "vpngate") && wireguard.is_none() { return Err("Unknown provider".into()); }
         let message = if provider=="warp" && masque::active().is_some() {
             kill_switch::request("masque-stop")?; "MASQUE disconnected.".into()
         } else if let Some(provider) = wireguard {
@@ -504,7 +506,7 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
         }
         ensure_nm_clear(r)?;
         if let Some(entry) = entry {
-            wireguard::prime(r, entry).map_err(|error| format!("Could not prepare the entry layer before enabling the kill switch: {error}"))?;
+            layer::prime(r, entry).map_err(|error| format!("Could not prepare the entry layer before enabling the kill switch: {error}"))?;
         }
         let prepared = match provider {
             "riseup" => riseup::prime(r, region, protocol),
@@ -568,11 +570,11 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
         "connect" => {
-            let was_idle = openvpn::active().is_none() && gota::active().is_none() && masque::active().is_none();
+            let was_idle = openvpn::active().is_none() && gota::active().is_none() && masque::active().is_none() && !masque::layered();
             let result = attempt::scoped(attempt::DESKTOP, || change(runner, true, arg1, arg2));
             if was_idle && attempt::scoped(attempt::DESKTOP, attempt::cancelled) {
                 let started = match arg1 {
-                    "riseup" | "vpngate" => openvpn::active().is_some() || gota::layered(),
+                    "riseup" | "vpngate" => openvpn::active().is_some() || layer::layered(),
                     "warp" if masque::active().is_some() => true,
                     id => gota::active().is_some_and(|(provider, _, _)| provider.id()==id),
                 };

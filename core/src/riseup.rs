@@ -416,7 +416,7 @@ fn order_by_dns(endpoints: &mut [std::net::SocketAddr], gateways: &[(Gateway, Op
 }
 
 pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
-    entry: Option<crate::wireguard::Provider>) -> Result<(String, String), String> {
+    entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
     let _lock = user::lock()?;
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
@@ -440,10 +440,10 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
         prefer_saved_gateway(&mut endpoints, saved);
     }
     if mode.is_some() { with_verdicts(|verdicts| order_by_dns(&mut endpoints, &ranked, verdicts)); }
-    crate::layer::open(entry, &endpoints, guard)?;
+    crate::layer::open(entry, "riseup", &endpoints, guard)?;
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mode = mode.unwrap_or("default");
-    let started = crate::layer::firewall(entry, protocol, &endpoints, guard)
+    let started = crate::layer::firewall(entry, "riseup", protocol, &endpoints, guard)
         .and_then(|()| crate::kill_switch::request(&format!("openvpn {mode} {protocol} {remotes}")));
     if let Err(error) = started {
         crate::layer::close();
@@ -456,7 +456,7 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
             .map(|(gateway, _)| format!(" Connected to {} ({endpoint}).", gateway.host)))
         .unwrap_or_default();
     let remote = match entry {
-        Some(provider) => format!("{remote} Riseup sees {}'s address, not yours.", crate::layer::title(provider)),
+        Some(entry) => format!("{remote} Riseup sees {}'s address, not yours.", entry.title()),
         None => remote,
     };
     Ok((format!("VPN activated.{remote}"), uuid))
@@ -465,8 +465,8 @@ fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 80 => 1, 53 => 2, _ =
 /// Stops the OpenVPN session, Riseup's or VPN Gate's, and any entry layer under it.
 pub fn disconnect() -> Result<String, String> {
     if crate::openvpn::active().is_none() {
-        if crate::gota::layered() {
-            crate::kill_switch::request("wireguard-stop")?;
+        if crate::layer::layered() {
+            crate::kill_switch::request(if crate::masque::layered() { "masque-stop" } else { "wireguard-stop" })?;
             return Ok("Entry layer disconnected.".into());
         }
         return Err("No active OpenVPN connection.".into());

@@ -14,7 +14,8 @@ pub(crate) const LIBRARY: &str = "mustela-transport.dll";
 
 struct Library {
     endpoint: unsafe extern "C" fn() -> *mut c_char,
-    start: unsafe extern "C" fn(c_int) -> *mut c_char,
+    /// (cancel source, entry layer): a layer gets its own adapter.
+    start: unsafe extern "C" fn(c_int, c_int) -> *mut c_char,
     cancel: unsafe extern "C" fn(),
     stop: unsafe extern "C" fn(),
     free: unsafe extern "C" fn(*mut c_char),
@@ -67,7 +68,7 @@ pub(crate) fn masque_endpoint() -> Result<String, String> {
 
 /// Connects and creates the tunnel adapter. A cancelled desktop request
 /// abandons the handshake, as the Linux transport does by polling its socket.
-pub(crate) fn masque_start(source: c_int) -> Result<(), String> {
+pub(crate) fn masque_start(source: c_int, layer: bool) -> Result<(), String> {
     let library = library()?;
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = (source >= 0).then(|| {
@@ -82,7 +83,7 @@ pub(crate) fn masque_start(source: c_int) -> Result<(), String> {
             }
         })
     });
-    let result = take(library, unsafe { (library.start)(source) });
+    let result = take(library, unsafe { (library.start)(source, c_int::from(layer)) });
     done.store(true, std::sync::atomic::Ordering::Release);
     if let Some(watcher) = watcher { let _ = watcher.join(); }
     result.map_or(Ok(()), Err)
