@@ -266,6 +266,8 @@ jobs:
         if: steps.changes.outputs.rust == 'true'
         # After the build: the release-mode tests reuse its compiled dependencies.
         shell: pwsh
+        env:
+          CARGO_LOG: cargo::core::compiler::fingerprint=info
         run: |
           cmake --build build --config Release --target rust_tests
           if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
