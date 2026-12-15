@@ -46,7 +46,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
         && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint ",
-            "wireguard-layer ", "openvpn-vpngate ", crate::vpngate::RESOURCE]
+            "wireguard-layer ", "openvpn-vpngate ", "proton-enroll ", crate::vpngate::RESOURCE]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -62,6 +62,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         || message.starts_with("wireguard-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
+        || message == crate::proton::REGIONS
         { 90 } else { 16 };
     stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
     let mut output = Vec::new();
@@ -465,6 +466,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if message == "warp-enroll" {
                                 return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
                             }
+                            if let Some(region) = message.strip_prefix("proton-enroll") {
+                                return crate::wireguard::service_enroll_proton(region.trim()).map(|()| String::from("ok"));
+                            }
                             if let Some(id) = message.strip_prefix("wireguard-endpoint ") {
                                 let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
                                 return crate::wireguard::pinned_profile(provider,false)
@@ -483,6 +487,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if let Some(payload)=message.strip_prefix("riseup-migrate ") {
                                 let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
                                 return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
+                            }
+                            if message == crate::proton::REGIONS {
+                                return crate::proton::regions().map(|regions| format!("data\n{regions}"));
                             }
                             if message == crate::vpngate::RESOURCE {
                                 return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));

@@ -18,10 +18,6 @@ pub const VERSION: &str = mustela_core::VERSION;
 pub const WIDTH: f32 = 548.0;
 pub const HEIGHT: f32 = 500.0;
 
-#[cfg(windows)]
-const PROTON_HINT: &str = "Generate a WireGuard configuration in your Proton account.";
-#[cfg(not(windows))]
-const PROTON_HINT: &str = "Generate a Linux WireGuard profile in your Proton account.";
 const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
 const VPN_PROVIDERS: [&str; 4] = ["riseup", "warp", "proton", "vpngate"];
 /// Entry layers a Riseup or VPN Gate connection can run inside: none, WARP or Proton.
@@ -99,8 +95,6 @@ pub struct View {
     pub custom_dns: bool,
     pub region_enabled: bool,
     pub protocol_enabled: bool,
-    pub proton_import_enabled: bool,
-    pub proton_ready: bool,
     pub wireguard_setup_visible: bool,
     pub wireguard_setup_enabled: bool,
     pub tray_action: &'static str,
@@ -138,6 +132,7 @@ pub struct App {
     /// The running connect came from auto-connect, so a failure is retried.
     auto_connecting: bool,
     auto_connect_retries: u32,
+    proton_retries: u32,
     auto_connect_retry_at: Option<Instant>,
     firewall_armed: bool,
     pub(crate) dns_setup: DnsSetup,
@@ -170,6 +165,10 @@ pub struct App {
     vpngate_regions_refreshed: Option<Instant>,
     vpngate_regions_requested: bool,
     vpngate_protocol_index: usize,
+    proton_regions: Vec<(String, String)>,
+    proton_region_index: usize,
+    proton_regions_refreshed: Option<Instant>,
+    proton_regions_requested: bool,
     /// Index into LAYERS for Riseup and VPN Gate connections.
     layer_index: usize,
     warp_masque: bool,
@@ -298,6 +297,7 @@ impl App {
             auto_connect_pending: !smoke && settings.flag("autoConnect", false),
             auto_connecting: false,
             auto_connect_retries: 0,
+            proton_retries: 0,
             auto_connect_retry_at: None,
             firewall_armed: false,
             dns_setup: DnsSetup::Pending,
@@ -330,6 +330,10 @@ impl App {
             vpngate_regions_refreshed: None,
             vpngate_regions_requested: false,
             vpngate_protocol_index: VPNGATE_PROTOCOLS.iter().position(|p| settings.string("vpngateProtocol") == Some(*p)).unwrap_or(0),
+            proton_regions: vec![("Automatic".into(), "auto".into())],
+            proton_region_index: 0,
+            proton_regions_refreshed: None,
+            proton_regions_requested: false,
             layer_index: LAYERS.iter().position(|l| !l.is_empty() && settings.string("layerEntry") == Some(*l)).unwrap_or(0),
             warp_masque: settings.flag("warpMasque", false),
             dns_mode_index: usize::from(settings.text("dnsMode", "h3") == "doq"),
@@ -415,7 +419,7 @@ impl App {
         let engaged = active(&self.vpn_state) || self.intent != Intent::None;
         let changing = self.active_transition() || self.intent != Intent::None || self.enrolling_warp || self.restart_after_disconnect;
         let ready = self.initialized && self.vpn_state != "unknown" && self.vpn_state != "unavailable";
-        let mut text = if self.enrolling_warp { "Registering WARP…" } else { match display {
+        let mut text = if self.enrolling_warp { if self.selected_provider == "proton" { "Connecting to Proton…" } else { "Registering WARP…" } } else { match display {
             "connected" => match self.dns_setup { DnsSetup::Failed => "VPN active", DnsSetup::Confirmed => "Connected", DnsSetup::Pending => "Applying DNS…" },
             "connecting" => "Connecting…",
             "disconnecting" => "Disconnecting…",
@@ -439,13 +443,12 @@ impl App {
         } else if self.default_dns() && online && !system_route { "VPN Default" } else { "System DNS" };
         let endpoint = if online && !self.active_provider.is_empty() { route_summary(&self.active_provider, &self.active_options) }
             else { route_summary(&self.selected_provider, &self.connection_options()) };
-        let proton_state = state_of(&self.latest, "proton");
         let editable = self.can_edit_dns();
         let open = !self.operation_busy && !self.active_transition();
         View {
             text: text.into(),
             phase, online, engaged, changing, can_cancel, power_enabled, power_name,
-            power_tip: if profile_missing { "Import a WireGuard profile in the VPN tab".into() } else { power_name.into() },
+            power_tip: if profile_missing { "Connect as a Proton guest".into() } else { power_name.into() },
             profile_missing,
             state_tip: if online && self.dns_setup == DnsSetup::Failed && system_route {
                 "The system resolver owns the default DNS route.".into() } else { String::new() },
@@ -462,8 +465,6 @@ impl App {
             custom_dns: self.custom_dns(),
             region_enabled: open && self.regions.len() > 1 && self.regions_protocol == self.protocol(),
             protocol_enabled: open,
-            proton_import_enabled: open && !self.choosing_profile,
-            proton_ready: proton_state == "disconnected" || active(&proton_state),
             wireguard_setup_visible: self.selected_provider == "warp" && ready && !engaged,
             wireguard_setup_enabled: !self.operation_busy && !self.choosing_profile,
             tray_action: if can_cancel { "Cancel connection" } else if engaged { "Disconnect" } else { "Connect" },
@@ -543,10 +544,6 @@ impl App {
     fn refresh_connection(&mut self) {
         if self.operation_busy || self.choosing_profile || self.vpn_state != "connected" || self.active_provider.is_empty() { return; }
         if self.selected_provider == self.active_provider && self.connection_options() == self.active_options { return; }
-        if self.selected_provider == "proton" && state_of(&self.latest, "proton") == "needs_setup" {
-            self.error("Import a Proton WireGuard profile to switch providers.");
-            return;
-        }
         self.restart_after_disconnect = true;
         self.request_vpn(true);
     }
@@ -559,6 +556,7 @@ impl App {
         if self.initialized {
             if id == "riseup" { self.refresh_regions(); }
             if id == "vpngate" { self.refresh_vpngate_regions(); }
+            if id == "proton" { self.refresh_proton_regions(); }
             if self.active_provider.is_empty() {
                 let state = state_of(&self.latest, id);
                 self.vpn_state = if state.is_empty() { "unknown".into() } else { state };
@@ -624,6 +622,33 @@ impl App {
         self.queue_refresh();
     }
 
+    /// The selected Proton region id ("auto", or a 2-letter country code).
+    fn proton_region(&self) -> String {
+        self.proton_regions.get(self.proton_region_index).map_or_else(
+            || self.settings.text("protonRegion", "auto"), |r| r.1.clone())
+    }
+
+    /// Start a Proton guest enrollment for the selected region. Each connect
+    /// re-enrolls, so the region takes effect without a saved profile.
+    fn start_proton_guest(&mut self) {
+        self.enrolling_warp = true;
+        let region = self.proton_region();
+        self.run("proton_enroll", &region, "");
+    }
+
+    fn set_proton_region(&mut self, index: usize) {
+        if index == self.proton_region_index { return; }
+        self.proton_region_index = index;
+        if let Some((_, id)) = self.proton_regions.get(index) { let id = id.clone(); self.settings.set("protonRegion", id); }
+        // Re-enroll into the new region when Proton is already connected.
+        if self.active_provider == "proton" && active(&self.vpn_state) && !self.operation_busy {
+            self.restart_after_disconnect = true;
+            self.request_vpn(true);
+        } else {
+            self.queue_refresh();
+        }
+    }
+
     fn set_vpngate_protocol(&mut self, index: usize) {
         if index == self.vpngate_protocol_index || index >= VPNGATE_PROTOCOLS.len() { return; }
         self.vpngate_protocol_index = index;
@@ -655,6 +680,28 @@ impl App {
                 let id = text(item, "id");
                 app.vpngate_regions.push((text(item, "name"), id.clone()));
                 if id == previous { app.vpngate_region_index = app.vpngate_regions.len() - 1; }
+            }
+        });
+    }
+
+    /// The countries Proton offers free guest servers in. Fetching the list
+    /// opens a short-lived guest session, so it is cached for 30 minutes.
+    fn refresh_proton_regions(&mut self) {
+        if self.selected_provider != "proton" || self.smoke || self.proton_regions_requested ||
+            self.proton_regions_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(1800)) { return; }
+        self.proton_regions_requested = true;
+        self.background(|| invoke("proton_regions", "", ""), |app, reply| {
+            app.proton_regions_requested = false;
+            app.proton_regions_refreshed = Some(Instant::now());
+            if !flag(&reply, "ok") { warn(&format!("Proton regions: {}", text(&reply, "message"))); return; }
+            let previous = app.settings.text("protonRegion", "");
+            app.proton_regions = vec![("Automatic".into(), "auto".into())];
+            app.proton_region_index = 0;
+            for entry in reply.get("regions").and_then(Value::as_array).into_iter().flatten() {
+                let Some(item) = entry.as_object() else { continue };
+                let id = text(item, "id");
+                app.proton_regions.push((text(item, "name"), id.clone()));
+                if id == previous { app.proton_region_index = app.proton_regions.len() - 1; }
             }
         });
     }
@@ -692,7 +739,7 @@ impl App {
 
     fn poll(&mut self) {
         if self.smoke || self.polling || (self.operation_busy && self.intent != Intent::None) { return; }
-        if self.window_visible && self.tab == 1 { self.refresh_regions(); self.refresh_vpngate_regions(); }
+        if self.window_visible && self.tab == 1 { self.refresh_regions(); self.refresh_vpngate_regions(); self.refresh_proton_regions(); }
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));
@@ -750,7 +797,7 @@ impl App {
 
     fn run(&mut self, action: &str, a: &str, b: &str) {
         if self.operation_busy { return; }
-        if action == "connect" || action.starts_with("warp_enroll") { invoke("reset_cancel", "", ""); }
+        if action == "connect" || action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { invoke("reset_cancel", "", ""); }
         self.operation_busy = true;
         self.generation += 1;
         self.notice = None;
@@ -764,7 +811,7 @@ impl App {
     fn finished(&mut self, action: &str, a: &str, b: &str, started: Instant, reply: Object) {
         self.operation_busy = false;
         self.generation += 1;
-        if action.starts_with("warp_enroll") { self.enrolling_warp = false; }
+        if action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { self.enrolling_warp = false; }
         let message = text(&reply, "message");
         let ok = flag(&reply, "ok");
         if self.cancelling {
@@ -791,7 +838,7 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
-            if action.starts_with("warp_enroll") || (action == "wireguard_import" && a == "warp") {
+            if action.starts_with("warp_enroll") || action.starts_with("proton_enroll") || (action == "wireguard_import" && a == "warp") {
                 self.toggle_vpn(true);
                 return;
             }
@@ -802,6 +849,7 @@ impl App {
                 self.firewall_armed = self.offline_lock;
                 self.intent = Intent::None;
                 self.vpn_state = "connected".into();
+                self.proton_retries = 0;
                 self.active_provider = a.into();
                 self.active_options = b.into();
                 self.connected_base = 0;
@@ -819,6 +867,8 @@ impl App {
                     if self.selected_provider == "warp" && !self.using_masque() && state_of(&self.latest, "warp") == "needs_setup" {
                         self.enrolling_warp = true;
                         self.run("warp_enroll", "", "");
+                    } else if self.selected_provider == "proton" {
+                        self.start_proton_guest();
                     } else { self.request_vpn(false); }
                     return;
                 }
@@ -855,6 +905,15 @@ impl App {
                 return true;
             }
             return self.riseup_tcp_fallback();
+        }
+        // A Proton free server can be up but fail the egress check. Re-enroll a
+        // few times, which picks another server, before giving up.
+        if provider == "proton" && (message.contains("egress") || message.contains("handshake")) {
+            if self.selected_provider != provider || self.proton_retries >= 3 { return false; }
+            self.proton_retries += 1;
+            info(&format!("Proton server failed the connectivity check; trying another ({}/3)", self.proton_retries));
+            self.start_proton_guest();
+            return true;
         }
         if provider == "warp" && transport == "wireguard" && (message.contains("handshake") || message.contains("egress")) {
             if !self.settings.flag("warpMasqueFallback", true) { return false; }
@@ -920,11 +979,18 @@ impl App {
                 self.run("warp_enroll", "", "");
                 return;
             }
-            "proton" if !down && state_of(&self.latest, "proton") == "needs_setup" => {
-                self.error("Import a Proton WireGuard profile in the VPN tab to use Proton VPN as the entry layer.");
+            "proton" if !down && !profile_saved => {
+                // Proton always enrolls a fresh guest profile for the chosen region.
+                self.start_proton_guest();
                 return;
             }
             _ => {}
+        }
+        // Proton re-enrolls on every connect, so the region takes effect and the
+        // guest certificate stays fresh, rather than reusing a saved profile.
+        if !down && self.selected_provider == "proton" && !profile_saved {
+            self.start_proton_guest();
+            return;
         }
         if !down && self.using_wireguard() && self.vpn_state == "needs_setup" && !profile_saved {
             if self.selected_provider == "warp" {
@@ -1470,23 +1536,10 @@ impl App {
                 }
             }
             _ => {
-                let palette = self.palette;
-                let hint = if view.proton_ready { "Generate a new profile to change Proton servers." } else { PROTON_HINT };
-                let galley = ui.painter().layout(hint.to_owned(), theme::regular(theme::REGULAR), palette.text, panel.width());
-                let rect = Rect::from_min_size(pos2(panel.min.x, y), galley.size());
-                ui.painter().galley(rect.min, galley, palette.text);
-                self.place(rect, "proton-hint");
-                y = rect.max.y + 6.0;
-                let import = if view.proton_ready { "Replace profile…" } else { "Import profile…" };
-                let rect = self.place(Rect::from_min_size(pos2(panel.min.x, y), vec2(widgets::button_width(ui, import), 30.0)), "button");
-                if widgets::button(ui, rect.min, Id::unique("proton-import"), import, view.proton_import_enabled, &palette).clicked()
-                    && view.proton_import_enabled { self.choose_wireguard_profile(); }
-                let generate = "Generate profile ↗";
-                let at = pos2(rect.max.x + 6.0, y);
-                self.place(Rect::from_min_size(at, vec2(widgets::button_width(ui, generate), 30.0)), "button");
-                if widgets::button(ui, at, Id::unique("proton-generate"), generate, true, &palette).clicked()
-                    && !platform::open_url("https://account.protonvpn.com/downloads#wireguard") {
-                    self.error("Could not open the Proton account page.");
+                let regions: Vec<String> = self.proton_regions.iter().map(|r| r.0.clone()).collect();
+                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.proton_region_index,
+                    view.providers_enabled && regions.len() > 1, "Free Proton guest regions. Automatic picks an available server anywhere.") {
+                    self.set_proton_region(index);
                 }
             }
         }

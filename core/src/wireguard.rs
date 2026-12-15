@@ -126,6 +126,32 @@ pub(crate) fn service_enroll_warp() -> Result<(), String> {
     refresh_profile_status()
 }
 
+/// Enroll a Proton guest profile for `region` (a 2-letter country code, or
+/// empty / "auto" for any) after the user accepts the provider's terms.
+pub(crate) fn enroll_proton<R: Runner>(r: &R, region: &str) -> Result<String, String> {
+    let region = if region.is_empty() { "auto" } else { region };
+    if region != "auto" && !(region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase())) {
+        return Err("Choose a Proton region.".into());
+    }
+    let _lock=user::lock()?;
+    crate::ensure_other_vpn_idle()?;
+    crate::ensure_nm_clear(r)?;
+    crate::kill_switch::request(&format!("proton-enroll {region}"))?;
+    Ok("Connected to Proton as a guest.".into())
+}
+
+pub(crate) fn service_enroll_proton(region: &str) -> Result<(), String> {
+    crate::ensure_other_vpn_idle()?;
+    if crate::sys::interface_exists(crate::TUNNEL) {
+        return Err("Disconnect the current VPN before connecting to Proton.".into());
+    }
+    // A guest profile is short-lived, so each enrollment fetches a fresh one.
+    let dir=service_directory(Provider::Proton);
+    let config=crate::proton::enroll(&crate::System,&dir,region)?;
+    service_import(Provider::Proton,&config,false)?;
+    refresh_profile_status()
+}
+
 pub(crate) fn validate(config: &str) -> Result<String, String> {
     if config.len() > 16384 { return Err("WireGuard profile is too large.".into()); }
     let mut section = "";
@@ -178,11 +204,15 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
         };
     }
     if profile_ready(provider) {
-        (State::Disconnected, "Imported WireGuard profile ready".into())
+        let ready = match provider {
+            Provider::Warp => "WARP profile ready",
+            Provider::Proton => "Ready to connect as a Proton guest",
+        };
+        (State::Disconnected, ready.into())
     } else {
         let message = match provider {
             Provider::Warp => "WARP enrollment will start on Connect.",
-            Provider::Proton => "Download a WireGuard profile from your Proton account.",
+            Provider::Proton => "Guest connection will start on Connect.",
         };
         (State::NeedsSetup, message.into())
     }
@@ -202,8 +232,41 @@ pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> R
     probe(r, provider, device)
 }
 
+/// A reachable HTTPS endpoint for the egress probe: a host, the addresses to
+/// pin for it (so the probe does not depend on DNS), and the URL to fetch.
+struct Checkpoint { host: &'static str, addresses: &'static str, url: &'static str }
+
+/// Non-Cloudflare endpoints for the Proton egress check. Some Proton free
+/// servers cut TLS to cloudflare.com while every other site loads, so the
+/// Cloudflare trace is unreliable there; the probe passes if ANY of these
+/// answers. Stable anycast addresses are pinned to avoid a DNS dependency.
+const PROTON_CHECKPOINTS: [Checkpoint; 3] = [
+    Checkpoint { host: "dns.google", addresses: "dns.google:443:8.8.8.8,8.8.4.4", url: "https://dns.google/" },
+    Checkpoint { host: "dns.quad9.net", addresses: "dns.quad9.net:443:9.9.9.9,149.112.112.112", url: "https://dns.quad9.net/" },
+    Checkpoint { host: "one.one.one.one", addresses: "one.one.one.one:443:1.0.0.1", url: "https://one.one.one.one/" },
+];
+
 /// Confirms the provider answers through `device`, whatever the default route.
 pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
+    match provider {
+        Provider::Warp => probe_cloudflare(r, provider, device),
+        Provider::Proton => {
+            // Proton jails a new guest peer until the client authenticates to
+            // the per-server local agent; without this, the egress check below
+            // fails on a tunnel that is otherwise up.
+            crate::proton::agent_signin(device)?;
+            // Proton's guest certificate expires within a day; keep it and the
+            // sign-in renewed for the life of the tunnel.
+            crate::proton::start_refresh(device);
+            // Proton is verified by reaching any non-Cloudflare site through the tunnel.
+            probe_reachable(r, device)
+        }
+    }
+}
+
+/// WARP's probe reads Cloudflare's trace, which also reports the WARP egress
+/// state and the colo used for the status line.
+fn probe_cloudflare<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
     let interface = curl_interface(device)?;
     // Windows curl (Schannel) may fetch a revocation list during the handshake,
     // which can outlast the probe's time limit for the service account. The
@@ -217,6 +280,28 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
     let trace = checked(r, "curl", &args, 5)?;
     if confirms_egress(provider, &trace) { record_exit(device, &trace); Ok(()) }
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
+}
+
+/// Egress check that passes when any of several non-Cloudflare sites answers
+/// through the tunnel.
+fn probe_reachable<R: Runner>(r: &R, device: &str) -> Result<(), String> {
+    let interface = curl_interface(device)?;
+    let revocation: &[&str] = if cfg!(windows) { &["--ssl-no-revoke"] } else { &[] };
+    // Proton's exit colo is not read from these sites, so clear any stale value.
+    let _ = fs::remove_file(crate::sys::path(EXIT));
+    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut last = String::new();
+    for point in &PROTON_CHECKPOINTS {
+        let mut args = vec!["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error", "--output", sink];
+        args.extend_from_slice(revocation);
+        args.extend_from_slice(&["--interface", &interface, "--resolve", point.addresses,
+            "--connect-timeout", "3", "--max-time", "4", point.url]);
+        match checked(r, "curl", &args, 5) {
+            Ok(_) => return Ok(()),
+            Err(error) => last = format!("{} ({error})", point.host),
+        }
+    }
+    Err(format!("Could not verify egress through the Proton tunnel. Last check: {last}"))
 }
 
 #[cfg(unix)]
