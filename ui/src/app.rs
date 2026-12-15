@@ -117,6 +117,8 @@ pub struct App {
     tray: Option<Tray>,
     window_visible: bool,
     quitting: bool,
+    /// Started for the tray on Wayland, where the window cannot start hidden: minimize it after the first frame.
+    hide_on_start: bool,
     jobs: (Sender<Job>, Receiver<Job>),
     modals: VecDeque<Modal>,
     next_modal: u64,
@@ -279,6 +281,7 @@ impl App {
             tray,
             window_visible: visible,
             quitting: false,
+            hide_on_start: !visible && !smoke && wayland(),
             jobs: channel(),
             modals: VecDeque::new(),
             next_modal: 0,
@@ -1145,7 +1148,7 @@ impl App {
     fn hide_window(&mut self) {
         self.window_visible = false;
         // Wayland cannot hide a window, so it goes to the dock instead.
-        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) && cfg!(not(windows)) {
+        if wayland() {
             self.ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         } else {
             self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1170,10 +1173,21 @@ impl App {
                 tray::Event::Quit => self.quit(),
             }
         }
+        if self.hide_on_start && self.ctx.cumulative_frame_nr() > 0 {
+            self.hide_on_start = false;
+            self.hide_window();
+        }
         if self.ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if self.close_to_tray && self.tray.is_some() {
+            // Nobody can click the close button of a window that is already in the tray, so a close request then
+            // comes from the system: the desktop ending the session (on Wayland, KWin closes every window at logout
+            // and reboot, and lists the ones that stay open), an installer, or taskkill. Quit instead of blocking it.
+            // The service keeps the tunnel and kill switch as they are.
+            if self.close_to_tray && self.tray.is_some() && self.window_visible {
                 self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide_window();
+            } else {
+                info("Closing on a window close request");
+                self.quitting = true;
             }
         }
         if self.smoke { return; }
@@ -1679,4 +1693,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) { self.draw(ui); }
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) { self.release_after_drag(raw_input); }
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] { self.palette.window.to_normalized_gamma_f32() }
+}
+
+/// A Wayland session, where windows cannot be hidden, only minimized.
+fn wayland() -> bool {
+    cfg!(not(windows)) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty())
 }
