@@ -1177,12 +1177,15 @@ impl App {
             self.hide_on_start = false;
             self.hide_window();
         }
+        // The window came back without the tray, for example from the taskbar.
+        if self.ctx.input(|i| i.events.contains(&egui::Event::WindowFocused(true))) { self.window_visible = true; }
         if self.ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            // Nobody can click the close button of a window that is already in the tray, so a close request then
-            // comes from the system: the desktop ending the session (on Wayland, KWin closes every window at logout
-            // and reboot, and lists the ones that stay open), an installer, or taskkill. Quit instead of blocking it.
-            // The service keeps the tunnel and kill switch as they are.
-            if self.close_to_tray && self.tray.is_some() && self.window_visible {
+            // Clicking the close button or pressing Alt+F4 focuses the window first, so a close request for a window
+            // in the tray or in the background comes from the system: the desktop ending the session (on Wayland,
+            // KWin closes every window at logout and reboot, then lists the ones that stayed open), an installer, or
+            // taskkill. Quit instead of blocking it. The service keeps the tunnel and kill switch as they are.
+            let from_user = self.window_visible && self.ctx.input(|i| i.viewport().focused) != Some(false);
+            if self.close_to_tray && self.tray.is_some() && from_user {
                 self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide_window();
             } else {
