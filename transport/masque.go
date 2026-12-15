@@ -12,6 +12,7 @@ import (
     "context"
     "crypto/ecdsa"
     "crypto/rand"
+    "crypto/tls"
     "crypto/x509"
     "encoding/json"
     "encoding/pem"
@@ -19,12 +20,16 @@ import (
     "fmt"
     "math/big"
     "net"
+    "net/http"
     "os"
     "sync"
     "time"
     "unsafe"
+    connectip "github.com/Diniboy1123/connect-ip-go"
     "github.com/Diniboy1123/usque/api"
     "github.com/quic-go/quic-go"
+    "github.com/quic-go/quic-go/http3"
+    "github.com/yosida95/uritemplate/v3"
 )
 
 type identity struct { Secret []byte; Pin, Endpoint, IPv4, IPv6 string }
@@ -77,33 +82,56 @@ func start(fd C.int, layer bool) error {
     pending.Lock();pending.cancel=cancel;pending.Unlock()
     defer func(){pending.Lock();pending.cancel=nil;pending.Unlock()}()
     if fd >= 0 { defer watchCancel(fd, cancel)() }
-    udp,tr,tunnel,rsp,err:=api.ConnectTunnel(ctx,tlsConfig,&quic.Config{EnableDatagrams:true,KeepAlivePeriod:25*time.Second},"https://cloudflareaccess.com",&net.UDPAddr{IP:peer,Port:443},false)
+    closeTunnel,tunnel,rsp,err:=connectTunnel(ctx,tlsConfig,&net.UDPAddr{IP:peer,Port:443},uplink)
     handshakeTimer.Stop()
     keep:=false
-    defer func(){if !keep {cancel();if udp!=nil{udp.Close()};if tunnel!=nil{tunnel.Close()};if tr!=nil{tr.Close()}}}()
+    defer func(){if !keep {cancel();if closeTunnel!=nil{closeTunnel()}}}()
     if err!=nil{return err};if rsp==nil || rsp.StatusCode!=200{return errors.New("WARP rejected CONNECT-IP")}
-    // Keep outer QUIC packets on the original interface after installing full-tunnel routes.
-    raw,err:=udp.SyscallConn();if err!=nil{return err}
-    var bindErr error
-    if err=raw.Control(func(fd uintptr){bindErr=uplink.bind(fd);if bindErr==nil{bindErr=ignoreICMPErrors(fd)}});err!=nil{return err}
-    if bindErr!=nil{return bindErr}
     name:=device
     if layer {name=layerDevice}
     tun,err:=openTun(name);if err!=nil{return err}
     if err=configure(id,name,layer);err!=nil{tun.Close();return err}
     var once sync.Once
     sess:=&session{done:make(chan struct{})}
-    sess.close=func(){once.Do(func(){cancel();udp.Close();tun.Close();tunnel.Close();tr.Close()})}
+    sess.close=func(){once.Do(func(){cancel();tun.Close();tunnel.Close();closeTunnel()})}
     state.current=sess;keep=true
     var pumps sync.WaitGroup;pumps.Add(2)
     go func(){defer pumps.Done();defer sess.close();b:=make([]byte,65535)
         for {n,e:=tun.ReadPacket(b);if e!=nil{return};reply,e:=tunnel.WritePacket(b[:n]);if e!=nil{return};if len(reply)>0{if e=tun.WritePacket(reply);e!=nil{return}}}
     }()
     go func(){defer pumps.Done();defer sess.close();b:=make([]byte,65535)
-        for {n,e:=tunnel.ReadPacket(b,true);if e!=nil{return};if e=tun.WritePacket(b[:n]);e!=nil{return}}
+        for {n,e:=tunnel.ReadPacket(b);if e!=nil{return};if e=tun.WritePacket(b[:n]);e!=nil{return}}
     }()
     go func(){pumps.Wait();state.Lock();if state.current==sess{state.current=nil};state.Unlock();close(sess.done)}()
     return nil
+}
+
+// connectTunnel opens CONNECT-IP over HTTP/3 like usque's api.ConnectTunnel,
+// but on a UDP socket bound to the uplink before the handshake, so outer QUIC
+// packets stay on the original interface once full-tunnel routes are installed.
+func connectTunnel(ctx context.Context, tlsConfig *tls.Config, endpoint *net.UDPAddr, out uplink) (func(), *connectip.Conn, *http.Response, error) {
+    udp,err:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4zero});if err!=nil{return nil,nil,nil,err}
+    raw,err:=udp.SyscallConn();if err!=nil{udp.Close();return nil,nil,nil,err}
+    var bindErr error
+    if err=raw.Control(func(fd uintptr){bindErr=out.bind(fd);if bindErr==nil{bindErr=ignoreICMPErrors(fd)}});err==nil{err=bindErr}
+    if err!=nil{udp.Close();return nil,nil,nil,err}
+    // Without a 20 byte connection ID, WARP sometimes closes the connection with PROTOCOL_VIOLATION.
+    qtr:=&quic.Transport{Conn:udp,ConnectionIDLength:20}
+    conn,err:=qtr.Dial(ctx,endpoint,tlsConfig,&quic.Config{EnableDatagrams:true,KeepAlivePeriod:25*time.Second})
+    if err!=nil{qtr.Close();udp.Close();return nil,nil,nil,err}
+    // SETTINGS_H3_DATAGRAM_00, which the official client still sends.
+    tr:=&http3.Transport{EnableDatagrams:true,AdditionalSettings:map[uint64]uint64{0x276:1},DisableCompression:true}
+    cleanup:=func(){tr.Close();conn.CloseWithError(0,"tunnel closed");qtr.Close();udp.Close()}
+    req,err:=connectip.NewRequest(ctx,uritemplate.MustNew("https://cloudflareaccess.com"))
+    if err!=nil{cleanup();return nil,nil,nil,err}
+    req.SetProtocol("cf-connect-ip")
+    req.SetIgnoreExtendedConnect(true)
+    req.Header()["User-Agent"]=[]string{""}
+    tunnel,rsp,err:=connectip.NewClientConn(tr.NewClientConn(conn)).Dial(req)
+    if err!=nil{cleanup();return nil,nil,nil,fmt.Errorf("failed to dial connect-ip: %w",err)}
+    // WARP advertises no routes, so allow every destination.
+    tunnel.SetAllowAnyRoute(true)
+    return cleanup,tunnel,rsp,nil
 }
 
 //export mustela_masque_start

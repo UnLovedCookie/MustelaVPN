@@ -21,8 +21,8 @@ struct Versions<'a> {
 const DEFAULTS: Versions<'static> = Versions {
     openvpn3: "4f3bdef73245d4ee9e8216c5d65baccc9568f6ef",
     gotatun: "v0.11.0",
-    usque: "v4.2.1",
-    usque_rev: "6aa03fc97d12848dce34eedbd187fb1077b5d1ea",
+    usque: "v5.0.0",
+    usque_rev: "671805cc9fd54748ace416710c886d556fb33bd0",
 };
 
 fn sha(value: &str) -> Result<&str, String> {

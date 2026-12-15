@@ -141,7 +141,7 @@ pub(crate) fn configure(alias: &str, mtu: u16, addresses: &[IpNetwork]) -> Resul
         row.InterfaceLuid = tunnel;
         check(unsafe { GetIpInterfaceEntry(&mut row) }, "Reading the tunnel interface")?;
         row.NlMtu = mtu.into();
-        row.UseAutomaticMetric = false;
+        row.UseAutomaticMetric = 0;
         row.Metric = 0;
         // Windows rejects SetIpInterfaceEntry for IPv4 with a site prefix.
         if family == AF_INET { row.SitePrefixLength = 0; }
