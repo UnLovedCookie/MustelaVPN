@@ -34,11 +34,14 @@ file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/core/src/*
 add_custom_command(
     OUTPUT "${RUST_LIBRARY}"
     # OpenVPN links system OpenSSL. Embed AWS-LC with separate symbol names.
+    # MSBuild names the running project in VSTEL_MSBuildProjectFullPath, which
+    # the cc crate tracks: unset it, or every target rebuilds AWS-LC, ring and SQLite.
     # Select the desktop crate too, though it has no library: Cargo then
     # resolves the same dependency features as the desktop build in
     # Desktop.cmake, so both reuse one compiled dependency tree.
     COMMAND "${CMAKE_COMMAND}" -E env
             --unset=AWS_LC_SYS_SYSTEM_DIR
+            --unset=VSTEL_MSBuildProjectFullPath
             MUSTELA_RELEASE_REPOSITORY=${MUSTELA_RELEASE_REPOSITORY}
             AWS_LC_SYS_USE_SYSTEM=0
             AWS_LC_SYS_STATIC=1
@@ -65,6 +68,7 @@ foreach(tests IN ITEMS rust_tests:--lib desktop_tests:--bins)
     add_custom_target(${tests_target}
         COMMAND "${CMAKE_COMMAND}" -E env
                 --unset=AWS_LC_SYS_SYSTEM_DIR
+                --unset=VSTEL_MSBuildProjectFullPath
                 MUSTELA_RELEASE_REPOSITORY=${MUSTELA_RELEASE_REPOSITORY}
                 AWS_LC_SYS_USE_SYSTEM=0
                 AWS_LC_SYS_STATIC=1

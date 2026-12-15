@@ -13,6 +13,7 @@ add_custom_command(
     BYPRODUCTS "${DESKTOP_EXECUTABLE}"
     COMMAND "${CMAKE_COMMAND}" -E env
             --unset=AWS_LC_SYS_SYSTEM_DIR
+            --unset=VSTEL_MSBuildProjectFullPath
             MUSTELA_RELEASE_REPOSITORY=${MUSTELA_RELEASE_REPOSITORY}
             AWS_LC_SYS_USE_SYSTEM=0
             AWS_LC_SYS_STATIC=1
