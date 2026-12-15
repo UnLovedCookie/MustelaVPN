@@ -562,36 +562,48 @@ pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str, stealth: bool
 /// The per-server local agent, reached through the tunnel once it is up.
 const AGENT_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 2, 0, 1);
 const AGENT_PORT: u16 = 65432;
-/// How long to wait in all for the local agent to report the peer is out of jail.
-const AGENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a connect waits in all for the local agent to report the peer is
+/// out of jail. When the agent stays silent, new connections inside the same
+/// tunnel stay silent too (five in 13.5 s on the laptop), while a new tunnel to
+/// the same server got an answer in 0.3 s. So give up after two attempts and
+/// let the desktop connect again on another server.
+pub(crate) const AGENT_CONNECT: Duration = Duration::from_millis(5500);
+/// A renewal on a long-lived tunnel has no faster way out, so it waits longer.
+const AGENT_RENEW: Duration = Duration::from_secs(15);
 /// How long one sign-in attempt may take. The agent normally answers in under
-/// half a second, but the first attempt on a freshly enrolled key sometimes
-/// never gets an answer, while a new connection a moment later does at once.
+/// half a second.
 const AGENT_ATTEMPT: Duration = Duration::from_millis(2500);
+/// The error when the agent never answers. The desktop matches "local agent"
+/// to retry on another server, and it must not say "timed out", which would
+/// repeat the whole check in the same tunnel.
+pub(crate) const AGENT_SILENT: &str = "Proton's local agent did not answer through this tunnel.";
 
 /// Clear the jail Proton puts a new guest WireGuard peer in. Until the client
 /// authenticates to the per-server local agent with the enrollment
 /// certificate, Proton drops most of the peer's traffic, so the egress probe
 /// fails on an otherwise working tunnel. This connects to the agent over mTLS
 /// inside the tunnel and returns once it reports the peer connected and
-/// unjailed, opening a new connection when one stays silent. `device` is the
-/// tunnel interface, so the connection routes through Proton rather than the
-/// normal uplink.
-pub(crate) fn agent_signin(device: &str) -> Result<(), String> {
+/// unjailed, opening a new connection when one stays silent, for up to
+/// `budget`. `device` is the tunnel interface, so the connection routes
+/// through Proton rather than the normal uplink.
+pub(crate) fn agent_signin(device: &str, budget: Duration) -> Result<(), String> {
     let guest = cache().clone().ok_or("No Proton guest session to authenticate.")?;
     if guest.cert.is_empty() { return Err("Proton enrollment returned no certificate.".into()); }
     let config = agent_tls(&guest)?;
     let device = device.to_owned();
-    crate::control_http::wait(AGENT_TIMEOUT, async move {
+    let start = Instant::now();
+    crate::control_http::wait(budget + Duration::from_secs(1), async move {
         let mut attempt = 1;
         loop {
-            let result = match tokio::time::timeout(AGENT_ATTEMPT, agent_attempt(config.clone(), &device)).await {
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() { return Err(AGENT_SILENT.to_owned()); }
+            let result = match tokio::time::timeout(AGENT_ATTEMPT.min(left), agent_attempt(config.clone(), &device)).await {
                 Ok(result) => result,
-                Err(_) => Err("The Proton local agent did not answer.".into()),
+                Err(_) => Err("no answer".into()),
             };
             match result {
                 Ok(()) => return Ok(()),
-                Err(error) => eprintln!("Mustela VPN Proton: local-agent sign-in attempt {attempt}: {error}; trying again"),
+                Err(error) => eprintln!("Mustela VPN Proton: local-agent sign-in attempt {attempt} failed: {error}"),
             }
             attempt += 1;
             // A refused or reset connection fails at once; pace those retries.
@@ -656,7 +668,7 @@ fn refresh_loop(generation: u64, device: &str) {
             if REFRESH_GEN.load(Ordering::SeqCst) != generation { return; }
             if !proton_tunnel_active() { return; }
         }
-        wait = match refresh_certificate().and_then(|()| agent_signin(device)) {
+        wait = match refresh_certificate().and_then(|()| agent_signin(device, AGENT_RENEW)) {
             Ok(()) => {
                 crate::diagnostic("INFO", "Renewed the Proton guest certificate and local-agent sign-in.");
                 REFRESH_AFTER

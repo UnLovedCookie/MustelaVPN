@@ -303,7 +303,7 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
             // the per-server local agent; without this, the egress check below
             // fails on a tunnel that is otherwise up.
             let start = std::time::Instant::now();
-            crate::proton::agent_signin(device)?;
+            crate::proton::agent_signin(device, crate::proton::AGENT_CONNECT)?;
             crate::timing("Proton local-agent sign-in", start);
             // Proton's guest certificate expires within a day; keep it and the
             // sign-in renewed for the life of the tunnel.
