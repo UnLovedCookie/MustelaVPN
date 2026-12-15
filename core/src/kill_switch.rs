@@ -286,7 +286,10 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     }
     for peer in endpoints {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
-        let socket = if matches!(protocol, "wireguard" | "layer") { "meta mark 42427 udp" } else { protocol };
+        // An entry layer's socket belongs to the service (root). The MASQUE
+        // layer's QUIC socket gets the service mark only after its handshake,
+        // because usque opens it, so the layer rule matches the owner instead.
+        let socket = match protocol { "wireguard" => "meta mark 42427 udp", "layer" => "meta skuid 0 udp", other => other };
         let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
     }
     let _ = write!(script, r#"    }}
@@ -583,7 +586,7 @@ mod tests {
         assert!(script.contains("oifname \"mustela0\" accept"));
         // The rules name the platform's entry adapter, which differs on Windows.
         assert!(script.contains(&format!("oifname \"{}\" accept", crate::LAYER_TUNNEL)));
-        assert!(script.contains("ip daddr 192.0.2.4 meta mark 42427 udp dport 2408 accept"));
+        assert!(script.contains("ip daddr 192.0.2.4 meta skuid 0 udp dport 2408 accept"));
         assert_eq!(script.matches("policy drop").count(), 2);
     }
 

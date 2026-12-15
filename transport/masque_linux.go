@@ -15,8 +15,9 @@ import (
 const device = "mustela0"
 // The adapter of a MASQUE entry layer, which carries another VPN.
 const layerDevice = "mustela1"
-// The service's routing mark: the kill switch admits marked packets to the
-// layer's server, and a WireGuard tunnel's policy rules leave them alone.
+// The service's routing mark: a WireGuard tunnel's policy rules leave marked
+// packets alone. It is set after the handshake, so the kill switch admits the
+// layer's server by socket owner (root) rather than by mark.
 const serviceMark = 42427
 
 func credentials() string { return "/usr/local/mustela/state/masque.json" }
