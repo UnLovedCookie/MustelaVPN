@@ -94,7 +94,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
     // Every fixed-size page fits with each provider's options and the error banner.
-    for provider in ["riseup", "warp", "proton"] {
+    for provider in ["riseup", "warp", "proton", "vpngate"] {
         for warning in [false, true] {
             h.app.select_provider(provider);
             h.app.notice = warning.then(|| ("A connection error appears here. Full details are available in the log.".into(), String::new()));
@@ -109,6 +109,10 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
         }
     }
     h.app.notice = None;
+
+    // Layered and VPN Gate connections name their entry layer and summarize it.
+    check(crate::app::route_summary("riseup", "warp>auto/udp/default") == "Warp → Riseup UDP - VPN Default", "layered route summary")?;
+    check(crate::app::route_summary("vpngate", "jp/auto/quad9-h3") == "VPN Gate - Quad9 DoH3", "VPN Gate route summary")?;
 
     // The DNS dropdown opens its menu and selects another protocol.
     h.app.select_provider("proton");

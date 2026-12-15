@@ -47,6 +47,7 @@ pub fn valid_region(s: &str) -> bool {
     (1..=16).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
 }
 pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
+    if crate::openvpn::provider().as_deref() == Some("vpngate") { return Ok((State::Disconnected,"Ready".into())); }
     if let Some((uuid, _)) = crate::openvpn::active() {
         if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(r, IFACE) {
             return Ok((State::Connected,offload(r)));
@@ -59,6 +60,7 @@ pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
 pub(crate) fn location() -> Option<String> {
     static CACHE:Mutex<Option<(String,String)>>=Mutex::new(None);
     let (uuid,_)=crate::openvpn::active()?;
+    if crate::openvpn::provider().as_deref()!=Some("riseup") { return None; }
     let mut cache=CACHE.lock().ok()?;
     if let Some((key,label))=cache.as_ref() { if *key==uuid { return Some(label.clone()); } }
     let ip=crate::openvpn::connected_gateway(&uuid)?;
@@ -300,14 +302,16 @@ pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
     Ok(crate::object(&[("ok","true".into()),("regions",format!("[{rows}]"))]))
 }
 
-fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(Gateway,Option<f64>)>,String> {
+fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)->Result<Vec<(Gateway,Option<f64>)>,String> {
     static ORDER:OnceLock<Mutex<Option<Memo<Vec<(Gateway,Option<f64>)>>>>>=OnceLock::new();
     let network=network_key();
     let metadata=gateway_directory(r)?;
     let mut hash=std::collections::hash_map::DefaultHasher::new(); metadata.hash(&mut hash);
     let order_key=format!("{region}/{protocol}/{network}/{}",hash.finish());
     let order=ORDER.get_or_init(||Mutex::new(None));
-    let guarded=crate::kill_switch::armed();
+    // Pinging gateways directly would show them the user's address, which a
+    // layered connection hides, so it skips ranking as the kill switch does.
+    let guarded=crate::kill_switch::armed() || layered;
     let ranked=if let Some(list)=cached(order,&order_key,if guarded {900} else {120}) {list} else if guarded {
         gateways(&metadata,region,protocol)?.into_iter().map(|gateway| (gateway, None)).collect()
     } else {
@@ -319,7 +323,7 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<Vec<(
 
 pub(crate) fn prime<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<(),String>{
     crate::kill_switch::request("riseup-prepare")?;
-    prepare_gateways(r,region,protocol).map(drop)
+    prepare_gateways(r,region,protocol,false).map(drop)
 }
 
 fn gateway_hint(dir: &std::path::Path, region: &str, mode: &str) -> std::path::PathBuf {
@@ -411,14 +415,15 @@ fn order_by_dns(endpoints: &mut [std::net::SocketAddr], gateways: &[(Gateway, Op
     endpoints.sort_by_key(rank);
 }
 
-pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
+pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
+    entry: Option<crate::wireguard::Provider>) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
     let _lock = user::lock()?;
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
     let source = crate::attempt::source();
     let mut ranked=std::thread::scope(|scope| {
         let certificates=scope.spawn(||crate::attempt::scoped(source, || crate::kill_switch::request("riseup-prepare")));
-        let list=prepare_gateways(r,region,protocol);
+        let list=prepare_gateways(r,region,protocol,entry.is_some());
         certificates.join().map_err(|_|"Credential preparation failed".to_string())??;
         list
     })?;
@@ -435,10 +440,13 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         prefer_saved_gateway(&mut endpoints, saved);
     }
     if mode.is_some() { with_verdicts(|verdicts| order_by_dns(&mut endpoints, &ranked, verdicts)); }
-    crate::kill_switch::prepare(IFACE, protocol, &endpoints, guard)?;
+    crate::layer::open(entry, &endpoints, guard)?;
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mode = mode.unwrap_or("default");
-    if let Err(error) = crate::kill_switch::request(&format!("openvpn {mode} {protocol} {remotes}")) {
+    let started = crate::layer::firewall(entry, protocol, &endpoints, guard)
+        .and_then(|()| crate::kill_switch::request(&format!("openvpn {mode} {protocol} {remotes}")));
+    if let Err(error) = started {
+        crate::layer::close();
         crate::kill_switch::after_disconnect()?;
         return Err(error);
     }
@@ -447,13 +455,24 @@ pub fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Opti
         .and_then(|endpoint| ranked.iter().find(|(gateway, _)| gateway.ip == endpoint)
             .map(|(gateway, _)| format!(" Connected to {} ({endpoint}).", gateway.host)))
         .unwrap_or_default();
+    let remote = match entry {
+        Some(provider) => format!("{remote} Riseup sees {}'s address, not yours.", crate::layer::title(provider)),
+        None => remote,
+    };
     Ok((format!("VPN activated.{remote}"), uuid))
 }
 fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 80 => 1, 53 => 2, _ => 3 } }
+/// Stops the OpenVPN session, Riseup's or VPN Gate's, and any entry layer under it.
 pub fn disconnect() -> Result<String, String> {
-    if crate::openvpn::active().is_none() { return Err("No active Riseup connection.".into()); }
+    if crate::openvpn::active().is_none() {
+        if crate::gota::layered() {
+            crate::kill_switch::request("wireguard-stop")?;
+            return Ok("Entry layer disconnected.".into());
+        }
+        return Err("No active OpenVPN connection.".into());
+    }
     crate::kill_switch::request("openvpn-stop")?;
-    Ok("Riseup OpenVPN disconnected.".into())
+    Ok("OpenVPN disconnected.".into())
 }
 #[cfg(test)]
 mod tests {

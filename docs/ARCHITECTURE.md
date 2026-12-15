@@ -10,7 +10,7 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
    │ routing_service::serve: firewall, routes, DNS forwarder, tunnels
    ├─ GotaTun (WireGuard: WARP, Proton)          core/src/gota.rs
    ├─ Go transport (WARP MASQUE)                 transport/, core/src/masque.rs
-   └─ OpenVPN 3 client (Riseup UDP/TCP)          ui/openvpn3*.cpp, core/src/openvpn.rs
+   └─ OpenVPN 3 client (Riseup, VPN Gate)        ui/openvpn3*.cpp, core/src/openvpn.rs
 ```
 
 ## Executables
@@ -31,6 +31,8 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | `core/src/kill_switch.rs` | Request protocol between desktop and service, and the firewall rules |
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
 | `core/src/riseup.rs`, `openvpn.rs` | Riseup gateway discovery, certificates and the OpenVPN lifecycle |
+| `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
+| `core/src/layer.rs` | Layered VPN: a WireGuard entry layer (WARP or Proton) on its own adapter that carries only the OpenVPN exit's connection |
 | `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP and Proton setup, and the WireGuard and MASQUE tunnels |
 | `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for provider setup, optionally over Tor while the kill switch is on. WARP registration uses Tor whenever the Tor setting is on |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
@@ -53,3 +55,14 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 - The desktop checks the latest release (`check_updates`) and, with Auto update on, offers to install it once per release.
 - On Windows the Inno Setup installer replaces both executables and asks for administrator approval.
 - On Linux the AppImage is replaced in place. The service then updates itself: the desktop sends `service-update vX.Y.Z`, the service downloads `MustelaService-vX.Y.Z-x86_64.tar.gz` from the release, checks GitHub's SHA-256 digest, and starts `/usr/local/mustela/install-service` as a transient systemd unit (`mustela-service-update`). Only newer releases are accepted. If any of that fails, the desktop falls back to the Polkit installer.
+
+## Layered VPN
+
+A layered connection runs an OpenVPN exit (Riseup or VPN Gate) inside a WireGuard entry layer (WARP or Proton). The desktop names the entry with a prefix on the connection settings, such as `warp>auto/udp/default` for `connect riseup`.
+
+1. The desktop resolves the exit's servers, then asks the service for `wireguard-layer <provider> <addresses>`.
+2. The service starts GotaTun on a second adapter (`mustela1`, or `MustelaVPN-Entry` on Windows) that routes only those addresses and the Cloudflare egress probe: policy rules on Linux, host routes on Windows. It verifies the layer with the egress probe.
+3. The OpenVPN exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer, with `mssfix 1200` to fit the entry's MTU.
+4. With the kill switch on, the firewall admits both adapters and only the entry layer's server directly (`arm <tunnel> layer ...`).
+
+Stopping OpenVPN stops its entry layer too, and DNS follows the exit's session.
