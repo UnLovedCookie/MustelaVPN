@@ -413,7 +413,9 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 ensure_other_vpn_idle()?;
                 vpngate::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
             }
-            id if region == "endpoint" && protocol == "wireguard" => {
+            // Proton Stealth is Proton's WireGuard profile over TLS: the guest
+            // enrollment chose the transport, so it connects the same way.
+            id if region == "endpoint" && (protocol == "wireguard" || (protocol == "stealth" && id == "proton")) => {
                 let provider = wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
                 ensure_other_vpn_idle()?;
                 wireguard::connect(runner, provider, custom.then_some(mode), guard, entry)?
