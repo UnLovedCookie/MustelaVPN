@@ -117,6 +117,29 @@ impl Routes {
         }
         Ok(())
     }
+
+    /// Stops routing `addresses` into the entry layer.
+    pub(crate) fn remove_layer(&mut self, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
+        let targets: Vec<String> = addresses.iter().map(|address| format!("{address}/32")).collect();
+        let mut kept = Vec::new();
+        for args in std::mem::take(&mut self.rules) {
+            if args.windows(2).any(|pair| pair[0] == "to" && targets.contains(&pair[1])) {
+                checked(&System, "ip", &args.iter().map(String::as_str).collect::<Vec<_>>(), 4)?;
+            } else { kept.push(args); }
+        }
+        self.rules = kept;
+        Ok(())
+    }
+}
+
+/// Addresses an entry layer carries only until its own check passes: the
+/// egress probe's and Proton's connectivity check's. Left in place they would
+/// send the exit VPN's encrypted DNS (Quad9, Google) into the entry, where
+/// Proton refuses it (rcode 5) and which would see the lookups.
+#[cfg(unix)]
+fn probe_only() -> Vec<std::net::Ipv4Addr> {
+    PROBE.into_iter().chain(crate::wireguard::PROTON_LAYER_ROUTES)
+        .filter(|address| *address != std::net::Ipv4Addr::new(10, 2, 0, 1)).collect()
 }
 
 #[cfg(unix)]
@@ -378,6 +401,8 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             }
         })?;
         crate::attempt::check()?;
+        #[cfg(unix)]
+        if layer.is_some() { routes.remove_layer(&probe_only())?; }
         let uuid = crate::sys::random_uuid()?;
         // A Stealth layer says so, for the status line.
         if layer.is_some() {

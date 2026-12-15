@@ -169,6 +169,16 @@ async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> 
     let socket = if server.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
     // The mark keeps the connection off the tunnel's routes, as for WireGuard's UDP.
     if let Some(mark) = fwmark { crate::sys::mark_socket(socket2::SockRef::from(&socket), mark)?; }
+    // As an entry layer, the exit VPN (OpenVPN) then adds 0.0.0.0/1 and
+    // 128.0.0.0/1 routes to the main table, which the mark still follows, so
+    // the TLS connection would loop into the exit tunnel and the layer stalls.
+    // Bind it to the physical uplink, as the MASQUE layer does.
+    #[cfg(target_os = "linux")]
+    if fwmark.is_some() {
+        if let Some(device) = tokio::task::spawn_blocking(move || uplink(server.is_ipv6())).await.ok().flatten() {
+            crate::sys::bind_device(socket2::SockRef::from(&socket), &device, server.is_ipv6())?;
+        }
+    }
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(server)).await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Stealth TCP connect timed out"))??;
     tcp.set_nodelay(true)?;
@@ -179,6 +189,24 @@ async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> 
     // server can drop one that arrives right after the TLS handshake.
     tokio::time::sleep(Duration::from_millis(100)).await;
     Ok(tls)
+}
+
+/// The physical interface of the main table's default route. VPN tunnels
+/// here never replace the default route (OpenVPN adds two /1 routes, and
+/// WireGuard uses its own table), so this stays the uplink while they run.
+#[cfg(target_os = "linux")]
+fn uplink(ipv6: bool) -> Option<String> {
+    let output = std::process::Command::new("ip").args([if ipv6 { "-6" } else { "-4" }, "route", "show", "default"])
+        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
+    uplink_from(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "linux")]
+fn uplink_from(routes: &str) -> Option<String> {
+    routes.lines().filter_map(|line| {
+        let mut words = line.split_whitespace();
+        words.by_ref().find(|word| *word == "dev").and_then(|_| words.next())
+    }).find(|device| !device.starts_with("mustela")).map(str::to_owned)
 }
 
 /// Why one TLS connection ended.
@@ -365,6 +393,13 @@ impl UdpRecv for Recv {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_uplink_is_the_physical_default_route() {
+        assert_eq!(super::uplink_from("default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n").as_deref(), Some("wlan0"));
+        assert_eq!(super::uplink_from("default dev mustela0 scope link\ndefault via 10.0.0.1 dev eth0\n").as_deref(), Some("eth0"));
+        assert_eq!(super::uplink_from(""), None);
+    }
     use super::*;
 
     /// A WireGuard transport-data packet: type 4, receiver index, counter, payload.
