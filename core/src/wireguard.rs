@@ -134,16 +134,22 @@ pub(crate) fn enroll_proton<R: Runner>(r: &R, region: &str, transport: &str) -> 
     if region != "auto" && !(region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase())) {
         return Err("Choose a Proton region.".into());
     }
+    // "<wireguard|stealth> [another]": "another" when the last server failed.
+    let (transport, another) = match transport.split_once(' ') {
+        Some((transport, "another")) => (transport, true),
+        Some(_) => return Err("Choose a Proton protocol.".into()),
+        None => (transport, false),
+    };
     let transport = if transport.is_empty() { "wireguard" } else { transport };
     if !matches!(transport, "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
     let _lock=user::lock()?;
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::kill_switch::request(&format!("proton-enroll {region} {transport}"))?;
+    crate::kill_switch::request(&format!("proton-enroll {region} {transport}{}", if another { " another" } else { "" }))?;
     Ok("Connected to Proton as a guest.".into())
 }
 
-/// Service side of `enroll_proton`: `request` is "<region> [wireguard|stealth]".
+/// Service side of `enroll_proton`: `request` is "<region> [wireguard|stealth] [another]".
 pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
     let region = fields.next().unwrap_or("auto");
@@ -152,6 +158,11 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
         "stealth" => true,
         _ => return Err("Invalid Proton protocol.".into()),
     };
+    let another = match fields.next() {
+        None => false,
+        Some("another") => true,
+        Some(_) => return Err("Invalid Proton request.".into()),
+    };
     if fields.next().is_some() { return Err("Invalid Proton request.".into()); }
     crate::ensure_other_vpn_idle()?;
     if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
@@ -159,7 +170,7 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
     }
     // A guest profile is short-lived, so each enrollment fetches a fresh one.
     let dir=service_directory(Provider::Proton);
-    let config=crate::proton::enroll(&crate::System,&dir,region,stealth)?;
+    let config=crate::proton::enroll(&crate::System,&dir,region,stealth,another)?;
     service_import(Provider::Proton,&config,false)?;
     set_stealth(Provider::Proton, stealth)?;
     refresh_profile_status()

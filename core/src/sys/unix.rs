@@ -47,6 +47,16 @@ pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// The IANA time zone name, such as "Europe/Paris", from TZ or /etc/localtime.
+pub(crate) fn time_zone() -> Option<String> {
+    if let Ok(zone) = std::env::var("TZ") {
+        let zone = zone.trim_start_matches(':');
+        if zone.contains('/') { return zone.rsplit("zoneinfo/").next().map(str::to_owned); }
+    }
+    std::fs::read_link("/etc/localtime").ok()
+        .and_then(|target| Some(target.to_str()?.rsplit_once("zoneinfo/")?.1.to_owned()))
+        .or_else(|| std::fs::read_to_string("/etc/timezone").ok().map(|zone| zone.trim().to_owned()))
+}
 pub(crate) fn mark_socket(socket: socket2::SockRef<'_>, mark: u32) -> io::Result<()> { socket.set_mark(mark) }
 pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _ipv6: bool) -> io::Result<()> {
     socket.bind_device(Some(device.as_bytes()))

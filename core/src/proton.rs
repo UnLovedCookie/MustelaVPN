@@ -195,7 +195,17 @@ fn register_key(uid: &str, access: &str, public_pem: &str) -> Result<String, Str
 
 /// A free WireGuard server to connect to: its entry IP, X25519 public key,
 /// and where it takes Proton Stealth (WireGuard over TLS).
-struct Server { entry: std::net::Ipv4Addr, public: String, stealth: std::net::SocketAddrV4 }
+struct Server {
+    entry: std::net::Ipv4Addr,
+    public: String,
+    stealth: std::net::SocketAddrV4,
+    /// The exit country, lowercased, for spreading timing over countries.
+    country: String,
+    /// Where the server is, when the list says.
+    place: Option<(f64, f64)>,
+    /// Its logical server's load, 0 to 100.
+    load: f64,
+}
 
 /// The server's Stealth entry: its "WireGuardTLS" address and first port when
 /// the server list names them, else its usual entry IP on TCP 443, as
@@ -301,16 +311,48 @@ fn candidates(logicals: &Json, region: &str) -> Vec<Server> {
             let (Ok(entry), Ok(public)) = (text(server, "EntryIP"), text(server, "X25519PublicKey")) else { continue; };
             let Ok(entry) = entry.parse::<std::net::Ipv4Addr>() else { continue; };
             if !valid_key(public) { continue; }
-            found.push(Server { entry, public: public.to_owned(), stealth: stealth_entry(server, entry) });
+            found.push(Server {
+                entry, public: public.to_owned(), stealth: stealth_entry(server, entry),
+                country: exit_country(logical).unwrap_or_default(), place: place(logical),
+                load: number(logical, "Load").filter(|load| (0.0..=100.0).contains(load)).unwrap_or(50.0),
+            });
         }
     }
     found
 }
 
-/// Pick an online free-tier server, in `region` when one is given. The choice
-/// is random so a reconnect (e.g. after a failed egress check) tends to land
-/// on a different server.
-fn pick_server(logicals: &Json, region: &str) -> Result<Server, String> {
+/// A logical server's position from its "Location", when given.
+fn place(logical: &Json) -> Option<(f64, f64)> {
+    let location = logical.get("Location")?;
+    let (lat, long) = (number(location, "Lat")?, number(location, "Long")?);
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&long)).then_some((lat, long))
+}
+
+/// Servers handed out recently that then failed, skipped for a while so a
+/// retry lands elsewhere. The last pick moves here when the desktop asks for
+/// another server.
+static FAILED: Mutex<Vec<(std::net::Ipv4Addr, Instant)>> = Mutex::new(Vec::new());
+static LAST_PICK: Mutex<Option<std::net::Ipv4Addr>> = Mutex::new(None);
+const FAILED_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// Marks the server handed out last as failed, so the next pick avoids it.
+fn skip_last_pick() {
+    let Some(last) = LAST_PICK.lock().ok().and_then(|mut last| last.take()) else { return };
+    if let Ok(mut failed) = FAILED.lock() {
+        failed.retain(|(ip, at)| *ip != last && at.elapsed() < FAILED_FOR);
+        failed.push((last, Instant::now()));
+    }
+}
+
+fn recently_failed(ip: std::net::Ipv4Addr) -> bool {
+    FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, at)| *known == ip && at.elapsed() < FAILED_FOR))
+}
+
+/// Pick the fastest online free-tier server, in `region` when one is given.
+/// Servers are timed with a TCP handshake to their Stealth port (the same
+/// host as the WireGuard entry), and a busy server's round trip counts for
+/// more, as Proton's apps weigh load. A server that just failed is skipped.
+fn pick_server(logicals: &Json, region: &str, probe: bool) -> Result<Server, String> {
     let mut servers = candidates(logicals, region);
     if servers.is_empty() {
         return Err(if region.is_empty() || region == "auto" {
@@ -319,11 +361,24 @@ fn pick_server(logicals: &Json, region: &str) -> Result<Server, String> {
             "Proton has no free server in that region right now. Choose another region.".into()
         });
     }
-    let mut noise = [0u8; 4];
-    let index = if crate::sys::random(&mut noise).is_ok() {
-        u32::from_be_bytes(noise) as usize % servers.len()
-    } else { 0 };
-    Ok(servers.swap_remove(index))
+    if servers.iter().any(|server| !recently_failed(server.entry)) {
+        servers.retain(|server| !recently_failed(server.entry));
+    }
+    let choices: Vec<crate::fastest::Candidate> = servers.iter().map(|server| crate::fastest::Candidate {
+        probe: server.stealth.into(),
+        group: server.country.clone(),
+        place: server.place,
+        // Load 0 is neutral, a full server counts as 50% slower.
+        factor: 1.0 + server.load / 200.0,
+    }).collect();
+    let ranked = crate::fastest::order(&choices, probe);
+    let (index, time) = ranked.first().copied().ok_or(ERR)?;
+    let server = servers.swap_remove(index);
+    crate::diagnostic("INFO", &format!("Proton chose {} ({}, load {:.0}%{}) from {} servers.",
+        server.entry, server.country.to_ascii_uppercase(), server.load,
+        time.map_or_else(|| ", not timed".to_owned(), |t| format!(", {} ms", t.as_millis())), choices.len()));
+    if let Ok(mut last) = LAST_PICK.lock() { *last = Some(server.entry); }
+    Ok(server)
 }
 
 /// The distinct free-tier regions, as a JSON reply for the desktop: each a
@@ -378,14 +433,18 @@ fn config_profile(secret: &str, server: &Server, stealth: bool) -> String {
 /// Run the whole guest flow and return a WireGuard profile for a server in
 /// `region` (a country code, or "" / "auto" for any), over UDP or, with
 /// `stealth`, through the server's Proton Stealth entry.
-pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str, stealth: bool) -> Result<String, String> {
+///
+/// With `another`, the server handed out last failed (no egress, or encrypted
+/// DNS failed on it), so it is skipped for a while.
+pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str, stealth: bool, another: bool) -> Result<String, String> {
     if !valid_region(region) { return Err("Choose a Proton region.".into()); }
     // Reuse the session, key and server list warmed by the region list when it
     // is still fresh, so a connect normally needs no Tor round trips at all.
     // The key is already registered; only a server has to be chosen.
     let guest = cached_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
-    let server = pick_server(&list, region)?;
+    if another { skip_last_pick(); }
+    let server = pick_server(&list, region, crate::fastest::can_probe(false))?;
     crate::wireguard::validate(&config_profile(&guest.secret, &server, stealth))
 }
 
@@ -708,6 +767,7 @@ mod tests {
             entry: "185.159.157.1".parse().unwrap(),
             public: "cGFzc3dvcmRwYXNzd29yZHBhc3N3b3JkcGFzc3dvcmQ=".into(),
             stealth: "185.159.157.2:443".parse().unwrap(),
+            country: "nl".into(), place: None, load: 0.0,
         };
         let profile = config_profile("c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U=", &server, false);
         assert!(profile.contains("Endpoint = 185.159.157.1:51820\n"));
@@ -817,16 +877,42 @@ mod tests {
         assert!(!entries.contains(&"1.1.1.1".to_owned()));
         assert!(!entries.contains(&"2.2.2.2".to_owned()));
         // pick_server returns one of the candidates.
-        assert!(entries.contains(&pick_server(&sample_logicals(), "auto").unwrap().entry.to_string()));
+        assert!(entries.contains(&pick_server(&sample_logicals(), "auto", false).unwrap().entry.to_string()));
     }
 
     #[test]
     fn region_filter_picks_a_server_in_that_country() {
-        assert_eq!(pick_server(&sample_logicals(), "jp").unwrap().entry.to_string(), "185.159.158.9");
+        assert_eq!(pick_server(&sample_logicals(), "jp", false).unwrap().entry.to_string(), "185.159.158.9");
         // A region with no free server is reported, not silently widened.
-        assert!(pick_server(&sample_logicals(), "de").is_err());
+        assert!(pick_server(&sample_logicals(), "de", false).is_err());
         // The paid-tier US server is never offered to a free guest.
-        assert!(pick_server(&sample_logicals(), "us").is_err());
+        assert!(pick_server(&sample_logicals(), "us", false).is_err());
+    }
+
+    #[test]
+    fn automatic_prefers_low_load_and_skips_a_failed_server() {
+        let list = json::parse(&format!(r#"{{"LogicalServers":[
+            {{"Tier":0,"Status":1,"ExitCountry":"NL","Load":90,"Servers":[{{"Status":1,"EntryIP":"192.0.2.10","X25519PublicKey":"{KEY}"}}]}},
+            {{"Tier":0,"Status":1,"ExitCountry":"NL","Load":10,"Servers":[{{"Status":1,"EntryIP":"192.0.2.11","X25519PublicKey":"{KEY}"}}]}}
+        ]}}"#)).unwrap();
+        let servers = candidates(&list, "auto");
+        assert_eq!((servers[0].load, servers[1].load), (90.0, 10.0));
+        assert_eq!(pick_server(&list, "nl", false).unwrap().entry.to_string(), "192.0.2.11");
+        // After that server failed, the next pick moves on, and back once
+        // nothing else is left.
+        let fail = |ip: &str| FAILED.lock().unwrap().push((ip.parse().unwrap(), Instant::now()));
+        fail("192.0.2.11");
+        assert_eq!(pick_server(&list, "nl", false).unwrap().entry.to_string(), "192.0.2.10");
+        fail("192.0.2.10");
+        assert!(pick_server(&list, "nl", false).is_ok());
+        FAILED.lock().unwrap().retain(|(ip, _)| !ip.to_string().starts_with("192.0.2."));
+    }
+
+    #[test]
+    fn reads_server_positions() {
+        let logical = json::parse(r#"{"Location":{"Lat":52.37,"Long":4.89}}"#).unwrap();
+        assert_eq!(place(&logical), Some((52.37, 4.89)));
+        assert_eq!(place(&json::parse(r#"{"Location":{"Lat":152,"Long":4}}"#).unwrap()), None);
     }
 
     #[test]

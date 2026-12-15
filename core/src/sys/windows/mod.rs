@@ -172,6 +172,9 @@ pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
 
 /// Windows has no socket marks. The kill switch identifies service sockets
 /// by the service executable instead, so marking is not needed.
+/// Windows names its time zones differently and ships no zone table, so
+/// Automatic server choice falls back to timing and provider hints there.
+pub(crate) fn time_zone() -> Option<String> { None }
 pub(crate) fn mark_socket(_: socket2::SockRef<'_>, _: u32) -> io::Result<()> { Ok(()) }
 
 /// Sends a socket's traffic out of the named adapter.
