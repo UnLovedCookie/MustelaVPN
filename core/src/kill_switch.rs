@@ -145,7 +145,7 @@ fn idle_rules(route: SetupRoute) -> String {
         SetupRoute::Tor => format!(
             "meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK),
         SetupRoute::Direct => format!(
-            "meta skuid 0 meta mark {} tcp dport 443 accept;", crate::control_http::SETUP_MARK),
+            "meta skuid 0 meta mark {} tcp dport {{ 80, 443 }} accept;", crate::control_http::SETUP_MARK),
     };
     format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
@@ -238,7 +238,8 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
         "riseup-cert" => "https://api.black.riseup.net/3/cert",
         "riseup-ca" => "https://black.riseup.net/ca.crt",
-        "vpngate-servers" => "https://www.vpngate.net/api/iphone/",
+        // Fetched over plain HTTP: see control_get.
+        "vpngate-servers" => "http://www.vpngate.net/api/iphone/",
         "release-mustela" => {
             static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
@@ -249,13 +250,13 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn control_get(resource: &str) -> Result<String, String> {
-    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
+    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
     let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
-    // VPN Gate's HTTPS server offers only ciphers rustls refuses. With the
-    // Tor setting on, fetch the same list over plain HTTP through Tor.
-    let reply = if resource == crate::vpngate::RESOURCE && tor_setup_enabled() {
-        crate::control_http::plain_get_over_tor(host, &format!("/{path}"), limit)?
+    // VPN Gate's HTTPS server offers only ciphers rustls refuses, so its
+    // list comes over plain HTTP (through Tor when the Tor setting is on).
+    let reply = if resource == crate::vpngate::RESOURCE {
+        crate::control_http::plain_get(host, &format!("/{path}"), limit)?
     } else {
         crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
             &[("user-agent", "Mustela VPN")], "", limit)?
@@ -560,7 +561,7 @@ mod tests {
         assert!(!offline.contains("meta mark"));
         assert!(tor.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
         assert!(!tor.contains("42429"));
-        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport 443 accept"));
+        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport { 80, 443 } accept"));
         assert!(!direct.contains("42428"));
         for rules in [offline, tor, direct] {
             assert_eq!(rules.matches("policy drop").count(), 2);
@@ -570,7 +571,7 @@ mod tests {
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {
         assert!(control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
-        assert!(control_url("vpngate-servers").unwrap().starts_with("https://www.vpngate.net/"));
+        assert!(control_url("vpngate-servers").unwrap().starts_with("http://www.vpngate.net/"));
         for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
             assert!(control_url(target).is_none());
         }
