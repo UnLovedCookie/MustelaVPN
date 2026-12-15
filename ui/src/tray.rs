@@ -18,15 +18,15 @@ impl Tray {
         Some(Self { events, imp })
     }
     /// Wakes the app whenever the tray sends an event.
-    pub fn set_waker(&self, ctx: eframe::egui::Context) { self.imp.set_waker(ctx); }
+    pub fn set_waker(&self, waker: crate::wake::Waker) { self.imp.set_waker(waker); }
     pub fn poll(&self) -> Vec<Event> { self.events.try_iter().collect() }
     pub fn update(&mut self, tooltip: &str, action: &str, enabled: bool) { self.imp.update(tooltip, action, enabled); }
 }
 
-type Waker = std::sync::Arc<std::sync::Mutex<Option<eframe::egui::Context>>>;
+type Waker = std::sync::Arc<std::sync::Mutex<Option<crate::wake::Waker>>>;
 
 fn wake(waker: &Waker) {
-    if let Some(ctx) = waker.lock().ok().and_then(|c| c.clone()) { ctx.request_repaint(); }
+    if let Some(waker) = waker.lock().ok().and_then(|w| w.clone()) { waker.wake(); }
 }
 
 #[cfg(not(windows))]
@@ -88,8 +88,8 @@ mod imp {
             let handle = item.spawn().ok()?;
             Some(Self { handle, waker })
         }
-        pub fn set_waker(&self, ctx: eframe::egui::Context) {
-            if let Ok(mut waker) = self.waker.lock() { *waker = Some(ctx); }
+        pub fn set_waker(&self, app: crate::wake::Waker) {
+            if let Ok(mut waker) = self.waker.lock() { *waker = Some(app); }
         }
         pub fn update(&mut self, tooltip: &str, action: &str, enabled: bool) {
             self.handle.update(|item| {
@@ -143,8 +143,8 @@ mod imp {
                 .with_menu(Box::new(menu)).with_menu_on_left_click(false).build().ok()?;
             Some(Self { icon, toggle, waker, tooltip: "Mustela VPN".into() })
         }
-        pub fn set_waker(&self, ctx: eframe::egui::Context) {
-            if let Ok(mut waker) = self.waker.lock() { *waker = Some(ctx); }
+        pub fn set_waker(&self, app: crate::wake::Waker) {
+            if let Ok(mut waker) = self.waker.lock() { *waker = Some(app); }
         }
         pub fn update(&mut self, tooltip: &str, action: &str, enabled: bool) {
             if self.tooltip != tooltip {

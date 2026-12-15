@@ -10,38 +10,9 @@ pub fn current_exe() -> PathBuf {
 
 pub fn open_url(url: &str) -> bool { open::that_detached(url).is_ok() }
 
-fn session_has(variable: &str) -> bool { std::env::var_os(variable).is_some_and(|v| !v.is_empty()) }
-
-/// Wayland cannot hide a window, which the tray needs, so in a Wayland session the windows go through
-/// XWayland where it is there. Every window in the process shares one event loop, so all of them use this.
-pub fn window_options(viewport: eframe::egui::ViewportBuilder) -> eframe::NativeOptions {
-    #[allow(unused_mut)]
-    let mut options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    #[cfg(not(windows))]
-    if session_has("WAYLAND_DISPLAY") && session_has("DISPLAY") && x11_libraries() {
-        use winit::platform::x11::EventLoopBuilderExtX11;
-        options.event_loop_builder = Some(Box::new(|builder| { builder.with_x11(); }));
-    }
-    options
-}
-
-/// Whether the host has the X11 libraries winit loads at run time. Without them the window stays on Wayland.
-#[cfg(not(windows))]
-fn x11_libraries() -> bool {
-    use std::ffi::{c_char, c_int, c_void};
-    extern "C" { fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void; }
-    const RTLD_LAZY: c_int = 1;
-    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FOUND.get_or_init(|| [c"libX11.so.6", c"libX11-xcb.so.1", c"libxkbcommon-x11.so.0"].iter()
-        .all(|name| !unsafe { dlopen(name.as_ptr(), RTLD_LAZY) }.is_null()))
-}
-
-/// Whether the window is a native Wayland one, which cannot be hidden, only minimized.
+/// A Wayland session, where a window cannot be hidden, only closed.
 pub fn wayland_window() -> bool {
-    #[cfg(not(windows))]
-    { session_has("WAYLAND_DISPLAY") && !(session_has("DISPLAY") && x11_libraries()) }
-    #[cfg(windows)]
-    { false }
+    cfg!(not(windows)) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 /// The AppImage this process runs from, if any.

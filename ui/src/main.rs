@@ -7,11 +7,14 @@ mod settings;
 mod smoke;
 mod theme;
 mod tray;
+mod wake;
 mod widgets;
 
 use eframe::egui;
+use std::cell::RefCell;
 use std::ffi::{c_char, CStr};
 use std::fs::OpenOptions;
+use std::rc::Rc;
 
 /// The core reports its diagnostics here; they go to app.log.
 ///
@@ -111,19 +114,30 @@ fn main() -> std::process::ExitCode {
     let in_tray = args.iter().any(|a| a == "--tray");
     let tray = start_tray(&logo, in_tray);
     let visible = !(in_tray && tray.is_some());
-    let icon = egui::IconData { width: logo.width(), height: logo.height(), rgba: logo.into_raw() };
-    let viewport = egui::ViewportBuilder::default()
-        .with_title("Mustela VPN")
-        .with_app_id("mustela")
-        .with_inner_size([app::WIDTH, app::HEIGHT])
-        .with_resizable(false)
-        .with_maximize_button(false)
-        .with_visible(visible)
-        .with_icon(icon);
-    let options = platform::window_options(viewport);
-    let result = eframe::run_native("Mustela VPN", options, Box::new(move |cc| {
-        Ok(Box::new(app::App::new(&cc.egui_ctx, settings, log_path, tray, visible, false)))
-    }));
+    let icon = std::sync::Arc::new(egui::IconData { width: logo.width(), height: logo.height(), rgba: logo.into_raw() });
+    // The app outlives its window: on Wayland, where a window cannot be hidden, going to the tray closes the
+    // window and the app keeps running in `run_windowless` until the tray asks for a new one.
+    let app = Rc::new(RefCell::new(app::App::new(&egui::Context::default(), settings, log_path, tray, visible, false)));
+    let mut result = Ok(());
+    loop {
+        if !app.borrow().window_wanted() && platform::wayland_window() { app.borrow_mut().run_windowless(); }
+        if app.borrow().quitting() { break; }
+        let viewport = egui::ViewportBuilder::default()
+            .with_title("Mustela VPN")
+            .with_app_id("mustela")
+            .with_inner_size([app::WIDTH, app::HEIGHT])
+            .with_resizable(false)
+            .with_maximize_button(false)
+            .with_visible(app.borrow().window_wanted())
+            .with_icon(icon.clone());
+        let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+        let window_app = app.clone();
+        result = eframe::run_native("Mustela VPN", options, Box::new(move |cc| {
+            window_app.borrow_mut().attach(&cc.egui_ctx);
+            Ok(Box::new(app::Window(window_app)))
+        }));
+        if result.is_err() || !app.borrow().closed_to_tray() { break; }
+    }
     diagnostics::info(&format!("Application exiting: {}", if result.is_ok() { 0 } else { 1 }));
     if let Err(error) = result { return fail("Could not open the window", &error.to_string()); }
     std::process::ExitCode::SUCCESS
@@ -258,7 +272,7 @@ mod dialog {
         let height = (170.0 + lines.saturating_sub(3) as f32 * 20.0).min(360.0);
         let viewport = egui::ViewportBuilder::default().with_title(title).with_app_id("mustela")
             .with_inner_size([384.0, height]).with_resizable(false).with_maximize_button(false);
-        let options = crate::platform::window_options(viewport);
+        let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
         eframe::run_native(title, options, Box::new(move |_| Ok(Box::new(dialog)))).ok()?;
         let result = *answer.lock().unwrap();
         result
