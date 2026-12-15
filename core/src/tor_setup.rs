@@ -52,6 +52,7 @@ impl NetStreamProvider for RelaySockets {
     async fn connect(&self, addr: &SocketAddr, options: &Self::ConnectOptions) -> io::Result<Self::Stream> {
         let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
         crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK)?;
+        crate::sys::use_bbr(socket2::SockRef::from(&socket));
         if let Some(size) = *options.common().send_buffer_size() {
             socket.set_send_buffer_size(size.min(u32::MAX as usize) as u32)?;
         }

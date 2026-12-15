@@ -97,6 +97,7 @@ pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, St
 async fn connect_ipv4(address: std::net::Ipv4Addr, port: u16, guarded: bool) -> std::io::Result<TcpStream> {
     let socket = tokio::net::TcpSocket::new_v4()?;
     if guarded { crate::sys::mark_socket(socket2::SockRef::from(&socket), SETUP_MARK)?; }
+    crate::sys::use_bbr(socket2::SockRef::from(&socket));
     socket.connect((address, port).into()).await
 }
 
@@ -107,7 +108,10 @@ async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> 
 async fn direct_connect_port(host: &str, port: u16, guarded: bool) -> Result<TcpStream, String> {
     // Use HTTPS bootstrap when system DNS is blocked or WARP is being enrolled.
     if !guarded && host != WARP_HOST {
-        return TcpStream::connect((host, port)).await.map_err(|error| error.to_string());
+        let stream = TcpStream::connect((host, port)).await.map_err(|error| error.to_string())?;
+        // Linux switches an open connection's congestion control too.
+        crate::sys::use_bbr(socket2::SockRef::from(&stream));
+        return Ok(stream);
     }
     const RESOLVER: &str = "cloudflare-dns.com";
     let query = Request::get(format!("/dns-query?name={host}&type=A"))

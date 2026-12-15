@@ -48,6 +48,12 @@ pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
 }
 
 pub(crate) fn mark_socket(socket: socket2::SockRef<'_>, mark: u32) -> io::Result<()> { socket.set_mark(mark) }
+/// Asks for BBR congestion control on a TCP socket. Kernels that carry BBRv3,
+/// such as CachyOS's, serve it under the same name. The system default is left
+/// alone: without BBR, or without the right to load it (only root may load the
+/// module or use an algorithm outside net.ipv4.tcp_allowed_congestion_control),
+/// the socket keeps the default.
+pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) { let _ = socket.set_tcp_congestion(b"bbr"); }
 pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _ipv6: bool) -> io::Result<()> {
     socket.bind_device(Some(device.as_bytes()))
 }
