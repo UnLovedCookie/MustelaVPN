@@ -14,6 +14,6 @@ Read `docs/ARCHITECTURE.md` first. It shows where each part lives.
 
 - Most logic is Rust in `core/`. The egui interface in `ui/src/app.rs` only calls `invoke(action, ...)`.
 - OS-specific code goes in `core/src/sys/`, not in shared modules.
-- Keep `Cargo.lock` as committed. Run `git checkout Cargo.lock` before you commit.
+- `Cargo.lock` pins every crate, so builds and CI caches stay reproducible. Commit it when it changes, and update crates on purpose with `cargo update`.
 - Do not commit binaries, provider profiles or keys.
 - Bump the version in `CMakeLists.txt` and `core/Cargo.toml` together. The desktop reads it from the core.
