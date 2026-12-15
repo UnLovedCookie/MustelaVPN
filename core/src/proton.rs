@@ -501,20 +501,45 @@ fn refresh_session(uid: &str, refresh: &str) -> Result<(String, String, String),
 }
 
 /// True once an agent status message in `buffer` reports the peer connected and
-/// not jailed. Messages are JSON; the exact framing varies, so every line and
-/// the whole payload are tried.
+/// not jailed. The agent frames each JSON message with a few binary bytes
+/// (seen on the laptop: `\0\0\0i{"status": {...}}`), so every top-level JSON
+/// object in the buffer is cut out and checked.
 fn agent_ready(buffer: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(buffer);
-    text.split(['\n', '\r']).map(str::trim).filter(|line| !line.is_empty())
-        .chain(std::iter::once(text.trim()))
-        .filter_map(|piece| json::parse(piece).ok())
-        .any(|status| connected_and_free(&status))
+    json_objects(buffer).iter().filter_map(|piece| json::parse(piece).ok())
+        .any(|message| connected_and_free(message.get("status").unwrap_or(&message)))
+}
+
+/// The complete top-level `{...}` objects in `buffer`, skipping framing bytes
+/// between them. A trailing object that has not fully arrived is left out.
+fn json_objects(buffer: &[u8]) -> Vec<String> {
+    let (mut objects, mut depth, mut start, mut in_string, mut escaped) = (Vec::new(), 0usize, 0usize, false, false);
+    for (index, &byte) in buffer.iter().enumerate() {
+        if in_string {
+            if escaped { escaped = false; }
+            else if byte == b'\\' { escaped = true; }
+            else if byte == b'"' { in_string = false; }
+            continue;
+        }
+        match byte {
+            b'"' if depth > 0 => in_string = true,
+            b'{' => { if depth == 0 { start = index; } depth += 1; }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 { objects.push(String::from_utf8_lossy(&buffer[start..=index]).into_owned()); }
+            }
+            _ => {}
+        }
+    }
+    objects
 }
 
 /// Whether a local-agent status object says the peer is connected and unjailed.
+/// The agent nests the jail flag under "features"; older shapes put it at the top.
 fn connected_and_free(status: &Json) -> bool {
     let state = status.get("State").or_else(|| status.get("state")).and_then(Json::text);
-    let jailed = match status.get("Jailed").or_else(|| status.get("jailed")).or_else(|| status.get("jail")) {
+    fn flag(json: &Json) -> Option<&Json> { json.get("Jailed").or_else(|| json.get("jailed")).or_else(|| json.get("jail")) }
+    let jail = flag(status).or_else(|| status.get("features").or_else(|| status.get("Features")).and_then(flag));
+    let jailed = match jail {
         Some(Json::Bool(flag)) => *flag,
         Some(Json::Number(value)) => *value != 0.0,
         _ => false,
@@ -701,6 +726,13 @@ mod tests {
         assert!(!agent_ready(br#"{"state":"connected","jail":true}"#));
         assert!(!agent_ready(br#"{"state":"connecting","jail":false}"#));
         assert!(!agent_ready(b"not json yet"));
+        // The real agent's reply, as captured on a Proton free server: binary
+        // framing before the object and the jail flag nested under "features".
+        let live = b"\0\0\0i{\"status\": {\"state\": \"connected\", \"features\": {\"netshield-level\": 1, \"jail\": false, \"safe-mode\": false}, \"restrictions\": [], \"connection-details\": {\"device-country\": \"US\"}}}";
+        assert!(agent_ready(live));
+        assert!(!agent_ready(b"\0\0\0i{\"status\": {\"state\": \"connected\", \"features\": {\"jail\": true}}}"));
+        // A message cut off mid-way is not read as ready yet.
+        assert!(!agent_ready(b"\0\0\0i{\"status\": {\"state\": \"connected\""));
     }
 
     #[test]
