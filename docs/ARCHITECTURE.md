@@ -32,7 +32,7 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
 | `core/src/riseup.rs`, `openvpn.rs` | Riseup gateway discovery, certificates and the OpenVPN lifecycle |
 | `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP and Proton setup, and the WireGuard and MASQUE tunnels |
-| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for provider setup, optionally over Tor while the kill switch is on |
+| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for provider setup, optionally over Tor while the kill switch is on. WARP registration uses Tor whenever the Tor setting is on |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
 | `ui/main.cpp` | The whole Qt interface. It holds no VPN logic: everything goes through `invoke()` |
 | `ui/openvpn3*.cpp` | The OpenVPN 3 Core client, one file per platform |

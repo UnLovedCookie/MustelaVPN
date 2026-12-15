@@ -20,6 +20,18 @@ pub(crate) fn runtime() -> Result<&'static Runtime, String> {
         .as_ref().map_err(Clone::clone)
 }
 
+/// Setup requests are one-shot, so they never resume a TLS session. A
+/// resumption ticket would let the server link two connections, such as two
+/// WARP registrations made over different Tor circuits.
+fn oneshot_tls() -> Arc<rustls::ClientConfig> {
+    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    TLS.get_or_init(|| {
+        let mut config = (*tls()).clone();
+        config.resumption = rustls::client::Resumption::disabled();
+        Arc::new(config)
+    }).clone()
+}
+
 pub(crate) fn tls() -> Arc<rustls::ClientConfig> {
     static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     TLS.get_or_init(|| {
@@ -47,7 +59,7 @@ async fn exchange(
 ) -> Result<(http::Response<hyper::body::Incoming>, Driver), String> {
     let name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| "Invalid setup host")?;
-    let stream = TlsConnector::from(tls()).connect(name, stream).await
+    let stream = TlsConnector::from(oneshot_tls()).connect(name, stream).await
         .map_err(|error| format!("TLS handshake failed: {error}"))?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
         .map_err(|error| format!("HTTPS setup failed: {error}"))?;
@@ -141,7 +153,11 @@ pub(crate) fn request_via(
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
     crate::kill_switch::with_control_https(update, |route| {
-        let use_tor = matches!(route, SetupRoute::Tor);
+        // WARP registration names no account, so its source address is the
+        // one thing that ties it to a person. It uses Tor whenever the Tor
+        // setting is on, not only while the kill switch blocks traffic.
+        let use_tor = matches!(route, SetupRoute::Tor) || (host == WARP_HOST && !update &&
+            matches!(route, SetupRoute::Normal) && crate::kill_switch::tor_setup_enabled());
         let deadline = if use_tor {
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             40

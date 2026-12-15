@@ -102,6 +102,10 @@ async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
 pub(crate) async fn connect(host: &str) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, String> {
     let client = client().await?;
     client.bootstrap().await.map_err(|error| format!("Tor bootstrap failed: {error}"))?;
-    client.connect((host, 443)).await.map(FuturesAsyncReadCompatExt::compat)
+    // Each setup connection gets its own circuit, so two registrations never
+    // share an exit address, even when they run within minutes of each other.
+    let mut prefs = arti_client::StreamPrefs::new();
+    prefs.isolate_every_stream();
+    client.connect_with_prefs((host, 443), &prefs).await.map(FuturesAsyncReadCompatExt::compat)
         .map_err(|error| format!("Tor connection to {host} failed: {error}"))
 }
