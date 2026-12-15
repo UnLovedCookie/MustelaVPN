@@ -45,7 +45,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint ",
+        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "proton-enroll", "https ", "riseup-prepare", "wireguard-endpoint ",
             "wireguard-layer ", "openvpn-vpngate ", crate::vpngate::RESOURCE]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
@@ -464,6 +464,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         let result = crate::attempt::scoped(stream.source(), || {
                             if message == "warp-enroll" {
                                 return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
+                            }
+                            if message == "proton-enroll" {
+                                return crate::wireguard::service_enroll_proton().map(|()| String::from("ok"));
                             }
                             if let Some(id) = message.strip_prefix("wireguard-endpoint ") {
                                 let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;

@@ -18,10 +18,7 @@ pub const VERSION: &str = mustela_core::VERSION;
 pub const WIDTH: f32 = 548.0;
 pub const HEIGHT: f32 = 450.0;
 
-#[cfg(windows)]
-const PROTON_HINT: &str = "Generate a WireGuard configuration in your Proton account.";
-#[cfg(not(windows))]
-const PROTON_HINT: &str = "Generate a Linux WireGuard profile in your Proton account.";
+const PROTON_HINT: &str = "Connect runs a free Proton guest session, no account needed. To use your own plan, import a WireGuard profile below.";
 const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
 const VPN_PROVIDERS: [&str; 4] = ["riseup", "warp", "proton", "vpngate"];
 /// Entry layers a Riseup or VPN Gate connection can run inside: none, WARP or Proton.
@@ -415,7 +412,7 @@ impl App {
         let engaged = active(&self.vpn_state) || self.intent != Intent::None;
         let changing = self.active_transition() || self.intent != Intent::None || self.enrolling_warp || self.restart_after_disconnect;
         let ready = self.initialized && self.vpn_state != "unknown" && self.vpn_state != "unavailable";
-        let mut text = if self.enrolling_warp { "Registering WARP…" } else { match display {
+        let mut text = if self.enrolling_warp { if self.selected_provider == "proton" { "Connecting to Proton…" } else { "Registering WARP…" } } else { match display {
             "connected" => match self.dns_setup { DnsSetup::Failed => "VPN active", DnsSetup::Confirmed => "Connected", DnsSetup::Pending => "Applying DNS…" },
             "connecting" => "Connecting…",
             "disconnecting" => "Disconnecting…",
@@ -445,7 +442,7 @@ impl App {
         View {
             text: text.into(),
             phase, online, engaged, changing, can_cancel, power_enabled, power_name,
-            power_tip: if profile_missing { "Import a WireGuard profile in the VPN tab".into() } else { power_name.into() },
+            power_tip: if profile_missing { "Connect as a Proton guest".into() } else { power_name.into() },
             profile_missing,
             state_tip: if online && self.dns_setup == DnsSetup::Failed && system_route {
                 "The system resolver owns the default DNS route.".into() } else { String::new() },
@@ -543,10 +540,6 @@ impl App {
     fn refresh_connection(&mut self) {
         if self.operation_busy || self.choosing_profile || self.vpn_state != "connected" || self.active_provider.is_empty() { return; }
         if self.selected_provider == self.active_provider && self.connection_options() == self.active_options { return; }
-        if self.selected_provider == "proton" && state_of(&self.latest, "proton") == "needs_setup" {
-            self.error("Import a Proton WireGuard profile to switch providers.");
-            return;
-        }
         self.restart_after_disconnect = true;
         self.request_vpn(true);
     }
@@ -750,7 +743,7 @@ impl App {
 
     fn run(&mut self, action: &str, a: &str, b: &str) {
         if self.operation_busy { return; }
-        if action == "connect" || action.starts_with("warp_enroll") { invoke("reset_cancel", "", ""); }
+        if action == "connect" || action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { invoke("reset_cancel", "", ""); }
         self.operation_busy = true;
         self.generation += 1;
         self.notice = None;
@@ -764,7 +757,7 @@ impl App {
     fn finished(&mut self, action: &str, a: &str, b: &str, started: Instant, reply: Object) {
         self.operation_busy = false;
         self.generation += 1;
-        if action.starts_with("warp_enroll") { self.enrolling_warp = false; }
+        if action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { self.enrolling_warp = false; }
         let message = text(&reply, "message");
         let ok = flag(&reply, "ok");
         if self.cancelling {
@@ -791,7 +784,7 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
-            if action.starts_with("warp_enroll") || (action == "wireguard_import" && a == "warp") {
+            if action.starts_with("warp_enroll") || action.starts_with("proton_enroll") || (action == "wireguard_import" && a == "warp") {
                 self.toggle_vpn(true);
                 return;
             }
@@ -819,6 +812,9 @@ impl App {
                     if self.selected_provider == "warp" && !self.using_masque() && state_of(&self.latest, "warp") == "needs_setup" {
                         self.enrolling_warp = true;
                         self.run("warp_enroll", "", "");
+                    } else if self.selected_provider == "proton" && state_of(&self.latest, "proton") == "needs_setup" {
+                        self.enrolling_warp = true;
+                        self.run("proton_enroll", "", "");
                     } else { self.request_vpn(false); }
                     return;
                 }
@@ -921,7 +917,8 @@ impl App {
                 return;
             }
             "proton" if !down && state_of(&self.latest, "proton") == "needs_setup" => {
-                self.error("Import a Proton WireGuard profile in the VPN tab to use Proton VPN as the entry layer.");
+                self.enrolling_warp = true;
+                self.run("proton_enroll", "", "");
                 return;
             }
             _ => {}
@@ -930,6 +927,9 @@ impl App {
             if self.selected_provider == "warp" {
                 self.enrolling_warp = true;
                 self.run("warp_enroll", "", "");
+            } else if self.selected_provider == "proton" {
+                self.enrolling_warp = true;
+                self.run("proton_enroll", "", "");
             } else { self.set_tab(1); }
             return;
         }
@@ -1471,7 +1471,7 @@ impl App {
             }
             _ => {
                 let palette = self.palette;
-                let hint = if view.proton_ready { "Generate a new profile to change Proton servers." } else { PROTON_HINT };
+                let hint = if view.proton_ready { "A Proton profile is saved. Reconnect to get a fresh guest session, or replace it with your own profile." } else { PROTON_HINT };
                 let galley = ui.painter().layout(hint.to_owned(), theme::regular(theme::REGULAR), palette.text, panel.width());
                 let rect = Rect::from_min_size(pos2(panel.min.x, y), galley.size());
                 ui.painter().galley(rect.min, galley, palette.text);

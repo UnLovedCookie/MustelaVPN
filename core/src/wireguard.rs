@@ -126,6 +126,27 @@ pub(crate) fn service_enroll_warp() -> Result<(), String> {
     refresh_profile_status()
 }
 
+/// Enroll a Proton guest profile after the user accepts the provider's terms.
+pub(crate) fn enroll_proton<R: Runner>(r: &R) -> Result<String, String> {
+    let _lock=user::lock()?;
+    crate::ensure_other_vpn_idle()?;
+    crate::ensure_nm_clear(r)?;
+    crate::kill_switch::request("proton-enroll")?;
+    Ok("Connected to Proton as a guest.".into())
+}
+
+pub(crate) fn service_enroll_proton() -> Result<(), String> {
+    crate::ensure_other_vpn_idle()?;
+    if crate::sys::interface_exists(crate::TUNNEL) {
+        return Err("Disconnect the current VPN before connecting to Proton.".into());
+    }
+    // A guest profile is short-lived, so each enrollment fetches a fresh one.
+    let dir=service_directory(Provider::Proton);
+    let config=crate::proton::enroll(&crate::System,&dir)?;
+    service_import(Provider::Proton,&config,false)?;
+    refresh_profile_status()
+}
+
 pub(crate) fn validate(config: &str) -> Result<String, String> {
     if config.len() > 16384 { return Err("WireGuard profile is too large.".into()); }
     let mut section = "";
@@ -182,7 +203,7 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
     } else {
         let message = match provider {
             Provider::Warp => "WARP enrollment will start on Connect.",
-            Provider::Proton => "Download a WireGuard profile from your Proton account.",
+            Provider::Proton => "Guest connection will start on Connect.",
         };
         (State::NeedsSetup, message.into())
     }
