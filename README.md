@@ -31,13 +31,13 @@ The desktop setup uses Polkit and a running authentication agent. A terminal alt
 On CachyOS or Arch, run these commands from the source directory.
 
 ```sh
-sudo pacman -S --needed base-devel rust go cmake pkgconf qt6-base curl openssl asio jsoncpp libnl nftables iproute2 iputils
+sudo pacman -S --needed base-devel rust go cmake pkgconf curl openssl asio jsoncpp libnl nftables iproute2 iputils
 ./install.sh
 ```
 
 Run the installer as your desktop user. It builds Mustela VPN, asks for administrator access to install `mustela.service`, and adds a launcher to your application menu. The desktop app runs as your user. The headless `mustela-service` executable lives in the root-owned `/usr/local/mustela` directory. The service authorizes privileged requests from the installing account.
 
-For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler, Qt Widgets 6.4+, Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
+For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler (for the OpenVPN 3 client), Rust 1.95+, Go 1.26.3+ with cgo, standalone Asio, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
 
 ## Install on Windows
 
@@ -63,7 +63,7 @@ How the Windows build maps the Linux design:
 
 Service logs go to `%ProgramData%\MustelaVPN\service.log`. The desktop log is `%LOCALAPPDATA%\MustelaVPN\app.log`. Kill switch filters are not persistent across reboots: the service re-applies the saved kill switch when it starts at boot.
 
-To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW-w64 gcc (for cgo), CMake 3.20+, Qt 6.4+ for MSVC and vcpkg. Install OpenVPN 3's dependencies with `vcpkg install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md`, then run `cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll`, `windeployqt` and the Inno Setup installer in `packaging/windows`.
+To build from source, install Visual Studio 2022 with C++, Rust 1.95+, Go, MinGW-w64 gcc (for cgo), CMake 3.20+ and vcpkg. Install OpenVPN 3's dependencies with `vcpkg install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md`, then run `cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll` and the Inno Setup installer in `packaging/windows`.
 
 ### Update or uninstall
 
@@ -104,9 +104,9 @@ systemd links to the service unit. Sockets, status and the active DNS configurat
 ./build/mustela
 ```
 
-`core/` contains the Rust controller, certificate validation, DNS forwarding, and service orchestration. `ui/` contains the Qt application and the embedded OpenVPN adapter. `transport/` contains the Go MASQUE adapter and the Rust engine-version resolver. `packaging/` contains source-build and service-install files.
+`core/` contains the Rust controller, certificate validation, DNS forwarding, and service orchestration. `ui/` contains the egui desktop application (`ui/src`) and the embedded OpenVPN adapter. `transport/` contains the Go MASQUE adapter and the Rust engine-version resolver. `packaging/` contains source-build and service-install files.
 
-The desktop runs as your user. Privileged requests use a local socket with kernel-checked peer credentials. Linux CI covers the Rust controller, Qt, isolated network cleanup, and an OpenVPN client/server smoke test. The Arch job checks the native build against Arch’s toolchain and OpenSSL.
+The desktop runs as your user. Privileged requests use a local socket with kernel-checked peer credentials. Linux CI covers the Rust controller, the desktop UI, isolated network cleanup, and an OpenVPN client/server smoke test. The Arch job checks the native build against Arch’s toolchain and OpenSSL.
 
 ### License and upstream projects
 

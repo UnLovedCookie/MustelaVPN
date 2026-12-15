@@ -1,5 +1,7 @@
 [workspace]
-members = ["core"]
+members = ["core", "ui"]
+# `cargo test --lib` covers the core; the desktop is `cargo test -p mustela-ui`.
+default-members = ["core"]
 resolver = "2"
 
 [profile.release]
