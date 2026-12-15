@@ -187,7 +187,9 @@ fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64
 }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
     let url = crate::kill_switch::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
-    if crate::kill_switch::offline_armed() {
+    // The service fetches it while the kill switch blocks traffic, and over Tor
+    // whenever the Tor setting is on.
+    if crate::kill_switch::offline_armed() || (crate::kill_switch::available() && crate::kill_switch::tor_setup_enabled()) {
         return crate::kill_switch::fetch_https(resource).map_err(|e|format!("Riseup HTTPS {url}: {e}"));
     }
     let fetch=|| checked(r, "curl", &["--disable", "--ipv4", "--noproxy", "*", "--fail", "--silent", "--show-error",

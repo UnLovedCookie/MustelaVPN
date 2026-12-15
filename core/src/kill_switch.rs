@@ -58,7 +58,8 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         }
         format!("Mustela VPN firewall service is unavailable: {e}")
     })?;
-    let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 400 }
+    // A release download can take several minutes over Tor.
+    let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         || message.starts_with("wireguard-layer ") || message.starts_with("masque-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
@@ -215,16 +216,16 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::refresh_tunnel;
 
-pub(crate) fn with_control_https<T>(update: bool, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_control_https<T>(request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     if !offline_armed() { return request(SetupRoute::Normal); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
     if !locked() || !offline_armed() {
         return Err("Offline VPN setup requests require the kill switch to be idle.".into());
     }
     crate::attempt::check()?;
-    // GitHub updates use the scoped direct HTTPS exception even if provider
-    // setup uses Tor. Connected requests follow the ordinary VPN route.
-    let route = if !update && tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
+    // With the Tor setting on, every request uses Tor, updates included.
+    // Otherwise they use the scoped direct HTTPS exception.
+    let route = if tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
     crate::attempt::scoped(-1, || idle(&System, route))?;
     let result = request(route);
     // Restore the original block even when the desktop cancels the request.
@@ -252,7 +253,7 @@ pub(crate) fn control_get(resource: &str) -> Result<String, String> {
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
     let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
     let reply = crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
-        &[("user-agent", "Mustela VPN")], "", resource == "release-mustela", limit)?;
+        &[("user-agent", "Mustela VPN")], "", limit)?;
     if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
     Ok(reply.body)
 }

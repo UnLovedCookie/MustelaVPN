@@ -12,11 +12,13 @@
 | Riseup VPN | OpenVPN UDP or TCP | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
 | Cloudflare WARP | WireGuard or experimental MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. |
 | Proton VPN | WireGuard | Download a dual-stack Linux WireGuard profile from your Proton account and import it in **VPN Settings**. |
-| VPN Gate | OpenVPN UDP or TCP | Choose a country. Servers are run by volunteers, not a company, so they are **not private**: the operator can see traffic that is not encrypted end to end, and the VPN Gate project keeps connection logs for 3 months. |
+| VPN Gate | OpenVPN UDP or TCP | Choose a region from VPN Gate's live server list. Servers are run by volunteers, not a company, so they are **not private**: the operator can see traffic that is not encrypted end to end, and the VPN Gate project keeps connection logs for 3 months. |
 
 ### Layered VPN
 
-Riseup and VPN Gate can run inside Cloudflare WARP or Proton VPN, for example You → Cloudflare → Riseup. The exit server sees the entry provider's address instead of yours, and the entry provider sees only encrypted OpenVPN traffic. This is the safe way to use VPN Gate. Riseup's and VPN Gate's directories are still downloaded directly, or over Tor while the kill switch blocks traffic.
+Every provider has the same options: **VPN region**, **VPN protocol** (Automatic by default) and **Route through**. Route through runs Riseup, VPN Gate or Proton VPN inside Cloudflare WARP over MASQUE, for example You → Warp MASQUE → Riseup. The exit server sees Cloudflare's address instead of yours, and Cloudflare sees only the exit VPN's encrypted traffic. VPN Gate uses it by default, since that is the safe way to use VPN Gate. Proton Stealth is coming later.
+
+With **Use Tor in app** on, everything Mustela VPN fetches itself (provider registration, Riseup's and VPN Gate's server lists, Proton's regions, update checks and downloads) goes through Tor, whether or not the kill switch is on.
 
 ## Install on Linux
 

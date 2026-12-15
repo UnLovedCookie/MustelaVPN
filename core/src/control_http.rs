@@ -134,21 +134,26 @@ async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> 
     Err("Could not connect to any address returned by the setup resolver.".into())
 }
 
+/// With the Tor setting on, everything the app fetches itself (provider
+/// registration, server and region lists, update checks and downloads) uses
+/// Tor, whether or not the kill switch blocks traffic.
+fn uses_tor(route: SetupRoute) -> bool {
+    match route {
+        SetupRoute::Tor => true,
+        SetupRoute::Normal => crate::kill_switch::tor_setup_enabled(),
+        SetupRoute::Direct => false,
+    }
+}
+
 pub(crate) fn request(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str,
 ) -> Result<Reply, String> {
-    request_via(host, path, method, headers, body, false)
+    request_limited(host, path, method, headers, body, LIMIT)
 }
 
-pub(crate) fn request_via(
-    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, update: bool,
-) -> Result<Reply, String> {
-    request_limited(host, path, method, headers, body, update, LIMIT)
-}
-
-/// As `request_via`, for a response of up to `limit` bytes.
+/// As `request`, for a response of up to `limit` bytes.
 pub(crate) fn request_limited(
-    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, update: bool, limit: usize,
+    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || body.len() > LIMIT {
         return Err("Invalid HTTPS setup request.".into());
@@ -160,14 +165,8 @@ pub(crate) fn request_limited(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
-    crate::kill_switch::with_control_https(update, |route| {
-        // WARP and Proton guest registration name no account, so the source
-        // address is the one thing that ties them to a person. They use Tor
-        // whenever the Tor setting is on, not only while the kill switch blocks
-        // traffic.
-        let anonymous_setup = host == WARP_HOST || host == crate::proton::HOST;
-        let use_tor = matches!(route, SetupRoute::Tor) || (anonymous_setup && !update &&
-            matches!(route, SetupRoute::Normal) && crate::kill_switch::tor_setup_enabled());
+    crate::kill_switch::with_control_https(|route| {
+        let use_tor = uses_tor(route);
         let deadline = if use_tor {
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             40
@@ -192,8 +191,10 @@ pub(crate) fn request_limited(
 /// Release links can redirect to GitHub's asset servers. Restrict redirects
 /// before opening a socket and stream the body without buffering the installer.
 pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Result<(), String> {
-    crate::kill_switch::with_control_https(true, |route| {
-        wait(Duration::from_secs(300), async {
+    crate::kill_switch::with_control_https(|route| {
+        let use_tor = uses_tor(route);
+        if use_tor { crate::diagnostic("INFO", "Mustela VPN release download via Tor."); }
+        wait(Duration::from_secs(if use_tor { 900 } else { 300 }), async {
             use std::io::Write;
             let mut url = url.to_owned();
             for _ in 0..4 {
@@ -206,8 +207,11 @@ pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Res
                 let request = Request::get(format!("/{path}")).header(header::HOST, host)
                     .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
                     .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-                let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await?;
-                let (response, _driver) = exchange(stream, host, request).await?;
+                let (response, _driver) = if use_tor {
+                    exchange(crate::tor_setup::connect(host).await?, host, request).await?
+                } else {
+                    exchange(direct_connect(host, matches!(route, SetupRoute::Direct)).await?, host, request).await?
+                };
                 if response.status().is_redirection() {
                     url = response.headers().get(header::LOCATION)
                         .and_then(|value| value.to_str().ok()).ok_or("Missing release redirect.")?.to_owned();

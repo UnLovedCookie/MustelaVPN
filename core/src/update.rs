@@ -61,8 +61,8 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let (kind, tag) = request.split_once(' ').ok_or("Missing release package.")?;
     let name = asset_name(tag, kind)?;
     let repo = repository();
-    let metadata = crate::control_http::request_via("api.github.com", &format!("/repos/{repo}/releases/tags/{tag}"),
-        http::Method::GET, &[("user-agent", "Mustela VPN")], "", true)?;
+    let metadata = crate::control_http::request("api.github.com", &format!("/repos/{repo}/releases/tags/{tag}"),
+        http::Method::GET, &[("user-agent", "Mustela VPN")], "")?;
     if metadata.status != 200 {
         return Err(format!("GitHub returned HTTP {} for Mustela VPN {tag}.", metadata.status));
     }

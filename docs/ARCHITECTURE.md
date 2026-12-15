@@ -34,7 +34,7 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
 | `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE entry layer on its own adapter that carries only the exit VPN's connection |
 | `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP and Proton setup, and the WireGuard and MASQUE tunnels |
-| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for provider setup, optionally over Tor while the kill switch is on. WARP registration uses Tor whenever the Tor setting is on |
+| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
 | `ui/src/` | The egui desktop app. `app.rs` is the window and holds no VPN logic: everything goes through `invoke()`. `widgets.rs` and `theme.rs` draw the controls, `tray.rs` the tray icon, `platform.rs` login items and updates, `smoke.rs` the headless `--smoke-test` |
 | `ui/openvpn3*.cpp` | The OpenVPN 3 Core client, one file per platform |

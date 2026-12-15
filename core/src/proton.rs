@@ -119,7 +119,7 @@ fn exchange(
             ("authorization", &authorization),
             ("accept", "application/vnd.protonmail.v1+json"),
             ("content-type", content),
-        ], payload, false, limit) {
+        ], payload, limit) {
             Ok(reply) => return check(reply, limit),
             Err(error) if is_timeout(&error) => last = error,
             Err(error) => return Err(error),
