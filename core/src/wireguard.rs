@@ -126,23 +126,28 @@ pub(crate) fn service_enroll_warp() -> Result<(), String> {
     refresh_profile_status()
 }
 
-/// Enroll a Proton guest profile after the user accepts the provider's terms.
-pub(crate) fn enroll_proton<R: Runner>(r: &R) -> Result<String, String> {
+/// Enroll a Proton guest profile for `region` (a 2-letter country code, or
+/// empty / "auto" for any) after the user accepts the provider's terms.
+pub(crate) fn enroll_proton<R: Runner>(r: &R, region: &str) -> Result<String, String> {
+    let region = if region.is_empty() { "auto" } else { region };
+    if region != "auto" && !(region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase())) {
+        return Err("Choose a Proton region.".into());
+    }
     let _lock=user::lock()?;
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::kill_switch::request("proton-enroll")?;
+    crate::kill_switch::request(&format!("proton-enroll {region}"))?;
     Ok("Connected to Proton as a guest.".into())
 }
 
-pub(crate) fn service_enroll_proton() -> Result<(), String> {
+pub(crate) fn service_enroll_proton(region: &str) -> Result<(), String> {
     crate::ensure_other_vpn_idle()?;
     if crate::sys::interface_exists(crate::TUNNEL) {
         return Err("Disconnect the current VPN before connecting to Proton.".into());
     }
     // A guest profile is short-lived, so each enrollment fetches a fresh one.
     let dir=service_directory(Provider::Proton);
-    let config=crate::proton::enroll(&crate::System,&dir)?;
+    let config=crate::proton::enroll(&crate::System,&dir,region)?;
     service_import(Provider::Proton,&config,false)?;
     refresh_profile_status()
 }

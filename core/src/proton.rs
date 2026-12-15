@@ -157,15 +157,32 @@ fn register_key(uid: &str, access: &str, public_pem: &str) -> Result<(), String>
 /// A free WireGuard server to connect to: its entry IP and X25519 public key.
 struct Server { entry: std::net::Ipv4Addr, public: String }
 
-/// Pick an online free-tier server from the logical server list.
-fn pick_server(uid: &str, access: &str) -> Result<Server, String> {
-    // The full list is over 1 MB; the free tier alone is about 330 KB.
-    let list = request_limited("/vpn/v1/logicals?Tier=0", http::Method::GET, uid, access, "", LOGICALS_LIMIT)?;
-    let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
+/// The country a free logical server exits in, lowercased, or None if absent.
+fn exit_country(logical: &Json) -> Option<String> {
+    text(logical, "ExitCountry").or_else(|_| text(logical, "EntryCountry")).ok()
+        .map(str::to_ascii_lowercase)
+}
+
+/// Fetch the free-tier logical server list. The full list is over 1 MB; the
+/// free tier alone is about 330 KB, so this reply is allowed up to 2 MB.
+fn free_logicals(uid: &str, access: &str) -> Result<Json, String> {
+    request_limited("/vpn/v1/logicals?Tier=0", http::Method::GET, uid, access, "", LOGICALS_LIMIT)
+}
+
+/// True when a free logical is online and in the chosen region ("" / "auto"
+/// matches any country).
+fn usable(logical: &Json, region: &str) -> bool {
+    number(logical, "Tier") == Some(0.0)
+        && !number(logical, "Status").is_some_and(|s| s == 0.0)
+        && (region.is_empty() || region == "auto"
+            || exit_country(logical).as_deref() == Some(region))
+}
+
+/// Pick an online free-tier server, in `region` when one is given.
+fn pick_server(logicals: &Json, region: &str) -> Result<Server, String> {
+    let logicals = logicals.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
     for logical in logicals {
-        // Tier 0 is the free tier; Status 1 is online.
-        if number(logical, "Tier") != Some(0.0) { continue; }
-        if number(logical, "Status").is_some_and(|s| s == 0.0) { continue; }
+        if !usable(logical, region) { continue; }
         let Some(servers) = logical.get("Servers").and_then(Json::array) else { continue; };
         for server in servers {
             if number(server, "Status").is_some_and(|s| s == 0.0) { continue; }
@@ -175,7 +192,45 @@ fn pick_server(uid: &str, access: &str) -> Result<Server, String> {
             return Ok(Server { entry, public: public.to_owned() });
         }
     }
-    Err("Proton has no free guest servers available right now.".into())
+    if region.is_empty() || region == "auto" {
+        Err("Proton has no free guest servers available right now.".into())
+    } else {
+        Err("Proton has no free server in that region right now. Choose another region.".into())
+    }
+}
+
+/// The distinct free-tier regions, as a JSON reply for the desktop: each a
+/// country id, display name and online-server count, sorted by name.
+pub(crate) fn regions() -> Result<String, String> {
+    let (uid, access) = guest_session()?;
+    let result = (|| {
+        let list = free_logicals(&uid, &access)?;
+        let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
+        let mut countries: Vec<(String, u32)> = Vec::new();
+        for logical in logicals {
+            if !usable(logical, "auto") { continue; }
+            let Some(code) = exit_country(logical) else { continue };
+            if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_lowercase()) { continue; }
+            match countries.iter_mut().find(|(existing, _)| *existing == code) {
+                Some((_, count)) => *count += 1,
+                None => countries.push((code, 1)),
+            }
+        }
+        countries.sort_by(|a, b| country_name(&a.0).cmp(&country_name(&b.0)));
+        let rows = countries.iter().map(|(code, count)| crate::object(&[
+            ("id", quote(code)), ("name", quote(&country_name(code))), ("servers", count.to_string()),
+        ])).collect::<Vec<_>>().join(",");
+        Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
+    })();
+    // Release the guest session whether or not the listing succeeded.
+    let _ = request("/auth/v4", http::Method::DELETE, &uid, &access, "");
+    result
+}
+
+/// Whether a region id from the desktop is a 2-letter country code or "auto".
+fn valid_region(region: &str) -> bool {
+    region.is_empty() || region == "auto"
+        || (region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
 fn valid_key(key: &str) -> bool {
@@ -202,18 +257,40 @@ fn config_profile(secret: &str, server: &Server, port: u16) -> String {
         server.public, server.entry)
 }
 
-/// Run the whole guest flow and return a WireGuard profile. Mirrors
-/// `warp::enroll`: one shot, no stored state between calls.
-pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path) -> Result<String, String> {
+/// Run the whole guest flow and return a WireGuard profile for a server in
+/// `region` (a country code, or "" / "auto" for any). Mirrors `warp::enroll`:
+/// one shot, no stored state between calls.
+pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str) -> Result<String, String> {
+    if !valid_region(region) { return Err("Choose a Proton region.".into()); }
     let (secret, public_pem) = key_pair()?;
     let (uid, access) = guest_session()?;
-    register_key(&uid, &access, &public_pem)?;
-    let server = pick_server(&uid, &access)?;
-    let port = wireguard_port(&uid, &access);
-    let profile = config_profile(&secret, &server, port);
+    let result = (|| {
+        register_key(&uid, &access, &public_pem)?;
+        let server = pick_server(&free_logicals(&uid, &access)?, region)?;
+        let port = wireguard_port(&uid, &access);
+        crate::wireguard::validate(&config_profile(&secret, &server, port))
+    })();
     // Guest sessions are disposable; release ours so it is not left open.
     let _ = request("/auth/v4", http::Method::DELETE, &uid, &access, "");
-    crate::wireguard::validate(&profile)
+    result
+}
+
+/// A display name for an ISO 3166-1 alpha-2 country code (lowercased). Covers
+/// the countries Proton's free tier has offered plus common ones; an unmapped
+/// code falls back to its uppercase form so a new region still shows.
+fn country_name(code: &str) -> String {
+    let name = match code {
+        "at" => "Austria", "au" => "Australia", "be" => "Belgium", "br" => "Brazil",
+        "ca" => "Canada", "ch" => "Switzerland", "cz" => "Czechia", "de" => "Germany",
+        "dk" => "Denmark", "es" => "Spain", "fi" => "Finland", "fr" => "France",
+        "hk" => "Hong Kong", "ie" => "Ireland", "il" => "Israel", "in" => "India",
+        "it" => "Italy", "jp" => "Japan", "nl" => "Netherlands", "no" => "Norway",
+        "pl" => "Poland", "pt" => "Portugal", "ro" => "Romania", "rs" => "Serbia",
+        "se" => "Sweden", "sg" => "Singapore", "sk" => "Slovakia", "tr" => "Türkiye",
+        "ua" => "Ukraine", "uk" | "gb" => "United Kingdom", "us" => "United States",
+        _ => return code.to_ascii_uppercase(),
+    };
+    name.to_owned()
 }
 
 #[cfg(test)]
@@ -258,25 +335,42 @@ mod tests {
         assert_eq!(number(&body, "Code"), Some(10200.0));
     }
 
+    const KEY: &str = "cGFzc3dvcmRwYXNzd29yZHBhc3N3b3JkcGFzc3dvcmQ=";
+
+    fn sample_logicals() -> Json {
+        json::parse(&format!(r#"{{"LogicalServers":[
+            {{"Tier":2,"Status":1,"ExitCountry":"US","Servers":[{{"Status":1,"EntryIP":"1.1.1.1","X25519PublicKey":"{KEY}"}}]}},
+            {{"Tier":0,"Status":1,"ExitCountry":"NL","Servers":[
+                {{"Status":0,"EntryIP":"2.2.2.2","X25519PublicKey":"{KEY}"}},
+                {{"Status":1,"EntryIP":"185.159.157.9","X25519PublicKey":"{KEY}"}}
+            ]}},
+            {{"Tier":0,"Status":1,"ExitCountry":"JP","Servers":[
+                {{"Status":1,"EntryIP":"185.159.158.9","X25519PublicKey":"{KEY}"}}
+            ]}}
+        ]}}"#)).unwrap()
+    }
+
     #[test]
-    fn parses_a_free_server_from_logicals() {
-        let list = json::parse(r#"{"LogicalServers":[
-            {"Tier":2,"Status":1,"Servers":[{"Status":1,"EntryIP":"1.1.1.1","X25519PublicKey":"AAAA"}]},
-            {"Tier":0,"Status":1,"Servers":[
-                {"Status":0,"EntryIP":"2.2.2.2","X25519PublicKey":"cGFzc3dvcmRwYXNzd29yZHBhc3N3b3JkcGFzc3dvcmQ="},
-                {"Status":1,"EntryIP":"185.159.157.9","X25519PublicKey":"cGFzc3dvcmRwYXNzd29yZHBhc3N3b3JkcGFzc3dvcmQ="}
-            ]}
-        ]}"#).unwrap();
-        let logicals = list.get("LogicalServers").and_then(Json::array).unwrap();
-        let mut found = None;
-        for logical in logicals {
-            if number(logical, "Tier") != Some(0.0) { continue; }
-            for server in logical.get("Servers").and_then(Json::array).unwrap() {
-                if number(server, "Status") == Some(0.0) { continue; }
-                found = Some(text(server, "EntryIP").unwrap().to_owned());
-                break;
-            }
-        }
-        assert_eq!(found.as_deref(), Some("185.159.157.9"));
+    fn auto_picks_the_first_online_free_server() {
+        let server = pick_server(&sample_logicals(), "auto").unwrap();
+        assert_eq!(server.entry.to_string(), "185.159.157.9");
+    }
+
+    #[test]
+    fn region_filter_picks_a_server_in_that_country() {
+        let server = pick_server(&sample_logicals(), "jp").unwrap();
+        assert_eq!(server.entry.to_string(), "185.159.158.9");
+        // A region with no free server is reported, not silently widened.
+        assert!(pick_server(&sample_logicals(), "de").is_err());
+        // The paid-tier US server is never offered to a free guest.
+        assert!(pick_server(&sample_logicals(), "us").is_err());
+    }
+
+    #[test]
+    fn region_ids_are_validated_and_named() {
+        assert!(valid_region("jp") && valid_region("auto") && valid_region(""));
+        assert!(!valid_region("JP") && !valid_region("usa") && !valid_region("j1"));
+        assert_eq!(country_name("nl"), "Netherlands");
+        assert_eq!(country_name("zz"), "ZZ");
     }
 }

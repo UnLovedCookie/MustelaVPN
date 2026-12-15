@@ -562,7 +562,8 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
-        "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner).map(|s|success(&s))),
+        "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner, arg1).map(|s|success(&s))),
+        "proton_regions" => proton::regions(),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
         "connect" => {
