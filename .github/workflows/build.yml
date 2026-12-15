@@ -124,6 +124,47 @@ jobs:
             dist/MustelaVPN-*.AppImage*
             dist/MustelaService-*.tar.gz*
           if-no-files-found: error
+      - name: Let the installed service update itself under systemd
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.install == 'true'
+        run: |
+          # Install the service the way the AppImage does, then have it apply a
+          # package from inside its own sandbox, as `service-update` does after
+          # the download. That must replace /usr/local/mustela with no password.
+          version=$(./build/mustela-service --version)
+          layout=$(mktemp -d)
+          install -d "$layout/lib"
+          install -m 0755 build/mustela-service "$layout/"
+          install -m 0755 packaging/dns-routing-install.sh "$layout/install-service"
+          install -m 0644 packaging/mustela.service "$layout/"
+          tar -C "$layout" -czf "$layout.tar.gz" mustela-service install-service mustela.service lib
+          cleanup() {
+            sudo journalctl -u mustela.service -u mustela-service-update --no-pager -n 60 || true
+            sudo systemctl disable --now mustela.service || true
+            sudo rm -rf /usr/local/mustela /etc/systemd/system/mustela.service /run/mustela-updates
+            sudo systemctl daemon-reload
+          }
+          trap cleanup EXIT
+          sudo sh packaging/dns-routing-install.sh "$layout.tar.gz" packaging/mustela.service "$(id -u)" disconnect
+          test "$(cat /run/mustela-dns-version)" = "$version"
+          before=$(stat -c %i /usr/local/mustela)
+          package=/run/mustela-updates/MustelaService-v$version-x86_64.tar.gz
+          sudo install -d -m 0755 /run/mustela-updates
+          sudo install -m 0644 "$layout.tar.gz" "$package"
+          # The same sandbox as the installed unit.
+          mapfile -t sandbox < <(sed -nE 's/^(NoNewPrivileges|CapabilityBoundingSet|Protect[A-Za-z]+|ReadWritePaths|PrivateTmp|RestrictAddressFamilies)=/-p\1=/p' \
+            /usr/local/mustela/mustela.service)
+          test "${#sandbox[@]}" -ge 6
+          sudo systemd-run --wait --pipe --quiet "${sandbox[@]}" -- /usr/local/mustela/mustela-service --apply-service-update "$package"
+          for _ in $(seq 120); do
+            if [ "$(stat -c %i /usr/local/mustela)" != "$before" ] && ! systemctl is-active --quiet mustela-service-update &&
+              systemctl is-active --quiet mustela.service && [ "$(cat /run/mustela-dns-version 2>/dev/null)" = "$version" ]; then
+              echo "The service updated itself."
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "::error::The service did not update itself."
+          exit 1
   windows:
     runs-on: windows-latest
     env:

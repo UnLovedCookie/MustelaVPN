@@ -594,6 +594,11 @@ pub extern "C" fn mustela_headless() -> i32 {
             Some("--restore-firewall") if args.len()==1 && admin => kill_switch::restore().map(|_|String::new()),
             #[cfg(unix)]
             Some("--dns-router") if args.len()==1 && admin => routing_service::serve().map(|_|String::new()),
+            // CI runs this inside the service's sandbox to test the self-update
+            // path with a package it placed in the update cache.
+            #[cfg(unix)]
+            Some("--apply-service-update") if args.len()==2 && admin =>
+                update::apply_service_update(std::path::Path::new(&args[1])).map(|_|String::new()),
             #[cfg(windows)]
             Some("--dns-router") if args.len()==1 && sys::is_local_system() =>
                 sys::service::dispatch(routing_service::serve, routing_service::request_stop).map(|_|String::new()),
