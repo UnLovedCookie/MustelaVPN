@@ -142,10 +142,18 @@ async fn direct_connect_port(host: &str, port: u16, guarded: bool) -> Result<Tcp
     Err("Could not connect to any address returned by the setup resolver.".into())
 }
 
+/// GitHub blocks Tor exit relays, so update checks and release downloads
+/// always connect directly, even with the Tor setting on.
+pub(crate) fn github_host(host: &str) -> bool {
+    host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com")
+}
+
 /// With the Tor setting on, everything the app fetches itself (provider
-/// registration, server and region lists, update checks and downloads) uses
-/// Tor, whether or not the kill switch blocks traffic.
-fn uses_tor(route: SetupRoute) -> bool {
+/// registration, server and region lists) uses Tor, except GitHub update
+/// checks and downloads, whether or not the kill switch blocks traffic.
+
+fn uses_tor(route: SetupRoute, host: &str) -> bool {
+    if github_host(host) { return false; }
     match route {
         SetupRoute::Tor => true,
         SetupRoute::Normal => crate::kill_switch::tor_setup_enabled(),
@@ -173,8 +181,8 @@ pub(crate) fn request_limited(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
-    crate::kill_switch::with_control_https(|route| {
-        let use_tor = uses_tor(route);
+    crate::kill_switch::with_control_https(host, |route| {
+        let use_tor = uses_tor(route, host);
         let deadline = if use_tor {
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             40
@@ -222,8 +230,8 @@ pub(crate) fn plain_get(host: &str, path: &str, limit: usize) -> Result<Reply, S
     let request = Request::get(path).header(header::HOST, host).header(header::CONNECTION, "close")
         .header(header::USER_AGENT, "Mustela VPN").body(Full::new(Bytes::new()))
         .map_err(|_| "Invalid HTTP request headers.")?;
-    crate::kill_switch::with_control_https(|route| {
-        let use_tor = uses_tor(route);
+    crate::kill_switch::with_control_https(host, |route| {
+        let use_tor = uses_tor(route, host);
         if use_tor { crate::diagnostic("INFO", &format!("Mustela VPN HTTP to {host} via Tor.")); }
         wait(Duration::from_secs(if use_tor { 60 } else { 20 }), async {
             if use_tor {
@@ -240,10 +248,9 @@ pub(crate) fn plain_get(host: &str, path: &str, limit: usize) -> Result<Reply, S
 /// Release links can redirect to GitHub's asset servers. Restrict redirects
 /// before opening a socket and stream the body without buffering the installer.
 pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Result<(), String> {
-    crate::kill_switch::with_control_https(|route| {
-        let use_tor = uses_tor(route);
-        if use_tor { crate::diagnostic("INFO", "Mustela VPN release download via Tor."); }
-        wait(Duration::from_secs(if use_tor { 900 } else { 300 }), async {
+    // Releases come from GitHub, which blocks Tor, so downloads never use it.
+    crate::kill_switch::with_control_https("github.com", |route| {
+        wait(Duration::from_secs(300), async {
             use std::io::Write;
             let mut url = url.to_owned();
             for _ in 0..4 {
@@ -256,11 +263,8 @@ pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Res
                 let request = Request::get(format!("/{path}")).header(header::HOST, host)
                     .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
                     .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-                let (response, _driver) = if use_tor {
-                    exchange(crate::tor_setup::connect(host).await?, host, request).await?
-                } else {
-                    exchange(direct_connect(host, matches!(route, SetupRoute::Direct)).await?, host, request).await?
-                };
+                let (response, _driver) =
+                    exchange(direct_connect(host, matches!(route, SetupRoute::Direct)).await?, host, request).await?;
                 if response.status().is_redirection() {
                     url = response.headers().get(header::LOCATION)
                         .and_then(|value| value.to_str().ok()).ok_or("Missing release redirect.")?.to_owned();

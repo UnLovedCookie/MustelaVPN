@@ -18,7 +18,7 @@
 
 Every provider has the same options: **VPN region**, **VPN protocol** (Automatic by default) and **Route through**. Route through runs Riseup, VPN Gate or Proton VPN inside Cloudflare WARP over MASQUE, for example You → Warp MASQUE → Riseup. The exit server sees Cloudflare's address instead of yours, and Cloudflare sees only the exit VPN's encrypted traffic. VPN Gate uses it by default, since that is the safe way to use VPN Gate. Proton Stealth is coming later.
 
-With **Use Tor in app** on, everything Mustela VPN fetches itself (provider registration, Riseup's and VPN Gate's server lists, Proton's regions, update checks and downloads) goes through Tor, whether or not the kill switch is on.
+With **Use Tor in app** on, everything Mustela VPN fetches itself (provider registration, Riseup's and VPN Gate's server lists, and Proton's regions) goes through Tor, whether or not the kill switch is on. Update checks and downloads always go directly to GitHub, because GitHub blocks Tor.
 
 ## Quick install
 
