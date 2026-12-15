@@ -23,7 +23,12 @@ const PROTON_HINT: &str = "Generate a WireGuard configuration in your Proton acc
 #[cfg(not(windows))]
 const PROTON_HINT: &str = "Generate a Linux WireGuard profile in your Proton account.";
 const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
-const VPN_PROVIDERS: [&str; 3] = ["riseup", "warp", "proton"];
+const VPN_PROVIDERS: [&str; 4] = ["riseup", "warp", "proton", "vpngate"];
+/// Entry layers a Riseup or VPN Gate connection can run inside: none, WARP or Proton.
+const LAYERS: [&str; 3] = ["", "warp", "proton"];
+const VPNGATE_PROTOCOLS: [&str; 3] = ["auto", "udp", "tcp"];
+const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
+    the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
 
 pub type Object = Map<String, Value>;
 
@@ -156,6 +161,13 @@ pub struct App {
     regions_protocol: String,
     regions_requested: String,
     protocol_index: usize,
+    vpngate_regions: Vec<(String, String)>,
+    vpngate_region_index: usize,
+    vpngate_regions_refreshed: Option<Instant>,
+    vpngate_regions_requested: bool,
+    vpngate_protocol_index: usize,
+    /// Index into LAYERS for Riseup and VPN Gate connections.
+    layer_index: usize,
     warp_masque: bool,
     pub(crate) dns_provider: String,
     pub(crate) dns_mode_index: usize,
@@ -178,6 +190,7 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
         "riseup" => "https://riseup.net/en/about-us/policy/privacy-policy",
         "warp" => "https://developers.cloudflare.com/warp-client/privacy/",
         "proton" => "https://protonvpn.com/privacy-policy",
+        "vpngate" => "https://www.vpngate.net/en/about_abuse.aspx",
         "quad9" => "https://quad9.net/privacy/policy/",
         "adguard" => "https://adguard-dns.io/en/privacy.html",
         _ => return None,
@@ -185,7 +198,7 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
 }
 
 fn provider_title(id: &str) -> &'static str {
-    match id { "riseup" => "Riseup VPN", "warp" => "Cloudflare WARP", "proton" => "Proton VPN", _ => "" }
+    match id { "riseup" => "Riseup VPN", "warp" => "Cloudflare WARP", "proton" => "Proton VPN", "vpngate" => "VPN Gate", _ => "" }
 }
 
 fn default_provider() -> &'static str { if cfg!(windows) { "warp" } else { "riseup" } }
@@ -199,14 +212,16 @@ fn parse_version(text: &str) -> Option<[u64; 3]> {
 }
 
 /// "Warp Masque - Quad9 DoH3": provider and transport, then resolver and DNS protocol.
+/// A layered connection starts with its entry layer: "Warp → Riseup UDP - VPN Default".
 pub fn route_summary(provider: &str, options: &str) -> String {
     let name = |key: &str| -> String {
         match key {
-            "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "udp" => "UDP", "tcp" => "TCP",
+            "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
             "masque" => "Masque", "wireguard" => "WireGuard", "quad9" => "Quad9", "adguard" => "AdGuard",
             "h3" => "DoH3", "doq" => "DoQ", _ => "",
         }.to_owned()
     };
+    let (entry, options) = options.split_once('>').map_or(("", options), |(entry, rest)| (entry, rest));
     let field = |index: usize| options.split('/').nth(index).unwrap_or("");
     let dns = field(2);
     let resolver = if dns.is_empty() || dns == "default" { "VPN Default".to_owned() } else {
@@ -214,7 +229,9 @@ pub fn route_summary(provider: &str, options: &str) -> String {
         format!("{} {}", name(parts.next().unwrap_or("")), name(parts.next().unwrap_or("")))
     };
     let provider_name = { let n = name(provider); if n.is_empty() { provider.to_owned() } else { n } };
-    format!("{provider_name} {} - {resolver}", name(field(1)))
+    let provider_name = if entry.is_empty() { provider_name } else { format!("{} → {provider_name}", name(entry)) };
+    let transport = name(field(1));
+    if transport.is_empty() { format!("{provider_name} - {resolver}") } else { format!("{provider_name} {transport} - {resolver}") }
 }
 
 fn country_name(code: &str) -> String {
@@ -301,6 +318,12 @@ impl App {
             regions_protocol: String::new(),
             regions_requested: String::new(),
             protocol_index: usize::from(settings.string("riseupProtocol") == Some("tcp")),
+            vpngate_regions: vec![("Automatic".into(), "auto".into())],
+            vpngate_region_index: 0,
+            vpngate_regions_refreshed: None,
+            vpngate_regions_requested: false,
+            vpngate_protocol_index: VPNGATE_PROTOCOLS.iter().position(|p| settings.string("vpngateProtocol") == Some(*p)).unwrap_or(0),
+            layer_index: LAYERS.iter().position(|l| !l.is_empty() && settings.string("layerEntry") == Some(*l)).unwrap_or(0),
             warp_masque: settings.flag("warpMasque", false),
             dns_mode_index: usize::from(settings.text("dnsMode", "h3") == "doq"),
             dns_fallback: settings.flag("dnsFallback", true),
@@ -346,7 +369,9 @@ impl App {
         self.initialized && !self.operation_busy && self.intent == Intent::None && !self.active_transition()
     }
     fn using_masque(&self) -> bool { self.selected_provider == "warp" && (self.warp_masque || self.masque_fallback) }
-    fn using_wireguard(&self) -> bool { self.selected_provider != "riseup" }
+    fn using_wireguard(&self) -> bool { !matches!(self.selected_provider.as_str(), "riseup" | "vpngate") }
+    /// The entry layer for the selected provider, when it can run inside one.
+    fn layer_entry(&self) -> &'static str { if self.using_wireguard() { "" } else { LAYERS[self.layer_index] } }
     fn dns_matches_selection(&self) -> bool {
         flag(&self.dns_state, "selected") && text(&self.dns_state, "mode") == self.dns_selection()
     }
@@ -357,8 +382,15 @@ impl App {
         } else { self.settings.text("region", "auto") };
         let transport = if self.using_masque() { "endpoint/masque".to_owned() }
             else if self.using_wireguard() { "endpoint/wireguard".to_owned() }
+            else if self.selected_provider == "vpngate" {
+                let country = self.vpngate_regions.get(self.vpngate_region_index).map_or_else(
+                    || self.settings.text("vpngateRegion", "auto"), |r| r.1.clone());
+                format!("{country}/{}", VPNGATE_PROTOCOLS[self.vpngate_protocol_index])
+            }
             else { format!("{region}/{}", if self.tcp_fallback { "tcp" } else { self.protocol() }) };
-        format!("{transport}/{}{}", if self.default_dns() { "default".to_owned() } else { self.dns_selection() },
+        let entry = self.layer_entry();
+        let entry = if entry.is_empty() { String::new() } else { format!("{entry}>") };
+        format!("{entry}{transport}/{}{}", if self.default_dns() { "default".to_owned() } else { self.dns_selection() },
             if self.offline_lock { "/guard" } else { "" })
     }
 
@@ -435,7 +467,8 @@ impl App {
         let provider = if self.active_provider.is_empty() { &self.selected_provider } else { &self.active_provider };
         let state = child(&self.latest, provider);
         let city = text(&state, "city");
-        if !city.is_empty() { return format!("Location: {city}"); }
+        let via = match text(&state, "via").as_str() { "warp" => " · via Cloudflare WARP", "proton" => " · via Proton VPN", _ => "" };
+        if !city.is_empty() { return format!("Location: {city}{via}"); }
         let code = text(&state, "country");
         let country = if code.is_empty() { String::new() } else { country_name(&code) };
         let colo = text(&state, "colo");
@@ -514,6 +547,7 @@ impl App {
         self.settings.set("provider", id);
         if self.initialized {
             if id == "riseup" { self.refresh_regions(); }
+            if id == "vpngate" { self.refresh_vpngate_regions(); }
             if self.active_provider.is_empty() {
                 let state = state_of(&self.latest, id);
                 self.vpn_state = if state.is_empty() { "unknown".into() } else { state };
@@ -572,6 +606,48 @@ impl App {
         if !enabled && std::mem::take(active) { self.queue_refresh(); }
     }
 
+    fn set_vpngate_region(&mut self, index: usize) {
+        if index == self.vpngate_region_index { return; }
+        self.vpngate_region_index = index;
+        if let Some((_, id)) = self.vpngate_regions.get(index) { let id = id.clone(); self.settings.set("vpngateRegion", id); }
+        self.queue_refresh();
+    }
+
+    fn set_vpngate_protocol(&mut self, index: usize) {
+        if index == self.vpngate_protocol_index || index >= VPNGATE_PROTOCOLS.len() { return; }
+        self.vpngate_protocol_index = index;
+        self.settings.set("vpngateProtocol", VPNGATE_PROTOCOLS[index]);
+        self.queue_refresh();
+    }
+
+    fn set_layer(&mut self, index: usize) {
+        if index == self.layer_index || index >= LAYERS.len() { return; }
+        self.layer_index = index;
+        self.settings.set("layerEntry", LAYERS[index]);
+        self.queue_refresh();
+    }
+
+    /// The countries VPN Gate lists servers in, from the service's copy of its list.
+    fn refresh_vpngate_regions(&mut self) {
+        if self.selected_provider != "vpngate" || self.smoke || self.vpngate_regions_requested ||
+            self.vpngate_regions_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) { return; }
+        self.vpngate_regions_requested = true;
+        self.background(|| invoke("vpngate_regions", "", ""), |app, reply| {
+            app.vpngate_regions_requested = false;
+            app.vpngate_regions_refreshed = Some(Instant::now());
+            if !flag(&reply, "ok") { warn(&format!("VPN Gate countries: {}", text(&reply, "message"))); return; }
+            let previous = app.settings.text("vpngateRegion", "");
+            app.vpngate_regions = vec![("Automatic".into(), "auto".into())];
+            app.vpngate_region_index = 0;
+            for entry in reply.get("regions").and_then(Value::as_array).into_iter().flatten() {
+                let Some(item) = entry.as_object() else { continue };
+                let id = text(item, "id");
+                app.vpngate_regions.push((text(item, "name"), id.clone()));
+                if id == previous { app.vpngate_region_index = app.vpngate_regions.len() - 1; }
+            }
+        });
+    }
+
     fn refresh_regions(&mut self) {
         if self.selected_provider != "riseup" || self.smoke { return; }
         let transport = self.protocol().to_owned();
@@ -605,7 +681,7 @@ impl App {
 
     fn poll(&mut self) {
         if self.smoke || self.polling || (self.operation_busy && self.intent != Intent::None) { return; }
-        if self.window_visible && self.tab == 1 { self.refresh_regions(); }
+        if self.window_visible && self.tab == 1 { self.refresh_regions(); self.refresh_vpngate_regions(); }
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));
@@ -812,6 +888,19 @@ impl App {
         self.auto_connect_pending = false;
         let down = active(&self.vpn_state) || self.intent == Intent::Connect;
         if !down && self.using_masque() { self.request_vpn(false); return; }
+        // A layered connection needs its entry layer's WireGuard profile first.
+        match self.layer_entry() {
+            "warp" if !down && state_of(&self.latest, "warp") == "needs_setup" && !profile_saved => {
+                self.enrolling_warp = true;
+                self.run("warp_enroll", "", "");
+                return;
+            }
+            "proton" if !down && state_of(&self.latest, "proton") == "needs_setup" => {
+                self.error("Import a Proton WireGuard profile in the VPN tab to use Proton VPN as the entry layer.");
+                return;
+            }
+            _ => {}
+        }
         if !down && self.using_wireguard() && self.vpn_state == "needs_setup" && !profile_saved {
             if self.selected_provider == "warp" {
                 self.enrolling_warp = true;
@@ -1207,7 +1296,9 @@ impl App {
         let palette = self.palette;
         let mut chosen = None;
         for (id, title, tags, tip) in cards {
-            let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), 44.0)), "card");
+            // Four provider cards leave room for their options only when compact.
+            let (height, gap) = if cards.len() > 3 { (36.0, 4.0) } else { (44.0, 8.0) };
+            let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
                 "riseup" => Some(&self.images.riseup), "warp" => Some(&self.images.warp), "proton" => Some(&self.images.proton),
                 "quad9" => Some(&self.images.quad9), "adguard" => Some(&self.images.adguard), _ => None,
@@ -1219,7 +1310,7 @@ impl App {
             if response.policy.is_some_and(|p| p.clicked()) {
                 if let Some(url) = privacy_policy(id) { platform::open_url(url); }
             }
-            *y += 44.0 + 8.0;
+            *y += height + gap;
         }
         chosen
     }
@@ -1247,18 +1338,28 @@ impl App {
         clicked && enabled
     }
 
+    /// "Route through": runs the connection inside Cloudflare WARP or Proton VPN.
+    fn layer_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View, benefit: &str) {
+        let layers = ["Direct".to_owned(), "Cloudflare WARP".to_owned(), "Proton VPN".to_owned()];
+        let tip = format!("Run this VPN inside another one, such as You → Cloudflare → VPN. {benefit}");
+        if let Some(index) = self.combo_row(ui, panel, y, "Route through", &layers, self.layer_index, view.protocol_enabled, &tip) {
+            self.set_layer(index);
+        }
+    }
+
     fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let mut y = page.min.y + 12.0;
         let selected = self.selected_provider.clone();
-        let cards: [(&'static str, &'static str, &[&'static str], &str); 3] = [
+        let cards: [(&'static str, &'static str, &[&'static str], &str); 4] = [
             ("riseup", "Riseup VPN", &["Open Source", "No Logs"], ""),
             ("warp", "Cloudflare WARP", &["Closed Source", "Minimal Logs"], ""),
             ("proton", "Proton VPN", &["Open Source", "No Logs"], ""),
+            ("vpngate", "VPN Gate", &["Keeps logs for 3 Months"], VPNGATE_WARNING),
         ];
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
             if view.providers_enabled { self.select_provider(id); }
         }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + 8.0), pos2(page.max.x - 12.0, page.max.y));
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + 4.0), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         match self.selected_provider.as_str() {
             "riseup" => {
@@ -1274,6 +1375,26 @@ impl App {
                 if self.switch_row(ui, panel, &mut y, "Fallback to TCP", on, true, "Retry over OpenVPN TCP when this network blocks UDP.") {
                     self.set_fallback("riseupTcpFallback", !on);
                 }
+                self.layer_row(ui, panel, &mut y, view, "Riseup sees the entry provider's address instead of yours.");
+            }
+            "vpngate" => {
+                let countries: Vec<String> = self.vpngate_regions.iter().map(|r| r.0.clone()).collect();
+                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN country", &countries, self.vpngate_region_index,
+                    view.protocol_enabled && countries.len() > 1, "Countries with VPN Gate servers. Automatic picks the best-rated servers anywhere.") {
+                    self.set_vpngate_region(index);
+                }
+                let protocols = ["Automatic".to_owned(), "OpenVPN UDP".to_owned(), "OpenVPN TCP".to_owned()];
+                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN protocol", &protocols, self.vpngate_protocol_index,
+                    view.protocol_enabled, "Each VPN Gate server offers one protocol. Choose TCP for networks that block UDP.") {
+                    self.set_vpngate_protocol(index);
+                }
+                self.layer_row(ui, panel, &mut y, view, "Recommended for VPN Gate: the volunteer server then sees the entry provider's address instead of yours.");
+                let palette = self.palette;
+                let warning = "Community-run servers: not private.";
+                let rect = widgets::label(ui, pos2(panel.min.x, y + 10.0), Align2::LEFT_CENTER, warning,
+                    theme::regular(theme::REGULAR), palette.muted, 1.0);
+                self.place(rect, "vpngate-warning");
+                widgets::tip(ui, rect.expand2(vec2(0.0, 4.0)), Id::unique("vpngate-warning"), VPNGATE_WARNING);
             }
             "warp" => {
                 let protocols = ["WireGuard".to_owned(), "MASQUE".to_owned()];
