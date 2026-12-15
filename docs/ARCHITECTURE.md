@@ -47,3 +47,9 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 - The service trusts nothing from the desktop: every request is parsed and validated in `routing_service.rs`, `kill_switch.rs` or `openvpn.rs`.
 - CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
 - Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together.
+
+## Updates
+
+- The desktop checks the latest release (`check_updates`) and, with Auto update on, offers to install it once per release.
+- On Windows the Inno Setup installer replaces both executables and asks for administrator approval.
+- On Linux the AppImage is replaced in place. The service then updates itself: the desktop sends `service-update vX.Y.Z`, the service downloads `MustelaService-vX.Y.Z-x86_64.tar.gz` from the release, checks GitHub's SHA-256 digest, and starts `/usr/local/mustela/install-service` as a transient systemd unit (`mustela-service-update`). Only newer releases are accepted. If any of that fails, the desktop falls back to the Polkit installer.
