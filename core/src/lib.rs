@@ -17,6 +17,7 @@ mod wireguard;
 mod update;
 mod warp;
 mod proton;
+mod stealth;
 mod gota;
 mod layer;
 mod vpngate;
@@ -569,7 +570,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
-        "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner, arg1).map(|s|success(&s))),
+        "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner, arg1, arg2).map(|s|success(&s))),
         // The service holds the Tor state, so it fetches the list.
         "proton_regions" => kill_switch::read_service_data(proton::REGIONS),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())

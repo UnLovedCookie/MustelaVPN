@@ -23,13 +23,15 @@ const VPN_PROVIDERS: [&str; 4] = ["riseup", "warp", "proton", "vpngate"];
 /// "Route through" choices, the same for every provider: (setting, label).
 /// The connection runs inside the chosen one, such as You → Warp MASQUE → Riseup.
 const ROUTES: [(&str, &str); 3] = [("direct", "Direct"), ("masque", "Warp MASQUE"), ("stealth", "Proton Stealth")];
-/// Proton Stealth is a placeholder until it exists.
+const MASQUE: usize = 1;
+/// Proton Stealth: a Proton guest WireGuard tunnel over TLS. It shares the
+/// WireGuard engine, so only the OpenVPN providers can run inside it.
 const STEALTH: usize = 2;
 /// "VPN protocol" choices per provider: (setting, label). Automatic comes first and is the default.
 const RISEUP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
 const VPNGATE_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
 const WARP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("masque", "MASQUE")];
-const PROTON_PROTOCOLS: [(&str, &str); 2] = [("auto", "Automatic"), ("wireguard", "WireGuard")];
+const PROTON_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth")];
 const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
     the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
 
@@ -194,6 +196,8 @@ pub struct App {
     enrolling_warp: bool,
     tcp_fallback: bool,
     masque_fallback: bool,
+    /// Automatic Proton moved to Stealth after WireGuard failed on this network.
+    stealth_fallback: bool,
     pub(crate) notice: Option<(String, String)>,
 }
 
@@ -230,7 +234,19 @@ fn saved_route(settings: &Settings, provider: &str) -> usize {
     });
     let default = if provider == "vpngate" { "masque" } else { "direct" };
     let index = ROUTES.iter().position(|route| route.0 == saved.unwrap_or(default)).unwrap_or(0);
-    if index == STEALTH { 0 } else { index }
+    if route_available(provider, index) { index } else { 0 }
+}
+
+/// Whether `provider` can use the "Route through" choice at `index`. WARP
+/// inside Warp MASQUE gains nothing; Proton Stealth runs on the WireGuard
+/// engine, which carries one tunnel at a time, so only the OpenVPN providers
+/// run inside it (Proton offers Stealth as its own protocol instead).
+fn route_available(provider: &str, index: usize) -> bool {
+    match index {
+        MASQUE => provider != "warp",
+        STEALTH => matches!(provider, "riseup" | "vpngate"),
+        _ => true,
+    }
 }
 
 fn default_provider() -> &'static str { if cfg!(windows) { "warp" } else { "riseup" } }
@@ -249,7 +265,7 @@ pub fn route_summary(provider: &str, options: &str) -> String {
     let name = |key: &str| -> String {
         match key {
             "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
-            "masque" => "Masque", "wireguard" => "WireGuard", "quad9" => "Quad9", "adguard" => "AdGuard",
+            "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth", "quad9" => "Quad9", "adguard" => "AdGuard",
             "h3" => "DoH3", "doq" => "DoQ", _ => "",
         }.to_owned()
     };
@@ -382,6 +398,7 @@ impl App {
             enrolling_warp: false,
             tcp_fallback: false,
             masque_fallback: false,
+            stealth_fallback: false,
             notice: None,
             settings,
         };
@@ -420,6 +437,16 @@ impl App {
         self.route(provider) == 0 && match provider {
             "riseup" => RISEUP_PROTOCOLS[self.protocol_index].0 == "auto",
             "warp" => WARP_PROTOCOLS[self.warp_protocol_index].0 == "auto",
+            "proton" => PROTON_PROTOCOLS[self.proton_protocol_index].0 == "auto",
+            _ => false,
+        }
+    }
+    /// Proton over Stealth (WireGuard over TLS): chosen, or Automatic after
+    /// WireGuard failed on this network.
+    fn using_stealth(&self) -> bool {
+        match PROTON_PROTOCOLS[self.proton_protocol_index].0 {
+            "stealth" => true,
+            "auto" => self.stealth_fallback,
             _ => false,
         }
     }
@@ -442,11 +469,11 @@ impl App {
         }
     }
     fn using_wireguard(&self) -> bool { !matches!(self.selected_provider.as_str(), "riseup" | "vpngate") }
-    /// The entry layer for the selected provider: "" for Direct. WARP cannot
-    /// run inside Warp MASQUE, so it always connects directly for now.
+    /// The entry layer for the selected provider: "" for Direct, or for a
+    /// choice this provider cannot run inside.
     fn layer_entry(&self) -> &'static str {
         let route = self.route(&self.selected_provider);
-        if route == 0 || route == STEALTH || self.selected_provider == "warp" { "" } else { ROUTES[route].0 }
+        if route == 0 || !route_available(&self.selected_provider, route) { "" } else { ROUTES[route].0 }
     }
     fn dns_matches_selection(&self) -> bool {
         flag(&self.dns_state, "selected") && text(&self.dns_state, "mode") == self.dns_selection()
@@ -457,6 +484,7 @@ impl App {
             self.regions.get(self.region_index).map_or("auto".to_owned(), |r| r.1.clone())
         } else { self.settings.text("region", "auto") };
         let transport = if self.using_masque() { "endpoint/masque".to_owned() }
+            else if self.selected_provider == "proton" && self.using_stealth() { "endpoint/stealth".to_owned() }
             else if self.using_wireguard() { "endpoint/wireguard".to_owned() }
             else if self.selected_provider == "vpngate" {
                 let country = self.vpngate_regions.get(self.vpngate_region_index).map_or_else(
@@ -545,7 +573,7 @@ impl App {
         let state = child(&self.latest, provider);
         let city = text(&state, "city");
         let via = match text(&state, "via").as_str() {
-            "masque" => " · via Warp MASQUE", "warp" => " · via Cloudflare WARP", "proton" => " · via Proton VPN", _ => "",
+            "masque" => " · via Warp MASQUE", "stealth" => " · via Proton Stealth", "warp" => " · via Cloudflare WARP", "proton" => " · via Proton VPN", _ => "",
         };
         if !city.is_empty() { return format!("Location: {city}{via}"); }
         let code = text(&state, "country");
@@ -667,6 +695,7 @@ impl App {
         if index == self.proton_protocol_index || index >= PROTON_PROTOCOLS.len() { return; }
         self.proton_protocol_index = index;
         self.settings.set("protonProtocol", PROTON_PROTOCOLS[index].0);
+        self.stealth_fallback = false;
         self.queue_refresh();
     }
 
@@ -701,7 +730,8 @@ impl App {
     fn start_proton_guest(&mut self) {
         self.enrolling_warp = true;
         let region = self.proton_region();
-        self.run("proton_enroll", &region, "");
+        let transport = if self.using_stealth() { "stealth" } else { "wireguard" };
+        self.run("proton_enroll", &region, transport);
     }
 
     fn set_proton_region(&mut self, index: usize) {
@@ -726,11 +756,12 @@ impl App {
 
     fn set_route(&mut self, index: usize) {
         let slot = self.route_slot(&self.selected_provider);
-        if index == self.route_index[slot] || index >= ROUTES.len() || index == STEALTH { return; }
+        if index == self.route_index[slot] || index >= ROUTES.len() || !route_available(&self.selected_provider, index) { return; }
         self.route_index[slot] = index;
         self.settings.set(&format!("{}Route", self.selected_provider), ROUTES[index].0);
         self.tcp_fallback = false;
         self.masque_fallback = false;
+        self.stealth_fallback = false;
         self.queue_refresh();
     }
 
@@ -976,6 +1007,16 @@ impl App {
                 return true;
             }
             return self.riseup_tcp_fallback();
+        }
+        // Automatic retries Proton over Stealth when WireGuard does not get
+        // through this network, once, before trying other servers.
+        if provider == "proton" && transport == "wireguard" && !self.stealth_fallback && self.automatic_fallback(provider)
+            && (message.contains("egress") || message.contains("handshake")) {
+            if self.selected_provider != provider { return false; }
+            info("Proton WireGuard failed; retrying over Stealth");
+            self.stealth_fallback = true;
+            self.start_proton_guest();
+            return true;
         }
         // A Proton free server can be up but fail the egress check. Re-enroll a
         // few times, which picks another server, before giving up.
@@ -1550,17 +1591,16 @@ impl App {
         clicked && enabled
     }
 
-    /// "Route through": runs the connection inside Cloudflare WARP or Proton VPN.
-    /// "Route through": runs the connection inside Warp MASQUE, or directly.
+    /// "Route through": runs the connection inside Warp MASQUE or Proton
+    /// Stealth, or directly.
     /// Every provider has it; choices that cannot carry this provider are shown
     /// but cannot be picked.
     fn route_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View, benefit: &str) {
         let labels: Vec<String> = ROUTES.iter().map(|r| r.1.to_owned()).collect();
-        // WARP inside Warp MASQUE gains nothing. Proton Stealth is not built yet.
-        let unavailable: &[usize] = if self.selected_provider == "warp" { &[1, STEALTH] } else { &[STEALTH] };
+        let unavailable: Vec<usize> = (0..ROUTES.len()).filter(|index| !route_available(&self.selected_provider, *index)).collect();
         let current = if self.layer_entry().is_empty() { 0 } else { self.route(&self.selected_provider) };
-        let tip = format!("Run this VPN inside another one, such as You → Warp MASQUE → VPN. {benefit} Proton Stealth is coming soon.");
-        if let Some(index) = self.combo_row_with(ui, panel, y, "Route through", &labels, current, view.protocol_enabled, &tip, unavailable) {
+        let tip = format!("Run this VPN inside another one, such as You → Proton Stealth → VPN. {benefit}");
+        if let Some(index) = self.combo_row_with(ui, panel, y, "Route through", &labels, current, view.protocol_enabled, &tip, &unavailable) {
             self.set_route(index);
         }
     }
@@ -1598,7 +1638,7 @@ impl App {
                     "Automatic uses UDP and retries over TCP when this network blocks UDP. Through Warp MASQUE it keeps to UDP.") {
                     self.set_protocol(index);
                 }
-                self.route_row(ui, panel, &mut y, view, "Riseup sees Cloudflare's address instead of yours.");
+                self.route_row(ui, panel, &mut y, view, "Riseup then sees the entry VPN's address instead of yours.");
             }
             "vpngate" => {
                 let regions: Vec<String> = self.vpngate_regions.iter().map(|r| r.0.clone()).collect();
@@ -1610,14 +1650,14 @@ impl App {
                     "Each VPN Gate server offers one protocol. Automatic tries either, or UDP only through Warp MASQUE.") {
                     self.set_vpngate_protocol(index);
                 }
-                self.route_row(ui, panel, &mut y, view, "Recommended for VPN Gate: the volunteer server then sees Cloudflare's address instead of yours.");
+                self.route_row(ui, panel, &mut y, view, "Recommended for VPN Gate: the volunteer server then sees the entry VPN's address instead of yours.");
             }
             "warp" => {
                 if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &WARP_PROTOCOLS, self.warp_protocol_index,
                     "Automatic uses WireGuard and retries over MASQUE when this network blocks WireGuard.") {
                     self.set_warp_protocol(index);
                 }
-                self.route_row(ui, panel, &mut y, view, "WARP already is Cloudflare, so Warp MASQUE is not offered here.");
+                self.route_row(ui, panel, &mut y, view, "WARP already is Cloudflare, and runs on the same WireGuard engine as Proton Stealth, so neither is offered here.");
             }
             _ => {
                 let regions: Vec<String> = self.proton_regions.iter().map(|r| r.0.clone()).collect();
@@ -1626,10 +1666,10 @@ impl App {
                     self.set_proton_region(index);
                 }
                 if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &PROTON_PROTOCOLS, self.proton_protocol_index,
-                    "Proton guest servers use WireGuard.") {
+                    "Automatic uses WireGuard and retries over Stealth (WireGuard over TLS, which looks like HTTPS) when this network blocks WireGuard.") {
                     self.set_proton_protocol(index);
                 }
-                self.route_row(ui, panel, &mut y, view, "Proton sees Cloudflare's address instead of yours.");
+                self.route_row(ui, panel, &mut y, view, "Through Warp MASQUE, Proton sees Cloudflare's address instead of yours. For Proton Stealth, choose Stealth as the VPN protocol.");
             }
         }
     }

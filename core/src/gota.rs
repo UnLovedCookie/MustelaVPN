@@ -3,8 +3,6 @@
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
 use base64::Engine as _;
-#[cfg(unix)]
-use gotatun::device::DefaultDeviceTransports;
 use gotatun::{device::{Device, Peer}, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
@@ -24,10 +22,8 @@ const PROBE: [std::net::Ipv4Addr; 2] = [std::net::Ipv4Addr::new(104, 16, 123, 96
 #[cfg(windows)] use crate::sys::net::Routes;
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
-#[cfg(unix)]
-type Transports = DefaultDeviceTransports;
-#[cfg(windows)]
-type Transports = (crate::sys::udp::Factory, TunDevice, TunDevice);
+/// The outer transport is plain UDP, or Proton Stealth (WireGuard over TLS).
+type Transports = (crate::stealth::Factory, TunDevice, TunDevice);
 
 struct Session {
     runtime: tokio::runtime::Runtime,
@@ -54,6 +50,11 @@ pub fn active() -> Option<(Provider, String, String)> {
 /// True while the WireGuard tunnel carries only another VPN's connection.
 pub fn layered() -> bool {
     active().is_some() && crate::sys::path(LAYER).is_file()
+}
+
+/// True while that entry layer is Proton Stealth.
+pub fn layered_stealth() -> bool {
+    layered() && fs::read_to_string(crate::sys::path(LAYER)).is_ok_and(|text| text.lines().any(|line| line == "stealth"))
 }
 
 /// Policy routes for a tunnel: a routing table that sends everything to the
@@ -214,6 +215,18 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     }
     let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
     if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
+    let stealth = crate::wireguard::stealth(provider);
+    if stealth { eprintln!("Mustela VPN WireGuard: using Proton Stealth (TLS) to {endpoint}"); }
+    // Proton's local agent and connectivity check must answer through an
+    // entry layer too, so route their addresses into it.
+    let layer = layer.map(|mut addresses| {
+        if provider == Provider::Proton {
+            for address in crate::wireguard::PROTON_LAYER_ROUTES {
+                if !addresses.contains(&address) { addresses.push(address); }
+            }
+        }
+        addresses
+    });
     let iface = if layer.is_some() { crate::LAYER_TUNNEL } else { provider.interface() };
     if layer.as_ref().is_some_and(|addresses| addresses.contains(&match endpoint.ip() {
         IpAddr::V4(ip) => ip, IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED })) {
@@ -247,10 +260,9 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         if tun.name().map_err(|error| error.to_string())? != iface {
             return Err("GotaTun returned an unexpected interface name".into());
         }
-        #[cfg(unix)]
-        let builder = gotatun::device::build().with_default_udp();
-        #[cfg(windows)]
-        let builder = gotatun::device::build().with_udp(crate::sys::udp::Factory::default());
+        let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) }
+            else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };
+        let builder = gotatun::device::build().with_udp(outer);
         let builder = builder.with_ip(tun).with_private_key(private_key)
             .with_peer(peer.clone());
         #[cfg(unix)]
@@ -367,7 +379,11 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         })?;
         crate::attempt::check()?;
         let uuid = crate::sys::random_uuid()?;
-        if layer.is_some() { fs::write(crate::sys::path(LAYER), iface).map_err(|error| error.to_string())?; }
+        // A Stealth layer says so, for the status line.
+        if layer.is_some() {
+            let marker = if stealth { format!("{iface}\nstealth") } else { iface.to_owned() };
+            fs::write(crate::sys::path(LAYER), marker).map_err(|error| error.to_string())?;
+        }
         fs::write(crate::sys::path(STATUS), format!("{} {} {mode}", provider.id(), uuid)).map_err(|error| error.to_string())
     })();
     if let Err(error) = setup {

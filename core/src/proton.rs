@@ -193,8 +193,22 @@ fn register_key(uid: &str, access: &str, public_pem: &str) -> Result<String, Str
     Ok(text(&response, "Certificate")?.to_owned())
 }
 
-/// A free WireGuard server to connect to: its entry IP and X25519 public key.
-struct Server { entry: std::net::Ipv4Addr, public: String }
+/// A free WireGuard server to connect to: its entry IP, X25519 public key,
+/// and where it takes Proton Stealth (WireGuard over TLS).
+struct Server { entry: std::net::Ipv4Addr, public: String, stealth: std::net::SocketAddrV4 }
+
+/// The server's Stealth entry: its "WireGuardTLS" address and first port when
+/// the server list names them, else its usual entry IP on TCP 443, as
+/// Proton's apps do.
+fn stealth_entry(server: &Json, entry: std::net::Ipv4Addr) -> std::net::SocketAddrV4 {
+    let tls = server.get("EntryPerProtocol").and_then(|entries| entries.get("WireGuardTLS"));
+    let address = tls.and_then(|tls| text(tls, "IPv4").ok()).and_then(|ip| ip.parse().ok()).unwrap_or(entry);
+    let port = tls.and_then(|tls| tls.get("Ports")).and_then(Json::array).and_then(|ports| ports.first())
+        .and_then(|port| if let Json::Number(n) = port { Some(*n) } else { None })
+        .filter(|n| *n >= 1.0 && *n <= 65535.0 && n.fract() == 0.0)
+        .map_or(crate::stealth::DEFAULT_PORT, |n| n as u16);
+    std::net::SocketAddrV4::new(address, port)
+}
 
 /// The country a free logical server exits in, lowercased, or None if absent.
 fn exit_country(logical: &Json) -> Option<String> {
@@ -287,7 +301,7 @@ fn candidates(logicals: &Json, region: &str) -> Vec<Server> {
             let (Ok(entry), Ok(public)) = (text(server, "EntryIP"), text(server, "X25519PublicKey")) else { continue; };
             let Ok(entry) = entry.parse::<std::net::Ipv4Addr>() else { continue; };
             if !valid_key(public) { continue; }
-            found.push(Server { entry, public: public.to_owned() });
+            found.push(Server { entry, public: public.to_owned(), stealth: stealth_entry(server, entry) });
         }
     }
     found
@@ -354,15 +368,17 @@ const WG_PORT: u16 = 51820;
 /// Assemble the WireGuard profile. The addresses and resolver are Proton's
 /// fixed tunnel endpoints. The IPv6 address keeps the profile dual-stack, as
 /// Mustela requires, and tunnels through Proton's gateway like the IPv4 one.
-fn config_profile(secret: &str, server: &Server, port: u16) -> String {
-    format!("[Interface]\nPrivateKey = {secret}\nAddress = 10.2.0.2/32, 2a07:b944::2:2/128\nDNS = 10.2.0.1\nMTU = 1420\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {}:{port}\n",
-        server.public, server.entry)
+/// With `stealth`, the endpoint is the server's Stealth (TLS) entry.
+fn config_profile(secret: &str, server: &Server, stealth: bool) -> String {
+    let endpoint = if stealth { server.stealth } else { std::net::SocketAddrV4::new(server.entry, WG_PORT) };
+    format!("[Interface]\nPrivateKey = {secret}\nAddress = 10.2.0.2/32, 2a07:b944::2:2/128\nDNS = 10.2.0.1\nMTU = 1420\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\n",
+        server.public)
 }
 
 /// Run the whole guest flow and return a WireGuard profile for a server in
-/// `region` (a country code, or "" / "auto" for any). Mirrors `warp::enroll`:
-/// one shot, no stored state between calls.
-pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str) -> Result<String, String> {
+/// `region` (a country code, or "" / "auto" for any), over UDP or, with
+/// `stealth`, through the server's Proton Stealth entry.
+pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str, stealth: bool) -> Result<String, String> {
     if !valid_region(region) { return Err("Choose a Proton region.".into()); }
     // Reuse the session, key and server list warmed by the region list when it
     // is still fresh, so a connect normally needs no Tor round trips at all.
@@ -370,7 +386,7 @@ pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str) -> Result<Str
     let guest = cached_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     let server = pick_server(&list, region)?;
-    crate::wireguard::validate(&config_profile(&guest.secret, &server, WG_PORT))
+    crate::wireguard::validate(&config_profile(&guest.secret, &server, stealth))
 }
 
 /// The per-server local agent, reached through the tunnel once it is up.
@@ -691,12 +707,25 @@ mod tests {
         let server = Server {
             entry: "185.159.157.1".parse().unwrap(),
             public: "cGFzc3dvcmRwYXNzd29yZHBhc3N3b3JkcGFzc3dvcmQ=".into(),
+            stealth: "185.159.157.2:443".parse().unwrap(),
         };
-        let profile = config_profile("c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U=", &server, 51820);
+        let profile = config_profile("c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U=", &server, false);
         assert!(profile.contains("Endpoint = 185.159.157.1:51820\n"));
         assert!(profile.contains("AllowedIPs = 0.0.0.0/0, ::/0\n"));
         // The service validator must accept the generated profile.
         crate::wireguard::validate(&profile).unwrap();
+        let stealth = config_profile("c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U=", &server, true);
+        assert!(stealth.contains("Endpoint = 185.159.157.2:443\n"));
+        crate::wireguard::validate(&stealth).unwrap();
+    }
+
+    #[test]
+    fn stealth_uses_the_wireguard_tls_entry_or_falls_back_to_443() {
+        let entry = "185.159.157.1".parse().unwrap();
+        let listed = json::parse(r#"{"EntryPerProtocol":{"WireGuardTLS":{"IPv4":"185.159.157.7","Ports":[8443]}}}"#).unwrap();
+        assert_eq!(stealth_entry(&listed, entry).to_string(), "185.159.157.7:8443");
+        let bare = json::parse(r#"{"EntryIP":"185.159.157.1"}"#).unwrap();
+        assert_eq!(stealth_entry(&bare, entry).to_string(), "185.159.157.1:443");
     }
 
     fn reply(status: u16, body: &str) -> crate::control_http::Reply {

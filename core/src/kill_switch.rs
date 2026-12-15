@@ -196,8 +196,13 @@ mod windows {
     }
     fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
         // WireGuard's transport belongs to the service, as the socket mark does on Linux.
-        let endpoints: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
-            tcp: protocol == "tcp", service_only: matches!(protocol, "wireguard" | "layer") }).collect();
+        // Proton Stealth carries WireGuard over TCP; an entry layer may use either.
+        let mut rules: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
+            tcp: matches!(protocol, "tcp" | "stealth"), service_only: matches!(protocol, "wireguard" | "stealth" | "layer") }).collect();
+        if protocol == "layer" {
+            rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: true }));
+        }
+        let endpoints = rules;
         // A layered VPN uses both adapters; only the entry layer's server is reached directly.
         let tunnels: &[&str] = if protocol == "layer" { &[device, crate::LAYER_TUNNEL] } else { &[device] };
         wfp::block_except_tunnel(tunnels, &endpoints)
@@ -297,8 +302,17 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
         // An entry layer's socket belongs to the service (root). The MASQUE
         // layer's QUIC socket gets the service mark only after its handshake,
         // because usque opens it, so the layer rule matches the owner instead.
-        let socket = match protocol { "wireguard" => "meta mark 42427 udp", "layer" => "meta skuid 0 udp", other => other };
-        let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
+        // Proton Stealth (WireGuard over TLS) uses TCP with WireGuard's mark,
+        // and an entry layer may be Stealth too.
+        let sockets: &[&str] = match protocol {
+            "wireguard" => &["meta mark 42427 udp"],
+            "stealth" => &["meta mark 42427 tcp"],
+            "layer" => &["meta skuid 0 udp", "meta skuid 0 tcp"],
+            other => &[other],
+        };
+        for socket in sockets {
+            let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
+        }
     }
     let _ = write!(script, r#"    }}
     chain transit {{ type filter hook forward priority filter; policy drop;
@@ -417,7 +431,7 @@ fn clear<R: Runner>(r: &R) -> Result<(), String> {
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "wireguard" | "layer"))) =
+    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "wireguard" | "stealth" | "layer"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
     if device != crate::TUNNEL { return Err("Invalid firewall request.".into()); }
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
@@ -482,16 +496,18 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if message == "warp-enroll" {
                                 return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
                             }
-                            if let Some(region) = message.strip_prefix("proton-enroll") {
-                                return crate::wireguard::service_enroll_proton(region.trim()).map(|()| String::from("ok"));
+                            if let Some(request) = message.strip_prefix("proton-enroll") {
+                                return crate::wireguard::service_enroll_proton(request.trim()).map(|()| String::from("ok"));
                             }
                             if message == crate::masque::ENDPOINT_REQUEST {
                                 return crate::masque::endpoint().map(|endpoint| format!("data\n{endpoint}"));
                             }
                             if let Some(id) = message.strip_prefix("wireguard-endpoint ") {
                                 let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
+                                // A second line marks a Proton Stealth (TCP) peer for the kill switch.
+                                let stealth = if crate::wireguard::stealth(provider) { "\nstealth" } else { "" };
                                 return crate::wireguard::pinned_profile(provider,false)
-                                    .map(|(_,endpoint)| format!("data\n{endpoint}"));
+                                    .map(|(_,endpoint)| format!("data\n{endpoint}{stealth}"));
                             }
                             for (prefix,legacy) in [("wireguard-import ",false),("wireguard-migrate ",true)] {
                                 if let Some(payload)=message.strip_prefix(prefix) {
@@ -586,6 +602,10 @@ mod tests {
         assert!(script.contains("oifname \"mustela0\" accept"));
         assert!(!script.contains("oifname \"wlan0\" accept"));
         assert!(!script.contains(crate::LAYER_TUNNEL));
+        // Proton Stealth admits only the service's marked TCP connection to its server.
+        let stealth = rules("mustela0", "stealth", &["192.0.2.5:443".parse().unwrap()]);
+        assert!(stealth.contains("ip daddr 192.0.2.5 meta mark 42427 tcp dport 443 accept"));
+        assert!(!stealth.contains("udp dport 443"));
     }
 
     #[test]
@@ -595,6 +615,8 @@ mod tests {
         // The rules name the platform's entry adapter, which differs on Windows.
         assert!(script.contains(&format!("oifname \"{}\" accept", crate::LAYER_TUNNEL)));
         assert!(script.contains("ip daddr 192.0.2.4 meta skuid 0 udp dport 2408 accept"));
+        // A Proton Stealth entry layer reaches its server over TCP.
+        assert!(script.contains("ip daddr 192.0.2.4 meta skuid 0 tcp dport 2408 accept"));
         assert_eq!(script.matches("policy drop").count(), 2);
     }
 

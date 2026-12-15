@@ -124,11 +124,13 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
         let chosen = h.app.connection_options();
         check(chosen.starts_with(options), &format!("{provider} default options: {chosen}"))?;
     }
-    // Proton Stealth is listed but cannot be picked; Warp MASQUE can.
+    // Proton offers Stealth as a VPN protocol, so it cannot also pick it under
+    // Route through; Warp MASQUE it can.
     h.app.select_provider("proton");
     h.frames(2);
     let route = *h.placed("combo").last().ok_or("Route through missing")?;
-    let option = |index: f32| route.left_bottom() + egui::vec2(20.0, 4.0 + 4.0 + 16.0 + 32.0 * index);
+    let option_at = |combo: egui::Rect, index: f32| combo.left_bottom() + egui::vec2(20.0, 4.0 + 4.0 + 16.0 + 32.0 * index);
+    let option = |index: f32| option_at(route, index);
     h.click(route.center());
     h.click(option(2.0));
     check(h.app.connection_options().starts_with("endpoint/wireguard/"), "Proton Stealth could be picked")?;
@@ -136,9 +138,25 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.click(option(1.0));
     let chosen = h.app.connection_options();
     check(chosen.starts_with("masque>endpoint/wireguard/"), &format!("Proton through Warp MASQUE: {chosen}"))?;
+    // Proton's VPN protocol offers Stealth, the second combo on its page.
+    let protocol = h.placed("combo")[1];
+    h.click(protocol.center());
+    h.click(protocol.left_bottom() + egui::vec2(20.0, 4.0 + 4.0 + 16.0 + 32.0 * 2.0));
+    let chosen = h.app.connection_options();
+    check(chosen.starts_with("masque>endpoint/stealth/"), &format!("Proton over Stealth: {chosen}"))?;
+    // Riseup can run inside Proton Stealth.
+    h.app.select_provider("riseup");
+    h.frames(2);
+    let route = *h.placed("combo").last().ok_or("Route through missing")?;
+    h.click(route.center());
+    h.click(option_at(route, 2.0));
+    let chosen = h.app.connection_options();
+    check(chosen.starts_with("stealth>auto/udp/"), &format!("Riseup through Proton Stealth: {chosen}"))?;
 
     // Layered and VPN Gate connections name their entry layer and summarize it.
     check(crate::app::route_summary("riseup", "masque>auto/udp/default") == "Warp Masque → Riseup UDP - VPN Default", "layered route summary")?;
+    check(crate::app::route_summary("riseup", "stealth>auto/udp/default") == "Proton Stealth → Riseup UDP - VPN Default", "Stealth route summary")?;
+    check(crate::app::route_summary("proton", "endpoint/stealth/default") == "Proton Stealth - VPN Default", "Proton Stealth summary")?;
     check(crate::app::route_summary("vpngate", "jp/auto/quad9-h3") == "VPN Gate - Quad9 DoH3", "VPN Gate route summary")?;
 
     // The DNS dropdown opens its menu and selects another protocol.
