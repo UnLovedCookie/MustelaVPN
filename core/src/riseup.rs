@@ -468,7 +468,9 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
 fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 80 => 1, 53 => 2, _ => 3 } }
 /// Stops the OpenVPN session, Riseup's or VPN Gate's, and any entry layer under it.
 pub fn disconnect() -> Result<String, String> {
-    if crate::openvpn::active().is_none() {
+    // A session lasts until its client stops, also while OpenVPN reconnects:
+    // its adapter can be gone then, so active() alone would miss it.
+    if crate::openvpn::active().is_none() && crate::openvpn::provider().is_none() {
         if crate::layer::layered() {
             crate::kill_switch::request(if crate::masque::layered() { "masque-stop" } else { "wireguard-stop" })?;
             return Ok("Entry layer disconnected.".into());

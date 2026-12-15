@@ -24,6 +24,11 @@ pub(crate) const STATUS: &str = "/run/mustela-openvpn-status";
 const PROVIDER: &str = "/run/mustela-openvpn-provider";
 const READY: &str = "/run/mustela-openvpn/core-ready";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
+/// The servers of the current session. OpenVPN routes each one it tries
+/// through the physical network; a client that is killed, or that was
+/// reconnecting, can leave those host routes behind.
+#[cfg_attr(windows, allow(dead_code))]
+static SERVERS: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
 /// Ends the profile on Windows, where standard input stays open afterwards.
 #[cfg(windows)]
 const PROFILE_END: &str = "</mustela-profile>";
@@ -205,6 +210,9 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
         config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));
     }
     fs::write(crate::sys::path(PROVIDER), provider).map_err(|e| e.to_string())?;
+    if let Ok(mut servers) = SERVERS.lock() {
+        *servers = endpoints.iter().map(|endpoint| *endpoint.ip()).collect();
+    }
     crate::sys::create_private_dir(&crate::sys::path(DIRECTORY)).map_err(|e| e.to_string())?;
     let result = (|| {
         ipv6::sync(&System, &[id.into()])?;
@@ -303,6 +311,8 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
     }
     let _ = fs::remove_file(crate::sys::path(STATUS));
     let _ = fs::remove_file(crate::sys::path(PROVIDER));
+    #[cfg(unix)]
+    remove_server_routes();
     let links = if crate::sys::path(DIRECTORY).exists() {
         let removed = crate::routing_service::remove_orphan_link(DEVICE);
         let runtime = fs::remove_dir_all(crate::sys::path(DIRECTORY)).map_err(|error| error.to_string());
@@ -311,6 +321,25 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
     #[cfg(windows)]
     release_adapter();
     links.and(ipv6::sync(&System, &[]))
+}
+
+/// Removes the host routes OpenVPN added for its servers. The client is
+/// stopped, so any route left to one of them is stale.
+#[cfg(unix)]
+fn remove_server_routes() {
+    let servers = SERVERS.lock().map(|mut servers| std::mem::take(&mut *servers)).unwrap_or_default();
+    for server in servers {
+        let host = format!("{server}/32");
+        // A server tried more than once can have more than one route.
+        for _ in 0..8 {
+            if !checked(&System, "ip", &["-4", "route", "show", "exact", &host], 4).is_ok_and(|routes| !routes.trim().is_empty()) { break; }
+            if let Err(error) = checked(&System, "ip", &["-4", "route", "del", &host], 4) {
+                eprintln!("Mustela VPN: could not remove the route to {server}: {error}");
+                break;
+            }
+            eprintln!("Mustela VPN: removed a stale route to OpenVPN server {server}");
+        }
+    }
 }
 
 pub fn stop() -> Result<(), String> {
