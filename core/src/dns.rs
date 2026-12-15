@@ -146,8 +146,14 @@ impl Forwarder {
             2 => ProtocolKind::H2,
             _ => ProtocolKind::H3,
         };
+        // Over Proton Stealth every packet already crosses TCP, and QUIC's
+        // handshake stalled there (HTTP/3 used its whole 2.3 s through a far
+        // server). Start on HTTPS/2 with its full budget instead.
+        let (primary, fallback) = if matches!(primary, ProtocolKind::H3) && crate::gota::over_stealth() {
+            (ProtocolKind::H2, false)
+        } else { (primary, transport.fallback) };
         let ipv6 = crate::openvpn::active().is_none();
-        let upstream = Arc::new(Upstream::new(device, transport.provider == 1, ipv6, primary, transport.fallback));
+        let upstream = Arc::new(Upstream::new(device, transport.provider == 1, ipv6, primary, fallback));
         *self.selection.write().unwrap()=Some(Selection {upstream,device,generation});
         Ok(())
     }

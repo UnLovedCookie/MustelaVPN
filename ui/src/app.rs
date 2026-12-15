@@ -144,6 +144,8 @@ pub struct App {
     auto_connecting: bool,
     auto_connect_retries: u32,
     proton_retries: u32,
+    /// A Proton connect already moved to another server after encrypted DNS failed.
+    proton_dns_retried: bool,
     auto_connect_retry_at: Option<Instant>,
     firewall_armed: bool,
     pub(crate) dns_setup: DnsSetup,
@@ -345,6 +347,7 @@ impl App {
             auto_connecting: false,
             auto_connect_retries: 0,
             proton_retries: 0,
+            proton_dns_retried: false,
             auto_connect_retry_at: None,
             firewall_armed: false,
             dns_setup: DnsSetup::Pending,
@@ -952,6 +955,7 @@ impl App {
                 self.intent = Intent::None;
                 self.vpn_state = "connected".into();
                 self.proton_retries = 0;
+                self.proton_dns_retried = false;
                 self.active_provider = a.into();
                 self.active_options = b.into();
                 self.connected_base = 0;
@@ -1024,6 +1028,17 @@ impl App {
             if self.selected_provider != provider || self.proton_retries >= 3 { return false; }
             self.proton_retries += 1;
             info(&format!("Proton server failed the connectivity check; trying another ({}/3)", self.proton_retries));
+            self.start_proton_guest();
+            return true;
+        }
+        // Encrypted DNS can fail on one Proton server (a far or busy one) and
+        // work on the next, so try one other server before giving up.
+        if provider == "proton" && message.contains("so your DNS lookups stay private") {
+            if self.selected_provider != provider { return false; }
+            // Give up after one other server; the next connect may retry again.
+            if std::mem::take(&mut self.proton_dns_retried) { return false; }
+            self.proton_dns_retried = true;
+            info("Encrypted DNS failed on this Proton server; trying another");
             self.start_proton_guest();
             return true;
         }

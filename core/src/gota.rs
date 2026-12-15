@@ -59,6 +59,12 @@ pub fn layered_stealth() -> bool {
     layered() && fs::read_to_string(crate::sys::path(LAYER)).is_ok_and(|text| text.lines().any(|line| line == "stealth"))
 }
 
+/// True while a tunnel runs over Proton Stealth, as the VPN or as its entry
+/// layer: every packet then crosses a TCP connection.
+pub fn over_stealth() -> bool {
+    active().is_some_and(|(provider, _, _)| crate::wireguard::stealth(provider))
+}
+
 /// Policy routes for a tunnel: a routing table that sends everything to the
 /// tunnel, and the rules that select it. The WireGuard tunnel and the MASQUE
 /// entry layer each use their own table and priority, so both can run at once.
