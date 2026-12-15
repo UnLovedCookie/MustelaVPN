@@ -17,7 +17,7 @@ use curve25519_dalek::edwards::EdwardsPoint;
 use sha2::{Digest, Sha512};
 use std::path::Path;
 
-const HOST: &str = "vpn-api.proton.me";
+pub(crate) const HOST: &str = "vpn-api.proton.me";
 /// Proton's Android VPN client identifier and a client version the API
 /// accepts. Proton validates this against a server-side range, so it may need
 /// bumping over time; the guest login returns HTTP 400 if it falls out of range.

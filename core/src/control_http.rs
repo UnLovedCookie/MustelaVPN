@@ -161,10 +161,12 @@ pub(crate) fn request_limited(
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
     crate::kill_switch::with_control_https(update, |route| {
-        // WARP registration names no account, so its source address is the
-        // one thing that ties it to a person. It uses Tor whenever the Tor
-        // setting is on, not only while the kill switch blocks traffic.
-        let use_tor = matches!(route, SetupRoute::Tor) || (host == WARP_HOST && !update &&
+        // WARP and Proton guest registration name no account, so the source
+        // address is the one thing that ties them to a person. They use Tor
+        // whenever the Tor setting is on, not only while the kill switch blocks
+        // traffic.
+        let anonymous_setup = host == WARP_HOST || host == crate::proton::HOST;
+        let use_tor = matches!(route, SetupRoute::Tor) || (anonymous_setup && !update &&
             matches!(route, SetupRoute::Normal) && crate::kill_switch::tor_setup_enabled());
         let deadline = if use_tor {
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
