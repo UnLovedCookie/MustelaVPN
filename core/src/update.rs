@@ -21,6 +21,8 @@ fn asset_name(tag: &str, kind: &str) -> Result<String, String> {
     match kind {
         #[cfg(unix)]
         "appimage" => Ok(format!("MustelaVPN-{tag}-x86_64.AppImage")),
+        #[cfg(unix)]
+        "service" => Ok(format!("MustelaService-{tag}-x86_64.tar.gz")),
         #[cfg(windows)]
         "windows" => Ok(format!("MustelaVPN-{}-windows-x64.exe", &tag[1..])),
         _ => Err("Unsupported Mustela VPN update package.".into()),
@@ -106,6 +108,50 @@ pub(crate) fn download(tag: &str, kind: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
+fn version(tag: &str) -> Option<[u32; 3]> {
+    if !valid_tag(tag) { return None; }
+    let mut parts = tag[1..].split('.').map(|part| part.parse().ok());
+    Some([parts.next()??, parts.next()??, parts.next()??])
+}
+
+/// True when `tag` names a newer release than this build.
+fn newer_than_running(tag: &str) -> bool {
+    match (version(tag), version(&format!("v{}", env!("CARGO_PKG_VERSION")))) {
+        (Some(release), Some(running)) => release > running,
+        _ => false,
+    }
+}
+
+/// Service side: download the service package of a newer release, verified
+/// like any other release asset, and hand it to the installer that the
+/// administrator approved at setup. The installer runs outside this service,
+/// stops it, replaces it and starts the new version. Only upgrades are
+/// accepted, so a desktop cannot roll the service back to an older release.
+pub(crate) fn update_service(tag: &str) -> Result<(), String> {
+    if !newer_than_running(tag) {
+        return Err(format!("The Mustela VPN service is already at {} or newer.", env!("CARGO_PKG_VERSION")));
+    }
+    let owner = kill_switch::owner().ok_or("The Mustela VPN service has no authorized user.")?;
+    let package = stage(&format!("service {tag}"))?;
+    sys::start_service_update(&package, &owner)
+}
+
+/// Desktop side: ask the running service to update itself to this build's
+/// release, then wait until the new service reports its version.
+pub(crate) fn update_service_to_desktop() -> Result<String, String> {
+    let running = env!("CARGO_PKG_VERSION");
+    let installed = || fs::read_to_string(sys::path(crate::routing_service::VERSION))
+        .map(|text| text.trim().to_owned()).unwrap_or_default();
+    if installed() == running { return Ok("The Mustela VPN service is up to date.".into()); }
+    if !kill_switch::available() { return Err("The Mustela VPN service is not running.".into()); }
+    kill_switch::request(&format!("service-update v{running}"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if installed() == running { return Ok(format!("Mustela VPN service updated to {running}.")); }
+    }
+    Err("The Mustela VPN service did not come back after its update.".into())
+}
 
 #[cfg(test)]
 mod tests {
@@ -126,5 +172,14 @@ mod tests {
             assert!(!valid_tag(tag));
         }
         assert!(asset_name("v0.9.17", "unknown").is_err());
+    }
+
+    #[test]
+    fn only_accepts_newer_service_releases() {
+        assert_eq!(version("v1.10.2"), Some([1, 10, 2]));
+        assert!(newer_than_running("v999.0.0"));
+        assert!(!newer_than_running(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+        assert!(!newer_than_running("v0.0.1"));
+        assert!(!newer_than_running("latest"));
     }
 }

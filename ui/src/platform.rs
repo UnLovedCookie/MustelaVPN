@@ -13,6 +13,12 @@ pub fn open_url(url: &str) -> bool { open::that_detached(url).is_ok() }
 /// The AppImage this process runs from, if any.
 pub fn app_image() -> String { std::env::var("APPIMAGE").unwrap_or_default() }
 
+/// The file a login item starts: the AppImage itself, not its unpacked copy.
+fn launcher() -> PathBuf {
+    let image = app_image();
+    if image.is_empty() { current_exe() } else { PathBuf::from(image) }
+}
+
 #[cfg(windows)]
 mod registry {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
@@ -76,7 +82,7 @@ mod registry {
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
-fn login_command() -> String { format!("\"{}\" --tray", current_exe().display()) }
+fn login_command() -> String { format!("\"{}\" --tray", launcher().display()) }
 
 #[cfg(windows)]
 pub fn starts_at_login() -> bool {
@@ -125,7 +131,7 @@ pub fn desktop_exec(executable: &str) -> Option<String> {
 pub fn set_start_at_login(enabled: bool) -> bool {
     let Some(path) = login_entry() else { return false };
     if !enabled { return !path.exists() || fs::remove_file(&path).is_ok(); }
-    let Some(exec) = desktop_exec(&current_exe().to_string_lossy()) else { return false };
+    let Some(exec) = desktop_exec(&launcher().to_string_lossy()) else { return false };
     let Some(parent) = path.parent() else { return false };
     if fs::create_dir_all(parent).is_err() { return false; }
     let content = format!("[Desktop Entry]\nType=Application\nName=Mustela VPN\nExec={exec}\n");
@@ -175,18 +181,33 @@ pub fn run_installer(installer: &Path) -> bool {
     result as usize > 32
 }
 
-/// Runs the AppImage's service installer with the host's environment and
-/// returns its combined output on failure.
+/// A command that runs with the host's environment, not the AppImage runtime's.
 #[cfg(not(windows))]
-pub fn install_app_image() -> Result<(), String> {
-    use std::process::{Command, Stdio};
-    let launcher = PathBuf::from(std::env::var_os("APPDIR").unwrap_or_default()).join("AppRun");
-    let mut command = Command::new(&launcher);
-    command.args(["--install-gui", "--disconnect"]);
+fn host_command(program: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
     for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "APPIMAGE", "APPDIR", "TARGET_APPIMAGE", "MUSTELA_APPIMAGE",
         "APPIMAGE_EXTRACT_AND_RUN", "OWD", "ARGV0"] {
         command.env_remove(name);
     }
+    command
+}
+
+/// Starts the updated AppImage, which then updates the service without asking again.
+#[cfg(not(windows))]
+pub fn restart_app_image(image: &Path) -> bool {
+    use std::process::Stdio;
+    host_command(image).arg("--update-service").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .spawn().is_ok()
+}
+
+/// Runs the AppImage's service installer with the host's environment and
+/// returns its combined output on failure.
+#[cfg(not(windows))]
+pub fn install_app_image() -> Result<(), String> {
+    use std::process::Stdio;
+    let launcher = PathBuf::from(std::env::var_os("APPDIR").unwrap_or_default()).join("AppRun");
+    let mut command = host_command(&launcher);
+    command.args(["--install-gui", "--disconnect"]);
     command.env("APPIMAGE", app_image());
     let output = command.stdin(Stdio::null()).output()
         .map_err(|e| format!("Couldn’t start installation: {e}"))?;

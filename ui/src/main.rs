@@ -77,7 +77,17 @@ fn main() -> std::process::ExitCode {
     let Some(data) = diagnostics::data_directory().filter(|d| diagnostics::prepare_data_directory(d)) else {
         return run_message("Couldn’t open Mustela VPN", "The Mustela VPN data directory could not be opened safely.");
     };
-    let Some(_lock) = lock(&data.join("instance.lock")) else {
+    // A restart after an update waits for the previous copy to quit.
+    let restarted = args.iter().any(|a| a == "--update-service");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if restarted { 15 } else { 0 });
+    let instance = loop {
+        match lock(&data.join("instance.lock")) {
+            Some(file) => break Some(file),
+            None if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(250)),
+            None => break None,
+        }
+    };
+    let Some(_lock) = instance else {
         eprintln!("Mustela VPN is already running in the tray.");
         return std::process::ExitCode::SUCCESS;
     };
@@ -94,7 +104,7 @@ fn main() -> std::process::ExitCode {
 
     #[cfg(not(windows))]
     if !platform::app_image().is_empty() && platform::service_version().as_deref() != Some(app::VERSION) {
-        if let Some(code) = setup_service() { return code; }
+        if let Some(code) = setup_service(restarted) { return code; }
     }
 
     let logo = theme::decode(theme::LOGO);
@@ -127,14 +137,25 @@ fn run_message(title: &str, body: &str) -> std::process::ExitCode {
 
 /// The AppImage installs or updates the system service before the window opens.
 #[cfg(not(windows))]
-fn setup_service() -> Option<std::process::ExitCode> {
+fn setup_service(restarted: bool) -> Option<std::process::ExitCode> {
     let upgrade = std::path::Path::new(platform::INSTALLED_SERVICE).exists();
     let (title, body, action) = if upgrade {
         ("Update VPN service", "Update the separate VPN service. Any active Mustela VPN connection will disconnect.", "Update")
     } else {
         ("Set up Mustela VPN", "Install the separate system service for connections, DNS, and the kill switch.", "Set up")
     };
-    if dialog::show(title, body, Some(action)) != Some(true) { return Some(std::process::ExitCode::SUCCESS); }
+    // A restart from the update prompt was already approved.
+    if !(upgrade && restarted) && dialog::show(title, body, Some(action)) != Some(true) {
+        return Some(std::process::ExitCode::SUCCESS);
+    }
+    // A running service of an older release updates itself without an
+    // administrator prompt. Otherwise the installer asks for approval.
+    if upgrade && platform::service_version().is_some() {
+        match dialog::update_service() {
+            Ok(()) => return None,
+            Err(message) => diagnostics::warn(&format!("Service self-update failed: {message}")),
+        }
+    }
     match dialog::install() {
         Ok(()) => None,
         Err(message) => {
@@ -228,25 +249,42 @@ mod dialog {
             answer: Default::default(), work: None, palette: None }, title)
     }
 
-    /// Runs the AppImage's service installer behind a progress window.
+    /// Runs `work` behind a progress window and returns its result.
     #[cfg(not(windows))]
-    pub fn install() -> Result<(), String> {
+    fn progress(title: &str, body: &str, work: impl FnOnce() -> Result<(), String> + Send + 'static) -> Option<Result<(), String>> {
         let (sender, receiver) = std::sync::mpsc::channel();
         let error = Arc::new(Mutex::new(String::new()));
         let saved = error.clone();
         std::thread::spawn(move || {
-            let result = crate::platform::install_app_image();
+            let result = work();
             if let Err(message) = &result { *saved.lock().unwrap() = message.clone(); }
             let _ = sender.send(result);
         });
-        let finished = run(Dialog { title: "Setting up Mustela VPN".into(),
-            body: "Approve the system service change in your desktop’s authorization prompt.".into(), action: None,
-            answer: Default::default(), work: Some(receiver), palette: None }, "Setting up Mustela VPN");
+        let finished = run(Dialog { title: title.into(), body: body.into(), action: None,
+            answer: Default::default(), work: Some(receiver), palette: None }, title);
         let message = error.lock().unwrap().clone();
         match finished {
-            Some(true) => Ok(()),
-            _ if !message.is_empty() => Err(message),
-            _ => Err("Installation was cancelled or administrator authorization was unavailable.".into()),
+            Some(true) => Some(Ok(())),
+            _ if !message.is_empty() => Some(Err(message)),
+            _ => None,
         }
+    }
+
+    /// Runs the AppImage's service installer behind a progress window.
+    #[cfg(not(windows))]
+    pub fn install() -> Result<(), String> {
+        progress("Setting up Mustela VPN", "Approve the system service change in your desktop’s authorization prompt.",
+            crate::platform::install_app_image)
+            .unwrap_or_else(|| Err("Installation was cancelled or administrator authorization was unavailable.".into()))
+    }
+
+    /// Asks the running service to update itself to this release.
+    #[cfg(not(windows))]
+    pub fn update_service() -> Result<(), String> {
+        progress("Updating Mustela VPN", "Updating the VPN service…", || {
+            let reply = crate::app::invoke("service_update", "", "");
+            if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) { return Ok(()); }
+            Err(reply.get("message").and_then(|v| v.as_str()).unwrap_or("The service did not update.").to_owned())
+        }).unwrap_or_else(|| Err("The service update was interrupted.".into()))
     }
 }

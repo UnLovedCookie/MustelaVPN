@@ -130,6 +130,10 @@ pub struct App {
     pub(crate) initialized: bool,
     pub(crate) cancelling: bool,
     auto_connect_pending: bool,
+    /// The running connect came from auto-connect, so a failure is retried.
+    auto_connecting: bool,
+    auto_connect_retries: u32,
+    auto_connect_retry_at: Option<Instant>,
     firewall_armed: bool,
     pub(crate) dns_setup: DnsSetup,
     generation: u64,
@@ -163,7 +167,7 @@ pub struct App {
     pub(crate) offline_lock: bool,
     tor_setup: bool,
     auto_connect: bool,
-    start_login: Option<bool>,
+    start_login: bool,
     auto_update: bool,
     close_to_tray: bool,
     choosing_profile: bool,
@@ -275,6 +279,9 @@ impl App {
             initialized: false,
             cancelling: false,
             auto_connect_pending: !smoke && settings.flag("autoConnect", false),
+            auto_connecting: false,
+            auto_connect_retries: 0,
+            auto_connect_retry_at: None,
             firewall_armed: false,
             dns_setup: DnsSetup::Pending,
             generation: 0,
@@ -308,8 +315,7 @@ impl App {
             offline_lock: false,
             tor_setup: true,
             auto_connect: settings.flag("autoConnect", false),
-            start_login: (platform::app_image().is_empty() && !smoke).then(platform::starts_at_login)
-                .or_else(|| (platform::app_image().is_empty() && smoke).then_some(false)),
+            start_login: !smoke && platform::starts_at_login(),
             auto_update: settings.flag("autoUpdate", true),
             close_to_tray: settings.flag("closeToTray", true),
             choosing_profile: false,
@@ -322,7 +328,12 @@ impl App {
         if !VPN_PROVIDERS.contains(&app.selected_provider.as_str()) { app.selected_provider = default_provider().into(); }
         let provider = app.selected_provider.clone();
         app.select_provider(&provider);
+        // Auto-connect at login needs the login item.
+        app.auto_connect &= app.start_login || smoke;
+        app.auto_connect_pending &= app.auto_connect;
         if !smoke {
+            // Keep the login item pointing at this copy, for example after the AppImage moved.
+            if app.start_login { platform::set_start_at_login(true); }
             let now = Instant::now();
             app.poll_at = Some(now + app.poll_interval);
             app.startup_at = Some(now);
@@ -654,7 +665,10 @@ impl App {
         } else if self.dns_setup == DnsSetup::Confirmed || first_online { self.dns_setup = DnsSetup::Failed; }
         if self.auto_connect_pending && !self.operation_busy && self.intent == Intent::None && next != "unknown" {
             self.auto_connect_pending = false;
-            if next == "disconnected" { self.toggle_vpn(false); }
+            if next == "disconnected" {
+                self.toggle_vpn(false);
+                self.auto_connecting = self.operation_busy && self.intent == Intent::Connect;
+            }
         }
     }
 
@@ -690,6 +704,15 @@ impl App {
             self.intent = Intent::None;
             self.restart_after_disconnect = false;
             if action == "connect" && self.fall_back(a, b, &message) { return; }
+            // At login the network can come up after the app. Retry a few times before reporting it.
+            if action == "connect" && std::mem::take(&mut self.auto_connecting) && self.auto_connect_retries < 4 {
+                self.auto_connect_retries += 1;
+                let delay = 15 * u64::from(self.auto_connect_retries);
+                info(&format!("Auto-connect failed; retrying in {delay} s: {message}"));
+                self.auto_connect_retry_at = Some(Instant::now() + Duration::from_secs(delay));
+                self.poll();
+                return;
+            }
             self.error(&format!("{action}: {message}"));
         } else {
             if action.starts_with("warp_enroll") || (action == "wireguard_import" && a == "warp") {
@@ -810,6 +833,8 @@ impl App {
         }
         if self.operation_busy || self.choosing_profile || (!profile_saved && !self.view().power_enabled) { return; }
         self.auto_connect_pending = false;
+        self.auto_connecting = false;
+        self.auto_connect_retry_at = None;
         let down = active(&self.vpn_state) || self.intent == Intent::Connect;
         if !down && self.using_masque() { self.request_vpn(false); return; }
         if !down && self.using_wireguard() && self.vpn_state == "needs_setup" && !profile_saved {
@@ -820,6 +845,12 @@ impl App {
             return;
         }
         self.request_vpn(down);
+    }
+
+    fn cancel_auto_connect(&mut self) {
+        self.auto_connect_pending = false;
+        self.auto_connecting = false;
+        self.auto_connect_retry_at = None;
     }
 
     fn set_tab(&mut self, index: usize) {
@@ -869,10 +900,18 @@ impl App {
     #[cfg(windows)]
     fn offer_update(&mut self, release: String, manual: bool) {
         // Asked automatically once per release; Check for updates always asks.
-        if self.updating || (!manual && self.settings.string("declinedUpdate") == Some(release.as_str())) { return; }
+        if !manual && self.settings.string("declinedUpdate") == Some(release.as_str()) {
+            self.updates_label = "Update available".into();
+            return;
+        }
+        if self.updating { return; }
         let body = format!("Mustela VPN {} is available. You have {VERSION}.\n\nDownload and install it now? The VPN disconnects while it updates.", &release[1..]);
         self.prompt("Update available", &body, Some("Update"), "Cancel", move |app, accepted| {
-            if !accepted { app.settings.set("declinedUpdate", release); return; }
+            if !accepted {
+                app.settings.set("declinedUpdate", release);
+                app.updates_label = "Update available".into();
+                return;
+            }
             app.install_update(release);
         });
     }
@@ -907,12 +946,24 @@ impl App {
 
     #[cfg(not(windows))]
     fn offer_update(&mut self, release: String, manual: bool) {
-        if !manual { self.updates_label = "Update available".into(); return; }
+        // Asked automatically once per release; Check for updates always asks.
+        if !manual && self.settings.string("declinedUpdate") == Some(release.as_str()) {
+            self.updates_label = "Update available".into();
+            return;
+        }
         let image = platform::app_image();
-        let body = if image.is_empty() { format!("Download Mustela VPN {}?", &release[1..]) }
-            else { format!("Update to Mustela VPN {}? The current AppImage will keep its name and location.", &release[1..]) };
+        let body = if image.is_empty() {
+            format!("Mustela VPN {} is available. You have {VERSION}.\n\nDownload it now?", &release[1..])
+        } else {
+            format!("Mustela VPN {} is available. You have {VERSION}.\n\nUpdate now? The AppImage keeps its name and location, \
+                and the VPN disconnects while the service updates.", &release[1..])
+        };
         self.prompt("Update available", &body, Some(if image.is_empty() { "Download" } else { "Update" }), "Cancel",
-            move |app, accepted| if accepted { app.download_app_image(release) });
+            move |app, accepted| {
+                if accepted { app.download_app_image(release); return; }
+                app.settings.set("declinedUpdate", release);
+                app.updates_label = "Update available".into();
+            });
     }
 
     #[cfg(not(windows))]
@@ -959,9 +1010,17 @@ impl App {
                 app.error(&format!("Could not save the update to {}.", destination.display()));
                 return;
             }
-            let body = if replace { "The AppImage was updated in place. Quit and reopen Mustela VPN to apply the update.".to_owned() }
-                else { format!("Open the AppImage to install or update the system service.\n\n{}", destination.display()) };
-            app.tell("Update ready", &body);
+            if !replace {
+                app.tell("Update ready", &format!("Open the AppImage to install or update the system service.\n\n{}", destination.display()));
+                return;
+            }
+            app.prompt("Update ready", "Mustela VPN was updated. Restart it now to finish? The VPN service updates itself after the restart.",
+                Some("Restart now"), "Later", move |app, restart| {
+                    if !restart { return; }
+                    // The new copy updates the service without asking again.
+                    if platform::restart_app_image(&destination) { app.quit(); }
+                    else { app.error("Could not restart Mustela VPN. Quit and reopen it to finish the update."); }
+                });
         });
     }
 
@@ -1036,6 +1095,11 @@ impl App {
             self.refresh_regions();
         }
         if self.reconnect_at.is_some_and(|t| now >= t) { self.reconnect_at = None; self.refresh_connection(); }
+        if self.auto_connect_retry_at.is_some_and(|t| now >= t) {
+            self.auto_connect_retry_at = None;
+            self.auto_connect_pending = true;
+            self.poll();
+        }
         if self.update_tick_at.is_some_and(|t| now >= t) {
             self.update_tick_at = Some(now + Duration::from_secs(60));
             self.auto_update_tick();
@@ -1052,7 +1116,7 @@ impl App {
         if let Some(tray) = self.tray.as_mut() {
             tray.update(&format!("Mustela VPN · {}", view.text), view.tray_action, view.power_enabled);
         }
-        let mut next = [self.poll_at, self.reconnect_at, self.update_tick_at, self.startup_at].into_iter().flatten()
+        let mut next = [self.poll_at, self.reconnect_at, self.update_tick_at, self.startup_at, self.auto_connect_retry_at].into_iter().flatten()
             .min().map_or(Duration::from_secs(60), |t| t.saturating_duration_since(now));
         // The connected-for clock ticks every second.
         if view.show_duration { next = next.min(Duration::from_millis(250)); }
@@ -1344,22 +1408,33 @@ impl App {
             "Use Tor for provider setup while the kill switch blocks traffic. Updates use the VPN when connected or a scoped HTTPS exception when blocked.") {
             self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
         }
-        if self.switch_row(ui, panel, &mut y, "Auto-connect", self.auto_connect, true,
-            "Connect to the selected VPN when Mustela VPN starts.") {
-            self.auto_connect = !self.auto_connect;
-            self.settings.set_flag("autoConnect", self.auto_connect);
-            if !self.auto_connect { self.auto_connect_pending = false; }
+        if self.switch_row(ui, panel, &mut y, "Start at login", self.start_login, true, "Start Mustela VPN in the system tray when you log in.") {
+            let enabled = !self.start_login;
+            if self.smoke || platform::set_start_at_login(enabled) {
+                self.start_login = enabled;
+                if !enabled && self.auto_connect {
+                    self.auto_connect = false;
+                    self.settings.set_flag("autoConnect", false);
+                    self.cancel_auto_connect();
+                }
+            } else { self.error("Could not update the Mustela VPN autostart entry."); }
         }
-        if let Some(on) = self.start_login {
-            if self.switch_row(ui, panel, &mut y, "Start at login", on, true, "Start Mustela VPN in the system tray when you log in.") {
-                if self.smoke || platform::set_start_at_login(!on) { self.start_login = Some(!on); }
-                else { self.error("Could not update the Mustela VPN autostart entry."); }
+        if self.switch_row(ui, panel, &mut y, "Auto-connect at login", self.auto_connect, true,
+            "Start Mustela VPN when you log in and connect to the selected VPN.") {
+            let enabled = !self.auto_connect;
+            // Auto-connect needs the login item, so turning it on adds one.
+            if enabled && !self.smoke && !platform::set_start_at_login(true) {
+                self.error("Could not add Mustela VPN to the apps that start at login.");
+            } else {
+                if enabled { self.start_login = true; } else { self.cancel_auto_connect(); }
+                self.auto_connect = enabled;
+                self.settings.set_flag("autoConnect", enabled);
             }
         }
-        let (update_label, update_tip) = if cfg!(windows) {
-            ("Auto update", "Check for new versions automatically and offer to install them. Administrator approval is still required.")
-        } else { ("Auto check for updates", "Check for new Mustela VPN releases.") };
-        if self.switch_row(ui, panel, &mut y, update_label, self.auto_update, true, update_tip) {
+        let update_tip = if cfg!(windows) {
+            "Check for new versions automatically and offer to install them. Administrator approval is still required."
+        } else { "Check for new versions automatically and offer to install them. The VPN service updates itself." };
+        if self.switch_row(ui, panel, &mut y, "Auto update", self.auto_update, true, update_tip) {
             self.auto_update = !self.auto_update;
             self.settings.set_flag("autoUpdate", self.auto_update);
             if self.auto_update { self.update_checked = None; self.update_tick_at = Some(Instant::now()); }

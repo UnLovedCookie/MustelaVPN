@@ -17,7 +17,7 @@ static FIREWALL_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const MAX_REQUEST: u64 = 32_768;
 
 /// The desktop user the installer authorized: a UID on Linux, a SID on Windows.
-fn owner() -> Option<String> {
+pub(crate) fn owner() -> Option<String> {
     let owner = fs::read_to_string(sys::path(OWNER_FILE)).ok()?.trim().to_owned();
     let valid = if cfg!(windows) { owner.starts_with("S-1-") && owner != "S-1-5-18" }
         else { owner.parse::<u32>().is_ok_and(|uid| uid != 0) };
@@ -57,7 +57,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         }
         format!("Mustela VPN firewall service is unavailable: {e}")
     })?;
-    let seconds = if message.starts_with("release-download ") { 400 }
+    let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 400 }
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         { 90 } else { 16 };
@@ -429,6 +429,16 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         thread::spawn(move || {
                             let reply = crate::attempt::scoped(stream.source(), || crate::update::stage(&args))
                                 .map(|path| format!("data\n{}", path.display()))
+                                .unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
+                    if let Some(tag) = request.as_deref().and_then(|message| message.strip_prefix("service-update ")) {
+                        let tag = tag.to_owned();
+                        thread::spawn(move || {
+                            let reply = crate::attempt::scoped(stream.source(), || crate::update::update_service(&tag))
+                                .map(|()| String::from("ok"))
                                 .unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
