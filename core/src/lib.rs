@@ -48,6 +48,8 @@ pub const LAYER_TUNNEL: &str = "mustela1";
 #[cfg(windows)]
 pub const LAYER_TUNNEL: &str = "MustelaVPN-Entry";
 const SHORT: u64 = 5;
+/// The release version, shared by the desktop app and the service.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn wait_for_release(name: &str, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
