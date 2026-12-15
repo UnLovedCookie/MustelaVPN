@@ -309,7 +309,7 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
             // sign-in renewed for the life of the tunnel.
             crate::proton::start_refresh(device);
             // Proton is verified by reaching any non-Cloudflare site through the tunnel.
-            probe_reachable(r, device)
+            probe_reachable(device)
         }
     }
 }
@@ -333,26 +333,32 @@ fn probe_cloudflare<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
 }
 
 /// Egress check that passes when any of several non-Cloudflare sites answers
-/// through the tunnel.
-fn probe_reachable<R: Runner>(r: &R, device: &str) -> Result<(), String> {
+/// through the tunnel. The sites are tried at once and the first answer wins:
+/// a Proton server sometimes cuts one site's TLS while the others load, and
+/// trying them in turn spent up to 4 s on each failure.
+fn probe_reachable(device: &str) -> Result<(), String> {
     let interface = curl_interface(device)?;
-    let revocation: &[&str] = if cfg!(windows) { &["--ssl-no-revoke"] } else { &[] };
     // Proton's exit colo is not read from these sites, so clear any stale value.
     let _ = fs::remove_file(crate::sys::path(EXIT));
-    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
-    let mut last = String::new();
+    let (results, answers) = std::sync::mpsc::channel();
     for point in &PROTON_CHECKPOINTS {
-        let mut args = vec!["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error", "--output", sink];
-        args.extend_from_slice(revocation);
-        args.extend_from_slice(&["--interface", &interface, "--resolve", point.addresses,
-            "--connect-timeout", "3", "--max-time", "4", point.url]);
-        let start = std::time::Instant::now();
-        let result = checked(r, "curl", &args, 5);
-        crate::timing(&format!("egress check via {}", point.host), start);
-        match result {
-            Ok(_) => return Ok(()),
-            Err(error) => last = format!("{} ({error})", point.host),
-        }
+        let (results, interface) = (results.clone(), interface.clone());
+        std::thread::spawn(move || {
+            let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            let mut args = vec!["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error", "--output", sink];
+            if cfg!(windows) { args.push("--ssl-no-revoke"); }
+            args.extend_from_slice(&["--interface", &interface, "--resolve", point.addresses,
+                "--connect-timeout", "3", "--max-time", "4", point.url]);
+            let start = std::time::Instant::now();
+            let result = checked(&crate::System, "curl", &args, 5);
+            crate::timing(&format!("egress check via {}", point.host), start);
+            let _ = results.send(result.map_err(|error| format!("{} ({error})", point.host)));
+        });
+    }
+    drop(results);
+    let mut last = String::new();
+    for result in answers {
+        match result { Ok(_) => return Ok(()), Err(error) => last = error }
     }
     Err(format!("Could not verify egress through the Proton tunnel. Last check: {last}"))
 }
