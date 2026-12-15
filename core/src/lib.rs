@@ -373,6 +373,9 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
             Some(_) => return Err("Invalid firewall setting.".into()),
             None => (dns, false),
         };
+        if provider == "warp" && entry.is_some() && protocol != "masque" {
+            return Err("Cloudflare WARP runs inside Proton Stealth over MASQUE only.".into());
+        }
         let custom=mode!="default";
         if custom && !dns::valid_mode(mode) { return Err("Invalid VPN DNS mode.".into()); }
         let service_ready = (openvpn || custom) && dns_setup::ready(runner);
@@ -391,12 +394,24 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
                 if !kill_switch::available(){return Err("MASQUE requires the Mustela VPN system service. Run install.sh.".into());}
+                // Through Proton Stealth, the layer first carries the WARP
+                // server's address; MASQUE then connects through it.
+                if entry.is_some() {
+                    let endpoint=kill_switch::read_service_data(masque::ENDPOINT_REQUEST)?;
+                    let endpoint: std::net::SocketAddr=endpoint.trim().parse().map_err(|_| "Invalid MASQUE endpoint returned by the service.")?;
+                    layer::open(entry, provider, &[endpoint], guard)?;
+                }
                 if let Err(error) = kill_switch::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"})) {
+                    layer::close();
                     kill_switch::after_disconnect()?;
                     return Err(error);
                 }
                 let (uuid,_)=masque::active().ok_or("MASQUE disconnected during activation.")?;
-                ("MASQUE tunnel egress verified.".into(),uuid)
+                let message=match entry {
+                    Some(entry) => format!("MASQUE tunnel egress verified. Cloudflare sees {}'s address, not yours.", entry.title()),
+                    None => "MASQUE tunnel egress verified.".into(),
+                };
+                (message,uuid)
             }
             "riseup" => {
                 if !riseup::valid_region(region) || !matches!(protocol, "udp" | "tcp") {
@@ -503,7 +518,8 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     if !matches!(provider, "warp" | "proton" | "riseup" | "vpngate") { return Err("Unknown VPN provider".into()); }
     let device = TUNNEL;
     if tunnel_has_ipv4_route(r,device) {
-        if masque::active().is_some() {kill_switch::request(&format!("live-masque {device}"))?;}
+        // Inside an entry layer, the recorded rule admits the layer's server instead.
+        if masque::active().is_some() && !layer::layered() {kill_switch::request(&format!("live-masque {device}"))?;}
         else {
             let rule=std::fs::read_to_string(user::data_dir()?.join(format!("{device}.firewall")))
                 .map_err(|_|"Reconnect once with this version to record the tunnel endpoints.")?;

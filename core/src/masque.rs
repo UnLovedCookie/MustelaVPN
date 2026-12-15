@@ -47,12 +47,15 @@ mod native {
 
     /// Connects and creates the tunnel device: the full tunnel, or with
     /// `layer` set, an entry layer on its own adapter that carries another VPN.
-    pub fn start(layer: bool) -> Result<(),String> {
+    /// With `inside` set the full tunnel runs inside an entry layer (Proton
+    /// Stealth), so its QUIC socket follows the layer's routes instead of
+    /// being bound to the physical uplink.
+    pub fn start(layer: bool, inside: bool) -> Result<(),String> {
         let mut current = SESSION.lock().map_err(|_| "MASQUE state unavailable")?;
         if current.as_ref().is_some_and(|session| !session.finished()) { return Err("MASQUE is already active".into()); }
         if let Some(session) = current.take() { session.end(); }
         let identity = Identity::load()?;
-        let uplink = crate::sys::transport::uplink(identity.endpoint)?;
+        let uplink = if inside { None } else { Some(crate::sys::transport::uplink(identity.endpoint)?) };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
             .build().map_err(|error| error.to_string())?;
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
@@ -71,7 +74,9 @@ mod native {
                 () = cancelled => Err(crate::attempt::CANCELLED.to_owned()),
             }
         })?;
-        crate::sys::transport::bind_uplink(socket2::SockRef::from(&outer), &uplink).map_err(|error| error.to_string())?;
+        if let Some(uplink) = &uplink {
+            crate::sys::transport::bind_uplink(socket2::SockRef::from(&outer), uplink).map_err(|error| error.to_string())?;
+        }
         let name = if layer { crate::LAYER_TUNNEL } else { crate::TUNNEL };
         let tun = { let _context = runtime.enter(); crate::sys::transport::open_tun(name)? };
         #[cfg(unix)]
@@ -123,7 +128,7 @@ mod native {
 mod native {
     const UNAVAILABLE: &str = "No live MASQUE transport in unit tests";
     pub fn endpoint() -> Result<String,String> { Err(UNAVAILABLE.into()) }
-    pub fn start(_: bool) -> Result<(),String> { Err(UNAVAILABLE.into()) }
+    pub fn start(_: bool, _: bool) -> Result<(),String> { Err(UNAVAILABLE.into()) }
     pub fn stop() {}
 }
 pub fn active() -> Option<(String,String)> {
@@ -192,15 +197,19 @@ fn configure(identity: &crate::connect_ip::Identity, name: &str, layer: bool) ->
 pub fn start(mode:&str,guard:bool) -> Result<(),String> {
     if mode!="default" && !dns::valid_mode(mode) {return Err("Invalid DNS mode.".into());}
     if !guard && kill_switch::armed() {return Err("Firewall protection is active.".into());}
-    if crate::gota::active().is_some() || crate::openvpn::active().is_some() {
+    // Inside a Proton Stealth entry layer, the layer already runs on its own
+    // adapter and carries the WARP server's address.
+    let inside=crate::gota::layered_stealth();
+    if (crate::gota::active().is_some() && !inside) || crate::openvpn::active().is_some() {
         return Err("Disconnect the existing tunnel first.".into());
     }
     crate::ensure_nm_clear(&System)?;
     if !crate::tunnel_released(DEVICE){return Err("MASQUE interface already exists.".into());}
     let addr=endpoint()?;
-    if guard { kill_switch::service_arm(DEVICE,addr)?; }
+    // The layer's firewall already admits the entry server and both adapters.
+    if guard && !inside { kill_switch::service_arm(DEVICE,addr)?; }
     crate::attempt::check()?;
-    native::start(false)?;
+    native::start(false,inside)?;
     let result=(|| {
         crate::attempt::check()?;
         #[cfg(windows)]
@@ -241,7 +250,7 @@ pub fn start_layer(list:&str) -> Result<(),String> {
         return Err("The entry layer cannot reach its own server through itself.".into());
     }
     crate::attempt::check()?;
-    native::start(true)?;
+    native::start(true,false)?;
     let result=(|| {
         crate::attempt::check()?;
         #[cfg(windows)]

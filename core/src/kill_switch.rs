@@ -365,6 +365,8 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
     if message == "masque-stop" {
         let tunnel = crate::masque::stop();
+        // A MASQUE exit may run inside a Proton Stealth entry layer.
+        let tunnel = tunnel.and_then(|()| crate::layer::stop_service());
         let firewall = after_disconnect_service();
         return tunnel.and(firewall).and(crate::routing_service::cleanup());
     }
