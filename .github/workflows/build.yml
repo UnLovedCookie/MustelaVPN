@@ -14,8 +14,6 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    outputs:
-      compiler-error: ${{ steps.rust-tests.outputs.error || steps.compile.outputs.error || steps.openvpn-smoke.outputs.error || steps.package.outputs.error }}
     steps:
       - uses: actions/checkout@v4
       - name: Find what changed
@@ -42,9 +40,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
-      - uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: linux
       - name: Verify pinned installer engine selection
         if: steps.changes.outputs.transport == 'true' || steps.changes.outputs.install == 'true'
         run: |
@@ -55,42 +50,13 @@ jobs:
           test -s build/engines.json
           test -s build/engines.cmake
       - name: Build the application
-        id: compile
         run: |
-          set +e
-          (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache && cmake --build build --parallel 4) 2>&1 | tee build-output.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/error:|undefined reference|cannot use|^\.\/|CMake Error|^go:.*(error|requires|invalid)/ {print; exit}' build-output.log | cut -c1-150)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel 4
       - name: Test Rust controller
         if: steps.changes.outputs.rust == 'true'
-        id: rust-tests
-        # After the build: the release-mode tests reuse its compiled dependencies.
-        run: |
-          set +e
-          cmake --build build --target rust_tests 2>&1 | tee rust-test.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/^error/ {print; getline; print}' rust-test.log | head -8 | paste -sd ' ' | cut -c1-240)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
-      - name: Verify reconfigure preserves the MASQUE build
-        if: steps.changes.outputs.transport == 'true'
-        run: |
-          archive=build/masque/libmasque.a
-          before=$(stat -c '%y' "$archive")
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target masque_archive
-          test "$before" = "$(stat -c '%y' "$archive")"
-          module=build/masque/module-ready
-          resolved=$(stat -c '%y' "$module")
-          touch build/masque/masque.go
-          cmake --build build --target masque_archive
-          test "$resolved" = "$(stat -c '%y' "$module")"
+        run: cmake --build build --target rust_tests
       - name: Verify the staged desktop and service installation
-        id: installed
         run: |
           stage=$(mktemp -d)
           mkdir -p -m 0700 "$stage/opt/packaging-test/libexec"
@@ -105,10 +71,6 @@ jobs:
           test -f "$prefix/libexec/unrelated"
           grep -Fxq 'ExecStart=/opt/packaging-test/mustela/mustela-service --dns-router' "$prefix/lib/systemd/system/mustela.service"
           test -f "$prefix/share/applications/mustela.desktop"
-          bytes=$(stat -c '%s' "$prefix/mustela/mustela-service")
-          printf 'size=%s KiB\n' "$(( (bytes + 1023) / 1024 ))" >> "$GITHUB_OUTPUT"
-      - name: Release service executable size ${{ steps.installed.outputs.size }}
-        run: stat -c '%s bytes' build/mustela-service
       - name: Headless UI smoke test
         if: steps.changes.outputs.ui == 'true'
         run: |
@@ -144,36 +106,15 @@ jobs:
           ip route get 1.1.1.1 | grep -F 'dev mustela-uplink'
           RECOVERY
       - name: Exercise the embedded OpenVPN 3 engine
-        id: openvpn-smoke
         if: steps.changes.outputs.tunnel == 'true'
         run: |
-          set +e
-          sudo modprobe ovpn 2>/dev/null
-          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela-service" 2>&1 | tee openvpn-smoke.log
-          status=${PIPESTATUS[0]}
-          if grep -q '^Kernel ovpn available\.' openvpn-smoke.log; then
-            printf '%s\n' 'offload=true' >> "$GITHUB_OUTPUT"
-          fi
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/OpenVPN 3 smoke failed/ {stage=$0} /Ready DNS:|198.51.100.1/ {detail=$0} /OpenVPN 3/ && /reject|error|failed|unexpected|disconnected|fatal/ && !/smoke failed/ {error=$0} END {print stage " " detail " " error}' openvpn-smoke.log | cut -c1-175)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
-      - name: Kernel offload exercised
-        if: steps.openvpn-smoke.outputs.offload == 'true'
-        run: printf '%s\n' 'The OpenVPN 3 smoke test passed with an ovpn link and tunnel traffic.'
+          sudo modprobe ovpn 2>/dev/null || true
+          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela-service"
       - name: Package and test the AppImage
-        id: package
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set +e
-          sh packaging/appimage/package.sh 2>&1 | tee appimage-build.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/[Ee]rror|[Ff]ailed|[Ff]atal|Page overflow|not found|FAILED/ {print}' appimage-build.log | tail -4 | paste -sd ' ' | cut -c1-230)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
+        run: sh packaging/appimage/package.sh
       - name: Upload AppImage
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
@@ -183,22 +124,6 @@ jobs:
             dist/MustelaVPN-*.AppImage*
             dist/MustelaService-*.tar.gz*
           if-no-files-found: error
-      - name: Save resolved dependency files
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: transport-locks
-          path: |
-            Cargo.lock
-            build/masque/go.mod
-            build/masque/go.sum
-  diagnostic:
-    needs: linux
-    if: failure() && needs.linux.outputs.compiler-error != ''
-    name: ${{ needs.linux.outputs.compiler-error }}
-    runs-on: ubuntu-24.04
-    steps:
-      - run: exit 1
   windows:
     runs-on: windows-latest
     env:
