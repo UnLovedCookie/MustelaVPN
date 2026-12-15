@@ -302,7 +302,9 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
             // Proton jails a new guest peer until the client authenticates to
             // the per-server local agent; without this, the egress check below
             // fails on a tunnel that is otherwise up.
+            let start = std::time::Instant::now();
             crate::proton::agent_signin(device)?;
+            crate::timing("Proton local-agent sign-in", start);
             // Proton's guest certificate expires within a day; keep it and the
             // sign-in renewed for the life of the tunnel.
             crate::proton::start_refresh(device);
@@ -344,7 +346,10 @@ fn probe_reachable<R: Runner>(r: &R, device: &str) -> Result<(), String> {
         args.extend_from_slice(revocation);
         args.extend_from_slice(&["--interface", &interface, "--resolve", point.addresses,
             "--connect-timeout", "3", "--max-time", "4", point.url]);
-        match checked(r, "curl", &args, 5) {
+        let start = std::time::Instant::now();
+        let result = checked(r, "curl", &args, 5);
+        crate::timing(&format!("egress check via {}", point.host), start);
+        match result {
             Ok(_) => return Ok(()),
             Err(error) => last = format!("{} ({error})", point.host),
         }

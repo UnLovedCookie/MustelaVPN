@@ -280,9 +280,15 @@ fn cached_guest() -> Result<Guest, String> {
         }
     }
     let (secret, public_pem, seed) = key_pair()?;
+    let start = Instant::now();
     let (uid, access, refresh) = guest_session()?;
+    crate::timing("Proton guest session over Tor", start);
+    let step = Instant::now();
     let cert = register_key(&uid, &access, &public_pem)?;
+    crate::timing("Proton certificate over Tor", step);
+    let step = Instant::now();
     let logicals = free_logicals(&uid, &access)?;
+    crate::timing("Proton server list over Tor", step);
     let guest = Guest {
         secret, cert, seed, logicals, uid, access, refresh, public_pem, at: Instant::now(),
     };
@@ -384,7 +390,9 @@ fn pick_server(logicals: &Json, region: &str, probe: bool) -> Result<Server, Str
 /// The distinct free-tier regions, as a JSON reply for the desktop: each a
 /// country id, display name and online-server count, sorted by name.
 pub(crate) fn regions() -> Result<String, String> {
+    let start = Instant::now();
     let guest = cached_guest()?;
+    crate::timing("Proton guest sign-up (cached when quick)", start);
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
     let mut countries: Vec<(String, u32)> = Vec::new();
@@ -444,7 +452,9 @@ pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str, stealth: bool
     let guest = cached_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     if another { skip_last_pick(); }
+    let start = Instant::now();
     let server = pick_server(&list, region, crate::fastest::can_probe(false))?;
+    crate::timing("Proton server choice", start);
     crate::wireguard::validate(&config_profile(&guest.secret, &server, stealth))
 }
 
