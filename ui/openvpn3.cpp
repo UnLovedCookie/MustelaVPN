@@ -9,6 +9,8 @@
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <thread>
 #include <cstdio>
@@ -16,6 +18,7 @@
 #include <iostream>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
@@ -69,6 +72,20 @@ public:
     void acc_event(const AppCustomControlMessageEvent &) override {}
     void external_pki_cert_request(ExternalPKICertRequest &request) override { request.error = true; }
     void external_pki_sign_request(ExternalPKISignRequest &request) override { request.error = true; }
+
+    // OpenVPN 3 hands over each transport socket before it connects. A TCP
+    // tunnel asks for BBR (BBRv3 where the kernel carries it), which keeps its
+    // rate on lossy links where CUBIC backs off. Without BBR the socket keeps
+    // the system default; the system setting itself is left alone.
+    bool socket_protect(openvpn_io::detail::socket_type socket, std::string, bool) override {
+        int type = 0;
+        socklen_t size = sizeof type;
+        if (getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &size) == 0 && type == SOCK_STREAM) {
+            constexpr char bbr[] = "bbr";
+            (void)setsockopt(socket, IPPROTO_TCP, TCP_CONGESTION, bbr, sizeof bbr - 1);
+        }
+        return true;
+    }
 
     void event(const Event &event) override {
         constexpr std::string_view capture = "TUN_BUILDER_CAPTURE:";

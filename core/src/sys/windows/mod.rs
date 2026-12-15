@@ -177,6 +177,10 @@ pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
 pub(crate) fn time_zone() -> Option<String> { None }
 pub(crate) fn mark_socket(_: socket2::SockRef<'_>, _: u32) -> io::Result<()> { Ok(()) }
 
+/// Windows chooses congestion control per TCP template for the whole system
+/// (`netsh int tcp set supplemental`), not per socket, so sockets keep it.
+pub(crate) fn use_bbr(_: socket2::SockRef<'_>) {}
+
 /// Sends a socket's traffic out of the named adapter.
 pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, ipv6: bool) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET};
