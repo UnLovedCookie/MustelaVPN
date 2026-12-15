@@ -16,7 +16,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use curve25519_dalek::edwards::EdwardsPoint;
 use sha2::{Digest, Sha512};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub(crate) const HOST: &str = "vpn-api.proton.me";
@@ -49,11 +49,12 @@ fn challenge_frame() -> String {
 /// Generate an Ed25519 identity. Returns the WireGuard private key (the
 /// clamped X25519 scalar, base64) and the matching Ed25519 public key in PEM,
 /// which is what Proton signs into the certificate.
-fn key_pair() -> Result<(String, String), String> {
+fn key_pair() -> Result<(String, String, [u8; 32]), String> {
     let mut seed = [0u8; 32];
     crate::sys::random(&mut seed)
         .map_err(|error| format!("Could not generate a Proton key: {error}"))?;
-    Ok(derive(&seed))
+    let (secret, pem) = derive(&seed);
+    Ok((secret, pem, seed))
 }
 
 /// Derive the WireGuard private key and Ed25519 public-key PEM from a 32-byte
@@ -178,15 +179,15 @@ fn guest_session() -> Result<(String, String), String> {
 }
 
 /// Register the WireGuard key with Proton by requesting a certificate for it.
-/// The certificate body itself is not needed for WireGuard; the call is what
-/// authorises the key on the servers.
-fn register_key(uid: &str, access: &str, public_pem: &str) -> Result<(), String> {
+/// The call authorises the key on the servers, and the returned certificate is
+/// the client credential for the per-server local agent (see `agent_signin`),
+/// so it is kept rather than discarded.
+fn register_key(uid: &str, access: &str, public_pem: &str) -> Result<String, String> {
     let payload = format!(r#"{{"ClientPublicKey":{},"Duration":{}}}"#,
         quote(public_pem), quote(&format!("{DURATION_MIN} min")));
     let response = request("/vpn/v1/certificate", http::Method::POST, uid, access, &payload)?;
     // A signed certificate confirms the key is registered.
-    text(&response, "Certificate")?;
-    Ok(())
+    Ok(text(&response, "Certificate")?.to_owned())
 }
 
 /// A free WireGuard server to connect to: its entry IP and X25519 public key.
@@ -214,6 +215,12 @@ fn free_logicals(uid: &str, access: &str) -> Result<String, String> {
 struct Guest {
     /// The WireGuard private key whose public half is registered with Proton.
     secret: String,
+    /// The certificate Proton signed for this key, the client credential for
+    /// the local agent that clears the new peer's jail.
+    cert: String,
+    /// The 32-byte Ed25519 seed behind the certificate, for the agent's
+    /// PKCS#8 client key.
+    seed: [u8; 32],
     /// The raw free-tier logicals JSON, reparsed on use.
     logicals: String,
     at: Instant,
@@ -239,11 +246,11 @@ fn cached_guest() -> Result<Guest, String> {
             return Ok(guest);
         }
     }
-    let (secret, public_pem) = key_pair()?;
+    let (secret, public_pem, seed) = key_pair()?;
     let (uid, access) = guest_session()?;
-    register_key(&uid, &access, &public_pem)?;
+    let cert = register_key(&uid, &access, &public_pem)?;
     let logicals = free_logicals(&uid, &access)?;
-    let guest = Guest { secret, logicals, at: Instant::now() };
+    let guest = Guest { secret, cert, seed, logicals, at: Instant::now() };
     *cache() = Some(guest.clone());
     Ok(guest)
 }
@@ -355,6 +362,167 @@ pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str) -> Result<Str
     crate::wireguard::validate(&config_profile(&guest.secret, &server, WG_PORT))
 }
 
+/// The per-server local agent, reached through the tunnel once it is up.
+const AGENT_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 2, 0, 1);
+const AGENT_PORT: u16 = 65432;
+/// How long to wait for the local agent to report the peer is out of jail.
+const AGENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Clear the jail Proton puts a new guest WireGuard peer in. Until the client
+/// authenticates to the per-server local agent with the enrollment
+/// certificate, Proton drops most of the peer's traffic, so the egress probe
+/// fails on an otherwise working tunnel. This connects to the agent over mTLS
+/// inside the tunnel and returns once it reports the peer connected and
+/// unjailed. `device` is the tunnel interface, so the connection routes
+/// through Proton rather than the normal uplink.
+pub(crate) fn agent_signin(device: &str) -> Result<(), String> {
+    let guest = cache().clone().ok_or("No Proton guest session to authenticate.")?;
+    if guest.cert.is_empty() { return Err("Proton enrollment returned no certificate.".into()); }
+    let config = agent_tls(&guest)?;
+    let device = device.to_owned();
+    crate::control_http::wait(AGENT_TIMEOUT, async move {
+        use tokio::io::AsyncReadExt;
+        let socket = tokio::net::TcpSocket::new_v4().map_err(|e| e.to_string())?;
+        crate::sys::bind_device(socket2::SockRef::from(&socket), &device, false)
+            .map_err(|e| format!("Could not bind the local-agent socket to the tunnel: {e}"))?;
+        let stream = socket.connect((AGENT_IP, AGENT_PORT).into()).await
+            .map_err(|e| format!("Could not reach the Proton local agent: {e}"))?;
+        let name = rustls::pki_types::ServerName::IpAddress(AGENT_IP.into());
+        let mut tls = tokio_rustls::TlsConnector::from(config).connect(name, stream).await
+            .map_err(|e| format!("Local-agent TLS handshake failed: {e}"))?;
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = tls.read(&mut chunk).await
+                .map_err(|e| format!("Local-agent read failed: {e}"))?;
+            if read == 0 { return Err("The Proton local agent closed before clearing the jail.".into()); }
+            buffer.extend_from_slice(&chunk[..read]);
+            if buffer.len() > 64 * 1024 { return Err("The Proton local agent sent too much data.".into()); }
+            if agent_ready(&buffer) { return Ok(()); }
+        }
+    })
+}
+
+/// True once an agent status message in `buffer` reports the peer connected and
+/// not jailed. Messages are JSON; the exact framing varies, so every line and
+/// the whole payload are tried.
+fn agent_ready(buffer: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(buffer);
+    text.split(['\n', '\r']).map(str::trim).filter(|line| !line.is_empty())
+        .chain(std::iter::once(text.trim()))
+        .filter_map(|piece| json::parse(piece).ok())
+        .any(|status| connected_and_free(&status))
+}
+
+/// Whether a local-agent status object says the peer is connected and unjailed.
+fn connected_and_free(status: &Json) -> bool {
+    let state = status.get("State").or_else(|| status.get("state")).and_then(Json::text);
+    let jailed = match status.get("Jailed").or_else(|| status.get("jailed")).or_else(|| status.get("jail")) {
+        Some(Json::Bool(flag)) => *flag,
+        Some(Json::Number(value)) => *value != 0.0,
+        _ => false,
+    };
+    state.is_some_and(|state| state.eq_ignore_ascii_case("connected")) && !jailed
+}
+
+/// A TLS client config for the local agent: the enrollment certificate and its
+/// Ed25519 key as client credentials, and a verifier scoped to Proton. The
+/// agent sits on a fixed private address inside the tunnel we just built, so a
+/// public PKI root does not apply; the verifier requires the server
+/// certificate to be Proton's (its DER names "ProtonVPN") and still checks the
+/// handshake signature cryptographically.
+fn agent_tls(guest: &Guest) -> Result<Arc<rustls::ClientConfig>, String> {
+    let certs = pem_certificates(&guest.cert)?;
+    let key = pkcs8_key(&guest.seed);
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(ProtonAgentVerifier {
+        algorithms: provider.signature_verification_algorithms,
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("Local-agent TLS setup failed: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_client_auth_cert(certs, key.into())
+        .map_err(|e| format!("Local-agent client certificate rejected: {e}"))?;
+    Ok(Arc::new(config))
+}
+
+/// Extract every certificate from a PEM chain as DER.
+fn pem_certificates(pem: &str) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut certificates = Vec::new();
+    let mut rest = pem;
+    while let Some(start) = rest.find(BEGIN) {
+        let body = &rest[start + BEGIN.len()..];
+        let end = body.find(END).ok_or("Malformed Proton certificate.")?;
+        let base64: String = body[..end].chars().filter(|c| !c.is_whitespace()).collect();
+        let der = STANDARD.decode(&base64).map_err(|_| "Invalid Proton certificate encoding.")?;
+        certificates.push(rustls::pki_types::CertificateDer::from(der));
+        rest = &body[end + END.len()..];
+    }
+    if certificates.is_empty() { return Err("Proton returned no certificate.".into()); }
+    Ok(certificates)
+}
+
+/// Wrap a 32-byte Ed25519 seed as a PKCS#8 private key (the form rustls wants
+/// for client auth).
+fn pkcs8_key(seed: &[u8; 32]) -> rustls::pki_types::PrivatePkcs8KeyDer<'static> {
+    // PKCS#8 PrivateKeyInfo prefix for an Ed25519 key, then the 32-byte seed.
+    const PREFIX: [u8; 16] =
+        [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20];
+    let mut der = Vec::with_capacity(PREFIX.len() + seed.len());
+    der.extend_from_slice(&PREFIX);
+    der.extend_from_slice(seed);
+    rustls::pki_types::PrivatePkcs8KeyDer::from(der)
+}
+
+/// A certificate verifier scoped to the Proton local agent: it accepts the
+/// server certificate only when its DER names ProtonVPN, and otherwise defers
+/// to the crypto provider for the handshake-signature checks.
+#[derive(Debug)]
+struct ProtonAgentVerifier {
+    algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl rustls::client::danger::ServerCertVerifier for ProtonAgentVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref().windows(PROTON_NAME.len()).any(|window| window == PROTON_NAME) {
+            Ok(rustls::client::danger::ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("The local-agent certificate is not Proton's.".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+const PROTON_NAME: &[u8] = b"ProtonVPN";
+
 /// A display name for an ISO 3166-1 alpha-2 country code (lowercased). Covers
 /// the countries Proton's free tier has offered plus common ones; an unmapped
 /// code falls back to its uppercase form so a new region still shows.
@@ -425,6 +593,36 @@ mod tests {
         assert!(version.unwrap_err().contains("Update Mustela VPN"));
         let other = check(reply(500, r#"{"Error":"boom"}"#), crate::control_http::LIMIT);
         assert!(other.unwrap_err().contains("HTTP 500: boom"));
+    }
+
+    #[test]
+    fn agent_status_requires_connected_and_unjailed() {
+        // Connected and not jailed, in either field casing, clears the jail.
+        assert!(agent_ready(br#"{"state":"connected","jail":false}"#));
+        assert!(agent_ready(b"{\"features\":{}}\n{\"State\":\"Connected\",\"Jailed\":0}\n"));
+        // Still jailed, or not yet connected, does not.
+        assert!(!agent_ready(br#"{"state":"connected","jail":true}"#));
+        assert!(!agent_ready(br#"{"state":"connecting","jail":false}"#));
+        assert!(!agent_ready(b"not json yet"));
+    }
+
+    #[test]
+    fn pkcs8_wraps_the_ed25519_seed() {
+        let key = pkcs8_key(&[9u8; 32]);
+        let der = key.secret_pkcs8_der();
+        assert_eq!(der.len(), 48);
+        assert_eq!(&der[..16], &[0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]);
+        assert_eq!(&der[16..], &[9u8; 32]);
+    }
+
+    #[test]
+    fn pem_chain_parses_and_rejects_junk() {
+        let der = [0x30, 0x03, 0x02, 0x01, 0x05];
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n", STANDARD.encode(der));
+        let certs = pem_certificates(&pem).unwrap();
+        assert_eq!(certs.len(), 1);
+        assert_eq!(certs[0].as_ref(), der);
+        assert!(pem_certificates("no pem here").is_err());
     }
 
     #[test]

@@ -250,8 +250,14 @@ const PROTON_CHECKPOINTS: [Checkpoint; 3] = [
 pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
     match provider {
         Provider::Warp => probe_cloudflare(r, provider, device),
-        // Proton is verified by reaching any non-Cloudflare site through the tunnel.
-        Provider::Proton => probe_reachable(r, device),
+        Provider::Proton => {
+            // Proton jails a new guest peer until the client authenticates to
+            // the per-server local agent; without this, the egress check below
+            // fails on a tunnel that is otherwise up.
+            crate::proton::agent_signin(device)?;
+            // Proton is verified by reaching any non-Cloudflare site through the tunnel.
+            probe_reachable(r, device)
+        }
     }
 }
 
