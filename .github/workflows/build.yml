@@ -37,7 +37,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-wayland squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - uses: hendrikmuhs/ccache-action@v1.2
         with:
@@ -62,7 +62,7 @@ jobs:
           ./build/engine-versions --pinned
           test -s build/engines.json
           test -s build/engines.cmake
-      - name: Build Qt application
+      - name: Build the application
         id: compile
         run: |
           set +e
@@ -107,14 +107,9 @@ jobs:
         run: stat -c '%s bytes' build/mustela-service
       - name: Headless UI smoke test
         if: steps.changes.outputs.ui == 'true'
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: ./build/mustela --smoke-test
-      - name: Diagnostics smoke test
-        if: steps.changes.outputs.diagnostics == 'true'
         run: |
-          cmake --build build --target diagnostics-smoke
-          ctest --test-dir build --output-on-failure
+          cargo test -p mustela-ui
+          ./build/mustela --smoke-test
       - name: Recover a stale tunnel in an isolated Linux network
         if: steps.changes.outputs.tunnel == 'true'
         run: |
@@ -225,11 +220,6 @@ jobs:
           workspaces: |
             . -> target
             . -> build/cargo
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          arch: win64_msvc2022_64
-          cache: true
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.3'
@@ -266,7 +256,7 @@ jobs:
       - name: Test Rust controller
         if: steps.changes.outputs.rust == 'true'
         run: cargo test --lib
-      - name: Build Qt application
+      - name: Build the application
         shell: pwsh
         run: |
           cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
@@ -275,11 +265,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
       - name: Headless UI smoke test
         if: steps.changes.outputs.ui == 'true'
-        env:
-          QT_QPA_PLATFORM: offscreen
         shell: pwsh
         run: |
-          $run = Start-Process build\Release\mustela.exe -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow
+          $run = Start-Process build\mustela.exe -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow
           if ($run.ExitCode -ne 0) { throw "Smoke test failed with exit code $($run.ExitCode)" }
       - name: Stage the installation
         shell: pwsh
@@ -289,7 +277,6 @@ jobs:
           Expand-Archive wintun.zip -DestinationPath wintun
           cmake --install build --config Release --prefix stage
           Copy-Item wintun\wintun\bin\amd64\wintun.dll stage\
-          windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw stage\mustela.exe
           if (-not (Test-Path stage\mustela-service.exe)) { throw 'Missing service executable' }
           if (-not (Test-Path stage\mustela-transport.dll)) { throw 'Missing Go transport library' }
           if (-not (Test-Path stage\vcruntime140.dll)) { throw 'Missing Visual C++ runtime' }

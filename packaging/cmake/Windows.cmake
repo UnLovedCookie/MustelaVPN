@@ -1,4 +1,4 @@
-# Windows build: the Qt desktop app and the service, as on Linux.
+# Windows build: the egui desktop app and the service, as on Linux.
 #
 # Windows ships the WireGuard providers (Cloudflare WARP and Proton VPN) on
 # GotaTun with Wintun, WARP MASQUE in the Go transport (mustela-transport.dll
@@ -12,7 +12,6 @@
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
     message(FATAL_ERROR "Mustela VPN for Windows requires a 64-bit build.")
 endif()
-find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
 include(packaging/cmake/RustCore.cmake)
 include(packaging/cmake/GoTransport.cmake)
 
@@ -66,22 +65,12 @@ file(STRINGS "${CMAKE_SOURCE_DIR}/transport/go.mod" USQUE_RELEASE REGEX "^// usq
 string(REPLACE "// usque release " "" USQUE_VERSION "${USQUE_RELEASE}")
 set(MUSTELA_USQUE_TAG "${USQUE_VERSION}" CACHE STRING "usque release tag")
 
-add_executable(mustela WIN32 ui/main.cpp ui/diagnostics.cpp ui/resources.qrc packaging/windows/mustela.rc)
-set_target_properties(mustela PROPERTIES AUTORCC ON)
-target_compile_definitions(mustela PRIVATE UNICODE _UNICODE NOMINMAX
-    MUSTELA_VERSION="${PROJECT_VERSION}" MUSTELA_RELEASE_REPOSITORY="${MUSTELA_RELEASE_REPOSITORY}"
-    MUSTELA_OPENVPN3_VERSION="${OPENVPN3_VERSION}" MUSTELA_OPENVPN3_REV="${MUSTELA_OPENVPN3_REV}" MUSTELA_USQUE_VERSION="${MUSTELA_USQUE_TAG}"
-    MUSTELA_GOTATUN_VERSION="${GOTATUN_VERSION}")
-if(MSVC)
-    target_compile_options(mustela PRIVATE /W3 /utf-8 /permissive- /Zc:__cplusplus)
-else()
-    target_compile_options(mustela PRIVATE -Wall -Wextra -Wpedantic)
-endif()
+# The desktop app (ui/), built by Cargo. It embeds packaging/windows/mustela.rc.
+include(packaging/cmake/Desktop.cmake)
 # System libraries used by the Rust standard library, windows-sys and AWS-LC.
 # The Rust core checks Riseup credentials with the same OpenSSL libcrypto.
 set(MUSTELA_WINDOWS_LIBRARIES ws2_32 userenv bcrypt ntdll advapi32 iphlpapi fwpuclnt ole32 oleaut32
     shell32 crypt32 secur32 ncrypt rpcrt4 synchronization)
-target_link_libraries(mustela PRIVATE mustela_core OpenSSL::Crypto Qt6::Widgets ${MUSTELA_WINDOWS_LIBRARIES})
 
 # The service, from the same entry point as on Linux. It also runs the
 # OpenVPN 3 client and loads mustela-transport.dll from its own folder.
@@ -93,7 +82,8 @@ if(MSVC)
 endif()
 target_link_libraries(mustela-service PRIVATE mustela_core mustela_openvpn3 OpenSSL::Crypto ${MUSTELA_WINDOWS_LIBRARIES})
 add_dependencies(mustela-service masque_archive)
-install(TARGETS mustela mustela-service RUNTIME DESTINATION .)
+install(PROGRAMS "${DESKTOP_OUTPUT}" DESTINATION .)
+install(TARGETS mustela-service RUNTIME DESTINATION .)
 install(FILES "${MASQUE_LIBRARY}" DESTINATION .)
 # A clean Windows has no Visual C++ runtime, so install it next to the app.
 set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION .)

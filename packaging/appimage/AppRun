@@ -71,7 +71,7 @@ if [ -n "${APPIMAGE:-}" ]; then
     APPDIR=$bundle
 fi
 
-export APPDIR LD_LIBRARY_PATH="$APPDIR/usr/lib" QT_PLUGIN_PATH="$APPDIR/usr/plugins"
+export APPDIR LD_LIBRARY_PATH="$APPDIR/usr/lib"
 if $mounted; then
     # The Type 2 runtime passes its mount and keepalive descriptors across
     # exec. Release those once all files are available outside the mount.

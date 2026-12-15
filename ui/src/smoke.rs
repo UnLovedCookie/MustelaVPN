@@ -1,0 +1,160 @@
+//! `mustela --smoke-test`: drives the window headlessly through its states
+//! and checks the derived text, the fixed-size page layout and interaction.
+use crate::app::{App, DnsSetup, Intent, HEIGHT, WIDTH};
+use crate::settings::Settings;
+use crate::widgets::{Phase, ANIMATE};
+use eframe::egui::{self, pos2, Event, Pos2, Rect};
+use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+struct Harness { ctx: egui::Context, app: App, time: f64, events: Vec<Event> }
+
+impl Harness {
+    fn frame(&mut self) {
+        self.time += 0.05;
+        let mut input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(WIDTH, HEIGHT))),
+            time: Some(self.time),
+            events: std::mem::take(&mut self.events),
+            ..Default::default()
+        };
+        self.app.release_after_drag(&mut input);
+        let app = &mut self.app;
+        let mut output = self.ctx.run_ui(input, |ui| { app.tick(); app.draw(ui); });
+        output.textures_delta.clear();
+    }
+    fn frames(&mut self, count: usize) { for _ in 0..count { self.frame(); } }
+    fn move_to(&mut self, at: Pos2) { self.events.push(Event::PointerMoved(at)); self.frame(); }
+    fn button(&mut self, at: Pos2, pressed: bool) {
+        self.events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        self.frame();
+    }
+    fn click(&mut self, at: Pos2) { self.move_to(at); self.button(at, true); self.button(at, false); self.frame(); }
+    fn placed(&self, name: &str) -> Vec<Rect> {
+        self.app.placed.iter().filter(|(_, n, _)| *n == name).map(|(_, _, r)| *r).collect()
+    }
+}
+
+fn check(condition: bool, what: &str) -> Result<(), String> { if condition { Ok(()) } else { Err(what.into()) } }
+
+fn scenario(h: &mut Harness) -> Result<(), String> {
+    h.frames(2);
+    check(h.app.dns_selection() == "quad9-h3-fallback", "default DNS selection")?;
+    // Include the Proton setup panel and the missing-profile state.
+    h.app.latest.insert("proton".into(), serde_json::json!({"state": "needs_setup"}));
+    h.app.initialized = true;
+    h.app.select_provider("proton");
+    let view = h.app.view();
+    check(view.profile_missing && view.text == "Disconnected" && view.phase == Phase::Missing, "missing Proton profile")?;
+    h.app.dns_provider = "quad9".into();
+    h.app.vpn_state = "connected".into();
+    let view = h.app.view();
+    check(view.dns_editable && view.offline_lock_enabled && view.text == "Applying DNS…", "DNS applying state")?;
+    h.app.dns_setup = DnsSetup::Confirmed;
+    h.app.connected_base = 3723;
+    h.app.connected_clock = Some(Instant::now());
+    h.frame();
+    let view = h.app.view();
+    check(view.text == "Connected" && view.show_duration, "connected state")?;
+    check(h.placed("duration").len() == 1, "connected duration row")?;
+    h.app.connected_clock = None;
+    h.app.dns_setup = DnsSetup::Failed;
+    let view = h.app.view();
+    check(view.text == "VPN active" && view.phase == Phase::Online, "VPN active without encrypted DNS")?;
+    h.app.vpn_state = "needs_setup".into();
+    h.app.dns_setup = DnsSetup::Pending;
+    h.app.dns_provider = "default".into();
+    check(!h.app.view().custom_dns, "default DNS hides encrypted DNS options")?;
+    h.app.dns_provider = "quad9".into();
+    let view = h.app.view();
+    check(view.custom_dns && view.dns_editable && view.offline_lock_enabled, "encrypted DNS options")?;
+    h.app.dns_state.insert("global_route".into(), true.into());
+    let view = h.app.view();
+    check(view.endpoint == "Proton WireGuard - Quad9 DoH3" && view.endpoint_tip == "Active resolver: System DNS",
+        &format!("route summary with the system resolver: {} / {}", view.endpoint, view.endpoint_tip))?;
+    h.app.dns_state = serde_json::json!({"running": true, "selected": true, "mode": "adguard-doq"}).as_object().unwrap().clone();
+    h.app.dns_provider = "adguard".into();
+    let view = h.app.view();
+    check(view.endpoint == "Proton WireGuard - AdGuard DoH3" && view.endpoint_tip == "Active resolver: AdGuard DNS", "AdGuard route summary")?;
+    h.app.dns_state.clear();
+    h.app.intent = Intent::Connect;
+    let view = h.app.view();
+    check(view.phase == Phase::Connecting && view.changing, "connecting state dims the settings pages")?;
+    h.app.operation_busy = true;
+    let view = h.app.view();
+    check(view.power_enabled && view.power_name == "Cancel connection", "cancel while connecting")?;
+    h.app.toggle_vpn(false);
+    let view = h.app.view();
+    check(h.app.cancelling && !view.power_enabled && view.text == "Cancelling…", "cancelling state")?;
+    crate::app::invoke("reset_cancel", "", "");
+    h.app.cancelling = false;
+    h.app.operation_busy = false;
+    h.app.intent = Intent::None;
+    check(!h.app.view().changing, "settings pages return to full opacity")?;
+
+    // Every fixed-size page fits with each provider's options and the error banner.
+    for provider in ["riseup", "warp", "proton"] {
+        for warning in [false, true] {
+            h.app.select_provider(provider);
+            h.app.notice = warning.then(|| ("A connection error appears here. Full details are available in the log.".into(), String::new()));
+            for tab in 0..4 {
+                h.app.tab = tab;
+                h.frames(2);
+                let page = h.app.page_rect;
+                for (_, name, rect) in &h.app.placed {
+                    check(page.expand(0.5).contains_rect(*rect), &format!("page {tab} overflow: {provider} {name} {rect:?} outside {page:?}"))?;
+                }
+            }
+        }
+    }
+    h.app.notice = None;
+
+    // The DNS dropdown opens its menu and selects another protocol.
+    h.app.select_provider("proton");
+    h.app.tab = 2;
+    h.frames(2);
+    let combo = *h.placed("combo").first().ok_or("DNS dropdown missing")?;
+    let before = h.app.dns_mode_index;
+    h.click(combo.center());
+    let row = combo.left_bottom() + egui::vec2(20.0, 4.0 + 4.0 + 16.0 + 32.0 * (1 - before) as f32);
+    h.click(row);
+    check(h.app.dns_mode_index != before, "DNS dropdown did not select the other protocol")?;
+
+    // A setting's name shows the setting's tooltip.
+    h.app.tab = 3;
+    h.frames(2);
+    let label = *h.placed("label").first().ok_or("settings label missing")?;
+    h.move_to(label.center());
+    for _ in 0..30 { h.frame(); }
+    let tooltip = h.ctx.memory(|m| m.areas().visible_layer_ids().iter().any(|l| l.order == egui::Order::Tooltip));
+    check(tooltip, "hovering a setting's name did not show its tooltip")?;
+
+    // Pressing empty space starts a window move; hover works again right after it.
+    let empty = pos2(WIDTH / 2.0, HEIGHT - 4.0);
+    h.move_to(empty);
+    h.button(empty, true);
+    h.frame();
+    check(!h.ctx.input(|i| i.pointer.primary_down()), "the pointer stayed pressed after a window move")?;
+    let switch = *h.placed("switch").first().ok_or("switch missing")?;
+    h.move_to(switch.center());
+    h.frame();
+    let hovered = h.ctx.read_response(egui::Id::unique(("switch", "Kill switch"))).is_some_and(|r| r.hovered());
+    check(hovered && !h.ctx.input(|i| i.pointer.any_down()), "the switch did not highlight on hover after a window move")?;
+    Ok(())
+}
+
+pub fn run() -> ExitCode {
+    ANIMATE.store(false, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mustela-smoke-{}", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_err() { return ExitCode::FAILURE; }
+    let ctx = egui::Context::default();
+    let app = App::new(&ctx, Settings::open(dir.join("settings.ini")), None, None, true, true);
+    let mut harness = Harness { ctx, app, time: 0.0, events: Vec::new() };
+    let result = scenario(&mut harness);
+    let _ = std::fs::remove_dir_all(&dir);
+    match result {
+        Ok(()) => { println!("Fixed-window page layout smoke passed"); ExitCode::SUCCESS }
+        Err(message) => { eprintln!("Smoke test failed: {message}"); ExitCode::FAILURE }
+    }
+}

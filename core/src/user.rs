@@ -31,7 +31,7 @@ fn data_root() -> Result<PathBuf, String> {
     Ok(root)
 }
 pub fn data_dir() -> Result<PathBuf, String> {
-    // Windows keeps the desktop log in the same folder (ui/diagnostics.cpp).
+    // Windows keeps the desktop log in the same folder (ui/src/diagnostics.rs).
     Ok(data_root()?.join(if cfg!(windows) { "MustelaVPN" } else { "mustela" }))
 }
 pub fn private_dir(path: &Path) -> Result<(), String> {
