@@ -51,6 +51,7 @@ pub const LAYER_TUNNEL: &str = "mustela1";
 #[cfg(windows)]
 pub const LAYER_TUNNEL: &str = "MustelaVPN-Entry";
 const SHORT: u64 = 5;
+const DNS_PRIVATE: &str = "Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region.";
 /// The release version, shared by the desktop app and the service.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -452,13 +453,16 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                         let mut retry = Err(error.clone());
                         let other = if provider == "riseup" { "Riseup gateway" } else { "VPN Gate server" };
                         for _ in 0..3 {
+                            // Log only the cause: the attempt's own "disconnected,
+                            // try again" ending reads as if the connect gave up.
                             crate::diagnostic("WARN", &format!("{} Retrying on another {other}.",
-                                retry.as_ref().err().map_or("", String::as_str)));
+                                retry.as_ref().err().map_or("", |e| e.trim_end_matches(DNS_PRIVATE).trim_end())));
                             retry = change(runner, true, provider, value);
                             if retry.is_ok() { break; }
-                            if !retry.as_ref().err().is_some_and(|e| e.contains("so your DNS lookups stay private")) { break; }
+                            if !retry.as_ref().err().is_some_and(|e| e.ends_with(DNS_PRIVATE)) { break; }
                         }
                         RETRYING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        if provider == "riseup" { riseup::forget_tried(); }
                         if retry.is_ok() { return retry; }
                         if provider == "riseup" && retry.as_ref().err().is_some_and(|e| e.contains("rcode 5")) {
                             return Err(format!("{error} Your encrypted DNS provider refused lookups from every Riseup \
@@ -466,7 +470,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                                 Choose another DNS provider, or another region."));
                         }
                     }
-                    Err(format!("{error} Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."))
+                    Err(format!("{error} {DNS_PRIVATE}"))
                 }
             }
         } else {
