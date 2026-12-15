@@ -21,8 +21,8 @@ const HOST: &str = "vpn-api.proton.me";
 /// Proton's Android VPN client identifier and a client version the API
 /// accepts. Proton validates this against a server-side range, so it may need
 /// bumping over time; the guest login returns HTTP 400 if it falls out of range.
-const APP_VERSION: &str = "android-vpn@5.11.14.0";
-const USER_AGENT: &str = "ProtonVPN/5.11.14.0 (Android 14)";
+const APP_VERSION: &str = "android-vpn@5.22.3.0";
+const USER_AGENT: &str = "ProtonVPN/5.22.3.0 (Android 14)";
 /// The anti-abuse challenge frame name for the VPN Android credentialless flow.
 const FRAME: &str = "vpn-android-v4-0";
 const ERR: &str = "Proton returned an invalid guest session or profile.";
@@ -109,6 +109,10 @@ fn request(
         if code == Some(9001.0) {
             return Err("Proton asked for human verification, which Mustela cannot complete automatically. Import a profile from your Proton account instead.".into());
         }
+        // Code 5003: Proton no longer accepts APP_VERSION.
+        if code == Some(5003.0) {
+            return Err("Proton no longer accepts this Mustela version for guest access. Update Mustela VPN.".into());
+        }
         return Err(format!("Proton VPN API returned HTTP {}: {detail}", reply.status));
     }
     Ok(body)
@@ -117,8 +121,13 @@ fn request(
 /// Open a credentialless (guest) session. Returns the session id and access
 /// token used to authenticate the certificate and server-list calls.
 fn guest_session() -> Result<(String, String), String> {
+    // The credentialless login needs an anonymous session first; called
+    // without one, Proton answers HTTP 401 "Invalid access token".
+    let anonymous = request("/auth/v4/sessions", http::Method::POST, "", "", "{}")?;
+    let anonymous_uid = text(&anonymous, "UID")?;
+    let anonymous_access = text(&anonymous, "AccessToken")?;
     let payload = format!(r#"{{"Payload":{{{}:{}}}}}"#, quote(FRAME), challenge_frame());
-    let session = request("/auth/v4/credentialless", http::Method::POST, "", "", &payload)?;
+    let session = request("/auth/v4/credentialless", http::Method::POST, anonymous_uid, anonymous_access, &payload)?;
     let uid = text(&session, "UID").or_else(|_| text(&session, "Uid"))?;
     let access = text(&session, "AccessToken")?;
     Ok((uid.to_owned(), access.to_owned()))
