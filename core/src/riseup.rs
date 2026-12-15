@@ -384,7 +384,7 @@ fn with_verdicts<T>(change: impl FnOnce(&mut Vec<(Ipv4Addr, bool, u64)>) -> T) -
     let path = user::data_dir().ok()?.join("riseup").join(VERDICTS);
     let mut cache = VERDICT_CACHE.lock().ok()?;
     let list = cache.get_or_insert_with(|| parse_verdicts(&fs::read_to_string(&path).unwrap_or_default(), now()));
-    // The service runs for days, so expire verdicts here too, not only when
+    // The app runs for days in the tray, so expire verdicts here too, not only when
     // the file is first read.
     let at = now();
     list.retain(|(_, good, when)| current(*good, *when, at));
