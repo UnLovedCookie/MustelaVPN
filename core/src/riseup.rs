@@ -346,76 +346,78 @@ pub(crate) fn remember_gateway(uuid: &str, region: &str, protocol: &str, mode: &
     }
 }
 // Quad9 refuses lookups from many Riseup exits (in tests: every Paris and
-// Amsterdam gateway, never Miami or Montreal). The app remembers which
-// gateways encrypted DNS worked or failed on, in the user data folder, and
-// tries known-good gateways first and failed ones (and their cities) last.
-// This matters most with the kill switch on, when gateways cannot be timed.
-// Only a refusal (rcode 5) marks a gateway bad: a timeout says nothing about
-// the gateway. Verdicts expire, since resolvers change what they refuse.
+// Amsterdam gateway, never Miami or Montreal). The app remembers the gateways
+// where encrypted DNS worked, in the user data folder, and tries them first.
+// A refused gateway is never marked bad: refusals come and go, and a saved
+// refusal kept gateways out long after they worked again. It only moves to
+// the back while this connect retries on other gateways.
 const VERDICTS: &str = "dns-verdicts";
-const BAD_FOR: u64 = 6 * 3600;
 const GOOD_FOR: u64 = 86400;
-static VERDICT_CACHE: Mutex<Option<Vec<(Ipv4Addr, bool, u64)>>> = Mutex::new(None);
+static GOOD_CACHE: Mutex<Option<Vec<(Ipv4Addr, u64)>>> = Mutex::new(None);
+static TRIED: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
 
 fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
-fn parse_verdicts(text: &str, at: u64) -> Vec<(Ipv4Addr, bool, u64)> {
+fn current(when: u64, at: u64) -> bool { at.saturating_sub(when) < GOOD_FOR }
+
+/// Reads the saved gateways where DNS worked. "bad" lines, which older
+/// versions wrote, are ignored.
+fn parse_verdicts(text: &str, at: u64) -> Vec<(Ipv4Addr, u64)> {
     text.lines().take(256).filter_map(|line| {
         let mut fields = line.split_whitespace();
         let ip = fields.next()?.parse().ok()?;
-        let good = match fields.next()? { "good" => true, "bad" => false, _ => return None };
+        if fields.next()? != "good" { return None; }
         let when = fields.next()?.parse::<u64>().ok()?;
-        (at.saturating_sub(when) < if good { GOOD_FOR } else { BAD_FOR }).then_some((ip, good, when))
+        current(when, at).then_some((ip, when))
     }).collect()
 }
 
-fn with_verdicts<T>(change: impl FnOnce(&mut Vec<(Ipv4Addr, bool, u64)>) -> T) -> Option<T> {
+fn with_good<T>(change: impl FnOnce(&mut Vec<(Ipv4Addr, u64)>) -> T) -> Option<T> {
     let path = user::data_dir().ok()?.join("riseup").join(VERDICTS);
-    let mut cache = VERDICT_CACHE.lock().ok()?;
+    let mut cache = GOOD_CACHE.lock().ok()?;
     let list = cache.get_or_insert_with(|| parse_verdicts(&fs::read_to_string(&path).unwrap_or_default(), now()));
-    // The desktop runs for days, so expire verdicts in memory as well.
+    // The desktop runs for days, so expire entries in memory as well.
     let at = now();
-    list.retain(|(_, good, when)| at.saturating_sub(*when) < if *good { GOOD_FOR } else { BAD_FOR });
+    list.retain(|(_, when)| current(*when, at));
     Some(change(list))
 }
 
 /// Records whether encrypted DNS worked through this connection's gateway:
-/// `worked` false means the resolver refused it (rcode 5). Returns true when
-/// a refusal was recorded, so another gateway is worth trying; refused
-/// gateways are retried oldest refusal first, so retries move on even when
-/// every gateway is already marked bad.
+/// `worked` false means the resolver refused it (rcode 5). A refusal is kept
+/// only until this connect ends, so its retries move on to other gateways.
+/// Returns true after a refusal, so another gateway is worth trying.
 pub(crate) fn record_dns(uuid: &str, worked: bool) -> bool {
     let Some(ip) = crate::openvpn::connected_gateway(uuid) else { return false; };
-    with_verdicts(|list| {
-        list.retain(|(known, _, _)| *known != ip);
-        list.push((ip, worked, now()));
-        let text: String = list.iter().map(|(ip, good, when)|
-            format!("{ip} {} {when}\n", if *good { "good" } else { "bad" })).collect();
-        if let Err(error) = user::data_dir().and_then(|dir| user::write_private(&dir.join("riseup").join(VERDICTS), text.as_bytes())) {
-            crate::diagnostic("WARN", &format!("Could not save Riseup DNS results: {error}"));
+    if !worked {
+        if let Ok(mut tried) = TRIED.lock() { if !tried.contains(&ip) { tried.push(ip); } }
+    }
+    with_good(|list| {
+        let known = list.iter().any(|(known, _)| *known == ip);
+        list.retain(|(known, _)| *known != ip);
+        if worked { list.push((ip, now())); }
+        if worked || known {
+            let text: String = list.iter().map(|(ip, when)| format!("{ip} good {when}\n")).collect();
+            if let Err(error) = user::data_dir().and_then(|dir| user::write_private(&dir.join("riseup").join(VERDICTS), text.as_bytes())) {
+                crate::diagnostic("WARN", &format!("Could not save Riseup DNS results: {error}"));
+            }
         }
-        !worked
-    }).unwrap_or(false)
+    });
+    !worked
 }
 
-/// Orders endpoints: gateways where encrypted DNS worked, then unknown ones,
-/// then others in a city where it failed, then gateways where it failed.
-fn order_by_dns(endpoints: &mut [std::net::SocketAddr], gateways: &[(Gateway, Option<f64>)], verdicts: &[(Ipv4Addr, bool, u64)]) {
-    let verdict = |ip: &Ipv4Addr| verdicts.iter().find(|(known, _, _)| known == ip).map(|(_, good, _)| *good);
-    let cities: Vec<&str> = gateways.iter().filter(|(gateway, _)| verdict(&gateway.ip) == Some(false))
-        .map(|(gateway, _)| gateway.label.as_str()).collect();
-    let refused_at = |ip: &Ipv4Addr| verdicts.iter().find(|(known, good, _)| known == ip && !good).map_or(0, |(_, _, when)| *when);
-    let rank = |endpoint: &std::net::SocketAddr| {
+/// Ends a connect's retries: the gateways refused in it are tried normally again.
+pub(crate) fn forget_tried() {
+    if let Ok(mut tried) = TRIED.lock() { tried.clear(); }
+}
+
+/// Orders endpoints: gateways where encrypted DNS worked, then the rest, then
+/// those refused during this connect, in the order they were refused.
+fn order_by_dns(endpoints: &mut [std::net::SocketAddr], good: &[(Ipv4Addr, u64)], tried: &[Ipv4Addr]) {
+    endpoints.sort_by_key(|endpoint| {
         let std::net::SocketAddr::V4(address) = endpoint else { return (1, 0); };
-        match verdict(address.ip()) {
-            Some(true) => (0, 0),
-            Some(false) => (3, refused_at(address.ip())),
-            None if gateways.iter().any(|(gateway, _)|
-                gateway.ip == *address.ip() && cities.contains(&gateway.label.as_str())) => (2, 0),
-            None => (1, 0),
-        }
-    };
-    endpoints.sort_by_key(rank);
+        if let Some(index) = tried.iter().position(|ip| ip == address.ip()) { return (2, index); }
+        if good.iter().any(|(ip, _)| ip == address.ip()) { (0, 0) } else { (1, 0) }
+    });
 }
 
 pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
@@ -442,7 +444,10 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
             .ok().and_then(|value| value.parse().ok());
         prefer_saved_gateway(&mut endpoints, saved);
     }
-    if mode.is_some() { with_verdicts(|verdicts| order_by_dns(&mut endpoints, &ranked, verdicts)); }
+    if mode.is_some() {
+        let tried = TRIED.lock().map(|tried| tried.clone()).unwrap_or_default();
+        with_good(|good| order_by_dns(&mut endpoints, good, &tried));
+    }
     crate::layer::open(entry, "riseup", &endpoints, guard)?;
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mode = mode.unwrap_or("default");
@@ -482,23 +487,16 @@ mod tests {
     use super::*;
     #[test]
     fn dns_verdicts_order_gateways() {
-        let (bad, same_city, other, good) = (Ipv4Addr::new(198, 51, 100, 7), Ipv4Addr::new(198, 51, 100, 9),
-            Ipv4Addr::new(198, 51, 100, 8), Ipv4Addr::new(198, 51, 100, 10));
-        let verdicts = parse_verdicts(&format!("{bad} bad 25000\n{good} good 25000\njunk\n198.51.100.11 bad 1\n"), 30000);
-        assert_eq!(verdicts.len(), 2);
-        let gateway = |ip, label: &str| (Gateway { host: String::new(), ip, ports: vec![1194],
-            region: String::new(), label: label.into(), country: String::new() }, None);
-        let gateways = [gateway(bad, "Paris"), gateway(same_city, "Paris"), gateway(other, "Amsterdam"), gateway(good, "Miami")];
+        let (refused, other, good, later) = (Ipv4Addr::new(198, 51, 100, 7), Ipv4Addr::new(198, 51, 100, 8),
+            Ipv4Addr::new(198, 51, 100, 10), Ipv4Addr::new(198, 51, 100, 11));
+        // "bad" lines from older versions, and expired entries, are ignored.
+        let verdicts = parse_verdicts(&format!("{refused} bad 25000\n{good} good 25000\njunk\n198.51.100.12 good 1\n"), 86400 + 2);
+        assert_eq!(verdicts, [(good, 25000)]);
         let mut endpoints: Vec<std::net::SocketAddr> = vec![
-            (bad, 1194).into(), (same_city, 1194).into(), (other, 1194).into(), (good, 1194).into(), (bad, 53).into()];
-        order_by_dns(&mut endpoints, &gateways, &verdicts);
-        assert_eq!(endpoints, [(good, 1194).into(), (other, 1194).into(), (same_city, 1194).into(),
-            (bad, 1194).into(), (bad, 53).into()]);
-        // When every gateway was refused, the one refused longest ago comes first.
-        let verdicts = parse_verdicts(&format!("{bad} bad 29000\n{other} bad 25000\n"), 30000);
-        let mut endpoints: Vec<std::net::SocketAddr> = vec![(bad, 1194).into(), (other, 1194).into()];
-        order_by_dns(&mut endpoints, &gateways, &verdicts);
-        assert_eq!(endpoints, [(other, 1194).into(), (bad, 1194).into()]);
+            (refused, 1194).into(), (later, 1194).into(), (other, 1194).into(), (good, 1194).into(), (refused, 53).into()];
+        order_by_dns(&mut endpoints, &verdicts, &[later, refused]);
+        assert_eq!(endpoints, [(good, 1194).into(), (other, 1194).into(), (later, 1194).into(),
+            (refused, 1194).into(), (refused, 53).into()]);
     }
     fn metadata(ip: &str, proto: &str) -> String {
         format!(r#"{{"gateways":[{{"host":"vpn10-mtl.riseup.net","ip_address":"{ip}","capabilities":{{"transport":[{{"type":"openvpn","protocols":["{proto}"],"ports":["53","1194","80"]}}]}}}}]}}"#)
