@@ -2,8 +2,8 @@
 #
 #   irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 | iex
 #
-# To pick a version, set $env:MUSTELA_VERSION = 'v1.1.0' first, or run
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1))) -Version v1.1.0
+# To pick a version, set $env:MUSTELA_VERSION = 'v1.2.0' first, or run
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1))) -Version v1.2.0
 #
 # The installer is checked against both the release's .sha256 file and the
 # digest GitHub records for the asset before it runs. Setup asks for
