@@ -50,6 +50,9 @@ struct Shared {
     mode: String,
     guard: bool,
     stopping: bool,
+    /// Set while a connected session is reconnecting or paused, so the app
+    /// stops calling it connected; cleared when the core connects again.
+    reconnecting: bool,
     interface: Option<Interface>,
     sink: Option<Arc<FdSink>>,
     resolver: Option<Arc<Resolver>>,
@@ -58,7 +61,7 @@ struct Shared {
 }
 
 static STATE: Mutex<Shared> = Mutex::new(Shared {
-    phase: Phase::Idle, generation: 0, mode: String::new(), guard: false, stopping: false,
+    phase: Phase::Idle, generation: 0, mode: String::new(), guard: false, stopping: false, reconnecting: false,
     interface: None, sink: None, resolver: None, server: None, error: None,
 });
 static CHANGED: Condvar = Condvar::new();
@@ -91,6 +94,7 @@ pub(crate) fn start(profile: &str, mode: &str, guard: bool) -> Result<Session, S
         shared.mode = mode.to_owned();
         shared.guard = guard;
         shared.stopping = false;
+        shared.reconnecting = false;
         shared.server = None;
         shared.error = None;
         shared.generation
@@ -143,6 +147,12 @@ pub(crate) fn stop() {
 
 /// True while the session is connected (or reconnecting after a pause).
 pub(crate) fn alive() -> bool { state().phase == Phase::Connected }
+
+/// True while a session that had connected is reconnecting or paused.
+pub(crate) fn reconnecting() -> bool {
+    let shared = state();
+    shared.phase == Phase::Connected && shared.reconnecting
+}
 
 pub(crate) fn resolver() -> Option<Arc<Resolver>> { state().resolver.clone() }
 
@@ -223,6 +233,7 @@ pub extern "C" fn mustela_ovpn_connected(server: *const c_char) {
     if shared.phase == Phase::Connecting || shared.phase == Phase::Connected {
         shared.server = server;
         shared.phase = Phase::Connected;
+        shared.reconnecting = false;
     }
     drop(shared);
     CHANGED.notify_all();
@@ -233,6 +244,10 @@ pub extern "C" fn mustela_ovpn_event(name: *const c_char, info: *const c_char, e
     let (name, info) = (text(name), text(info));
     let message = if info.is_empty() { format!("OpenVPN 3 {name}") } else { format!("OpenVPN 3 {name}: {info}") };
     if error != 0 || fatal != 0 { crate::log::warn(&message) } else { crate::log::info(&message) }
+    if matches!(name.as_str(), "RECONNECTING" | "PAUSE") {
+        let mut shared = state();
+        if shared.phase == Phase::Connected { shared.reconnecting = true; }
+    }
     if name == "PAUSE" {
         // A paused session waits for a network change; try again anyway after
         // a while, in case the server rather than the network was away.

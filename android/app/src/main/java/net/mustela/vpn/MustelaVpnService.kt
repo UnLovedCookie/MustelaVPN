@@ -40,6 +40,7 @@ class MustelaVpnService : VpnService() {
         private const val NOTIFICATION = 1
         private const val FAILURE = 2
         private const val TAG = "MustelaVPN"
+        private const val NETWORK_SETTLE_MS = 1000L
         // Kill switch interface: private addresses and the tunnel resolver's
         // address, with every route, so nothing leaves while it is up.
         private const val BLOCK_IPV4 = "10.111.0.1"
@@ -119,6 +120,7 @@ class MustelaVpnService : VpnService() {
 
     override fun onDestroy() {
         callback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
+        networkSettled?.let { main.removeCallbacks(it) }
         cancelRetry()
         Native.cancel()
         background { Native.detach() }
@@ -331,15 +333,25 @@ class MustelaVpnService : VpnService() {
         underlying = best
         // The first network seen is the one the service started on.
         if (!watching) { watching = true; return }
-        if (best == null) return
-        // A paused OpenVPN session resumes, MASQUE restarts, gateway
-        // rankings are measured again; a pending retry runs now.
-        Thread({ Native.networkChanged() }, "mustela-network").start()
-        if (retryPending != null) {
-            cancelRetry()
-            background { connect(fallback = true) }
+        // Networks come and go in bursts (Wi-Fi and mobile data both return
+        // after airplane mode), so act once things settle: one reconnect
+        // rather than one for each network.
+        networkSettled?.let { main.removeCallbacks(it) }
+        if (best == null) { networkSettled = null; return }
+        val settled = Runnable {
+            networkSettled = null
+            // A paused OpenVPN session resumes, MASQUE restarts, gateway
+            // rankings are measured again; a pending retry runs now.
+            Thread({ Native.networkChanged() }, "mustela-network").start()
+            if (retryPending != null) {
+                cancelRetry()
+                background { connect(fallback = true) }
+            }
         }
+        networkSettled = settled
+        main.postDelayed(settled, NETWORK_SETTLE_MS)
     }
+    private var networkSettled: Runnable? = null
 
     // Notification -----------------------------------------------------------
 

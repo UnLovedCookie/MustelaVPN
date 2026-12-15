@@ -146,7 +146,6 @@ fn probe(resolver: &crate::dns::Resolver) -> Result<(), String> {
     }
 }
 
-const DNS_ADVICE: &str = "Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region.";
 
 fn start(provider: &str, value: &str) -> Result<Active, String> {
     let Options { region, protocol, mode, guard } = options(value)?;
@@ -188,7 +187,7 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
                     }
                 }
             }
-            Err(format!("{last} {DNS_ADVICE}"))
+            Err(format!("{last} {}", crate::dns_wire::dns_advice(&last)))
         }
         "warp" if region == "endpoint" && protocol == "masque" => {
             crate::masque::prepare()?;
@@ -198,7 +197,7 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
             if let Some(resolver) = &session.resolver {
                 if let Err(error) = probe(resolver) {
                     session.stop();
-                    return Err(format!("{error} {DNS_ADVICE}"));
+                    return Err(format!("{error} {}", crate::dns_wire::dns_advice(&error)));
                 }
             }
             let exit = Some(session.exit.clone());
@@ -214,7 +213,7 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
             if let Some(resolver) = &session.resolver {
                 if let Err(error) = probe(resolver) {
                     session.stop();
-                    return Err(format!("{error} {DNS_ADVICE}"));
+                    return Err(format!("{error} {}", crate::dns_wire::dns_advice(&error)));
                 }
             }
             let exit = Some(session.exit.clone());
@@ -318,7 +317,8 @@ pub(crate) fn status() -> String {
     let connecting = lock(&CONNECTING).clone();
     let active = lock(&ACTIVE);
     if let Some(active) = active.as_ref() {
-        fields.push(("state", quote("connected")));
+        let reconnecting = matches!(active.engine, Engine::OpenVpn) && crate::openvpn::reconnecting();
+        fields.push(("state", quote(if reconnecting { "reconnecting" } else { "connected" })));
         fields.push(("provider", quote(&active.provider)));
         fields.push(("options", quote(&active.options)));
         fields.push(("message", quote(&active.message)));

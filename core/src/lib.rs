@@ -422,7 +422,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                         RETRYING.store(false, std::sync::atomic::Ordering::SeqCst);
                         if retry.is_ok() { return retry; }
                     }
-                    Err(format!("{error} Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."))
+                    Err(format!("{error} {}", dns_wire::dns_advice(&error)))
                 }
             }
         } else {

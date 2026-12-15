@@ -13,7 +13,13 @@ use tokio_rustls::TlsConnector;
 
 const LIMIT: usize = u16::MAX as usize;
 const DNS_TYPE: &str = "application/dns-message";
-const ATTEMPT: Duration = Duration::from_millis(1100);
+/// Each protocol's time budget; one address gets just under half of it,
+/// so two rounds of attempts (four addresses, two at a time) fit. Without the
+/// HTTP/2 fallback the primary protocol gets both budgets, which gives a
+/// slow path (a far resolver, a tunnel inside another) time to finish a
+/// QUIC handshake.
+const BUDGET: Duration = Duration::from_millis(2300);
+fn per_address(budget: Duration) -> Duration { budget / 2 - Duration::from_millis(50) }
 
 #[derive(Clone, Copy)]
 pub(crate) enum ProtocolKind { H3, H2, Doq }
@@ -50,13 +56,13 @@ impl Upstream {
     pub(crate) fn query(&self, query: &[u8]) -> Result<(Vec<u8>, i32), String> {
         let runtime = crate::control_http::runtime()?;
         runtime.block_on(async {
-            let primary_budget = if self.fallback { 2300 } else { 4600 };
-            let primary = tokio::time::timeout(Duration::from_millis(primary_budget),
-                self.try_protocol(self.primary, &self.preferred, query)).await
+            let primary_budget = if self.fallback { BUDGET } else { BUDGET * 2 };
+            let primary = tokio::time::timeout(primary_budget,
+                self.try_protocol(self.primary, &self.preferred, query, per_address(primary_budget))).await
                 .unwrap_or_else(|_| Err("Encrypted DNS query timed out.".into()));
             if primary.is_err() && self.fallback {
-                tokio::time::timeout(Duration::from_millis(2300),
-                    self.try_protocol(ProtocolKind::H2, &self.alternate, query)).await
+                tokio::time::timeout(BUDGET,
+                    self.try_protocol(ProtocolKind::H2, &self.alternate, query, per_address(BUDGET))).await
                     .unwrap_or_else(|_| Err("Encrypted DNS fallback timed out.".into()))
             } else {
                 primary
@@ -65,35 +71,39 @@ impl Upstream {
     }
 
     async fn try_protocol(&self, protocol: ProtocolKind, pool: &Mutex<Option<(usize, Connection)>>,
-                          query: &[u8]) -> Result<(Vec<u8>, i32), String> {
+                          query: &[u8], attempt: Duration) -> Result<(Vec<u8>, i32), String> {
         let cached = pool.lock().await.clone();
         let mut last = String::from("No reachable encrypted DNS address.");
+        let name = match protocol { ProtocolKind::H3 => "DoH3", ProtocolKind::H2 => "DoH", ProtocolKind::Doq => "DoQ" };
+        let timed_out = |index: usize| format!("{name} to {} timed out after {} ms.",
+            self.addresses[index], attempt.as_millis());
         if let Some((index, conn)) = &cached {
-            match tokio::time::timeout(ATTEMPT, self.exchange(conn.clone(), query)).await {
+            match tokio::time::timeout(attempt, self.exchange(conn.clone(), query)).await {
                 Ok(Ok(reply)) => return Ok(reply),
-                Ok(Err(error)) => last = error,
-                Err(_) => {}
+                Ok(Err(error)) => last = format!("{name} to {}: {error}", self.addresses[*index]),
+                Err(_) => last = timed_out(*index),
             }
             // A different worker might already have published a new connection.
             let mut pool = pool.lock().await;
             if pool.as_ref().is_some_and(|(current, _)| current == index) { *pool = None; }
         }
         let attempts = self.addresses.iter().enumerate().map(|(index, ip)| async move {
-            tokio::time::timeout(ATTEMPT, async {
+            let result = tokio::time::timeout(attempt, async {
                 // Give IPv6 a chance without making a broken IPv6 path delay IPv4.
                 if self.addresses.len() == 4 && index % 2 == 1 { tokio::time::sleep(Duration::from_millis(30)).await; }
                 let conn = self.connect(ip.parse().expect("fixed resolver IP"), protocol).await?;
                 let reply = self.exchange(conn.clone(), query).await?;
                 *pool.lock().await = Some((index, conn));
-                Ok(reply)
-            }).await
+                Ok::<_, String>(reply)
+            }).await;
+            (index, result)
         });
         let mut attempts = Box::pin(stream::iter(attempts).buffer_unordered(2));
-        while let Some(result) = attempts.next().await {
+        while let Some((index, result)) = attempts.next().await {
             match result {
                 Ok(Ok(reply)) => return Ok(reply),
-                Ok(Err(error)) => last = error,
-                Err(_) => {}
+                Ok(Err(error)) => last = format!("{name} to {}: {error}", self.addresses[index]),
+                Err(_) => last = timed_out(index),
             }
         }
         Err(last)

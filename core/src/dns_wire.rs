@@ -13,6 +13,17 @@ pub(crate) fn transport(mode: &str) -> Option<Transport> {
 }
 pub fn valid_mode(mode: &str) -> bool { transport(mode).is_some() }
 
+/// Why Mustela VPN disconnected after encrypted DNS failed, and what to do.
+/// A resolver that answers REFUSED blocks the exit's address, so trying
+/// again on the same region rarely helps; another provider does.
+pub(crate) fn dns_advice(error: &str) -> &'static str {
+    if error.contains("rcode 5") {
+        "Mustela VPN disconnected so your DNS lookups stay private. The encrypted DNS provider refuses this exit's address: choose another DNS provider, or another region."
+    } else {
+        "Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."
+    }
+}
+
 pub(crate) fn example_query() -> Vec<u8> {
     vec![0x54,0x51,1,0,0,1,0,0,0,0,0,0,7,b'e',b'x',b'a',b'm',b'p',b'l',b'e',
          3,b'c',b'o',b'm',0,0,1,0,1]

@@ -43,6 +43,8 @@ class MainActivity : Activity() {
         const val REQUEST_PROFILE = 2
         const val REQUEST_NOTIFICATIONS = 3
         const val MAX_PROFILE = 16 * 1024
+        /** States in which a tunnel is up or on its way up. */
+        val ACTIVE_STATES = setOf("connected", "connecting", "reconnecting")
     }
 
     private lateinit var settings: Settings
@@ -252,13 +254,13 @@ class MainActivity : Activity() {
 
     /** A connection setting changed: reconnect if a tunnel is up. */
     private fun changed() {
-        if (settings.wanted && (state == "connected" || state == "connecting")) {
+        if (settings.wanted && state in ACTIVE_STATES) {
             MustelaVpnService.start(this, MustelaVpnService.ACTION_CONNECT)
         }
     }
 
     private fun onPower() {
-        if (settings.wanted || state == "connecting" || state == "connected") {
+        if (settings.wanted || state in ACTIVE_STATES) {
             MustelaVpnService.start(this, MustelaVpnService.ACTION_DISCONNECT)
             settings.wanted = false
             refresh()
@@ -430,6 +432,13 @@ class MainActivity : Activity() {
                 detail.text = listOf(place, getString(R.string.status_dns, dns),
                     String.format("%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
                     .filter { it.isNotEmpty() }.joinToString("\n")
+                power.setText(R.string.disconnect)
+            }
+            "reconnecting" -> {
+                // OpenVPN lost its server or network and is getting it back;
+                // the kill switch, if on, blocks traffic meanwhile.
+                status.setText(R.string.status_reconnecting)
+                detail.text = name
                 power.setText(R.string.disconnect)
             }
             "connecting" -> {
