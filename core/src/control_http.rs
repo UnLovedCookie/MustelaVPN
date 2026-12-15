@@ -188,6 +188,35 @@ pub(crate) fn request_limited(
     })
 }
 
+/// A plain HTTP GET over Tor, for a public list whose HTTPS server offers
+/// only ciphers rustls refuses (VPN Gate). Tor hides the request from the
+/// local network; the list is public, and every server in it is untrusted
+/// anyway, so only its availability depends on the exit relay.
+pub(crate) fn plain_get_over_tor(host: &str, path: &str, limit: usize) -> Result<Reply, String> {
+    if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 {
+        return Err("Invalid HTTP request.".into());
+    }
+    let request = Request::get(path).header(header::HOST, host).header(header::CONNECTION, "close")
+        .header(header::USER_AGENT, "Mustela VPN").body(Full::new(Bytes::new()))
+        .map_err(|_| "Invalid HTTP request headers.")?;
+    crate::kill_switch::with_control_https(|route| {
+        if matches!(route, SetupRoute::Direct) { return Err("This list is only fetched over Tor.".into()); }
+        crate::diagnostic("INFO", &format!("Mustela VPN HTTP to {host} via Tor."));
+        wait(Duration::from_secs(60), async {
+            let stream = crate::tor_setup::connect_port(host, 80).await?;
+            let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
+                .map_err(|error| format!("HTTP setup failed: {error}"))?;
+            let _driver = Driver(tokio::spawn(connection).abort_handle());
+            let response = sender.send_request(request).await.map_err(|_| "HTTP request failed")?;
+            let status = response.status().as_u16();
+            let bytes = Limited::new(response.into_body(), limit).collect().await
+                .map_err(|_| "Invalid or oversized HTTP response")?.to_bytes();
+            let body = String::from_utf8(bytes.to_vec()).map_err(|_| "HTTP response was not UTF-8")?;
+            Ok(Reply { status, body })
+        }).map_err(|error| if error == crate::attempt::CANCELLED { error } else { format!("Tor HTTP for {host}: {error}") })
+    })
+}
+
 /// Release links can redirect to GitHub's asset servers. Restrict redirects
 /// before opening a socket and stream the body without buffering the installer.
 pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Result<(), String> {

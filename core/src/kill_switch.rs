@@ -252,8 +252,14 @@ pub(crate) fn control_get(resource: &str) -> Result<String, String> {
     let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
     let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
-    let reply = crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
-        &[("user-agent", "Mustela VPN")], "", limit)?;
+    // VPN Gate's HTTPS server offers only ciphers rustls refuses. With the
+    // Tor setting on, fetch the same list over plain HTTP through Tor.
+    let reply = if resource == crate::vpngate::RESOURCE && tor_setup_enabled() {
+        crate::control_http::plain_get_over_tor(host, &format!("/{path}"), limit)?
+    } else {
+        crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
+            &[("user-agent", "Mustela VPN")], "", limit)?
+    };
     if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
     Ok(reply.body)
 }

@@ -312,8 +312,10 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)-
     let order_key=format!("{region}/{protocol}/{network}/{}",hash.finish());
     let order=ORDER.get_or_init(||Mutex::new(None));
     // Pinging gateways directly would show them the user's address, which a
-    // layered connection hides, so it skips ranking as the kill switch does.
-    let guarded=crate::kill_switch::armed() || layered;
+    // layered connection hides, and would bypass Tor when the Tor setting is
+    // on, so those skip ranking as the kill switch does and keep the
+    // directory's order for the chosen region.
+    let guarded=crate::kill_switch::armed() || layered || crate::kill_switch::tor_setup_enabled();
     let ranked=if let Some(list)=cached(order,&order_key,if guarded {900} else {120}) {list} else if guarded {
         gateways(&metadata,region,protocol)?.into_iter().map(|gateway| (gateway, None)).collect()
     } else {
