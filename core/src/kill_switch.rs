@@ -46,7 +46,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
         && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint ",
-            "wireguard-layer ", "openvpn-vpngate ", "proton-enroll ", crate::vpngate::RESOURCE]
+            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::vpngate::RESOURCE]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -58,10 +58,11 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         }
         format!("Mustela VPN firewall service is unavailable: {e}")
     })?;
-    let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 400 }
+    // A release download can take several minutes over Tor.
+    let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
-        || message.starts_with("wireguard-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
+        || message.starts_with("wireguard-layer ") || message.starts_with("masque-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
         || message == crate::proton::REGIONS
         { 90 } else { 16 };
     stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
@@ -144,7 +145,7 @@ fn idle_rules(route: SetupRoute) -> String {
         SetupRoute::Tor => format!(
             "meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK),
         SetupRoute::Direct => format!(
-            "meta skuid 0 meta mark {} tcp dport 443 accept;", crate::control_http::SETUP_MARK),
+            "meta skuid 0 meta mark {} tcp dport {{ 80, 443 }} accept;", crate::control_http::SETUP_MARK),
     };
     format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
@@ -215,16 +216,16 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::refresh_tunnel;
 
-pub(crate) fn with_control_https<T>(update: bool, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_control_https<T>(request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     if !offline_armed() { return request(SetupRoute::Normal); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
     if !locked() || !offline_armed() {
         return Err("Offline VPN setup requests require the kill switch to be idle.".into());
     }
     crate::attempt::check()?;
-    // GitHub updates use the scoped direct HTTPS exception even if provider
-    // setup uses Tor. Connected requests follow the ordinary VPN route.
-    let route = if !update && tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
+    // With the Tor setting on, every request uses Tor, updates included.
+    // Otherwise they use the scoped direct HTTPS exception.
+    let route = if tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
     crate::attempt::scoped(-1, || idle(&System, route))?;
     let result = request(route);
     // Restore the original block even when the desktop cancels the request.
@@ -237,7 +238,8 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
         "riseup-cert" => "https://api.black.riseup.net/3/cert",
         "riseup-ca" => "https://black.riseup.net/ca.crt",
-        "vpngate-servers" => "https://www.vpngate.net/api/iphone/",
+        // Fetched over plain HTTP: see control_get.
+        "vpngate-servers" => "http://www.vpngate.net/api/iphone/",
         "release-mustela" => {
             static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
@@ -248,11 +250,17 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn control_get(resource: &str) -> Result<String, String> {
-    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
+    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
     let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
-    let reply = crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
-        &[("user-agent", "Mustela VPN")], "", resource == "release-mustela", limit)?;
+    // VPN Gate's HTTPS server offers only ciphers rustls refuses, so its
+    // list comes over plain HTTP (through Tor when the Tor setting is on).
+    let reply = if resource == crate::vpngate::RESOURCE {
+        crate::control_http::plain_get(host, &format!("/{path}"), limit)?
+    } else {
+        crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
+            &[("user-agent", "Mustela VPN")], "", limit)?
+    };
     if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
     Ok(reply.body)
 }
@@ -286,7 +294,10 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     }
     for peer in endpoints {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
-        let socket = if matches!(protocol, "wireguard" | "layer") { "meta mark 42427 udp" } else { protocol };
+        // An entry layer's socket belongs to the service (root). The MASQUE
+        // layer's QUIC socket gets the service mark only after its handshake,
+        // because usque opens it, so the layer rule matches the owner instead.
+        let socket = match protocol { "wireguard" => "meta mark 42427 udp", "layer" => "meta skuid 0 udp", other => other };
         let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
     }
     let _ = write!(script, r#"    }}
@@ -310,6 +321,8 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message == "sync" { return Ok(()); }
     if message == "wireguard-stop" {
         crate::gota::stop()?;
+        // A WireGuard exit may run inside a MASQUE entry layer.
+        crate::layer::stop_service()?;
         let firewall = after_disconnect_service();
         return firewall.and(crate::routing_service::cleanup());
     }
@@ -319,7 +332,7 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message == "openvpn-stop" {
         crate::openvpn::stop()?;
         // An entry layer serves only the OpenVPN session.
-        if crate::gota::layered() { crate::gota::stop()?; }
+        crate::layer::stop_service()?;
         let firewall = after_disconnect_service();
         return firewall.and(crate::routing_service::cleanup());
     }
@@ -331,6 +344,9 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     }
     if let Some(args) = message.strip_prefix("wireguard-layer ") {
         return crate::gota::start_layer(args);
+    }
+    if let Some(args) = message.strip_prefix("masque-layer ") {
+        return crate::masque::start_layer(args);
     }
     if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
     if message == "masque-stop" {
@@ -469,6 +485,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if let Some(region) = message.strip_prefix("proton-enroll") {
                                 return crate::wireguard::service_enroll_proton(region.trim()).map(|()| String::from("ok"));
                             }
+                            if message == crate::masque::ENDPOINT_REQUEST {
+                                return crate::masque::endpoint().map(|endpoint| format!("data\n{endpoint}"));
+                            }
                             if let Some(id) = message.strip_prefix("wireguard-endpoint ") {
                                 let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
                                 return crate::wireguard::pinned_profile(provider,false)
@@ -542,7 +561,7 @@ mod tests {
         assert!(!offline.contains("meta mark"));
         assert!(tor.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
         assert!(!tor.contains("42429"));
-        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport 443 accept"));
+        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport { 80, 443 } accept"));
         assert!(!direct.contains("42428"));
         for rules in [offline, tor, direct] {
             assert_eq!(rules.matches("policy drop").count(), 2);
@@ -552,7 +571,7 @@ mod tests {
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {
         assert!(control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
-        assert!(control_url("vpngate-servers").unwrap().starts_with("https://www.vpngate.net/"));
+        assert!(control_url("vpngate-servers").unwrap().starts_with("http://www.vpngate.net/"));
         for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
             assert!(control_url(target).is_none());
         }
@@ -575,7 +594,7 @@ mod tests {
         assert!(script.contains("oifname \"mustela0\" accept"));
         // The rules name the platform's entry adapter, which differs on Windows.
         assert!(script.contains(&format!("oifname \"{}\" accept", crate::LAYER_TUNNEL)));
-        assert!(script.contains("ip daddr 192.0.2.4 meta mark 42427 udp dport 2408 accept"));
+        assert!(script.contains("ip daddr 192.0.2.4 meta skuid 0 udp dport 2408 accept"));
         assert_eq!(script.matches("policy drop").count(), 2);
     }
 

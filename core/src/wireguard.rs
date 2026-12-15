@@ -3,7 +3,7 @@ use crate::{checked, user, Runner, State};
 use std::fs;
 use std::io::Read;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Provider {
     Warp,
     Proton,
@@ -405,20 +405,31 @@ pub(crate) fn service_endpoints(provider: Provider) -> Result<Vec<std::net::Sock
 fn prepare_endpoint(provider: Provider, guard: bool) -> Result<(),String> {
     crate::kill_switch::prepare(provider.interface(),"wireguard",&service_endpoints(provider)?,guard)
 }
-pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
+/// Connects `provider`, directly or inside an entry layer such as Warp MASQUE.
+pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool,
+    entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     let _lock = user::lock()?;
     crate::ensure_nm_clear(r)?;
     if !crate::kill_switch::available() {
         return Err("WireGuard requires the Mustela VPN system service. Run install.sh.".into());
     }
-    prepare_endpoint(provider,guard)?;
+    match entry {
+        None => prepare_endpoint(provider,guard)?,
+        Some(entry) => crate::layer::open(Some(entry), provider.id(), &service_endpoints(provider)?, guard)?,
+    }
     let mode = mode.unwrap_or("default");
     if let Err(error) = crate::kill_switch::request(&format!("wireguard {} {mode}", provider.id())) {
+        crate::layer::close();
         crate::kill_switch::after_disconnect()?;
         return Err(error);
     }
     let (_, uuid, _) = crate::gota::active().ok_or("WireGuard stopped during activation.")?;
-    Ok(("GotaTun WireGuard tunnel egress verified.".into(), uuid))
+    let through = entry.map(|entry| format!(" {} sees {}'s address, not yours.", provider_name(provider), entry.title())).unwrap_or_default();
+    Ok((format!("GotaTun WireGuard tunnel egress verified.{through}"), uuid))
+}
+
+fn provider_name(provider: Provider) -> &'static str {
+    match provider { Provider::Warp => "Cloudflare WARP", Provider::Proton => "Proton VPN" }
 }
 
 pub(crate) fn disconnect(provider: Provider) -> Result<String, String> {

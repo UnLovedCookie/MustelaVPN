@@ -220,7 +220,10 @@ pub fn button(ui: &mut Ui, at: egui::Pos2, id: Id, text: &str, enabled: bool, pa
 pub fn button_width(ui: &Ui, text: &str) -> f32 { text_width(ui, text, theme::regular(theme::REGULAR)) + 26.0 }
 
 /// A 180×32 dropdown that opens a rounded menu below it. Returns the chosen index.
-pub fn combo(ui: &mut Ui, rect: Rect, id: Id, items: &[String], current: usize, enabled: bool, palette: &Palette, tooltip: &str) -> (Response, Option<usize>) {
+/// A drop-down. Items listed in `unavailable` are shown dimmed and cannot be picked.
+#[allow(clippy::too_many_arguments)]
+pub fn combo(ui: &mut Ui, rect: Rect, id: Id, items: &[String], current: usize, enabled: bool, palette: &Palette, tooltip: &str,
+    unavailable: &[usize]) -> (Response, Option<usize>) {
     let response = ui.interact(rect, id, sense(enabled));
     let response = if tooltip.is_empty() { response } else { response.on_hover_text(tooltip) };
     let popup_id = id.with("popup");
@@ -250,12 +253,14 @@ pub fn combo(ui: &mut Ui, rect: Rect, id: Id, items: &[String], current: usize, 
                 frame.show(ui, |ui| {
                     let width = rect.width() - 8.0;
                     for (index, item) in items.iter().enumerate() {
-                        let (row_rect, row) = ui.allocate_exact_size(vec2(width, row), Sense::click());
-                        let fill = if row.hovered() { ACCENT } else if index == current { palette.alternate } else { Color32::TRANSPARENT };
+                        let available = !unavailable.contains(&index);
+                        let (row_rect, row) = ui.allocate_exact_size(vec2(width, row), if available { Sense::click() } else { Sense::hover() });
+                        let hovered = available && row.hovered();
+                        let fill = if hovered { ACCENT } else if index == current { palette.alternate } else { Color32::TRANSPARENT };
                         ui.painter().rect_filled(row_rect, CornerRadius::same(8), fill);
-                        ui.painter().text(pos2(row_rect.min.x + 12.0, row_rect.center().y), Align2::LEFT_CENTER, item,
-                            font.clone(), if row.hovered() { ACCENT_INK } else { palette.text });
-                        if row.clicked() { chosen = Some(index); }
+                        let color = if !available { palette.mid } else if hovered { ACCENT_INK } else { palette.text };
+                        ui.painter().text(pos2(row_rect.min.x + 12.0, row_rect.center().y), Align2::LEFT_CENTER, item, font.clone(), color);
+                        if available && row.clicked() { chosen = Some(index); }
                     }
                 });
             });

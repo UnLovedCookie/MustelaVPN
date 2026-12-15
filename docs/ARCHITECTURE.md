@@ -32,9 +32,9 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
 | `core/src/riseup.rs`, `openvpn.rs` | Riseup gateway discovery, certificates and the OpenVPN lifecycle |
 | `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
-| `core/src/layer.rs` | Layered VPN: a WireGuard entry layer (WARP or Proton) on its own adapter that carries only the OpenVPN exit's connection |
+| `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE entry layer on its own adapter that carries only the exit VPN's connection |
 | `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP and Proton setup, and the WireGuard and MASQUE tunnels |
-| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for provider setup, optionally over Tor while the kill switch is on. WARP registration uses Tor whenever the Tor setting is on |
+| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
 | `ui/src/` | The egui desktop app. `app.rs` is the window and holds no VPN logic: everything goes through `invoke()`. `widgets.rs` and `theme.rs` draw the controls, `tray.rs` the tray icon, `platform.rs` login items and updates, `smoke.rs` the headless `--smoke-test` |
 | `ui/openvpn3*.cpp` | The OpenVPN 3 Core client, one file per platform |
@@ -59,11 +59,13 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 
 ## Layered VPN
 
-A layered connection runs an OpenVPN exit (Riseup or VPN Gate) inside a WireGuard entry layer (WARP or Proton). The desktop names the entry with a prefix on the connection settings, such as `warp>auto/udp/default` for `connect riseup`.
+Every provider's page has the same rows: VPN region (where the provider has regions), VPN protocol (Automatic by default) and Route through (Direct by default; VPN Gate defaults to Warp MASQUE). Automatic may fall back to another transport (Riseup UDP to TCP, WARP WireGuard to MASQUE), but only on a Direct connection: a routed one keeps to UDP, since TCP inside the entry layer adds nothing but TCP-over-TCP. Proton Stealth is listed as a placeholder and cannot be picked yet.
 
-1. The desktop resolves the exit's servers, then asks the service for `wireguard-layer <provider> <addresses>`.
-2. The service starts GotaTun on a second adapter (`mustela1`, or `MustelaVPN-Entry` on Windows) that routes only those addresses and the Cloudflare egress probe: policy rules on Linux, host routes on Windows. It verifies the layer with the egress probe.
-3. The OpenVPN exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer, with `mssfix 1200` to fit the entry's MTU.
+Route through runs the exit VPN (Riseup, VPN Gate or Proton) inside a Cloudflare WARP MASQUE entry layer. The desktop names the entry with a prefix on the connection settings, such as `masque>auto/udp/default` for `connect riseup` or `masque>endpoint/wireguard/default` for `connect proton`. WARP itself cannot be routed through WARP.
+
+1. The desktop resolves the exit's servers, then asks the service for `masque-layer <addresses>`.
+2. The service starts the MASQUE transport on a second adapter (`mustela1`, or `MustelaVPN-Entry` on Windows) that routes only those addresses and the Cloudflare egress probe: policy rules at priority 11026 (table 42426) on Linux, host routes on Windows. It verifies the layer with the WARP egress probe. The transport's QUIC socket carries the service's routing mark, 42427.
+3. The exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer. OpenVPN adds `mssfix 1200` to fit the entry's MTU. A WireGuard exit's own rules (priority 11027) come after the layer's, so its packets to its server take the layer too.
 4. With the kill switch on, the firewall admits both adapters and only the entry layer's server directly (`arm <tunnel> layer ...`).
 
-Stopping OpenVPN stops its entry layer too, and DNS follows the exit's session.
+Stopping the exit stops its entry layer too, and DNS follows the exit's session. Settings from earlier versions that name a WireGuard entry (`warp>` or `proton>`, served by `wireguard-layer`) still connect.
