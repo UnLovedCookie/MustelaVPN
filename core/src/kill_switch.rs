@@ -556,7 +556,8 @@ mod tests {
     fn layered_rules_admit_both_adapters_and_only_the_entry_server() {
         let script = rules("mustela0", "layer", &["192.0.2.4:2408".parse().unwrap()]);
         assert!(script.contains("oifname \"mustela0\" accept"));
-        assert!(script.contains("oifname \"mustela1\" accept"));
+        // The rules name the platform's entry adapter, which differs on Windows.
+        assert!(script.contains(&format!("oifname \"{}\" accept", crate::LAYER_TUNNEL)));
         assert!(script.contains("ip daddr 192.0.2.4 meta mark 42427 udp dport 2408 accept"));
         assert_eq!(script.matches("policy drop").count(), 2);
     }
