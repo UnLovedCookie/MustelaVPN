@@ -3521,12 +3521,13 @@ dependencies = [
 
 [[package]]
 name = "mustela-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "arti-client",
  "async-trait",
  "base64 0.22.1",
  "bytes",
+ "curve25519-dalek",
  "futures",
  "gotatun",
  "h3",
@@ -3540,6 +3541,7 @@ dependencies = [
  "quinn",
  "rustls",
  "sec1",
+ "sha2 0.10.9",
  "socket2",
  "tokio",
  "tokio-rustls",
@@ -3564,6 +3566,7 @@ dependencies = [
  "serde_json",
  "tray-icon",
  "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]

@@ -201,6 +201,9 @@ impl Routes {
             if unsafe { route.InterfaceLuid.Value == tunnel.Value } {
                 return Err("The VPN endpoint already routes through the tunnel.".into());
             }
+            // Inside an entry layer the endpoint already routes through the
+            // layer's adapter, which must keep carrying it.
+            if luid(crate::LAYER_TUNNEL).is_some_and(|layer| unsafe { route.InterfaceLuid.Value == layer.Value }) { continue; }
             let host = if endpoint.is_ipv4() { 32 } else { 128 };
             self.add(route_row(route.InterfaceLuid, *endpoint, host, Some(route.NextHop)))?;
         }

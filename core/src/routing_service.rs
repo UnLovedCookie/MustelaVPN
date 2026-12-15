@@ -209,6 +209,7 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
 
 pub fn recover_network() -> Result<(), String> {
     crate::gota::recover();
+    crate::masque::recover();
     #[cfg(windows)]
     if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
     let links = remove_orphan_link(crate::TUNNEL).and(remove_orphan_link(crate::LAYER_TUNNEL));

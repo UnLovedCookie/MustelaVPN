@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Mustela VPN</h1>
 <p align="center">An open-source VPN client for Linux and Windows with encrypted DNS and a system-wide kill switch.</p>
-<p align="center"><a href="../../releases">Downloads</a> · <a href="#choose-a-vpn">VPN providers</a> · <a href="#dns-and-traffic-protection">DNS and traffic protection</a></p>
+<p align="center"><a href="#quick-install">Quick install</a> · <a href="../../releases">Downloads</a> · <a href="#choose-a-vpn">VPN providers</a> · <a href="#dns-and-traffic-protection">DNS and traffic protection</a></p>
 
 ## Choose a VPN
 
@@ -12,11 +12,31 @@
 | Riseup VPN | OpenVPN UDP or TCP | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
 | Cloudflare WARP | WireGuard or experimental MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. |
 | Proton VPN | WireGuard | Download a dual-stack Linux WireGuard profile from your Proton account and import it in **VPN Settings**. |
-| VPN Gate | OpenVPN UDP or TCP | Choose a country. Servers are run by volunteers, not a company, so they are **not private**: the operator can see traffic that is not encrypted end to end, and the VPN Gate project keeps connection logs for 3 months. |
+| VPN Gate | OpenVPN UDP or TCP | Choose a region from VPN Gate's live server list. Servers are run by volunteers, not a company, so they are **not private**: the operator can see traffic that is not encrypted end to end, and the VPN Gate project keeps connection logs for 3 months. |
 
 ### Layered VPN
 
-Riseup and VPN Gate can run inside Cloudflare WARP or Proton VPN, for example You → Cloudflare → Riseup. The exit server sees the entry provider's address instead of yours, and the entry provider sees only encrypted OpenVPN traffic. This is the safe way to use VPN Gate. Riseup's and VPN Gate's directories are still downloaded directly, or over Tor while the kill switch blocks traffic.
+Every provider has the same options: **VPN region**, **VPN protocol** (Automatic by default) and **Route through**. Route through runs Riseup, VPN Gate or Proton VPN inside Cloudflare WARP over MASQUE, for example You → Warp MASQUE → Riseup. The exit server sees Cloudflare's address instead of yours, and Cloudflare sees only the exit VPN's encrypted traffic. VPN Gate uses it by default, since that is the safe way to use VPN Gate. Proton Stealth is coming later.
+
+With **Use Tor in app** on, everything Mustela VPN fetches itself (provider registration, Riseup's and VPN Gate's server lists, Proton's regions, update checks and downloads) goes through Tor, whether or not the kill switch is on.
+
+## Quick install
+
+**Linux** (x86-64, run as your desktop user):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh
+```
+
+**Windows** (x64, in PowerShell):
+
+```powershell
+irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 | iex
+```
+
+Both commands download the latest release from [GitHub Releases](../../releases), check it against the release's SHA-256 checksums, and stop without installing anything if a checksum does not match. On Linux, the script asks for your password once to install the system service, saves the AppImage to `~/Applications/MustelaVPN.AppImage` and adds Mustela VPN to your application menu. On Windows, the script runs Setup, which asks for administrator approval, installs the service for your account and opens Mustela VPN.
+
+To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.2.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.2.0'` before the PowerShell command. Running the command again updates or repairs an existing installation.
 
 ## Install on Linux
 
@@ -25,8 +45,8 @@ Riseup and VPN Gate can run inside Cloudflare WARP or Proton VPN, for example Yo
 Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.1.0-x86_64.AppImage
-./MustelaVPN-v1.1.0-x86_64.AppImage
+chmod +x MustelaVPN-v1.2.0-x86_64.AppImage
+./MustelaVPN-v1.2.0-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
@@ -48,7 +68,7 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 Windows 10 version 2004 or later and Windows 11, x64. The Windows build supports **Riseup** (OpenVPN UDP or TCP), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN**, with encrypted DNS and the kill switch. Riseup on Windows runs OpenVPN 3 Core over Wintun without the Linux kernel offload.
 
-Run the installer from the `windows` build job as the account that will use Mustela VPN. It installs Mustela VPN in `C:\Program Files\Mustela VPN`, registers the `Mustela VPN` Windows service, and authorizes the account that ran Setup. To authorize a different account, run `"C:\Program Files\Mustela VPN\mustela-service.exe" --install-service DOMAIN\user` from an administrator prompt. The CI installer is unsigned. Sign `mustela.exe` and `mustela-service.exe` with your certificate before building the installer for others.
+Use the [quick install](#quick-install) command, or download `MustelaVPN-<version>-windows-x64.exe` from [GitHub Releases](../../releases) and run it as the account that will use Mustela VPN. It installs Mustela VPN in `C:\Program Files\Mustela VPN`, registers the `Mustela VPN` Windows service, and authorizes the account that ran Setup. To authorize a different account, run `"C:\Program Files\Mustela VPN\mustela-service.exe" --install-service DOMAIN\user` from an administrator prompt. The CI installer is unsigned. Sign `mustela.exe` and `mustela-service.exe` with your certificate before building the installer for others.
 
 How the Windows build maps the Linux design:
 
@@ -78,7 +98,7 @@ Update checks and downloads use the VPN when connected. While disconnected with 
 
 On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
 
-Run the AppImage with `--uninstall`, or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops the service, restores system DNS and firewall settings, and removes app data. Add `--audit` to audit its installation paths. For a package-managed AppImage, remove the AppImage and its desktop entry using that same package manager. For a standalone download, pass `--uninstall --remove-appimage` to delete the original file too.
+Run the AppImage with `--uninstall` (for a quick install, `~/Applications/MustelaVPN.AppImage --uninstall --remove-appimage`), or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops the service, restores system DNS and firewall settings, and removes app data. Add `--audit` to audit its installation paths. For a package-managed AppImage, remove the AppImage and its desktop entry using that same package manager. For a standalone download, pass `--uninstall --remove-appimage` to delete the original file too.
 
 ### Linux storage
 

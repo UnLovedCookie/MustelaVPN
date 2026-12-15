@@ -56,25 +56,37 @@ fn sha256(mut input: impl std::io::Read) -> std::io::Result<String> {
 #[cfg(windows)]
 use crate::sys::update::sha256_file;
 
+/// The account that uploads release assets from the repository's release
+/// workflow. Assets uploaded any other way, such as by hand with a personal
+/// token, are not installed, even into the desktop's own download folder.
+const RELEASE_UPLOADER: &str = "github-actions[bot]";
+
+/// The SHA-256 digest that GitHub computed when the release workflow uploaded
+/// `name`, if the release has exactly that asset at `url`.
+fn release_digest<'a>(release: &'a json::Json, name: &str, url: &str) -> Option<&'a str> {
+    release.get("assets").and_then(json::Json::array).unwrap_or_default().iter()
+        .find(|asset| asset.get("name").and_then(json::Json::text) == Some(name) &&
+            asset.get("browser_download_url").and_then(json::Json::text) == Some(url))
+        .filter(|asset| asset.get("uploader").and_then(|uploader| uploader.get("login"))
+            .and_then(json::Json::text) == Some(RELEASE_UPLOADER))
+        .and_then(|asset| asset.get("digest")).and_then(json::Json::text)
+        .and_then(|digest| digest.strip_prefix("sha256:"))
+        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
 pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let _download = DOWNLOAD.try_lock().map_err(|_| "An update download is already running.")?;
     let (kind, tag) = request.split_once(' ').ok_or("Missing release package.")?;
     let name = asset_name(tag, kind)?;
     let repo = repository();
-    let metadata = crate::control_http::request_via("api.github.com", &format!("/repos/{repo}/releases/tags/{tag}"),
-        http::Method::GET, &[("user-agent", "Mustela VPN")], "", true)?;
+    let metadata = crate::control_http::request("api.github.com", &format!("/repos/{repo}/releases/tags/{tag}"),
+        http::Method::GET, &[("user-agent", "Mustela VPN")], "")?;
     if metadata.status != 200 {
         return Err(format!("GitHub returned HTTP {} for Mustela VPN {tag}.", metadata.status));
     }
     let release = json::parse(&metadata.body)?;
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
-    let digest = release.get("assets").and_then(json::Json::array).unwrap_or_default().iter()
-        .find(|asset| asset.get("name").and_then(json::Json::text) == Some(name.as_str()) &&
-            asset.get("browser_download_url").and_then(json::Json::text) == Some(url.as_str()))
-        .and_then(|asset| asset.get("digest")).and_then(json::Json::text)
-        .and_then(|digest| digest.strip_prefix("sha256:"))
-        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or("The release package or checksum is missing.")?;
+    let digest = release_digest(&release, &name, &url).ok_or("The release package or checksum is missing.")?;
 
     let cache = sys::path(CACHE);
     fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
@@ -131,9 +143,21 @@ pub(crate) fn update_service(tag: &str) -> Result<(), String> {
     if !newer_than_running(tag) {
         return Err(format!("The Mustela VPN service is already at {} or newer.", env!("CARGO_PKG_VERSION")));
     }
-    let owner = kill_switch::owner().ok_or("The Mustela VPN service has no authorized user.")?;
     let package = stage(&format!("service {tag}"))?;
-    sys::start_service_update(&package, &owner)
+    apply_service_update(&package)
+}
+
+/// Hands a staged service package to the approved installer. The package must
+/// sit in the update cache, which only the service can write.
+pub(crate) fn apply_service_update(package: &std::path::Path) -> Result<(), String> {
+    let cache = sys::path(CACHE);
+    let name = package.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+    let tag = name.strip_prefix("MustelaService-").and_then(|rest| rest.strip_suffix("-x86_64.tar.gz")).unwrap_or_default();
+    if package.parent() != Some(cache.as_path()) || asset_name(tag, "service").ok().as_deref() != Some(name) {
+        return Err("The service package is not in the Mustela VPN update cache.".into());
+    }
+    let owner = kill_switch::owner().ok_or("The Mustela VPN service has no authorized user.")?;
+    sys::start_service_update(package, &owner)
 }
 
 /// Desktop side: ask the running service to update itself to this build's
@@ -172,6 +196,32 @@ mod tests {
             assert!(!valid_tag(tag));
         }
         assert!(asset_name("v0.9.17", "unknown").is_err());
+    }
+
+    #[test]
+    fn takes_digests_only_from_assets_the_release_workflow_uploaded() {
+        let name = "MustelaService-v1.2.0-x86_64.tar.gz";
+        let url = format!("https://github.com/UnLovedCookie/MustelaVPN/releases/download/v1.2.0/{name}");
+        let digest = "d32fe68f9ffb6e8ac30986a2b3dcb5d141eadde9325bda45517a33cab41a9f80";
+        let release = |uploader: &str, url: &str, digest: &str| json::parse(&format!(
+            r#"{{"assets":[{{"name":"{name}","browser_download_url":"{url}","digest":"{digest}","uploader":{{"login":"{uploader}"}}}}]}}"#)).unwrap();
+        let accepted = release(RELEASE_UPLOADER, &url, &format!("sha256:{digest}"));
+        assert_eq!(release_digest(&accepted, name, &url), Some(digest));
+        assert_eq!(release_digest(&release("UnLovedCookie", &url, &format!("sha256:{digest}")), name, &url), None);
+        assert_eq!(release_digest(&release(RELEASE_UPLOADER, "https://example.com/x", &format!("sha256:{digest}")), name, &url), None);
+        assert_eq!(release_digest(&release(RELEASE_UPLOADER, &url, digest), name, &url), None);
+        assert_eq!(release_digest(&release(RELEASE_UPLOADER, &url, "sha256:abc"), name, &url), None);
+        assert_eq!(release_digest(&accepted, "MustelaService-v1.2.1-x86_64.tar.gz", &url), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn applies_only_packages_from_the_update_cache() {
+        for package in ["/tmp/MustelaService-v1.2.0-x86_64.tar.gz", "/run/mustela-updates/MustelaVPN-v1.2.0-x86_64.AppImage",
+            "/run/mustela-updates/MustelaService-latest-x86_64.tar.gz", "/run/mustela-updates/../MustelaService-v1.2.0-x86_64.tar.gz"] {
+            assert_eq!(apply_service_update(std::path::Path::new(package)).unwrap_err(),
+                "The service package is not in the Mustela VPN update cache.");
+        }
     }
 
     #[test]

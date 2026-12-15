@@ -187,7 +187,9 @@ fn rank<R: Runner + Sync>(r: &R, list: Vec<Gateway>) -> Vec<(Gateway, Option<f64
 }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
     let url = crate::kill_switch::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
-    if crate::kill_switch::offline_armed() {
+    // The service fetches it while the kill switch blocks traffic, and over Tor
+    // whenever the Tor setting is on.
+    if crate::kill_switch::offline_armed() || (crate::kill_switch::available() && crate::kill_switch::tor_setup_enabled()) {
         return crate::kill_switch::fetch_https(resource).map_err(|e|format!("Riseup HTTPS {url}: {e}"));
     }
     let fetch=|| checked(r, "curl", &["--disable", "--ipv4", "--noproxy", "*", "--fail", "--silent", "--show-error",
@@ -310,8 +312,10 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)-
     let order_key=format!("{region}/{protocol}/{network}/{}",hash.finish());
     let order=ORDER.get_or_init(||Mutex::new(None));
     // Pinging gateways directly would show them the user's address, which a
-    // layered connection hides, so it skips ranking as the kill switch does.
-    let guarded=crate::kill_switch::armed() || layered;
+    // layered connection hides, and would bypass Tor when the Tor setting is
+    // on, so those skip ranking as the kill switch does and keep the
+    // directory's order for the chosen region.
+    let guarded=crate::kill_switch::armed() || layered || crate::kill_switch::tor_setup_enabled();
     let ranked=if let Some(list)=cached(order,&order_key,if guarded {900} else {120}) {list} else if guarded {
         gateways(&metadata,region,protocol)?.into_iter().map(|gateway| (gateway, None)).collect()
     } else {
@@ -416,7 +420,7 @@ fn order_by_dns(endpoints: &mut [std::net::SocketAddr], gateways: &[(Gateway, Op
 }
 
 pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
-    entry: Option<crate::wireguard::Provider>) -> Result<(String, String), String> {
+    entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
     let _lock = user::lock()?;
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
@@ -440,10 +444,10 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
         prefer_saved_gateway(&mut endpoints, saved);
     }
     if mode.is_some() { with_verdicts(|verdicts| order_by_dns(&mut endpoints, &ranked, verdicts)); }
-    crate::layer::open(entry, &endpoints, guard)?;
+    crate::layer::open(entry, "riseup", &endpoints, guard)?;
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mode = mode.unwrap_or("default");
-    let started = crate::layer::firewall(entry, protocol, &endpoints, guard)
+    let started = crate::layer::firewall(entry, "riseup", protocol, &endpoints, guard)
         .and_then(|()| crate::kill_switch::request(&format!("openvpn {mode} {protocol} {remotes}")));
     if let Err(error) = started {
         crate::layer::close();
@@ -456,7 +460,7 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
             .map(|(gateway, _)| format!(" Connected to {} ({endpoint}).", gateway.host)))
         .unwrap_or_default();
     let remote = match entry {
-        Some(provider) => format!("{remote} Riseup sees {}'s address, not yours.", crate::layer::title(provider)),
+        Some(entry) => format!("{remote} Riseup sees {}'s address, not yours.", entry.title()),
         None => remote,
     };
     Ok((format!("VPN activated.{remote}"), uuid))
@@ -465,8 +469,8 @@ fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 80 => 1, 53 => 2, _ =
 /// Stops the OpenVPN session, Riseup's or VPN Gate's, and any entry layer under it.
 pub fn disconnect() -> Result<String, String> {
     if crate::openvpn::active().is_none() {
-        if crate::gota::layered() {
-            crate::kill_switch::request("wireguard-stop")?;
+        if crate::layer::layered() {
+            crate::kill_switch::request(if crate::masque::layered() { "masque-stop" } else { "wireguard-stop" })?;
             return Ok("Entry layer disconnected.".into());
         }
         return Err("No active OpenVPN connection.".into());

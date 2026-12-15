@@ -229,7 +229,10 @@ pub(crate) fn block_offline(setup: Setup) -> Result<(), String> {
     match setup {
         Setup::None => {}
         Setup::Tor => rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP)])),
-        Setup::Direct => rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP), Condition::RemotePort(443)])),
+        // Port 80 is for VPN Gate's list, which its HTTPS server cannot serve to rustls.
+        Setup::Direct => for port in [443, 80] {
+            rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP), Condition::RemotePort(port)]));
+        },
     }
     replace(&rules)
 }
