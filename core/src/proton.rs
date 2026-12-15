@@ -16,6 +16,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use curve25519_dalek::edwards::EdwardsPoint;
 use sha2::{Digest, Sha512};
 use std::path::Path;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub(crate) const HOST: &str = "vpn-api.proton.me";
 /// The service request that lists the free-tier regions.
@@ -86,8 +88,66 @@ fn number(json: &Json, key: &str) -> Option<f64> {
     match json.get(key) { Some(Json::Number(n)) => Some(*n), _ => None }
 }
 
-/// One Proton API exchange over Tor. `uid` and `bearer` are empty for the
+/// Largest number of attempts for a single exchange: a fresh Tor circuit is
+/// opened per request, and a circuit occasionally stalls, so a timed-out
+/// request is retried on a new one rather than failing the whole sign-up.
+const ATTEMPTS: usize = 3;
+
+/// Whether an error is a transient Tor timeout worth retrying on a fresh
+/// circuit, as opposed to a cancellation or a real API error.
+fn is_timeout(error: &str) -> bool {
+    error != crate::attempt::CANCELLED && error.to_ascii_lowercase().contains("timed out")
+}
+
+/// One Proton API exchange over Tor, returning the raw response body. Retries
+/// on a fresh circuit when a request times out; a cancelled attempt or an API
+/// error is returned at once. `uid` and `bearer` are empty for the
 /// unauthenticated guest login and set for the calls that follow it.
+fn exchange(
+    path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str, limit: usize,
+) -> Result<String, String> {
+    let authorization = if bearer.is_empty() { String::new() } else { format!("Bearer {bearer}") };
+    let content = if payload.is_empty() { "" } else { "application/json" };
+    let mut last = ERR.to_owned();
+    for _ in 0..ATTEMPTS {
+        match crate::control_http::request_limited(HOST, path, method.clone(), &[
+            ("user-agent", USER_AGENT),
+            ("x-pm-appversion", APP_VERSION),
+            ("x-pm-uid", uid),
+            ("authorization", &authorization),
+            ("accept", "application/vnd.protonmail.v1+json"),
+            ("content-type", content),
+        ], payload, false, limit) {
+            Ok(reply) => return check(reply, limit),
+            Err(error) if is_timeout(&error) => last = error,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
+/// Turn a reply into its body on success, or a clear message on failure.
+fn check(reply: crate::control_http::Reply, limit: usize) -> Result<String, String> {
+    if (200..300).contains(&reply.status) {
+        return Ok(reply.body);
+    }
+    // Proton reports a human-readable reason and a numeric Code on failure.
+    let body = json::parse_bounded(&reply.body, limit).map_err(|_| ERR)?;
+    let detail = text(&body, "Error").unwrap_or(ERR);
+    match number(&body, "Code") {
+        Some(10200.0) =>
+            Err("Proton has turned off guest access for now. Try again later or sign in on protonvpn.com.".into()),
+        // Code 9001 (usually HTTP 422) is a human-verification challenge.
+        Some(9001.0) =>
+            Err("Proton asked for human verification, which Mustela cannot complete automatically. Import a profile from your Proton account instead.".into()),
+        // Code 5003: Proton no longer accepts APP_VERSION.
+        Some(5003.0) =>
+            Err("Proton no longer accepts this Mustela version for guest access. Update Mustela VPN.".into()),
+        _ => Err(format!("Proton VPN API returned HTTP {}: {detail}", reply.status)),
+    }
+}
+
+/// One Proton API exchange over Tor, parsing the JSON reply.
 fn request(
     path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str,
 ) -> Result<Json, String> {
@@ -98,35 +158,8 @@ fn request(
 fn request_limited(
     path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str, limit: usize,
 ) -> Result<Json, String> {
-    let authorization = if bearer.is_empty() { String::new() } else { format!("Bearer {bearer}") };
-    let content = if payload.is_empty() { "" } else { "application/json" };
-    let reply = crate::control_http::request_limited(HOST, path, method, &[
-        ("user-agent", USER_AGENT),
-        ("x-pm-appversion", APP_VERSION),
-        ("x-pm-uid", uid),
-        ("authorization", &authorization),
-        ("accept", "application/vnd.protonmail.v1+json"),
-        ("content-type", content),
-    ], payload, false, limit)?;
-    let body = json::parse_bounded(&reply.body, limit).map_err(|_| ERR)?;
-    if !(200..300).contains(&reply.status) {
-        // Proton reports a human-readable reason and a numeric Code on failure.
-        let detail = text(&body, "Error").unwrap_or(ERR);
-        let code = number(&body, "Code");
-        if code == Some(10200.0) {
-            return Err("Proton has turned off guest access for now. Try again later or sign in on protonvpn.com.".into());
-        }
-        // Code 9001 (usually HTTP 422) is a human-verification challenge.
-        if code == Some(9001.0) {
-            return Err("Proton asked for human verification, which Mustela cannot complete automatically. Import a profile from your Proton account instead.".into());
-        }
-        // Code 5003: Proton no longer accepts APP_VERSION.
-        if code == Some(5003.0) {
-            return Err("Proton no longer accepts this Mustela version for guest access. Update Mustela VPN.".into());
-        }
-        return Err(format!("Proton VPN API returned HTTP {}: {detail}", reply.status));
-    }
-    Ok(body)
+    let body = exchange(path, method, uid, bearer, payload, limit)?;
+    json::parse_bounded(&body, limit).map_err(|_| ERR.to_owned())
 }
 
 /// Open a credentialless (guest) session. Returns the session id and access
@@ -165,10 +198,54 @@ fn exit_country(logical: &Json) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-/// Fetch the free-tier logical server list. The full list is over 1 MB; the
-/// free tier alone is about 330 KB, so this reply is allowed up to 2 MB.
-fn free_logicals(uid: &str, access: &str) -> Result<Json, String> {
-    request_limited("/vpn/v1/logicals?Tier=0", http::Method::GET, uid, access, "", LOGICALS_LIMIT)
+/// Fetch the free-tier logical server list as its raw JSON body. The full list
+/// is over 1 MB; the free tier alone is about 330 KB, so this reply is allowed
+/// up to 2 MB. The body is cached and reparsed on use rather than kept as a
+/// parsed tree, which is not cheap to clone.
+fn free_logicals(uid: &str, access: &str) -> Result<String, String> {
+    exchange("/vpn/v1/logicals?Tier=0", http::Method::GET, uid, access, "", LOGICALS_LIMIT)
+}
+
+/// A warmed guest session: its credentials, the signed WireGuard key and the
+/// free-server list, kept so a connect does not repeat the Tor sign-up that
+/// the region list just did. The WireGuard key is registered for seven days,
+/// so one session serves the region list and every connect within its life.
+#[derive(Clone)]
+struct Guest {
+    /// The WireGuard private key whose public half is registered with Proton.
+    secret: String,
+    /// The raw free-tier logicals JSON, reparsed on use.
+    logicals: String,
+    at: Instant,
+}
+
+/// How long a warmed guest session is reused before a fresh sign-up. Short
+/// enough that the server list stays current, long enough to cover a region
+/// list immediately followed by a connect.
+const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+
+static CACHE: Mutex<Option<Guest>> = Mutex::new(None);
+
+fn cache() -> std::sync::MutexGuard<'static, Option<Guest>> {
+    CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// A guest session, reusing the warmed one when it is still fresh, otherwise
+/// signing up (key, credentialless session, certificate, server list) once and
+/// caching the result. Every network step runs over Tor.
+fn cached_guest() -> Result<Guest, String> {
+    if let Some(guest) = cache().clone() {
+        if guest.at.elapsed() < CACHE_TTL {
+            return Ok(guest);
+        }
+    }
+    let (secret, public_pem) = key_pair()?;
+    let (uid, access) = guest_session()?;
+    register_key(&uid, &access, &public_pem)?;
+    let logicals = free_logicals(&uid, &access)?;
+    let guest = Guest { secret, logicals, at: Instant::now() };
+    *cache() = Some(guest.clone());
+    Ok(guest)
 }
 
 /// True when a free logical is online and in the chosen region ("" / "auto"
@@ -220,29 +297,24 @@ fn pick_server(logicals: &Json, region: &str) -> Result<Server, String> {
 /// The distinct free-tier regions, as a JSON reply for the desktop: each a
 /// country id, display name and online-server count, sorted by name.
 pub(crate) fn regions() -> Result<String, String> {
-    let (uid, access) = guest_session()?;
-    let result = (|| {
-        let list = free_logicals(&uid, &access)?;
-        let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
-        let mut countries: Vec<(String, u32)> = Vec::new();
-        for logical in logicals {
-            if !usable(logical, "auto") { continue; }
-            let Some(code) = exit_country(logical) else { continue };
-            if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_lowercase()) { continue; }
-            match countries.iter_mut().find(|(existing, _)| *existing == code) {
-                Some((_, count)) => *count += 1,
-                None => countries.push((code, 1)),
-            }
+    let guest = cached_guest()?;
+    let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
+    let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
+    let mut countries: Vec<(String, u32)> = Vec::new();
+    for logical in logicals {
+        if !usable(logical, "auto") { continue; }
+        let Some(code) = exit_country(logical) else { continue };
+        if code.len() != 2 || !code.bytes().all(|b| b.is_ascii_lowercase()) { continue; }
+        match countries.iter_mut().find(|(existing, _)| *existing == code) {
+            Some((_, count)) => *count += 1,
+            None => countries.push((code, 1)),
         }
-        countries.sort_by(|a, b| country_name(&a.0).cmp(&country_name(&b.0)));
-        let rows = countries.iter().map(|(code, count)| crate::object(&[
-            ("id", quote(code)), ("name", quote(&country_name(code))), ("servers", count.to_string()),
-        ])).collect::<Vec<_>>().join(",");
-        Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
-    })();
-    // Release the guest session whether or not the listing succeeded.
-    let _ = request("/auth/v4", http::Method::DELETE, &uid, &access, "");
-    result
+    }
+    countries.sort_by(|a, b| country_name(&a.0).cmp(&country_name(&b.0)));
+    let rows = countries.iter().map(|(code, count)| crate::object(&[
+        ("id", quote(code)), ("name", quote(&country_name(code))), ("servers", count.to_string()),
+    ])).collect::<Vec<_>>().join(",");
+    Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
 /// Whether a region id from the desktop is a 2-letter country code or "auto".
@@ -256,16 +328,10 @@ fn valid_key(key: &str) -> bool {
         && key.as_bytes()[..43].iter().copied().all(|c| c.is_ascii_alphanumeric() || b"+/".contains(&c))
 }
 
-/// The WireGuard UDP port Proton serves. The client config lists it; the whole
-/// fleet uses 51820, so that is the fallback when the config is unavailable.
-fn wireguard_port(uid: &str, access: &str) -> u16 {
-    let Ok(config) = request("/vpn/v2/clientconfig", http::Method::GET, uid, access, "") else { return 51820; };
-    config.get("DefaultPorts").and_then(|p| p.get("WireGuard")).and_then(|w| w.get("UDP"))
-        .and_then(Json::array).and_then(|ports| ports.first())
-        .and_then(|p| if let Json::Number(n) = p { Some(*n) } else { None })
-        .filter(|n| *n >= 1.0 && *n <= 65535.0 && n.fract() == 0.0)
-        .map_or(51820, |n| n as u16)
-}
+/// The WireGuard UDP port Proton's whole fleet serves. Proton's client config
+/// lists it, but the value is fixed across the fleet, so it is used directly
+/// rather than spending a Tor round trip on `/vpn/v2/clientconfig`.
+const WG_PORT: u16 = 51820;
 
 /// Assemble the WireGuard profile. The addresses and resolver are Proton's
 /// fixed tunnel endpoints. The IPv6 address keeps the profile dual-stack, as
@@ -280,17 +346,13 @@ fn config_profile(secret: &str, server: &Server, port: u16) -> String {
 /// one shot, no stored state between calls.
 pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str) -> Result<String, String> {
     if !valid_region(region) { return Err("Choose a Proton region.".into()); }
-    let (secret, public_pem) = key_pair()?;
-    let (uid, access) = guest_session()?;
-    let result = (|| {
-        register_key(&uid, &access, &public_pem)?;
-        let server = pick_server(&free_logicals(&uid, &access)?, region)?;
-        let port = wireguard_port(&uid, &access);
-        crate::wireguard::validate(&config_profile(&secret, &server, port))
-    })();
-    // Guest sessions are disposable; release ours so it is not left open.
-    let _ = request("/auth/v4", http::Method::DELETE, &uid, &access, "");
-    result
+    // Reuse the session, key and server list warmed by the region list when it
+    // is still fresh, so a connect normally needs no Tor round trips at all.
+    // The key is already registered; only a server has to be chosen.
+    let guest = cached_guest()?;
+    let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
+    let server = pick_server(&list, region)?;
+    crate::wireguard::validate(&config_profile(&guest.secret, &server, WG_PORT))
 }
 
 /// A display name for an ISO 3166-1 alpha-2 country code (lowercased). Covers
@@ -347,10 +409,31 @@ mod tests {
         crate::wireguard::validate(&profile).unwrap();
     }
 
+    fn reply(status: u16, body: &str) -> crate::control_http::Reply {
+        crate::control_http::Reply { status, body: body.into() }
+    }
+
     #[test]
-    fn credentialless_disabled_is_reported_clearly() {
-        let body = json::parse(r#"{"Code":10200,"Error":"Credentialless is disabled"}"#).unwrap();
-        assert_eq!(number(&body, "Code"), Some(10200.0));
+    fn api_error_codes_map_to_clear_messages() {
+        // A successful reply passes its body straight through.
+        assert_eq!(check(reply(200, "{\"ok\":1}"), crate::control_http::LIMIT).unwrap(), "{\"ok\":1}");
+        let disabled = check(reply(422, r#"{"Code":10200,"Error":"x"}"#), crate::control_http::LIMIT);
+        assert!(disabled.unwrap_err().contains("turned off guest access"));
+        let human = check(reply(422, r#"{"Code":9001,"Error":"x"}"#), crate::control_http::LIMIT);
+        assert!(human.unwrap_err().contains("human verification"));
+        let version = check(reply(400, r#"{"Code":5003,"Error":"x"}"#), crate::control_http::LIMIT);
+        assert!(version.unwrap_err().contains("Update Mustela VPN"));
+        let other = check(reply(500, r#"{"Error":"boom"}"#), crate::control_http::LIMIT);
+        assert!(other.unwrap_err().contains("HTTP 500: boom"));
+    }
+
+    #[test]
+    fn only_timeouts_are_retried() {
+        assert!(is_timeout("HTTPS setup request timed out"));
+        assert!(is_timeout("Tor setup for vpn-api.proton.me: Timed out while waiting for answer from exit"));
+        // A cancellation and a real API error are not retried.
+        assert!(!is_timeout(crate::attempt::CANCELLED));
+        assert!(!is_timeout("Proton VPN API returned HTTP 400: bad request"));
     }
 
     const KEY: &str = "cGFzc3dvcmRwYXNzd29yZHBhc3N3b3JkcGFzc3dvcmQ=";
