@@ -20,6 +20,8 @@ use std::{
 const DEVICE: &str = riseup::IFACE;
 const DIRECTORY: &str = "/run/mustela-openvpn";
 pub(crate) const STATUS: &str = "/run/mustela-openvpn-status";
+/// Which provider the running OpenVPN session belongs to: riseup or vpngate.
+const PROVIDER: &str = "/run/mustela-openvpn-provider";
 const READY: &str = "/run/mustela-openvpn/core-ready";
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 /// Ends the profile on Windows, where standard input stays open afterwards.
@@ -65,6 +67,12 @@ pub fn active() -> Option<(String, String)> {
         .then(|| (id.into(), mode.into()))
 }
 
+/// The provider of the running or starting OpenVPN session.
+pub(crate) fn provider() -> Option<String> {
+    let name = fs::read_to_string(crate::sys::path(PROVIDER)).ok()?;
+    matches!(name.trim(), "riseup" | "vpngate").then(|| name.trim().to_owned())
+}
+
 pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
     let state = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let mut fields = state.split_whitespace();
@@ -72,7 +80,7 @@ pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
     fields.nth(1)?.parse().ok()
 }
 
-fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
+pub(crate) fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Invalid OpenVPN PEM encoding.")?;
     for label in labels {
         let begin = format!("-----BEGIN {label}-----");
@@ -93,7 +101,7 @@ fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
 fn provider_dns(servers: &str) -> Result<(), String> {
     let servers: Vec<std::net::IpAddr> = servers.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok())
         .map(Into::into).collect();
-    if servers.is_empty() { return Err("OpenVPN 3 did not report a Riseup IPv4 DNS server.".into()); }
+    if servers.is_empty() { return Err("OpenVPN 3 did not report an IPv4 DNS server for the VPN.".into()); }
     crate::sys::dns::route_all(&servers)
 }
 
@@ -112,7 +120,7 @@ fn create_adapter() -> Result<(), String> {
 fn provider_dns(servers: &str) -> Result<(), String> {
     let servers: Vec<_> = servers.lines().filter_map(|line| line.parse::<Ipv4Addr>().ok())
         .map(|ip| ip.to_string()).collect();
-    if servers.is_empty() { return Err("OpenVPN 3 did not report a Riseup IPv4 DNS server.".into()); }
+    if servers.is_empty() { return Err("OpenVPN 3 did not report an IPv4 DNS server for the VPN.".into()); }
     let mut args = vec!["dns", DEVICE];
     args.extend(servers.iter().map(String::as_str));
     checked(&System, "resolvectl", &args, 5)?;
@@ -120,13 +128,25 @@ fn provider_dns(servers: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What one OpenVPN session needs from its provider.
+struct Plan {
+    provider: &'static str,
+    protocol: &'static str,
+    endpoints: Vec<SocketAddrV4>,
+    /// Provider-specific directives and inline credentials.
+    body: String,
+}
+
+fn valid_mode(mode: &str) -> bool { mode == "default" || dns::valid_mode(mode) }
+
+/// `openvpn <mode> <protocol> <remotes>`: a Riseup session.
 pub fn start(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
     let (Some(mode), Some(protocol), Some(remotes)) =
         (fields.next(), fields.next(), fields.next())
         else { return Err("Incomplete OpenVPN request.".into()); };
-    if fields.next().is_some() || !matches!(protocol, "udp" | "tcp")
-        || (mode != "default" && !dns::valid_mode(mode)) {
+    let protocol = match protocol { "udp" => "udp", "tcp" => "tcp", _ => return Err("Invalid OpenVPN request.".into()) };
+    if fields.next().is_some() || !valid_mode(mode) {
         return Err("Invalid OpenVPN request.".into());
     }
     let endpoints = remotes.split(',').map(|value| {
@@ -135,25 +155,47 @@ pub fn start(request: &str) -> Result<(), String> {
         Ok(endpoint)
     }).collect::<Result<Vec<_>, _>>()?;
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
+    let credentials = riseup::credential_directory();
+    let ca = pem_blocks(&riseup::read_credential(&credentials.join("ca.pem"))?, &["CERTIFICATE"])?;
+    let cert = riseup::read_credential(&credentials.join("client.pem"))?;
+    let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
+    let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
+    let body = format!("remote-cert-tls server\ntls-version-min 1.2\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
+    launch(mode, Plan { provider: "riseup", protocol, endpoints, body })
+}
 
+/// `openvpn-vpngate <mode> <address>`: a session with one VPN Gate server
+/// from the list the service downloaded. The desktop names only the address.
+pub fn start_vpngate(request: &str) -> Result<(), String> {
+    let mut fields = request.split_ascii_whitespace();
+    let (Some(mode), Some(address), None) = (fields.next(), fields.next(), fields.next())
+        else { return Err("Invalid VPN Gate request.".into()); };
+    if !valid_mode(mode) { return Err("Invalid VPN Gate request.".into()); }
+    let address = address.parse().map_err(|_| "Invalid VPN Gate server address.")?;
+    let (endpoint, tcp, body) = crate::vpngate::service_profile(address)?;
+    launch(mode, Plan { provider: "vpngate", protocol: if tcp { "tcp" } else { "udp" }, endpoints: vec![endpoint], body })
+}
+
+fn launch(mode: &str, plan: Plan) -> Result<(), String> {
+    let Plan { provider, protocol, endpoints, body } = plan;
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
     // No client runs, so an adapter left by an earlier session is unused.
     #[cfg(windows)]
     if process.is_none() { release_adapter(); }
-    if crate::gota::active().is_some() || process.is_some() || crate::masque::active().is_some() ||
+    // A layered session runs inside a WireGuard entry layer on its own adapter.
+    let entry_busy = crate::gota::active().is_some() && !crate::gota::layered();
+    if entry_busy || process.is_some() || crate::masque::active().is_some() ||
         !crate::tunnel_released(DEVICE) {
         return Err("Disconnect the active tunnel before starting OpenVPN.".into());
     }
     crate::ensure_nm_clear(&System)?;
     let id = crate::sys::random_uuid()?;
     let id = id.as_str();
-    let credentials = riseup::credential_directory();
-    let ca = pem_blocks(&riseup::read_credential(&credentials.join("ca.pem"))?, &["CERTIFICATE"])?;
-    let cert = riseup::read_credential(&credentials.join("client.pem"))?;
-    let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
-    let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
-    let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nremote-cert-tls server\ntls-version-min 1.2\nredirect-gateway def1\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
+    let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nredirect-gateway def1\n{body}");
     match protocol { "udp" => config.push_str("server-poll-timeout 5\n"), "tcp" => config.push_str("server-poll-timeout 8\n"), _ => {} }
+    // Inside a layer, keep OpenVPN's packets small enough for the entry
+    // tunnel's 1280-byte MTU so they are not fragmented.
+    if crate::gota::layered() { config.push_str("mssfix 1200\n"); }
     // The service sets the resolvers and blocks IPv6 itself, as on Linux.
     // block-ipv6 also keeps the client from routing IPv6 to the adapter.
     #[cfg(windows)]
@@ -162,10 +204,11 @@ pub fn start(request: &str) -> Result<(), String> {
         let transport = if protocol == "udp" { "udp4" } else { "tcp-client" };
         config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));
     }
+    fs::write(crate::sys::path(PROVIDER), provider).map_err(|e| e.to_string())?;
     crate::sys::create_private_dir(&crate::sys::path(DIRECTORY)).map_err(|e| e.to_string())?;
     let result = (|| {
         ipv6::sync(&System, &[id.into()])?;
-        eprintln!("Mustela VPN starting Riseup OpenVPN 3 ({protocol}, DNS {mode})");
+        eprintln!("Mustela VPN starting {provider} OpenVPN 3 ({protocol}, DNS {mode})");
         #[cfg(unix)]
         let child = Command::new("/proc/self/exe").arg("--openvpn3-client").stdin(Stdio::piped())
             .spawn().map_err(|error| error.to_string())?;
@@ -259,6 +302,7 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
         }
     }
     let _ = fs::remove_file(crate::sys::path(STATUS));
+    let _ = fs::remove_file(crate::sys::path(PROVIDER));
     let links = if crate::sys::path(DIRECTORY).exists() {
         let removed = crate::routing_service::remove_orphan_link(DEVICE);
         let runtime = fs::remove_dir_all(crate::sys::path(DIRECTORY)).map_err(|error| error.to_string());
@@ -281,6 +325,8 @@ pub fn reap() -> Result<(), String> {
             eprintln!("Mustela VPN OpenVPN stopped unexpectedly ({status})");
             kill_switch::after_disconnect_service()?;
             stop_process(&mut process)?;
+            // An entry layer serves only this session.
+            if crate::gota::layered() { crate::gota::stop()?; }
         }
     }
     Ok(())

@@ -235,11 +235,13 @@ pub(crate) fn block_offline(setup: Setup) -> Result<(), String> {
 }
 
 /// Blocks everything except the tunnel adapter and its endpoints.
-pub(crate) fn block_except_tunnel(tunnel: &str, endpoints: &[Endpoint]) -> Result<(), String> {
+pub(crate) fn block_except_tunnel(tunnels: &[&str], endpoints: &[Endpoint]) -> Result<(), String> {
     let mut rules = base_rules();
-    // The adapter may not exist yet while a guarded connection starts; the
+    // An adapter may not exist yet while a guarded connection starts; the
     // service re-applies the rules once it has created the adapter.
-    if let Some(id) = luid(tunnel) { rules.push(permit(15, vec![Condition::Interface(unsafe { id.Value })])); }
+    for tunnel in tunnels {
+        if let Some(id) = luid(tunnel) { rules.push(permit(15, vec![Condition::Interface(unsafe { id.Value })])); }
+    }
     if endpoints.iter().any(|endpoint| endpoint.address.is_ipv6()) {
         // IPv6 neighbor discovery: router solicitation, neighbor solicitation and advertisement.
         for kind in [133, 135, 136] { rules.push(permit(14, vec![Condition::Protocol(ICMPV6), Condition::LocalPort(kind)])); }
