@@ -116,7 +116,7 @@ pub struct App {
     images: Images,
     tray: Option<Tray>,
     window_visible: bool,
-    /// Started in the tray on Wayland, where the window shows anyway until it is minimized.
+    /// Started in the tray. eframe shows the window after its first frame whatever the viewport asked for.
     hide_after_first_frame: bool,
     quitting: bool,
     jobs: (Sender<Job>, Receiver<Job>),
@@ -1149,8 +1149,9 @@ impl App {
 
     fn hide_window(&mut self) {
         self.window_visible = false;
-        // Wayland cannot hide a window, so it goes to the dock instead.
-        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) && cfg!(not(windows)) {
+        // A native Wayland window cannot be hidden, so it goes to the dock instead. That happens only
+        // without XWayland: with a tray the window is opened through XWayland, see main.rs.
+        if platform::wayland_window() {
             self.ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         } else {
             self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1165,7 +1166,7 @@ impl App {
     /// Timers, background results and tray clicks. Runs even while the window is hidden.
     pub fn tick(&mut self) {
         while let Ok(job) = self.jobs.1.try_recv() { job(self); }
-        // Wayland ignores the hidden start and maps the window with its first frame, so minimize it after that.
+        // eframe makes the window visible once its first frame is painted, so hide it again right after.
         if self.hide_after_first_frame {
             if self.ctx.cumulative_pass_nr() > 0 {
                 self.hide_after_first_frame = false;

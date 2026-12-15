@@ -120,7 +120,7 @@ fn main() -> std::process::ExitCode {
         .with_maximize_button(false)
         .with_visible(visible)
         .with_icon(icon);
-    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    let options = platform::window_options(viewport);
     let result = eframe::run_native("Mustela VPN", options, Box::new(move |cc| {
         Ok(Box::new(app::App::new(&cc.egui_ctx, settings, log_path, tray, visible, false)))
     }));
@@ -251,7 +251,7 @@ mod dialog {
         let answer = dialog.answer.clone();
         let viewport = egui::ViewportBuilder::default().with_title(title).with_app_id("mustela")
             .with_inner_size([384.0, 170.0]).with_resizable(false).with_maximize_button(false);
-        let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+            let options = crate::platform::window_options(viewport);
         eframe::run_native(title, options, Box::new(move |_| Ok(Box::new(dialog)))).ok()?;
         let result = *answer.lock().unwrap();
         result
