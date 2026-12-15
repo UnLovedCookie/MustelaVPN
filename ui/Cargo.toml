@@ -20,6 +20,8 @@ open = "5"
 [target.'cfg(unix)'.dependencies]
 ksni = { version = "0.3", default-features = false, features = ["tokio", "blocking"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
+# The same winit eframe uses, to open windows through XWayland so they can hide in the tray.
+winit = { version = "0.30", default-features = false, features = ["x11"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.28", default-features = false }

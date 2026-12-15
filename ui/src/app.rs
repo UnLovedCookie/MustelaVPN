@@ -117,6 +117,8 @@ pub struct App {
     images: Images,
     tray: Option<Tray>,
     window_visible: bool,
+    /// Started in the tray. eframe shows the window after its first frame whatever the viewport asked for.
+    hide_after_first_frame: bool,
     quitting: bool,
     jobs: (Sender<Job>, Receiver<Job>),
     modals: VecDeque<Modal>,
@@ -186,7 +188,6 @@ pub struct App {
     pub(crate) offline_lock: bool,
     tor_setup: bool,
     auto_connect: bool,
-    start_login: bool,
     auto_update: bool,
     close_to_tray: bool,
     choosing_profile: bool,
@@ -306,6 +307,7 @@ impl App {
             images,
             tray,
             window_visible: visible,
+            hide_after_first_frame: !visible && !smoke,
             quitting: false,
             jobs: channel(),
             modals: VecDeque::new(),
@@ -374,7 +376,6 @@ impl App {
             offline_lock: false,
             tor_setup: true,
             auto_connect: settings.flag("autoConnect", false),
-            start_login: !smoke && platform::starts_at_login(),
             auto_update: settings.flag("autoUpdate", true),
             close_to_tray: settings.flag("closeToTray", true),
             choosing_profile: false,
@@ -387,12 +388,16 @@ impl App {
         if !VPN_PROVIDERS.contains(&app.selected_provider.as_str()) { app.selected_provider = default_provider().into(); }
         let provider = app.selected_provider.clone();
         app.select_provider(&provider);
-        // Auto-connect at login needs the login item.
-        app.auto_connect &= app.start_login || smoke;
-        app.auto_connect_pending &= app.auto_connect;
         if !smoke {
-            // Keep the login item pointing at this copy, for example after the AppImage moved.
-            if app.start_login { platform::set_start_at_login(true); }
+            // The login item exists only for auto-connect. If it was removed outside the app, auto-connect is off.
+            if app.auto_connect && !platform::starts_at_login() {
+                app.auto_connect = false;
+                app.settings.set_flag("autoConnect", false);
+            }
+            // Keep the login item pointing at this copy, for example after the AppImage moved. Older builds could
+            // add it without auto-connect through a separate "Start at login" setting, so remove that leftover.
+            platform::set_start_at_login(app.auto_connect);
+            app.auto_connect_pending &= app.auto_connect;
             let now = Instant::now();
             app.poll_at = Some(now + app.poll_interval);
             app.startup_at = Some(now);
@@ -1263,8 +1268,9 @@ impl App {
 
     fn hide_window(&mut self) {
         self.window_visible = false;
-        // Wayland cannot hide a window, so it goes to the dock instead.
-        if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|d| !d.is_empty()) && cfg!(not(windows)) {
+        // A native Wayland window cannot be hidden, so it goes to the dock instead. That happens only
+        // without XWayland: with a tray the window is opened through XWayland, see main.rs.
+        if platform::wayland_window() {
             self.ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
         } else {
             self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1279,6 +1285,13 @@ impl App {
     /// Timers, background results and tray clicks. Runs even while the window is hidden.
     pub fn tick(&mut self) {
         while let Ok(job) = self.jobs.1.try_recv() { job(self); }
+        // eframe makes the window visible once its first frame is painted, so hide it again right after.
+        if self.hide_after_first_frame {
+            if self.ctx.cumulative_pass_nr() > 0 {
+                self.hide_after_first_frame = false;
+                if !self.window_visible { self.hide_window(); }
+            } else { self.ctx.request_repaint(); }
+        }
         let events = self.tray.as_ref().map(Tray::poll).unwrap_or_default();
         for event in events {
             match event {
@@ -1648,25 +1661,14 @@ impl App {
             "Send everything Mustela VPN fetches itself through Tor: provider setup, server and region lists, and update checks and downloads. Your VPN traffic does not use Tor.") {
             self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
         }
-        if self.switch_row(ui, panel, &mut y, "Start at login", self.start_login, true, "Start Mustela VPN in the system tray when you log in.") {
-            let enabled = !self.start_login;
-            if self.smoke || platform::set_start_at_login(enabled) {
-                self.start_login = enabled;
-                if !enabled && self.auto_connect {
-                    self.auto_connect = false;
-                    self.settings.set_flag("autoConnect", false);
-                    self.cancel_auto_connect();
-                }
-            } else { self.error("Could not update the Mustela VPN autostart entry."); }
-        }
         if self.switch_row(ui, panel, &mut y, "Auto-connect at login", self.auto_connect, true,
             "Start Mustela VPN when you log in and connect to the selected VPN.") {
             let enabled = !self.auto_connect;
-            // Auto-connect needs the login item, so turning it on adds one.
-            if enabled && !self.smoke && !platform::set_start_at_login(true) {
-                self.error("Could not add Mustela VPN to the apps that start at login.");
+            // Auto-connect owns the login item: turning it on adds one and turning it off removes it.
+            if !self.smoke && !platform::set_start_at_login(enabled) {
+                self.error("Could not update the Mustela VPN login item.");
             } else {
-                if enabled { self.start_login = true; } else { self.cancel_auto_connect(); }
+                if !enabled { self.cancel_auto_connect(); }
                 self.auto_connect = enabled;
                 self.settings.set_flag("autoConnect", enabled);
             }
