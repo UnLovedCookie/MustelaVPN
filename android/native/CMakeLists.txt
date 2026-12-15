@@ -168,9 +168,12 @@ add_custom_command(OUTPUT "${TRANSPORT_LIBRARY}"
     COMMAND "${CMAKE_COMMAND}" -E env ${GO_ENV} "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${USQUE_REV}"
     # The transport connects to addresses only; netgo keeps cgo's resolver,
     # which needs glibc-style headers, out of the build. 16 KiB pages for
-    # Android 15 devices that use them.
+    # Android 15 devices that use them. The soname makes libmustela.so
+    # depend on the library by name: without one, the linker records the
+    # build machine's path and the app can't load on a phone.
     COMMAND "${CMAKE_COMMAND}" -E env ${GO_ENV} "${GO_EXECUTABLE}" build -buildvcs=false -trimpath
-        -tags netgo,osusergo "-ldflags=-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384" -buildmode=c-shared -o "${TRANSPORT_LIBRARY}" .
+        -tags netgo,osusergo "-ldflags=-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384,-soname,libmustela_transport.so"
+        -buildmode=c-shared -o "${TRANSPORT_LIBRARY}" .
     DEPENDS ${TRANSPORT_SOURCES} "${MUSTELA_ROOT}/transport/go.mod" "${MUSTELA_ROOT}/transport/go.sum"
     WORKING_DIRECTORY "${GO_DIR}"
     USES_TERMINAL VERBATIM)

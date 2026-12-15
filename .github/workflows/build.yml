@@ -203,7 +203,8 @@ jobs:
   android:
     # The Android app (android/): its Rust library's tests, then a release
     # APK for arm64 phones, signed with the debug key unless a release key
-    # is configured. Not part of publish-release yet.
+    # is configured, and one for x86_64 emulators. Not part of
+    # publish-release yet.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -217,7 +218,7 @@ jobs:
           java-version: '17'
       - name: Install Rust
         run: |
-          rustup toolchain install 1.95.0 --profile minimal --component clippy --target aarch64-linux-android
+          rustup toolchain install 1.95.0 --profile minimal --component clippy --target aarch64-linux-android,x86_64-linux-android
           rustup override set 1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -235,35 +236,42 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
-      - name: Build the APK
-        working-directory: android
-        run: gradle --no-daemon --stacktrace assembleRelease
-      - name: Check the APK
+      - name: Build and check the APKs
         run: |
           set -euo pipefail
-          apk=android/app/build/outputs/apk/release/app-release.apk
-          unzip -l "$apk" | tee apk-contents.txt
-          for library in libmustela.so libmustela_transport.so; do
-            grep -q "lib/arm64-v8a/$library" apk-contents.txt
-          done
           tools="$ANDROID_HOME/build-tools/35.0.0"
-          # Uncompressed native libraries aligned for 16 KiB pages.
-          "$tools/zipalign" -c -P 16 4 "$apk"
-          "$tools/apksigner" verify "$apk"
-          mkdir -p apk-check && unzip -q -o "$apk" 'lib/arm64-v8a/*' -d apk-check
           ndk="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          # libmustela.so exports JNI_OnLoad only, and finds the transport.
-          "$ndk/llvm-nm" -D --defined-only apk-check/lib/arm64-v8a/libmustela.so | tee exports.txt
-          grep -q ' JNI_OnLoad$' exports.txt
-          "$ndk/llvm-readelf" -d apk-check/lib/arm64-v8a/libmustela.so | grep -q 'libmustela_transport.so'
-          cp "$apk" "MustelaVPN-android-arm64.apk"
-          sha256sum MustelaVPN-android-arm64.apk > MustelaVPN-android-arm64.apk.sha256
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          for pair in arm64-v8a:arm64 x86_64:x86_64; do
+            abi=${pair%%:*} name=MustelaVPN-android-${pair#*:}.apk
+            (cd android && gradle --no-daemon --stacktrace "-Pmustela.abis=$abi" assembleRelease)
+            unzip -l "$apk" | tee apk-contents.txt
+            for library in libmustela.so libmustela_transport.so; do
+              grep -q "lib/$abi/$library" apk-contents.txt
+            done
+            # Uncompressed native libraries aligned for 16 KiB pages.
+            "$tools/zipalign" -c -P 16 4 "$apk"
+            "$tools/apksigner" verify "$apk"
+            rm -rf apk-check && mkdir apk-check && unzip -q "$apk" "lib/$abi/*" -d apk-check
+            lib=apk-check/lib/$abi
+            # libmustela.so exports JNI_OnLoad only.
+            "$ndk/llvm-nm" -D --defined-only "$lib/libmustela.so" | tee exports.txt
+            grep -q ' JNI_OnLoad$' exports.txt
+            # Both libraries are found by name: a path in DT_NEEDED would
+            # be the build machine's, and the app would fail to load.
+            "$ndk/llvm-readelf" -d "$lib/libmustela_transport.so" | grep -q 'SONAME.*\[libmustela_transport.so\]'
+            "$ndk/llvm-readelf" -d "$lib/libmustela.so" | grep NEEDED | tee needed.txt
+            grep -q '\[libmustela_transport.so\]' needed.txt
+            if grep '\[[^]]*/' needed.txt; then exit 1; fi
+            cp "$apk" "$name"
+            sha256sum "$name" > "$name.sha256"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
           path: |
-            MustelaVPN-android-arm64.apk
-            MustelaVPN-android-arm64.apk.sha256
+            MustelaVPN-android-*.apk
+            MustelaVPN-android-*.apk.sha256
           if-no-files-found: error
   windows:
     runs-on: windows-latest
