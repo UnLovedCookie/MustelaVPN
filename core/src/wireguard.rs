@@ -204,7 +204,11 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
         };
     }
     if profile_ready(provider) {
-        (State::Disconnected, "Imported WireGuard profile ready".into())
+        let ready = match provider {
+            Provider::Warp => "WARP profile ready",
+            Provider::Proton => "Ready to connect as a Proton guest",
+        };
+        (State::Disconnected, ready.into())
     } else {
         let message = match provider {
             Provider::Warp => "WARP enrollment will start on Connect.",
@@ -228,8 +232,32 @@ pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> R
     probe(r, provider, device)
 }
 
+/// A reachable HTTPS endpoint for the egress probe: a host, the addresses to
+/// pin for it (so the probe does not depend on DNS), and the URL to fetch.
+struct Checkpoint { host: &'static str, addresses: &'static str, url: &'static str }
+
+/// Non-Cloudflare endpoints for the Proton egress check. Some Proton free
+/// servers cut TLS to cloudflare.com while every other site loads, so the
+/// Cloudflare trace is unreliable there; the probe passes if ANY of these
+/// answers. Stable anycast addresses are pinned to avoid a DNS dependency.
+const PROTON_CHECKPOINTS: [Checkpoint; 3] = [
+    Checkpoint { host: "dns.google", addresses: "dns.google:443:8.8.8.8,8.8.4.4", url: "https://dns.google/" },
+    Checkpoint { host: "dns.quad9.net", addresses: "dns.quad9.net:443:9.9.9.9,149.112.112.112", url: "https://dns.quad9.net/" },
+    Checkpoint { host: "one.one.one.one", addresses: "one.one.one.one:443:1.0.0.1", url: "https://one.one.one.one/" },
+];
+
 /// Confirms the provider answers through `device`, whatever the default route.
 pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
+    match provider {
+        Provider::Warp => probe_cloudflare(r, provider, device),
+        // Proton is verified by reaching any non-Cloudflare site through the tunnel.
+        Provider::Proton => probe_reachable(r, device),
+    }
+}
+
+/// WARP's probe reads Cloudflare's trace, which also reports the WARP egress
+/// state and the colo used for the status line.
+fn probe_cloudflare<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
     let interface = curl_interface(device)?;
     // Windows curl (Schannel) may fetch a revocation list during the handshake,
     // which can outlast the probe's time limit for the service account. The
@@ -243,6 +271,28 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
     let trace = checked(r, "curl", &args, 5)?;
     if confirms_egress(provider, &trace) { record_exit(device, &trace); Ok(()) }
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
+}
+
+/// Egress check that passes when any of several non-Cloudflare sites answers
+/// through the tunnel.
+fn probe_reachable<R: Runner>(r: &R, device: &str) -> Result<(), String> {
+    let interface = curl_interface(device)?;
+    let revocation: &[&str] = if cfg!(windows) { &["--ssl-no-revoke"] } else { &[] };
+    // Proton's exit colo is not read from these sites, so clear any stale value.
+    let _ = fs::remove_file(crate::sys::path(EXIT));
+    let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut last = String::new();
+    for point in &PROTON_CHECKPOINTS {
+        let mut args = vec!["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error", "--output", sink];
+        args.extend_from_slice(revocation);
+        args.extend_from_slice(&["--interface", &interface, "--resolve", point.addresses,
+            "--connect-timeout", "3", "--max-time", "4", point.url]);
+        match checked(r, "curl", &args, 5) {
+            Ok(_) => return Ok(()),
+            Err(error) => last = format!("{} ({error})", point.host),
+        }
+    }
+    Err(format!("Could not verify egress through the Proton tunnel. Last check: {last}"))
 }
 
 #[cfg(unix)]

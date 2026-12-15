@@ -132,6 +132,7 @@ pub struct App {
     /// The running connect came from auto-connect, so a failure is retried.
     auto_connecting: bool,
     auto_connect_retries: u32,
+    proton_retries: u32,
     auto_connect_retry_at: Option<Instant>,
     firewall_armed: bool,
     pub(crate) dns_setup: DnsSetup,
@@ -296,6 +297,7 @@ impl App {
             auto_connect_pending: !smoke && settings.flag("autoConnect", false),
             auto_connecting: false,
             auto_connect_retries: 0,
+            proton_retries: 0,
             auto_connect_retry_at: None,
             firewall_armed: false,
             dns_setup: DnsSetup::Pending,
@@ -847,6 +849,7 @@ impl App {
                 self.firewall_armed = self.offline_lock;
                 self.intent = Intent::None;
                 self.vpn_state = "connected".into();
+                self.proton_retries = 0;
                 self.active_provider = a.into();
                 self.active_options = b.into();
                 self.connected_base = 0;
@@ -902,6 +905,15 @@ impl App {
                 return true;
             }
             return self.riseup_tcp_fallback();
+        }
+        // A Proton free server can be up but fail the egress check. Re-enroll a
+        // few times, which picks another server, before giving up.
+        if provider == "proton" && (message.contains("egress") || message.contains("handshake")) {
+            if self.selected_provider != provider || self.proton_retries >= 3 { return false; }
+            self.proton_retries += 1;
+            info(&format!("Proton server failed the connectivity check; trying another ({}/3)", self.proton_retries));
+            self.start_proton_guest();
+            return true;
         }
         if provider == "warp" && transport == "wireguard" && (message.contains("handshake") || message.contains("egress")) {
             if !self.settings.flag("warpMasqueFallback", true) { return false; }
@@ -1529,12 +1541,6 @@ impl App {
                     view.providers_enabled && regions.len() > 1, "Free Proton guest regions. Automatic picks an available server anywhere.") {
                     self.set_proton_region(index);
                 }
-                let palette = self.palette;
-                let hint = "Connect opens a free Proton guest session, no account or profile needed.";
-                let galley = ui.painter().layout(hint.to_owned(), theme::regular(theme::REGULAR), palette.muted, panel.width());
-                let rect = Rect::from_min_size(pos2(panel.min.x, y + 10.0), galley.size());
-                ui.painter().galley(rect.min, galley, palette.muted);
-                self.place(rect, "proton-hint");
             }
         }
     }

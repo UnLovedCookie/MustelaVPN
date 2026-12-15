@@ -180,9 +180,10 @@ fn usable(logical: &Json, region: &str) -> bool {
             || exit_country(logical).as_deref() == Some(region))
 }
 
-/// Pick an online free-tier server, in `region` when one is given.
-fn pick_server(logicals: &Json, region: &str) -> Result<Server, String> {
-    let logicals = logicals.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
+/// All online free-tier servers in `region` ("" / "auto" matches any country).
+fn candidates(logicals: &Json, region: &str) -> Vec<Server> {
+    let Some(logicals) = logicals.get("LogicalServers").and_then(Json::array) else { return Vec::new() };
+    let mut found = Vec::new();
     for logical in logicals {
         if !usable(logical, region) { continue; }
         let Some(servers) = logical.get("Servers").and_then(Json::array) else { continue; };
@@ -191,14 +192,29 @@ fn pick_server(logicals: &Json, region: &str) -> Result<Server, String> {
             let (Ok(entry), Ok(public)) = (text(server, "EntryIP"), text(server, "X25519PublicKey")) else { continue; };
             let Ok(entry) = entry.parse::<std::net::Ipv4Addr>() else { continue; };
             if !valid_key(public) { continue; }
-            return Ok(Server { entry, public: public.to_owned() });
+            found.push(Server { entry, public: public.to_owned() });
         }
     }
-    if region.is_empty() || region == "auto" {
-        Err("Proton has no free guest servers available right now.".into())
-    } else {
-        Err("Proton has no free server in that region right now. Choose another region.".into())
+    found
+}
+
+/// Pick an online free-tier server, in `region` when one is given. The choice
+/// is random so a reconnect (e.g. after a failed egress check) tends to land
+/// on a different server.
+fn pick_server(logicals: &Json, region: &str) -> Result<Server, String> {
+    let mut servers = candidates(logicals, region);
+    if servers.is_empty() {
+        return Err(if region.is_empty() || region == "auto" {
+            "Proton has no free guest servers available right now.".into()
+        } else {
+            "Proton has no free server in that region right now. Choose another region.".into()
+        });
     }
+    let mut noise = [0u8; 4];
+    let index = if crate::sys::random(&mut noise).is_ok() {
+        u32::from_be_bytes(noise) as usize % servers.len()
+    } else { 0 };
+    Ok(servers.swap_remove(index))
 }
 
 /// The distinct free-tier regions, as a JSON reply for the desktop: each a
@@ -353,15 +369,21 @@ mod tests {
     }
 
     #[test]
-    fn auto_picks_the_first_online_free_server() {
-        let server = pick_server(&sample_logicals(), "auto").unwrap();
-        assert_eq!(server.entry.to_string(), "185.159.157.9");
+    fn auto_offers_only_online_free_servers() {
+        let entries: Vec<String> = candidates(&sample_logicals(), "auto")
+            .iter().map(|s| s.entry.to_string()).collect();
+        // Both online free servers, and neither the paid nor the offline one.
+        assert!(entries.contains(&"185.159.157.9".to_owned()));
+        assert!(entries.contains(&"185.159.158.9".to_owned()));
+        assert!(!entries.contains(&"1.1.1.1".to_owned()));
+        assert!(!entries.contains(&"2.2.2.2".to_owned()));
+        // pick_server returns one of the candidates.
+        assert!(entries.contains(&pick_server(&sample_logicals(), "auto").unwrap().entry.to_string()));
     }
 
     #[test]
     fn region_filter_picks_a_server_in_that_country() {
-        let server = pick_server(&sample_logicals(), "jp").unwrap();
-        assert_eq!(server.entry.to_string(), "185.159.158.9");
+        assert_eq!(pick_server(&sample_logicals(), "jp").unwrap().entry.to_string(), "185.159.158.9");
         // A region with no free server is reported, not silently widened.
         assert!(pick_server(&sample_logicals(), "de").is_err());
         // The paid-tier US server is never offered to a free guest.
