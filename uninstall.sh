@@ -27,6 +27,10 @@ if [[ -z ${MUSTELA_UNINSTALL_IMAGE:-} ]]; then
         user_paths+=("$entry" "$icon")
     fi
 fi
+# The release installer (install.sh without a source tree) marks its entry.
+if [[ -f $entry && ! -L $entry ]] && grep -Fxq 'X-Mustela-Installer=release' "$entry"; then
+    user_paths+=("$entry")
+fi
 
 if [[ $# == 1 && $1 == --audit ]]; then
     for path in "$launcher" "${user_paths[@]}" "$binary" "$unit" \
