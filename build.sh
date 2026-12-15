@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 cd -- "$(dirname -- "$0")"
-for tool in cargo cmake c++ go; do
+for tool in cargo cmake c++; do
     command -v "$tool" >/dev/null 2>&1 || {
         printf 'Missing build tool: %s\n' "$tool" >&2
         exit 1
@@ -21,11 +21,6 @@ if [ -n "${MUSTELA_UPDATE_CRATE:-}" ]; then
     manifest=Cargo.toml
     if [ "$(cat build/gotatun.revision)" != v0.11.0 ]; then manifest=build/rust-workspace/Cargo.toml; fi
     cargo update --manifest-path "$manifest" -p "$MUSTELA_UPDATE_CRATE"
-fi
-if [ -n "${MUSTELA_UPDATE_GO:-}" ]; then
-    cmake --build build --target masque_module
-    (cd build/masque && go get "$MUSTELA_UPDATE_GO@latest")
-    touch build/masque/module-ready
 fi
 if [ -n "${MUSTELA_BUILD_JOBS:-}" ]; then
     cmake --build build --target mustela mustela-service --parallel "$MUSTELA_BUILD_JOBS"

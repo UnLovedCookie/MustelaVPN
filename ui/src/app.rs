@@ -248,13 +248,15 @@ fn saved_route(settings: &Settings, provider: &str) -> usize {
 }
 
 /// Whether `provider` can use the "Route through" choice at `index`. WARP
-/// inside Warp MASQUE gains nothing; Proton Stealth runs on the WireGuard
-/// engine, which carries one tunnel at a time, so only the OpenVPN providers
-/// run inside it (Proton offers Stealth as its own protocol instead).
+/// inside Warp MASQUE gains nothing. Proton Stealth runs on the WireGuard
+/// engine, which carries one tunnel at a time, so it carries the OpenVPN
+/// providers and WARP over MASQUE, but not Proton (which offers Stealth as
+/// its own protocol instead). WARP's WireGuard protocol is checked by
+/// `App::route_usable`.
 fn route_available(provider: &str, index: usize) -> bool {
     match index {
         MASQUE => provider != "warp",
-        STEALTH => matches!(provider, "riseup" | "vpngate"),
+        STEALTH => matches!(provider, "riseup" | "vpngate" | "warp"),
         _ => true,
     }
 }
@@ -476,7 +478,8 @@ impl App {
     fn using_masque(&self) -> bool {
         self.selected_provider == "warp" && match WARP_PROTOCOLS[self.warp_protocol_index].0 {
             "masque" => true,
-            "auto" => self.masque_fallback,
+            // Automatic uses MASQUE inside Proton Stealth.
+            "auto" => self.masque_fallback || self.layer_entry() == "stealth",
             _ => false,
         }
     }
@@ -485,7 +488,14 @@ impl App {
     /// choice this provider cannot run inside.
     fn layer_entry(&self) -> &'static str {
         let route = self.route(&self.selected_provider);
-        if route == 0 || !route_available(&self.selected_provider, route) { "" } else { ROUTES[route].0 }
+        if route == 0 || !self.route_usable(route) { "" } else { ROUTES[route].0 }
+    }
+    /// `route_available` for the selected provider and its protocol: WARP
+    /// runs inside Proton Stealth over MASQUE (Automatic picks it), not over
+    /// WireGuard, which shares Stealth's engine.
+    fn route_usable(&self, index: usize) -> bool {
+        route_available(&self.selected_provider, index) && !(self.selected_provider == "warp" && index == STEALTH
+            && WARP_PROTOCOLS[self.warp_protocol_index].0 == "wireguard")
     }
     fn dns_matches_selection(&self) -> bool {
         flag(&self.dns_state, "selected") && text(&self.dns_state, "mode") == self.dns_selection()
@@ -773,7 +783,7 @@ impl App {
 
     fn set_route(&mut self, index: usize) {
         let slot = self.route_slot(&self.selected_provider);
-        if index == self.route_index[slot] || index >= ROUTES.len() || !route_available(&self.selected_provider, index) { return; }
+        if index == self.route_index[slot] || index >= ROUTES.len() || !self.route_usable(index) { return; }
         self.route_index[slot] = index;
         self.settings.set(&format!("{}Route", self.selected_provider), ROUTES[index].0);
         self.tcp_fallback = false;
@@ -1666,7 +1676,7 @@ impl App {
     /// but cannot be picked.
     fn route_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View, benefit: &str) {
         let labels: Vec<String> = ROUTES.iter().map(|r| r.1.to_owned()).collect();
-        let unavailable: Vec<usize> = (0..ROUTES.len()).filter(|index| !route_available(&self.selected_provider, *index)).collect();
+        let unavailable: Vec<usize> = (0..ROUTES.len()).filter(|index| !self.route_usable(*index)).collect();
         let current = if self.layer_entry().is_empty() { 0 } else { self.route(&self.selected_provider) };
         let tip = format!("Run this VPN inside another one, such as You → Proton Stealth → VPN. {benefit}");
         if let Some(index) = self.combo_row_with(ui, panel, y, "Route through", &labels, current, view.protocol_enabled, &tip, &unavailable) {

@@ -23,10 +23,6 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .github/scripts/changes.sh
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: transport/go.sum
       - name: Install Rust
         run: |
           rustup toolchain install 1.95.0 --profile minimal
@@ -188,22 +184,6 @@ jobs:
         with:
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: transport/go.sum
-      - name: Find MinGW-w64 gcc for the Go transport
-        # cgo builds mustela-transport.dll with MinGW-w64 gcc.
-        shell: pwsh
-        run: |
-          $dirs = 'C:\mingw64\bin', 'C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin'
-          $found = $dirs | Where-Object { Test-Path "$_\gcc.exe" } | Select-Object -First 1
-          if (-not $found) {
-            C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
-            $found = 'C:\msys64\ucrt64\bin'
-          }
-          & "$found\gcc.exe" --version | Select-Object -First 1
-          $found >> $env:GITHUB_PATH
       - name: Cache OpenVPN 3 dependencies
         uses: actions/cache@v4
         with:
@@ -250,7 +230,6 @@ jobs:
           cmake --install build --config Release --prefix stage
           Copy-Item wintun\wintun\bin\amd64\wintun.dll stage\
           if (-not (Test-Path stage\mustela-service.exe)) { throw 'Missing service executable' }
-          if (-not (Test-Path stage\mustela-transport.dll)) { throw 'Missing Go transport library' }
           if (-not (Test-Path stage\vcruntime140.dll)) { throw 'Missing Visual C++ runtime' }
       - name: Build the installer
         shell: pwsh

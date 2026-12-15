@@ -54,14 +54,16 @@ pub(crate) fn split(value: &str) -> Result<(Option<Entry>, &str), String> {
 }
 
 /// Whether `provider` can run inside `entry`. OpenVPN providers run inside
-/// any entry; Proton's WireGuard runs inside MASQUE. WARP inside WARP would
-/// gain nothing, and the WireGuard engine runs one tunnel at a time, so a
-/// WireGuard provider cannot run inside Proton Stealth (Proton offers Stealth
-/// as its own protocol instead).
+/// any entry; Proton's WireGuard runs inside MASQUE, and WARP over MASQUE
+/// runs inside Proton Stealth. WARP inside WARP would gain nothing, and the
+/// WireGuard engine runs one tunnel at a time, so neither WARP's WireGuard
+/// nor Proton runs inside Proton Stealth (Proton offers Stealth as its own
+/// protocol instead). The connect request checks WARP's protocol.
 pub(crate) fn exit_supported(provider: &str, entry: Entry) -> bool {
     match provider {
         "riseup" | "vpngate" => true,
         "proton" => entry == Entry::Masque,
+        "warp" => entry == Entry::Stealth,
         _ => false,
     }
 }
@@ -138,7 +140,7 @@ pub(crate) fn layered() -> bool { crate::gota::layered() || crate::masque::layer
 
 /// Stops an entry layer left without its exit, as after a failed connect.
 pub(crate) fn close() {
-    if crate::openvpn::active().is_some() { return; }
+    if crate::openvpn::active().is_some() || crate::masque::active().is_some() { return; }
     let request = if crate::masque::layered() {
         if crate::gota::active().is_some() { return; }
         "masque-stop"
@@ -182,6 +184,8 @@ mod tests {
         assert!(!exit_supported("warp", Entry::Masque));
         // OpenVPN providers run inside Proton Stealth; WireGuard ones cannot share its engine.
         assert!(exit_supported("riseup", Entry::Stealth) && exit_supported("vpngate", Entry::Stealth));
-        assert!(!exit_supported("proton", Entry::Stealth) && !exit_supported("warp", Entry::Stealth));
+        assert!(!exit_supported("proton", Entry::Stealth));
+        // WARP runs inside Proton Stealth over MASQUE, which has its own transport.
+        assert!(exit_supported("warp", Entry::Stealth));
     }
 }

@@ -301,7 +301,7 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
         // An entry layer's socket belongs to the service (root). The MASQUE
         // layer's QUIC socket gets the service mark only after its handshake,
-        // because usque opens it, so the layer rule matches the owner instead.
+        // so the layer rule matches the owner instead.
         // Proton Stealth (WireGuard over TLS) uses TCP with WireGuard's mark,
         // and an entry layer may be Stealth too.
         let sockets: &[&str] = match protocol {
@@ -365,6 +365,8 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
     if message == "masque-stop" {
         let tunnel = crate::masque::stop();
+        // A MASQUE exit may run inside a Proton Stealth entry layer.
+        let tunnel = tunnel.and_then(|()| crate::layer::stop_service());
         let firewall = after_disconnect_service();
         return tunnel.and(firewall).and(crate::routing_service::cleanup());
     }

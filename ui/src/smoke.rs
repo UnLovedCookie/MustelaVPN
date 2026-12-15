@@ -152,6 +152,26 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.click(option_at(route, 2.0));
     let chosen = h.app.connection_options();
     check(chosen.starts_with("stealth>auto/udp/"), &format!("Riseup through Proton Stealth: {chosen}"))?;
+    // WARP runs inside Proton Stealth over MASQUE: Automatic picks MASQUE there.
+    h.app.select_provider("warp");
+    h.frames(2);
+    let route = *h.placed("combo").last().ok_or("Route through missing")?;
+    h.click(route.center());
+    h.click(option_at(route, 2.0));
+    let chosen = h.app.connection_options();
+    check(chosen.starts_with("stealth>endpoint/masque/"), &format!("WARP through Proton Stealth: {chosen}"))?;
+    check(crate::app::route_summary("warp", &chosen).starts_with("Proton Stealth → Warp Masque - "), &format!("WARP Stealth summary: {}", crate::app::route_summary("warp", &chosen)))?;
+    // WARP's WireGuard shares Stealth's engine, so choosing it leaves the route Direct.
+    let protocol = h.placed("combo")[0];
+    h.click(protocol.center());
+    h.click(option_at(protocol, 1.0));
+    let chosen = h.app.connection_options();
+    check(chosen.starts_with("endpoint/wireguard/"), &format!("WARP WireGuard through Proton Stealth: {chosen}"))?;
+    h.click(protocol.center());
+    h.click(option_at(protocol, 0.0));
+    h.click(route.center());
+    h.click(option_at(route, 0.0));
+    check(h.app.connection_options().starts_with("endpoint/wireguard/"), "WARP back to Direct")?;
 
     // Layered and VPN Gate connections name their entry layer and summarize it.
     check(crate::app::route_summary("riseup", "masque>auto/udp/default") == "Warp Masque → Riseup UDP - VPN Default", "layered route summary")?;

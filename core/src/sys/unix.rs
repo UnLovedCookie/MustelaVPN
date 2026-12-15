@@ -175,3 +175,36 @@ pub(crate) mod ipc {
         (unsafe { poll(&mut poll_fd, 1, 0) }) > 0 && poll_fd.revents & (8 | 16 | 32) != 0
     }
 }
+
+/// The WARP MASQUE transport's tunnel device and outer socket.
+// Unit tests replace the live transport.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) mod transport {
+    use std::{io, net::Ipv4Addr};
+
+    pub(crate) struct Tun { pub(crate) device: tun::AsyncDevice }
+
+    /// Creates the tun device. Call inside a Tokio runtime.
+    pub(crate) fn open_tun(name: &str) -> Result<Tun, String> {
+        let mut config = tun::Configuration::default();
+        config.tun_name(name);
+        tun::create_as_async(&config).map(|device| Tun { device }).map_err(|error| format!("Could not open {name}: {error}"))
+    }
+
+    /// The physical link that reaches the WARP server before the tunnel routes exist.
+    pub(crate) fn uplink(peer: Ipv4Addr) -> Result<String, String> {
+        let route = crate::checked(&crate::System, "ip", &["-4", "route", "get", &peer.to_string()], 4)
+            .map_err(|_| "no route to WARP")?;
+        let words: Vec<_> = route.split_whitespace().collect();
+        words.windows(2).find(|pair| pair[0] == "dev").map(|pair| pair[1].to_owned()).ok_or_else(|| "no route to WARP".into())
+    }
+
+    /// Keeps the outer QUIC packets on that link once full-tunnel routes are
+    /// installed. The service's routing mark is set only after the handshake,
+    /// so the kill switch admits the server by socket owner (root), as it
+    /// does for an entry layer, rather than by mark.
+    pub(crate) fn bind_uplink(socket: socket2::SockRef<'_>, uplink: &str) -> io::Result<()> {
+        socket.set_mark(crate::gota::MARK.parse().expect("numeric mark"))?;
+        socket.bind_device(Some(uplink.as_bytes()))
+    }
+}
