@@ -16,6 +16,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use curve25519_dalek::edwards::EdwardsPoint;
 use sha2::{Digest, Sha512};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -165,7 +166,7 @@ fn request_limited(
 
 /// Open a credentialless (guest) session. Returns the session id and access
 /// token used to authenticate the certificate and server-list calls.
-fn guest_session() -> Result<(String, String), String> {
+fn guest_session() -> Result<(String, String, String), String> {
     // The credentialless login needs an anonymous session first; called
     // without one, Proton answers HTTP 401 "Invalid access token".
     let anonymous = request("/auth/v4/sessions", http::Method::POST, "", "", "{}")?;
@@ -175,7 +176,9 @@ fn guest_session() -> Result<(String, String), String> {
     let session = request("/auth/v4/credentialless", http::Method::POST, anonymous_uid, anonymous_access, &payload)?;
     let uid = text(&session, "UID").or_else(|_| text(&session, "Uid"))?;
     let access = text(&session, "AccessToken")?;
-    Ok((uid.to_owned(), access.to_owned()))
+    // The refresh token renews the session if it expires before the cert does.
+    let refresh = session.get("RefreshToken").and_then(Json::text).unwrap_or_default();
+    Ok((uid.to_owned(), access.to_owned(), refresh.to_owned()))
 }
 
 /// Register the WireGuard key with Proton by requesting a certificate for it.
@@ -223,6 +226,12 @@ struct Guest {
     seed: [u8; 32],
     /// The raw free-tier logicals JSON, reparsed on use.
     logicals: String,
+    /// Session and key material kept so the certificate can be renewed before
+    /// it expires, without a fresh sign-up (see `refresh_certificate`).
+    uid: String,
+    access: String,
+    refresh: String,
+    public_pem: String,
     at: Instant,
 }
 
@@ -247,10 +256,12 @@ fn cached_guest() -> Result<Guest, String> {
         }
     }
     let (secret, public_pem, seed) = key_pair()?;
-    let (uid, access) = guest_session()?;
+    let (uid, access, refresh) = guest_session()?;
     let cert = register_key(&uid, &access, &public_pem)?;
     let logicals = free_logicals(&uid, &access)?;
-    let guest = Guest { secret, cert, seed, logicals, at: Instant::now() };
+    let guest = Guest {
+        secret, cert, seed, logicals, uid, access, refresh, public_pem, at: Instant::now(),
+    };
     *cache() = Some(guest.clone());
     Ok(guest)
 }
@@ -401,6 +412,92 @@ pub(crate) fn agent_signin(device: &str) -> Result<(), String> {
             if agent_ready(&buffer) { return Ok(()); }
         }
     })
+}
+
+/// How long after a sign-in to renew the certificate. Proton's guest cert has
+/// lasted about 24h in testing (shorter than the 7 days requested), so renew
+/// well inside that; a short retry covers a failed renewal.
+const REFRESH_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
+const REFRESH_RETRY: Duration = Duration::from_secs(20 * 60);
+/// Granularity of the refresh wait, so a disconnect ends the task promptly.
+const REFRESH_STEP: Duration = Duration::from_secs(30);
+
+/// Only the newest connection's refresh task keeps running; each connect bumps
+/// this and older tasks see the change and exit.
+static REFRESH_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Keep the certificate and local-agent sign-in fresh for the life of the
+/// tunnel. Proton's guest certificate expires within a day, and once it does
+/// the peer is dropped, so a long-lived connection must renew it and sign in
+/// again. Runs in the background and ends when the tunnel stops or another
+/// connection supersedes it.
+pub(crate) fn start_refresh(device: &str) {
+    let generation = REFRESH_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let device = device.to_owned();
+    std::thread::spawn(move || refresh_loop(generation, &device));
+}
+
+fn refresh_loop(generation: u64, device: &str) {
+    let mut wait = REFRESH_AFTER;
+    loop {
+        let mut slept = Duration::ZERO;
+        while slept < wait {
+            std::thread::sleep(REFRESH_STEP);
+            slept += REFRESH_STEP;
+            // A newer connection, or a disconnect, ends this task.
+            if REFRESH_GEN.load(Ordering::SeqCst) != generation { return; }
+            if !proton_tunnel_active() { return; }
+        }
+        wait = match refresh_certificate().and_then(|()| agent_signin(device)) {
+            Ok(()) => {
+                crate::diagnostic("INFO", "Renewed the Proton guest certificate and local-agent sign-in.");
+                REFRESH_AFTER
+            }
+            Err(error) => {
+                crate::diagnostic("WARN", &format!("Proton certificate renewal failed, will retry: {error}"));
+                REFRESH_RETRY
+            }
+        };
+    }
+}
+
+/// Whether the active tunnel is Proton's (so a refresh task should keep going).
+fn proton_tunnel_active() -> bool {
+    crate::gota::active().is_some_and(|(provider, _, _)| provider == crate::wireguard::Provider::Proton)
+}
+
+/// Renew the certificate for the existing key, refreshing the session token
+/// first if Proton has expired it. Updates the cached guest in place.
+fn refresh_certificate() -> Result<(), String> {
+    let guest = cache().clone().ok_or("No Proton guest session to renew.")?;
+    let (uid, access, refresh, cert) = match register_key(&guest.uid, &guest.access, &guest.public_pem) {
+        Ok(cert) => (guest.uid, guest.access, guest.refresh, cert),
+        Err(_) if !guest.refresh.is_empty() => {
+            let (uid, access, refresh) = refresh_session(&guest.uid, &guest.refresh)?;
+            let cert = register_key(&uid, &access, &guest.public_pem)?;
+            (uid, access, refresh, cert)
+        }
+        Err(error) => return Err(error),
+    };
+    if let Some(current) = cache().as_mut() {
+        current.uid = uid;
+        current.access = access;
+        current.refresh = refresh;
+        current.cert = cert;
+    }
+    Ok(())
+}
+
+/// Exchange a refresh token for a new access token on the same session.
+fn refresh_session(uid: &str, refresh: &str) -> Result<(String, String, String), String> {
+    let payload = format!(
+        r#"{{"GrantType":"refresh_token","ResponseType":"token","RefreshToken":{},"RedirectURI":"https://protonvpn.com"}}"#,
+        quote(refresh));
+    let session = request("/auth/v4/refresh", http::Method::POST, uid, "", &payload)?;
+    let new_uid = text(&session, "UID").unwrap_or(uid).to_owned();
+    let access = text(&session, "AccessToken")?.to_owned();
+    let new_refresh = session.get("RefreshToken").and_then(Json::text).unwrap_or(refresh).to_owned();
+    Ok((new_uid, access, new_refresh))
 }
 
 /// True once an agent status message in `buffer` reports the peer connected and
