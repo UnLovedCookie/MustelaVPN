@@ -25,8 +25,8 @@ Riseup and VPN Gate can run inside Cloudflare WARP or Proton VPN, for example Yo
 Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.0.2-x86_64.AppImage
-./MustelaVPN-v1.0.2-x86_64.AppImage
+chmod +x MustelaVPN-v1.1.0-x86_64.AppImage
+./MustelaVPN-v1.1.0-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
