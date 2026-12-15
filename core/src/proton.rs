@@ -28,6 +28,8 @@ const FRAME: &str = "vpn-android-v4-0";
 const ERR: &str = "Proton returned an invalid guest session or profile.";
 /// WireGuard certificate lifetime requested from the API, in minutes (7 days).
 const DURATION_MIN: u32 = 7 * 24 * 60;
+/// Largest free-tier server list accepted, in bytes.
+const LOGICALS_LIMIT: usize = 2 << 20;
 
 /// A fixed, device-agnostic challenge frame. Like the WARP registration, it
 /// carries no install, device or locale identifiers that could link separate
@@ -87,17 +89,24 @@ fn number(json: &Json, key: &str) -> Option<f64> {
 fn request(
     path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str,
 ) -> Result<Json, String> {
+    request_limited(path, method, uid, bearer, payload, crate::control_http::LIMIT)
+}
+
+/// As `request`, for a reply of up to `limit` bytes.
+fn request_limited(
+    path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str, limit: usize,
+) -> Result<Json, String> {
     let authorization = if bearer.is_empty() { String::new() } else { format!("Bearer {bearer}") };
     let content = if payload.is_empty() { "" } else { "application/json" };
-    let reply = crate::control_http::request(HOST, path, method, &[
+    let reply = crate::control_http::request_limited(HOST, path, method, &[
         ("user-agent", USER_AGENT),
         ("x-pm-appversion", APP_VERSION),
         ("x-pm-uid", uid),
         ("authorization", &authorization),
         ("accept", "application/vnd.protonmail.v1+json"),
         ("content-type", content),
-    ], payload)?;
-    let body = json::parse(&reply.body).map_err(|_| ERR)?;
+    ], payload, false, limit)?;
+    let body = json::parse_bounded(&reply.body, limit).map_err(|_| ERR)?;
     if !(200..300).contains(&reply.status) {
         // Proton reports a human-readable reason and a numeric Code on failure.
         let detail = text(&body, "Error").unwrap_or(ERR);
@@ -150,7 +159,8 @@ struct Server { entry: std::net::Ipv4Addr, public: String }
 
 /// Pick an online free-tier server from the logical server list.
 fn pick_server(uid: &str, access: &str) -> Result<Server, String> {
-    let list = request("/vpn/v1/logicals", http::Method::GET, uid, access, "")?;
+    // The full list is over 1 MB; the free tier alone is about 330 KB.
+    let list = request_limited("/vpn/v1/logicals?Tier=0", http::Method::GET, uid, access, "", LOGICALS_LIMIT)?;
     let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
     for logical in logicals {
         // Tier 0 is the free tier; Status 1 is online.
