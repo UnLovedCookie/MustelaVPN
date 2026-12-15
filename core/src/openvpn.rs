@@ -194,7 +194,7 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nredirect-gateway def1\n{body}");
     match protocol { "udp" => config.push_str("server-poll-timeout 5\n"), "tcp" => config.push_str("server-poll-timeout 8\n"), _ => {} }
     // Inside a layer, keep OpenVPN's packets small enough for the entry
-    // tunnel's 1280-byte MTU so they are not fragmented.
+    // tunnel's 1280-byte MTU (MASQUE or Proton Stealth) so they are not fragmented.
     if crate::layer::layered() { config.push_str("mssfix 1200\n"); }
     // The service sets the resolvers and blocks IPv6 itself, as on Linux.
     // block-ipv6 also keeps the client from routing IPv6 to the adapter.

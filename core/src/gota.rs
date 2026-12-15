@@ -11,6 +11,8 @@ use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
 pub(crate) const STATUS: &str = "/run/mustela-wireguard-status";
 /// Present while the WireGuard tunnel is the entry layer of another VPN.
 const LAYER: &str = "/run/mustela-wireguard-layer";
+/// An entry layer's MTU, the same as the MASQUE layer's, so an exit VPN fits inside it.
+const LAYER_MTU: u16 = 1280;
 /// Cloudflare addresses the egress probe uses. An entry layer routes them
 /// too, so the probe can confirm the layer works.
 const PROBE: [std::net::Ipv4Addr; 2] = [std::net::Ipv4Addr::new(104, 16, 123, 96), std::net::Ipv4Addr::new(104, 16, 124, 96)];
@@ -238,6 +240,10 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     }
     let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
     if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
+    // As an entry layer, use the MASQUE layer's 1280. The exit VPN's own
+    // packets then stay small: through Proton Stealth, OpenVPN over TCP kept
+    // 1420-byte segments that never arrived, while UDP (mssfix 1200) worked.
+    let mtu = if layer.is_some() { mtu.min(LAYER_MTU) } else { mtu };
     let stealth = crate::wireguard::stealth(provider);
     if stealth { eprintln!("Mustela VPN WireGuard: using Proton Stealth (TLS) to {endpoint}"); }
     // Proton's local agent and connectivity check must answer through an
