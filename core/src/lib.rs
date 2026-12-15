@@ -452,7 +452,12 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                         "vpngate" => vpngate::record_dns_failure(&uuid),
                         _ => false,
                     };
-                    let _ = change(runner, false, provider, value);
+                    // Stop the client completely before anything else: one left
+                    // reconnecting keeps the default route on a dead adapter.
+                    if let Err(stop) = change(runner, false, provider, value) {
+                        crate::diagnostic("WARN", &format!("Could not disconnect after the DNS failure: {stop}"));
+                        return Err(format!("{error} Mustela VPN could not disconnect: {stop}"));
+                    }
                     // Try up to three more Riseup gateways or VPN Gate servers,
                     // each avoiding the ones where encrypted DNS already failed.
                     if other_gateway && !RETRYING.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -602,7 +607,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
             let result = attempt::scoped(attempt::DESKTOP, || change(runner, true, arg1, arg2));
             if was_idle && attempt::scoped(attempt::DESKTOP, attempt::cancelled) {
                 let started = match arg1 {
-                    "riseup" | "vpngate" => openvpn::active().is_some() || layer::layered(),
+                    "riseup" | "vpngate" => openvpn::active().is_some() || openvpn::provider().is_some() || layer::layered(),
                     "warp" if masque::active().is_some() => true,
                     id => gota::active().is_some_and(|(provider, _, _)| provider.id()==id),
                 };
