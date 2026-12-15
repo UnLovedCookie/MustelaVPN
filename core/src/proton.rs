@@ -351,7 +351,10 @@ fn refresh_list_later(guest: &Guest) {
 /// certificate is young, otherwise signing up (key, credentialless session,
 /// then the certificate and server list together) and caching the result.
 fn cached_guest() -> Result<Guest, String> {
-    let current = cache().clone().or_else(|| {
+    // Take the in-memory copy in its own statement: the guard must be gone
+    // before the closure locks the cache again.
+    let in_memory = cache().clone();
+    let current = in_memory.or_else(|| {
         let saved = load_guest()?;
         *cache() = Some(saved.clone());
         Some(saved)
