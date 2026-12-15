@@ -71,7 +71,7 @@ impl Default for Routes {
 impl Routes {
     pub(crate) fn with(table: &'static str, priority: &'static str) -> Self { Self { rules: Vec::new(), table, priority } }
 
-    fn claim(&self, family: &'static str, interface: &str) -> Result<(), String> {
+    fn claim(&self, family: &'static str, interface: &str, options: &[&str]) -> Result<(), String> {
         let (table, priority) = (self.table, self.priority);
         let rules = checked(&System, "ip", &[family, "rule", "show"], 4)?;
         if rules.lines().any(|line| line.split(':').next() == Some(priority)) {
@@ -82,7 +82,9 @@ impl Routes {
             .any(|pair| pair == ("table", table))) {
             return Err(format!("Tunnel routing table {table} is in use ({family})."));
         }
-        checked(&System, "ip", &[family, "route", "add", "default", "dev", interface, "table", table], 4).map(drop)
+        let mut args = vec![family, "route", "add", "default", "dev", interface, "table", table];
+        args.extend_from_slice(options);
+        checked(&System, "ip", &args, 4).map(drop)
     }
 
     fn rule(&mut self, family: &'static str, selector: &[&str]) -> Result<(), String> {
@@ -95,8 +97,8 @@ impl Routes {
         Ok(())
     }
 
-    fn add(&mut self, family: &'static str, interface: &str) -> Result<(), String> {
-        self.claim(family, interface)?;
+    fn add(&mut self, family: &'static str, interface: &str, options: &[&str]) -> Result<(), String> {
+        self.claim(family, interface, options)?;
         // Only unmarked traffic enters the tunnel. GotaTun marks its UDP
         // socket, so its own transport always follows the physical network.
         self.rule(family, &["not", "fwmark", MARK])
@@ -106,7 +108,7 @@ impl Routes {
     /// servers and the egress probe. Its rules come before the main table,
     /// so they also win over the host routes the next VPN adds for its servers.
     pub(crate) fn add_layer(&mut self, interface: &str, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
-        self.claim("-4", interface)?;
+        self.claim("-4", interface, &[])?;
         for address in addresses {
             // `not` would invert the whole rule, so these match by address
             // alone. The layer's own server is never in the list.
@@ -287,7 +289,18 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         checked(&System, "ip", &["link", "set", "dev", iface, "alias", "Mustela VPN WireGuard (GotaTun)"], 4)?;
         match &layer {
             Some(addresses) => routes.add_layer(iface, addresses)?,
-            None => { routes.add("-4", iface)?; routes.add("-6", iface)?; }
+            None => {
+                // Inside a MASQUE entry layer (MTU 1280), a full-size WireGuard
+                // packet does not fit, and large replies from the server stall
+                // (TLS took 6 s or timed out through Proton). Advertise a TCP
+                // segment size that keeps each WireGuard packet within 1280:
+                // 1280 - 60 (outer IPv4, UDP, WireGuard) - 40 or 60 (inner headers).
+                let (v4, v6): (&[&str], &[&str]) = if crate::masque::layered() {
+                    (&["advmss", "1180"], &["advmss", "1160"])
+                } else { (&[], &[]) };
+                routes.add("-4", iface, v4)?;
+                routes.add("-6", iface, v6)?;
+            }
         }
         if mode == "default" && layer.is_none() {
             if let Some(servers) = get("DNS") {
