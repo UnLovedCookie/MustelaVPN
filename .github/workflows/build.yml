@@ -1,5 +1,10 @@
 name: Build and test
-on: [push, pull_request, workflow_dispatch]
+# Branch pushes build through their pull request, so each commit builds once.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 # A newer push to the same branch or pull request supersedes a running build.
@@ -30,10 +35,8 @@ jobs:
           rustup override set 1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
-          # Tests build into target/, CMake into build/cargo.
-          workspaces: |
-            . -> target
-            . -> build/cargo
+          # CMake builds and tests the Rust crates in build/cargo.
+          workspaces: . -> build/cargo
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -42,17 +45,6 @@ jobs:
       - uses: hendrikmuhs/ccache-action@v1.2
         with:
           key: linux
-      - name: Test Rust controller
-        if: steps.changes.outputs.rust == 'true'
-        id: rust-tests
-        run: |
-          set +e
-          cargo test --lib 2>&1 | tee rust-test.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/^error/ {print; getline; print}' rust-test.log | head -8 | paste -sd ' ' | cut -c1-240)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
       - name: Verify pinned installer engine selection
         if: steps.changes.outputs.transport == 'true' || steps.changes.outputs.install == 'true'
         run: |
@@ -70,6 +62,18 @@ jobs:
           status=${PIPESTATUS[0]}
           if [ "$status" -ne 0 ]; then
             printf 'error=%s\n' "$(awk '/error:|undefined reference|cannot use|^\.\/|CMake Error|^go:.*(error|requires|invalid)/ {print; exit}' build-output.log | cut -c1-150)" >> "$GITHUB_OUTPUT"
+          fi
+          exit "$status"
+      - name: Test Rust controller
+        if: steps.changes.outputs.rust == 'true'
+        id: rust-tests
+        # After the build: the release-mode tests reuse its compiled dependencies.
+        run: |
+          set +e
+          cmake --build build --target rust_tests 2>&1 | tee rust-test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            printf 'error=%s\n' "$(awk '/^error/ {print; getline; print}' rust-test.log | head -8 | paste -sd ' ' | cut -c1-240)" >> "$GITHUB_OUTPUT"
           fi
           exit "$status"
       - name: Verify reconfigure preserves the MASQUE build
@@ -108,7 +112,7 @@ jobs:
       - name: Headless UI smoke test
         if: steps.changes.outputs.ui == 'true'
         run: |
-          cargo test -p mustela-ui
+          cmake --build build --target desktop_tests
           ./build/mustela --smoke-test
       - name: Recover a stale tunnel in an isolated Linux network
         if: steps.changes.outputs.tunnel == 'true'
@@ -216,10 +220,8 @@ jobs:
           rustup override set 1.95.0
       - uses: Swatinem/rust-cache@v2
         with:
-          # Tests build into target/, CMake into build/cargo.
-          workspaces: |
-            . -> target
-            . -> build/cargo
+          # CMake builds and tests the Rust crates in build/cargo.
+          workspaces: . -> build/cargo
       - uses: actions/setup-go@v5
         with:
           go-version: '1.26.3'
@@ -253,9 +255,6 @@ jobs:
           New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
-      - name: Test Rust controller
-        if: steps.changes.outputs.rust == 'true'
-        run: cargo test --lib
       - name: Build the application
         shell: pwsh
         run: |
@@ -263,6 +262,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Test Rust controller
+        if: steps.changes.outputs.rust == 'true'
+        # After the build: the release-mode tests reuse its compiled dependencies.
+        shell: pwsh
+        run: |
+          cmake --build build --config Release --target rust_tests
+          if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
       - name: Headless UI smoke test
         if: steps.changes.outputs.ui == 'true'
         shell: pwsh
