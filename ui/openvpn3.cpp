@@ -48,7 +48,7 @@ struct SignalPipe {
         struct sigaction action {};
         action.sa_handler = stopSignal;
         sigemptyset(&action.sa_mask);
-        // The same binary also contains the Go runtime, whose threads can
+        // The same binary also contains the Rust runtime, whose threads can
         // receive process-directed signals on alternate signal stacks.
         action.sa_flags = SA_RESTART | SA_ONSTACK;
         return sigaction(SIGTERM, &action, nullptr) == 0 &&

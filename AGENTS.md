@@ -16,4 +16,4 @@ Read `docs/ARCHITECTURE.md` first. It shows where each part lives.
 - OS-specific code goes in `core/src/sys/`, not in shared modules.
 - `Cargo.lock` pins every crate, so builds and CI caches stay reproducible. Commit it when it changes, and update crates on purpose with `cargo update`.
 - Do not commit binaries, provider profiles or keys.
-- Bump the version in `CMakeLists.txt` and `core/Cargo.toml` together. The desktop reads it from the core.
+- Bump the version in `CMakeLists.txt`, `core/Cargo.toml` and `Cargo.lock` together, and the example file names in `README.md`. The desktop reads it from the core. A push to `main` with a new version publishes the release.
