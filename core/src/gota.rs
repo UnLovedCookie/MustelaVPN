@@ -222,6 +222,7 @@ pub(crate) fn layer_addresses(list: &str) -> Result<Vec<std::net::Ipv4Addr>, Str
 }
 
 fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let (profile, _) = crate::wireguard::pinned_profile(provider, true)?;
     let get = |field| profile_value(&profile, field);
     let private_key = StaticSecret::from(key(get("PrivateKey").ok_or("Missing private key")?)?);
@@ -361,6 +362,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             }
         }
         }
+        crate::timing("WireGuard device and routes", started);
         let endpoints = crate::wireguard::endpoints(provider, endpoint);
         let timeout = Duration::from_millis(if endpoints.len() == 1 { 9000 } else { 2500 });
         let mut connected = false;
@@ -388,6 +390,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             match result {
                 Ok(()) => {
                     eprintln!("Mustela VPN WireGuard: handshake complete with {candidate}");
+                    crate::timing("WireGuard handshake (from start)", started);
                     connected = true;
                     break;
                 }
@@ -396,6 +399,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             }
         }
         if !connected { return Err(format!("WARP WireGuard could not handshake with {} on any of {count} UDP ports. See the Mustela VPN service journal.", endpoint.ip())); }
+        let verifying = std::time::Instant::now();
         let verify = || if layer.is_some() { crate::wireguard::probe(&System, provider, iface) }
             else { crate::wireguard::verify(&System, provider) };
         verify().or_else(|error| {
@@ -412,6 +416,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
                 }
             }
         })?;
+        crate::timing("WireGuard egress verification", verifying);
         crate::attempt::check()?;
         #[cfg(unix)]
         if layer.is_some() { routes.remove_layer(&probe_only())?; }
@@ -432,6 +437,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     }
     *active = Some(Session {runtime, device, routes, #[cfg(windows)] adapter});
     eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun{}", if layer.is_some() { " as an entry layer" } else { "" });
+    crate::timing("WireGuard connect in the service", started);
     Ok(())
 }
 

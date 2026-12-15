@@ -195,6 +195,12 @@ fn program_path(program: &str) -> Option<String> {
     path.is_file().then(|| path.to_string_lossy().into_owned())
 }
 
+/// Logs how long a connect step took, to the service journal, so a slow
+/// connect shows which step the time went to.
+pub(crate) fn timing(step: &str, since: Instant) {
+    eprintln!("Mustela VPN timing: {step} took {} ms", since.elapsed().as_millis());
+}
+
 pub(crate) fn diagnostic(level: &str, message: &str) {
     #[cfg(not(test))]
     {

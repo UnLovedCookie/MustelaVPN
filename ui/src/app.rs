@@ -1028,9 +1028,11 @@ impl App {
             self.start_proton_guest();
             return true;
         }
-        // A Proton free server can be up but fail the egress check. Re-enroll a
-        // few times, which picks another server, before giving up.
-        if provider == "proton" && (message.contains("egress") || message.contains("handshake")) {
+        // A Proton free server can be up but fail the egress check, or its
+        // local agent can stay silent in this tunnel. Re-enroll a few times,
+        // which picks another server, before giving up.
+        if provider == "proton" && (message.contains("egress") || message.contains("handshake")
+            || message.contains("local agent")) {
             if self.selected_provider != provider || self.proton_retries >= 3 { return false; }
             self.proton_retries += 1;
             info(&format!("Proton server failed the connectivity check; trying another ({}/3)", self.proton_retries));

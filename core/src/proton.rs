@@ -16,9 +16,9 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use curve25519_dalek::edwards::EdwardsPoint;
 use sha2::{Digest, Sha512};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const HOST: &str = "vpn-api.proton.me";
 /// The service request that lists the free-tier regions.
@@ -235,9 +235,10 @@ fn free_logicals(uid: &str, access: &str) -> Result<String, String> {
 }
 
 /// A warmed guest session: its credentials, the signed WireGuard key and the
-/// free-server list, kept so a connect does not repeat the Tor sign-up that
-/// the region list just did. The WireGuard key is registered for seven days,
-/// so one session serves the region list and every connect within its life.
+/// free-server list, kept so a connect does not repeat the sign-up. Signing up
+/// costs four API round trips, 12 to 16 s over Tor, so the session is reused
+/// for as long as its certificate is (see `GUEST_FOR`) and kept on disk across
+/// service restarts.
 #[derive(Clone)]
 struct Guest {
     /// The WireGuard private key whose public half is registered with Proton.
@@ -256,37 +257,143 @@ struct Guest {
     access: String,
     refresh: String,
     public_pem: String,
-    at: Instant,
+    /// When the certificate was signed, and when the server list was fetched.
+    at: SystemTime,
+    listed: SystemTime,
 }
 
-/// How long a warmed guest session is reused before a fresh sign-up. Short
-/// enough that the server list stays current, long enough to cover a region
-/// list immediately followed by a connect.
-const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+/// How long a guest session and its certificate are reused before a fresh
+/// sign-up: the certificate has lasted about a day, and a connected tunnel
+/// renews it after `REFRESH_AFTER`, so this stays well inside its life.
+const GUEST_FOR: Duration = REFRESH_AFTER;
+/// A server list younger than this is used as it is.
+const LIST_FRESH: Duration = Duration::from_secs(5 * 60);
+/// An older list, up to this age, still picks the server at once while a
+/// newer one is fetched in the background. A server that went away since then
+/// fails the connect, and the desktop's retry picks another.
+const LIST_USABLE: Duration = Duration::from_secs(6 * 60 * 60);
 
 static CACHE: Mutex<Option<Guest>> = Mutex::new(None);
+static LISTING: AtomicBool = AtomicBool::new(false);
 
 fn cache() -> std::sync::MutexGuard<'static, Option<Guest>> {
     CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A guest session, reusing the warmed one when it is still fresh, otherwise
-/// signing up (key, credentialless session, certificate, server list) once and
-/// caching the result. Every network step runs over Tor.
+fn age(time: SystemTime) -> Duration {
+    // A clock set back makes the age unknown: treat it as expired.
+    SystemTime::now().duration_since(time).unwrap_or(Duration::MAX)
+}
+
+/// The saved guest session, beside the Proton profile in the service's state.
+fn guest_file() -> std::path::PathBuf { crate::sys::path("/usr/local/mustela/state/proton-wireguard/guest.json") }
+fn logicals_file() -> std::path::PathBuf { crate::sys::path("/usr/local/mustela/state/proton-wireguard/logicals.json") }
+
+fn seconds(time: SystemTime) -> u64 { time.duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs()) }
+
+fn guest_text(guest: &Guest) -> String {
+    crate::object(&[
+        ("secret", quote(&guest.secret)), ("cert", quote(&guest.cert)), ("seed", quote(&STANDARD.encode(guest.seed))),
+        ("uid", quote(&guest.uid)), ("access", quote(&guest.access)), ("refresh", quote(&guest.refresh)),
+        ("public", quote(&guest.public_pem)), ("at", seconds(guest.at).to_string()), ("listed", seconds(guest.listed).to_string()),
+    ])
+}
+
+fn save_guest(guest: &Guest, with_list: bool) {
+    let text = guest_text(guest);
+    let saved = (!with_list || crate::user::write_private(&logicals_file(), guest.logicals.as_bytes()).is_ok())
+        && crate::user::write_private(&guest_file(), text.as_bytes()).is_ok();
+    if !saved { eprintln!("Mustela VPN Proton: could not save the guest session; the next restart signs up again"); }
+}
+
+fn load_guest() -> Option<Guest> {
+    guest_from(&std::fs::read_to_string(guest_file()).ok()?, std::fs::read_to_string(logicals_file()).ok()?)
+}
+
+fn guest_from(text: &str, logicals: String) -> Option<Guest> {
+    let saved = json::parse_bounded(text, crate::control_http::LIMIT).ok()?;
+    let field = |key| saved.get(key).and_then(Json::text).map(str::to_owned);
+    let time = |key| number(&saved, key).map(|value| UNIX_EPOCH + Duration::from_secs(value as u64));
+    let seed: [u8; 32] = STANDARD.decode(field("seed")?).ok()?.try_into().ok()?;
+    if logicals.len() > LOGICALS_LIMIT { return None; }
+    Some(Guest {
+        secret: field("secret")?, cert: field("cert")?, seed, logicals,
+        uid: field("uid")?, access: field("access")?, refresh: field("refresh")?, public_pem: field("public")?,
+        at: time("at")?, listed: time("listed")?,
+    })
+}
+
+/// Fetch a newer server list on the guest's session, in the background, unless
+/// one is already being fetched. Skipped while the kill switch is armed, so it
+/// never opens the setup exception behind a connect's back.
+fn refresh_list_later(guest: &Guest) {
+    if crate::kill_switch::armed() || LISTING.swap(true, Ordering::SeqCst) { return; }
+    let (uid, access) = (guest.uid.clone(), guest.access.clone());
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        match free_logicals(&uid, &access) {
+            Ok(logicals) => {
+                crate::timing("Proton server list refresh", start);
+                let mut cache = cache();
+                if let Some(current) = cache.as_mut().filter(|current| current.uid == uid) {
+                    current.logicals = logicals;
+                    current.listed = SystemTime::now();
+                    save_guest(current, true);
+                }
+            }
+            Err(error) => eprintln!("Mustela VPN Proton: server list refresh failed: {error}"),
+        }
+        LISTING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// A guest session, reusing the warmed one (in memory or saved) while its
+/// certificate is young, otherwise signing up (key, credentialless session,
+/// then the certificate and server list together) and caching the result.
 fn cached_guest() -> Result<Guest, String> {
-    if let Some(guest) = cache().clone() {
-        if guest.at.elapsed() < CACHE_TTL {
-            return Ok(guest);
+    // Take the in-memory copy in its own statement: the guard must be gone
+    // before the closure locks the cache again.
+    let in_memory = cache().clone();
+    let current = in_memory.or_else(|| {
+        let saved = load_guest()?;
+        *cache() = Some(saved.clone());
+        Some(saved)
+    });
+    if let Some(guest) = current.filter(|guest| age(guest.at) < GUEST_FOR) {
+        let listed = age(guest.listed);
+        if listed < LIST_FRESH { return Ok(guest); }
+        if listed < LIST_USABLE { refresh_list_later(&guest); return Ok(guest); }
+        // Too old to pick from: fetch the list now, on the same session.
+        if let Ok(logicals) = free_logicals(&guest.uid, &guest.access) {
+            let mut cache = cache();
+            let current = cache.get_or_insert(guest);
+            current.logicals = logicals;
+            current.listed = SystemTime::now();
+            save_guest(current, true);
+            return Ok(current.clone());
         }
     }
     let (secret, public_pem, seed) = key_pair()?;
+    let start = Instant::now();
     let (uid, access, refresh) = guest_session()?;
-    let cert = register_key(&uid, &access, &public_pem)?;
-    let logicals = free_logicals(&uid, &access)?;
+    crate::timing("Proton guest session", start);
+    // The certificate and the server list need only the session, so fetch
+    // them together: over Tor each round trip takes 2 to 3 s.
+    let step = Instant::now();
+    let source = crate::attempt::source();
+    let (cert, logicals) = std::thread::scope(|scope| {
+        let list = scope.spawn(|| crate::attempt::scoped(source, || free_logicals(&uid, &access)));
+        let cert = register_key(&uid, &access, &public_pem);
+        (cert, list.join().unwrap_or_else(|_| Err(ERR.to_owned())))
+    });
+    let (cert, logicals) = (cert?, logicals?);
+    crate::timing("Proton certificate and server list", step);
+    let now = SystemTime::now();
     let guest = Guest {
-        secret, cert, seed, logicals, uid, access, refresh, public_pem, at: Instant::now(),
+        secret, cert, seed, logicals, uid, access, refresh, public_pem, at: now, listed: now,
     };
     *cache() = Some(guest.clone());
+    save_guest(&guest, true);
     Ok(guest)
 }
 
@@ -384,7 +491,9 @@ fn pick_server(logicals: &Json, region: &str, probe: bool) -> Result<Server, Str
 /// The distinct free-tier regions, as a JSON reply for the desktop: each a
 /// country id, display name and online-server count, sorted by name.
 pub(crate) fn regions() -> Result<String, String> {
+    let start = Instant::now();
     let guest = cached_guest()?;
+    crate::timing("Proton guest sign-up (cached when quick)", start);
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
     let mut countries: Vec<(String, u32)> = Vec::new();
@@ -444,49 +553,85 @@ pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str, stealth: bool
     let guest = cached_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     if another { skip_last_pick(); }
+    let start = Instant::now();
     let server = pick_server(&list, region, crate::fastest::can_probe(false))?;
+    crate::timing("Proton server choice", start);
     crate::wireguard::validate(&config_profile(&guest.secret, &server, stealth))
 }
 
 /// The per-server local agent, reached through the tunnel once it is up.
 const AGENT_IP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 2, 0, 1);
 const AGENT_PORT: u16 = 65432;
-/// How long to wait for the local agent to report the peer is out of jail.
-const AGENT_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a connect waits in all for the local agent to report the peer is
+/// out of jail. When the agent stays silent, new connections inside the same
+/// tunnel stay silent too (five in 13.5 s on the laptop), while a new tunnel to
+/// the same server got an answer in 0.3 s. So give up after two attempts and
+/// let the desktop connect again on another server.
+pub(crate) const AGENT_CONNECT: Duration = Duration::from_millis(5500);
+/// A renewal on a long-lived tunnel has no faster way out, so it waits longer.
+const AGENT_RENEW: Duration = Duration::from_secs(15);
+/// How long one sign-in attempt may take. The agent normally answers in under
+/// half a second.
+const AGENT_ATTEMPT: Duration = Duration::from_millis(2500);
+/// The error when the agent never answers. The desktop matches "local agent"
+/// to retry on another server, and it must not say "timed out", which would
+/// repeat the whole check in the same tunnel.
+pub(crate) const AGENT_SILENT: &str = "Proton's local agent did not answer through this tunnel.";
 
 /// Clear the jail Proton puts a new guest WireGuard peer in. Until the client
 /// authenticates to the per-server local agent with the enrollment
 /// certificate, Proton drops most of the peer's traffic, so the egress probe
 /// fails on an otherwise working tunnel. This connects to the agent over mTLS
 /// inside the tunnel and returns once it reports the peer connected and
-/// unjailed. `device` is the tunnel interface, so the connection routes
+/// unjailed, opening a new connection when one stays silent, for up to
+/// `budget`. `device` is the tunnel interface, so the connection routes
 /// through Proton rather than the normal uplink.
-pub(crate) fn agent_signin(device: &str) -> Result<(), String> {
+pub(crate) fn agent_signin(device: &str, budget: Duration) -> Result<(), String> {
     let guest = cache().clone().ok_or("No Proton guest session to authenticate.")?;
     if guest.cert.is_empty() { return Err("Proton enrollment returned no certificate.".into()); }
     let config = agent_tls(&guest)?;
     let device = device.to_owned();
-    crate::control_http::wait(AGENT_TIMEOUT, async move {
-        use tokio::io::AsyncReadExt;
-        let socket = tokio::net::TcpSocket::new_v4().map_err(|e| e.to_string())?;
-        crate::sys::bind_device(socket2::SockRef::from(&socket), &device, false)
-            .map_err(|e| format!("Could not bind the local-agent socket to the tunnel: {e}"))?;
-        let stream = socket.connect((AGENT_IP, AGENT_PORT).into()).await
-            .map_err(|e| format!("Could not reach the Proton local agent: {e}"))?;
-        let name = rustls::pki_types::ServerName::IpAddress(AGENT_IP.into());
-        let mut tls = tokio_rustls::TlsConnector::from(config).connect(name, stream).await
-            .map_err(|e| format!("Local-agent TLS handshake failed: {e}"))?;
-        let mut buffer = Vec::new();
-        let mut chunk = [0u8; 4096];
+    let start = Instant::now();
+    crate::control_http::wait(budget + Duration::from_secs(1), async move {
+        let mut attempt = 1;
         loop {
-            let read = tls.read(&mut chunk).await
-                .map_err(|e| format!("Local-agent read failed: {e}"))?;
-            if read == 0 { return Err("The Proton local agent closed before clearing the jail.".into()); }
-            buffer.extend_from_slice(&chunk[..read]);
-            if buffer.len() > 64 * 1024 { return Err("The Proton local agent sent too much data.".into()); }
-            if agent_ready(&buffer) { return Ok(()); }
+            let left = budget.saturating_sub(start.elapsed());
+            if left.is_zero() { return Err(AGENT_SILENT.to_owned()); }
+            let result = match tokio::time::timeout(AGENT_ATTEMPT.min(left), agent_attempt(config.clone(), &device)).await {
+                Ok(result) => result,
+                Err(_) => Err("no answer".into()),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(error) => eprintln!("Mustela VPN Proton: local-agent sign-in attempt {attempt} failed: {error}"),
+            }
+            attempt += 1;
+            // A refused or reset connection fails at once; pace those retries.
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     })
+}
+
+async fn agent_attempt(config: Arc<rustls::ClientConfig>, device: &str) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+    let socket = tokio::net::TcpSocket::new_v4().map_err(|e| e.to_string())?;
+    crate::sys::bind_device(socket2::SockRef::from(&socket), device, false)
+        .map_err(|e| format!("Could not bind the local-agent socket to the tunnel: {e}"))?;
+    let stream = socket.connect((AGENT_IP, AGENT_PORT).into()).await
+        .map_err(|e| format!("Could not reach the Proton local agent: {e}"))?;
+    let name = rustls::pki_types::ServerName::IpAddress(AGENT_IP.into());
+    let mut tls = tokio_rustls::TlsConnector::from(config).connect(name, stream).await
+        .map_err(|e| format!("Local-agent TLS handshake failed: {e}"))?;
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = tls.read(&mut chunk).await
+            .map_err(|e| format!("Local-agent read failed: {e}"))?;
+        if read == 0 { return Err("The Proton local agent closed before clearing the jail.".into()); }
+        buffer.extend_from_slice(&chunk[..read]);
+        if buffer.len() > 64 * 1024 { return Err("The Proton local agent sent too much data.".into()); }
+        if agent_ready(&buffer) { return Ok(()); }
+    }
 }
 
 /// How long after a sign-in to renew the certificate. Proton's guest cert has
@@ -523,7 +668,7 @@ fn refresh_loop(generation: u64, device: &str) {
             if REFRESH_GEN.load(Ordering::SeqCst) != generation { return; }
             if !proton_tunnel_active() { return; }
         }
-        wait = match refresh_certificate().and_then(|()| agent_signin(device)) {
+        wait = match refresh_certificate().and_then(|()| agent_signin(device, AGENT_RENEW)) {
             Ok(()) => {
                 crate::diagnostic("INFO", "Renewed the Proton guest certificate and local-agent sign-in.");
                 REFRESH_AFTER
@@ -559,6 +704,8 @@ fn refresh_certificate() -> Result<(), String> {
         current.access = access;
         current.refresh = refresh;
         current.cert = cert;
+        current.at = SystemTime::now();
+        save_guest(current, false);
     }
     Ok(())
 }
@@ -841,6 +988,21 @@ mod tests {
         assert_eq!(certs.len(), 1);
         assert_eq!(certs[0].as_ref(), der);
         assert!(pem_certificates("no pem here").is_err());
+    }
+
+    #[test]
+    fn a_saved_guest_session_reads_back() {
+        let (secret, public_pem, seed) = super::key_pair().unwrap();
+        let at = super::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let guest = super::Guest {
+            secret, cert: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".into(), seed,
+            logicals: "{}".into(), uid: "u".into(), access: "a\"b".into(), refresh: String::new(), public_pem,
+            at, listed: at + std::time::Duration::from_secs(60),
+        };
+        let back = super::guest_from(&super::guest_text(&guest), "{}".into()).unwrap();
+        assert_eq!((back.secret, back.cert, back.seed, back.access, back.public_pem, back.at, back.listed),
+            (guest.secret, guest.cert, guest.seed, guest.access, guest.public_pem, guest.at, guest.listed));
+        assert!(super::guest_from("{}", "{}".into()).is_none());
     }
 
     #[test]

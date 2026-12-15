@@ -179,12 +179,16 @@ async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> 
             crate::sys::bind_device(socket2::SockRef::from(&socket), &device, server.is_ipv6())?;
         }
     }
+    let start = std::time::Instant::now();
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(server)).await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Stealth TCP connect timed out"))??;
     tcp.set_nodelay(true)?;
+    crate::timing("Stealth TCP connect", start);
+    let step = std::time::Instant::now();
     let name = rustls::pki_types::ServerName::try_from(decoy()).expect("decoy names are valid");
     let tls = tokio::time::timeout(CONNECT_TIMEOUT, tokio_rustls::TlsConnector::from(tls()).connect(name, tcp)).await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Stealth TLS handshake timed out"))??;
+    crate::timing("Stealth TLS handshake", step);
     // Proton's apps wait briefly before the first WireGuard handshake; the
     // server can drop one that arrives right after the TLS handshake.
     tokio::time::sleep(Duration::from_millis(100)).await;
