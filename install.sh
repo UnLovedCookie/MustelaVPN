@@ -15,7 +15,7 @@ Usage:
       Download the AppImage and service package from GitHub Releases, verify
       their SHA-256 checksums and install them. This is the default when the
       script does not run from a source checkout.
-  ./install.sh [--pinned | --update-engine ENGINE | --update-crate CRATE | --update-go-module MODULE]
+  ./install.sh [--pinned | --update-engine ENGINE | --update-crate CRATE]
       Build and install from a source checkout.
 USAGE
 }
@@ -220,21 +220,14 @@ install_source() {
         rustc --edition 2021 transport/engines.rs -o build/engine-versions.tmp
         mv -f -- build/engine-versions.tmp build/engine-versions
     fi
-    unset MUSTELA_UPDATE_CRATE MUSTELA_UPDATE_GO
+    unset MUSTELA_UPDATE_CRATE
     case ${1-} in
-        --update-crate|--update-go-module)
+        --update-crate)
             [ "$#" = 2 ] || { echo 'Specify one dependency to update.' >&2; exit 1; }
-            if [ "$1" = --update-crate ]; then
-                awk -v name="$2" '/^\[/ { section = ($0 == "[dependencies]") } section && $1 == name && $2 == "=" { found = 1 } END { exit !found }' core/Cargo.toml ||
-                    { echo 'Unknown direct Rust dependency.' >&2; exit 1; }
-                MUSTELA_UPDATE_CRATE=$2
-                export MUSTELA_UPDATE_CRATE
-            else
-                awk -v name="$2" '$1 == name && $2 ~ /^v[0-9]/ { found = 1 } END { exit !found }' transport/go.mod ||
-                    { echo 'Unknown direct Go dependency.' >&2; exit 1; }
-                MUSTELA_UPDATE_GO=$2
-                export MUSTELA_UPDATE_GO
-            fi
+            awk -v name="$2" '/^\[/ { section = ($0 == "[dependencies]") } section && $1 == name && $2 == "=" { found = 1 } END { exit !found }' core/Cargo.toml ||
+                { echo 'Unknown direct Rust dependency.' >&2; exit 1; }
+            MUSTELA_UPDATE_CRATE=$2
+            export MUSTELA_UPDATE_CRATE
             set -- --pinned
             ;;
     esac

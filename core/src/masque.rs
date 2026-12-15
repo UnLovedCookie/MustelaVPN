@@ -16,36 +16,108 @@ pub(crate) const ENDPOINT_REQUEST: &str = "masque-endpoint";
 #[cfg(unix)] const LAYER_TABLE: &str = "42426";
 #[cfg(unix)] const LAYER_PRIORITY: &str = "11026";
 
-#[cfg(all(unix, not(test)))]
+/// The CONNECT-IP transport (see `connect_ip`) and the tun device it feeds.
+#[cfg(not(test))]
 mod native {
-    use std::ffi::{c_char, c_void, CStr};
-    extern "C" {
-        fn mustela_masque_endpoint() -> *mut c_char;
-        fn mustela_masque_start(fd: std::ffi::c_int, layer: std::ffi::c_int) -> *mut c_char;
-        fn mustela_masque_stop();
-        fn free(p: *mut c_void);
+    use crate::connect_ip::{self, Identity, Sent};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    /// A connected tunnel. Its packet pumps run on the session's runtime and
+    /// end when the connection or the device fails, or when `stop` asks.
+    struct Session {
+        runtime: tokio::runtime::Runtime,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        done: mpsc::Receiver<()>,
     }
-    unsafe fn take(p: *mut c_char) -> Option<String> {
-        if p.is_null() { return None; }
-        let value = CStr::from_ptr(p).to_string_lossy().into_owned();
-        free(p.cast());
-        Some(value)
+
+    impl Session {
+        fn finished(&self) -> bool { matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Disconnected)) }
+        fn end(mut self) {
+            if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
+            let _ = self.done.recv_timeout(Duration::from_secs(5));
+            self.runtime.shutdown_timeout(Duration::from_secs(1));
+        }
     }
-    pub fn endpoint() -> Result<String,String> {
-        unsafe { take(mustela_masque_endpoint()) }.ok_or_else(|| "Could not enroll WARP".to_owned())
-    }
+
+    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+    const HANDSHAKE: Duration = Duration::from_secs(12);
+
+    pub fn endpoint() -> Result<String,String> { Ok(Identity::load()?.peer().to_string()) }
+
+    /// Connects and creates the tunnel device: the full tunnel, or with
+    /// `layer` set, an entry layer on its own adapter that carries another VPN.
     pub fn start(layer: bool) -> Result<(),String> {
-        unsafe { take(mustela_masque_start(crate::attempt::source(), layer.into())) }.map_or(Ok(()), Err)
+        let mut current = SESSION.lock().map_err(|_| "MASQUE state unavailable")?;
+        if current.as_ref().is_some_and(|session| !session.finished()) { return Err("MASQUE is already active".into()); }
+        if let Some(session) = current.take() { session.end(); }
+        let identity = Identity::load()?;
+        let uplink = crate::sys::transport::uplink(identity.endpoint)?;
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
+            .build().map_err(|error| error.to_string())?;
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+            .map_err(|error| error.to_string())?;
+        socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
+        socket.set_nonblocking(true).map_err(|error| error.to_string())?;
+        let outer = socket.try_clone().map_err(|error| error.to_string())?;
+        // The desktop request that started the handshake can abandon it.
+        let tunnel = runtime.block_on(async {
+            let cancelled = async {
+                while !crate::attempt::cancelled() { tokio::time::sleep(Duration::from_millis(80)).await; }
+            };
+            tokio::select! {
+                result = tokio::time::timeout(HANDSHAKE, connect_ip::connect(&identity, socket.into())) =>
+                    result.map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())?,
+                () = cancelled => Err(crate::attempt::CANCELLED.to_owned()),
+            }
+        })?;
+        crate::sys::transport::bind_uplink(socket2::SockRef::from(&outer), &uplink).map_err(|error| error.to_string())?;
+        let name = if layer { crate::LAYER_TUNNEL } else { crate::TUNNEL };
+        let tun = { let _context = runtime.enter(); crate::sys::transport::open_tun(name)? };
+        #[cfg(unix)]
+        super::configure(&identity, name, layer)?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (finished, done) = mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let _finished = finished;
+            tokio::select! {
+                Err(error) = upload(&tunnel, &tun) => eprintln!("Mustela VPN MASQUE: tunnel ended: {error}"),
+                Err(error) = download(&tunnel, &tun) => eprintln!("Mustela VPN MASQUE: tunnel ended: {error}"),
+                _ = stopped => {}
+            }
+        });
+        *current = Some(Session { runtime, stop: Some(stop), done });
+        Ok(())
     }
-    pub fn stop() { unsafe { mustela_masque_stop() } }
-}
-/// Windows loads the same Go transport from mustela-transport.dll.
-#[cfg(all(windows, not(test)))]
-mod native {
-    use crate::sys::transport;
-    pub fn endpoint() -> Result<String,String> { transport::masque_endpoint() }
-    pub fn start(layer: bool) -> Result<(),String> { transport::masque_start(crate::attempt::source(), layer) }
-    pub fn stop() { transport::masque_stop() }
+
+    /// Packets from the device to WARP. A packet too big for the path gets an
+    /// ICMP reply so its sender lowers its size.
+    async fn upload(tunnel: &connect_ip::Tunnel, tun: &crate::sys::transport::Tun) -> Result<(), String> {
+        let mut packet = vec![0u8; 65535];
+        loop {
+            let size = tun.device.recv(&mut packet).await.map_err(|error| error.to_string())?;
+            match tunnel.send(&mut packet[..size]) {
+                Sent::Ok => {}
+                Sent::TooLarge => if let Some(reply) = connect_ip::too_big(&packet[..size], connect_ip::MTU) {
+                    tun.device.send(&reply).await.map_err(|error| error.to_string())?;
+                },
+                Sent::Closed(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Packets from WARP to the device.
+    async fn download(tunnel: &connect_ip::Tunnel, tun: &crate::sys::transport::Tun) -> Result<(), String> {
+        loop {
+            let packet = tunnel.receive().await?;
+            tun.device.send(&packet).await.map_err(|error| error.to_string())?;
+        }
+    }
+
+    pub fn stop() {
+        let session = SESSION.lock().ok().and_then(|mut current| current.take());
+        if let Some(session) = session { session.end(); }
+    }
 }
 #[cfg(test)]
 mod native {
@@ -98,9 +170,23 @@ pub fn recover() {
 
 pub fn endpoint()->Result<SocketAddr,String>{
     crate::warp::prepare_masque()?;
-    let peer = native::endpoint()?;
-    if let Some(error)=peer.strip_prefix("error: "){return Err(error.into());}
-    peer.parse().map_err(|_|"Invalid endpoint returned by Cloudflare".into())
+    native::endpoint()?.parse().map_err(|_|"Invalid endpoint returned by Cloudflare".into())
+}
+
+/// Gives the Linux device its MTU and WARP addresses and, for a full tunnel,
+/// the half-default routes. An entry layer gets no routes here: the service
+/// routes only the next VPN's servers to it.
+#[cfg(all(unix, not(test)))]
+fn configure(identity: &crate::connect_ip::Identity, name: &str, layer: bool) -> Result<(),String> {
+    checked(&System, "ip", &["link", "set", "dev", name, "mtu", &crate::connect_ip::MTU.to_string()], 4)?;
+    checked(&System, "ip", &["-4", "address", "add", &format!("{}/32", identity.ipv4), "dev", name], 4)?;
+    checked(&System, "ip", &["-6", "address", "add", &format!("{}/128", identity.ipv6), "dev", name, "nodad"], 4)?;
+    checked(&System, "ip", &["link", "set", "dev", name, "up"], 4)?;
+    if layer { return Ok(()); }
+    for (family, network) in [("-4", "0.0.0.0/1"), ("-4", "128.0.0.0/1"), ("-6", "::/1"), ("-6", "8000::/1")] {
+        checked(&System, "ip", &[family, "route", "add", network, "dev", name], 4)?;
+    }
+    Ok(())
 }
 
 pub fn start(mode:&str,guard:bool) -> Result<(),String> {

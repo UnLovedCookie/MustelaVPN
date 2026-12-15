@@ -301,7 +301,7 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
         // An entry layer's socket belongs to the service (root). The MASQUE
         // layer's QUIC socket gets the service mark only after its handshake,
-        // because usque opens it, so the layer rule matches the owner instead.
+        // so the layer rule matches the owner instead.
         // Proton Stealth (WireGuard over TLS) uses TCP with WireGuard's mark,
         // and an entry layer may be Stealth too.
         let sockets: &[&str] = match protocol {
