@@ -5,9 +5,10 @@
 //! address instead of the user's, and the entry provider sees only the exit
 //! VPN's encrypted traffic. The exit takes the default route as usual.
 //!
-//! The desktop offers Cloudflare WARP over MASQUE as the entry ("Route
-//! through"). A WireGuard entry (WARP or Proton) is still understood, for
-//! settings written by earlier versions.
+//! The desktop offers Cloudflare WARP over MASQUE and Proton Stealth (a Proton
+//! guest WireGuard tunnel over TLS) as the entry ("Route through"). A
+//! WireGuard entry (WARP or Proton) is still understood, for settings written
+//! by earlier versions.
 //!
 //! A connection's settings name the entry layer with a prefix:
 //! `masque>auto/udp/default` connects Riseup's automatic region through
@@ -19,17 +20,20 @@ use std::net::{IpAddr, SocketAddr};
 pub(crate) enum Entry {
     /// Cloudflare WARP over MASQUE (HTTP/3 CONNECT-IP).
     Masque,
+    /// A Proton guest WireGuard tunnel over TLS (Proton Stealth).
+    Stealth,
     /// A WireGuard tunnel, from settings written by earlier versions.
     Wireguard(Provider),
 }
 
 impl Entry {
     pub(crate) fn id(self) -> &'static str {
-        match self { Self::Masque => "masque", Self::Wireguard(provider) => provider.id() }
+        match self { Self::Masque => "masque", Self::Stealth => "stealth", Self::Wireguard(provider) => provider.id() }
     }
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::Masque => "Cloudflare WARP (MASQUE)",
+            Self::Stealth => "Proton Stealth",
             Self::Wireguard(Provider::Warp) => "Cloudflare WARP",
             Self::Wireguard(Provider::Proton) => "Proton VPN",
         }
@@ -41,9 +45,9 @@ pub(crate) fn split(value: &str) -> Result<(Option<Entry>, &str), String> {
     match value.split_once('>') {
         None => Ok((None, value)),
         Some(("masque", rest)) => Ok((Some(Entry::Masque), rest)),
-        Some(("stealth", _)) => Err("Routing through Proton Stealth is not available yet.".into()),
+        Some(("stealth", rest)) => Ok((Some(Entry::Stealth), rest)),
         Some((entry, rest)) => {
-            let provider = Provider::from_id(entry).ok_or("Choose Warp MASQUE as the entry layer.")?;
+            let provider = Provider::from_id(entry).ok_or("Choose Warp MASQUE or Proton Stealth as the entry layer.")?;
             Ok((Some(Entry::Wireguard(provider)), rest))
         }
     }
@@ -51,7 +55,9 @@ pub(crate) fn split(value: &str) -> Result<(Option<Entry>, &str), String> {
 
 /// Whether `provider` can run inside `entry`. OpenVPN providers run inside
 /// any entry; Proton's WireGuard runs inside MASQUE. WARP inside WARP would
-/// gain nothing.
+/// gain nothing, and the WireGuard engine runs one tunnel at a time, so a
+/// WireGuard provider cannot run inside Proton Stealth (Proton offers Stealth
+/// as its own protocol instead).
 pub(crate) fn exit_supported(provider: &str, entry: Entry) -> bool {
     match provider {
         "riseup" | "vpngate" => true,
@@ -59,6 +65,10 @@ pub(crate) fn exit_supported(provider: &str, entry: Entry) -> bool {
         _ => false,
     }
 }
+
+/// The service request that signs up a fresh Proton guest for a Stealth
+/// entry layer. Each layer gets its own short-lived guest profile.
+const STEALTH_ENROLL: &str = "proton-enroll auto stealth";
 
 /// The adapter the exit VPN uses.
 fn exit_device(provider: &str) -> &'static str {
@@ -72,6 +82,7 @@ fn entry_endpoints(entry: Entry) -> Result<Vec<SocketAddr>, String> {
             let endpoint = crate::kill_switch::read_service_data(crate::masque::ENDPOINT_REQUEST)?;
             Ok(vec![endpoint.trim().parse().map_err(|_| "Invalid MASQUE endpoint returned by the service.")?])
         }
+        Entry::Stealth => crate::wireguard::service_endpoints(Provider::Proton),
         Entry::Wireguard(provider) => crate::wireguard::service_endpoints(provider),
     }
 }
@@ -89,6 +100,7 @@ pub(crate) fn firewall(entry: Option<Entry>, provider: &str, protocol: &str, end
 pub(crate) fn prime<R: crate::Runner>(r: &R, entry: Entry) -> Result<(), String> {
     match entry {
         Entry::Masque => crate::kill_switch::request("masque-prepare"),
+        Entry::Stealth => crate::kill_switch::request(STEALTH_ENROLL),
         Entry::Wireguard(provider) => crate::wireguard::prime(r, provider),
     }
 }
@@ -104,9 +116,14 @@ pub(crate) fn open(entry: Option<Entry>, provider: &str, exits: &[SocketAddr], g
         if !addresses.contains(&text) { addresses.push(text); }
     }
     if addresses.is_empty() { return Err("The exit VPN has no IPv4 server to reach through the entry layer.".into()); }
+    // Proton Stealth signs up a guest first; the kill switch then admits its server.
+    if entry == Entry::Stealth {
+        crate::kill_switch::request(STEALTH_ENROLL).map_err(|error| format!("Could not connect to Proton Stealth: {error}"))?;
+    }
     firewall(Some(entry), provider, "", &[], guard)?;
     let request = match entry {
         Entry::Masque => format!("masque-layer {}", addresses.join(",")),
+        Entry::Stealth => format!("wireguard-layer {} {}", Provider::Proton.id(), addresses.join(",")),
         Entry::Wireguard(provider) => format!("wireguard-layer {} {}", provider.id(), addresses.join(",")),
     };
     if let Err(error) = crate::kill_switch::request(&request) {
@@ -141,6 +158,7 @@ pub(crate) fn stop_service() -> Result<(), String> {
 /// The entry layer while a layered connection runs.
 pub(crate) fn active_entry() -> Option<Entry> {
     if crate::masque::layered() { return Some(Entry::Masque); }
+    if crate::gota::layered_stealth() { return Some(Entry::Stealth); }
     crate::gota::layered().then(crate::gota::active).flatten().map(|(provider, _, _)| Entry::Wireguard(provider))
 }
 
@@ -154,7 +172,7 @@ mod tests {
         assert!(matches!(split("proton>jp/udp/default/guard"), Ok((Some(Entry::Wireguard(Provider::Proton)), "jp/udp/default/guard"))));
         assert!(matches!(split("auto/udp/default"), Ok((None, "auto/udp/default"))));
         assert!(split("riseup>auto/udp").is_err());
-        assert!(split("stealth>auto/udp").is_err());
+        assert!(matches!(split("stealth>auto/udp/default"), Ok((Some(Entry::Stealth), "auto/udp/default"))));
     }
     #[test]
     fn only_compatible_exits_run_inside_an_entry() {
@@ -162,5 +180,8 @@ mod tests {
         assert!(exit_supported("proton", Entry::Masque));
         assert!(!exit_supported("proton", Entry::Wireguard(Provider::Warp)));
         assert!(!exit_supported("warp", Entry::Masque));
+        // OpenVPN providers run inside Proton Stealth; WireGuard ones cannot share its engine.
+        assert!(exit_supported("riseup", Entry::Stealth) && exit_supported("vpngate", Entry::Stealth));
+        assert!(!exit_supported("proton", Entry::Stealth) && !exit_supported("warp", Entry::Stealth));
     }
 }

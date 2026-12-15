@@ -50,8 +50,9 @@ pub(crate) fn wait_for_service(uuid: &str, mode: &str) -> Result<(),String> {
         if service_mode().is_some_and(|(active,configured)|active==uuid && configured==mode) {
             return Ok(());
         }
-        // A resolver that refuses this exit keeps refusing, so stop waiting at once.
-        if let Some(message)=setup_error(uuid,mode).filter(|message| message.contains("rcode 5")) {
+        // The service retries a failed setup only after the same timeouts, so
+        // report the first failure at once; the desktop can then try another server.
+        if let Some(message)=setup_error(uuid,mode) {
             return Err(format!("Encrypted DNS setup failed: {message}"));
         }
         if Instant::now() >= deadline { break; }

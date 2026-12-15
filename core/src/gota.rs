@@ -3,8 +3,6 @@
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
 use base64::Engine as _;
-#[cfg(unix)]
-use gotatun::device::DefaultDeviceTransports;
 use gotatun::{device::{Device, Peer}, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
@@ -13,6 +11,8 @@ use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
 pub(crate) const STATUS: &str = "/run/mustela-wireguard-status";
 /// Present while the WireGuard tunnel is the entry layer of another VPN.
 const LAYER: &str = "/run/mustela-wireguard-layer";
+/// An entry layer's MTU, the same as the MASQUE layer's, so an exit VPN fits inside it.
+const LAYER_MTU: u16 = 1280;
 /// Cloudflare addresses the egress probe uses. An entry layer routes them
 /// too, so the probe can confirm the layer works.
 const PROBE: [std::net::Ipv4Addr; 2] = [std::net::Ipv4Addr::new(104, 16, 123, 96), std::net::Ipv4Addr::new(104, 16, 124, 96)];
@@ -24,10 +24,8 @@ const PROBE: [std::net::Ipv4Addr; 2] = [std::net::Ipv4Addr::new(104, 16, 123, 96
 #[cfg(windows)] use crate::sys::net::Routes;
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
-#[cfg(unix)]
-type Transports = DefaultDeviceTransports;
-#[cfg(windows)]
-type Transports = (crate::sys::udp::Factory, TunDevice, TunDevice);
+/// The outer transport is plain UDP, or Proton Stealth (WireGuard over TLS).
+type Transports = (crate::stealth::Factory, TunDevice, TunDevice);
 
 struct Session {
     runtime: tokio::runtime::Runtime,
@@ -54,6 +52,17 @@ pub fn active() -> Option<(Provider, String, String)> {
 /// True while the WireGuard tunnel carries only another VPN's connection.
 pub fn layered() -> bool {
     active().is_some() && crate::sys::path(LAYER).is_file()
+}
+
+/// True while that entry layer is Proton Stealth.
+pub fn layered_stealth() -> bool {
+    layered() && fs::read_to_string(crate::sys::path(LAYER)).is_ok_and(|text| text.lines().any(|line| line == "stealth"))
+}
+
+/// True while a tunnel runs over Proton Stealth, as the VPN or as its entry
+/// layer: every packet then crosses a TCP connection.
+pub fn over_stealth() -> bool {
+    active().is_some_and(|(provider, _, _)| crate::wireguard::stealth(provider))
 }
 
 /// Policy routes for a tunnel: a routing table that sends everything to the
@@ -116,6 +125,29 @@ impl Routes {
         }
         Ok(())
     }
+
+    /// Stops routing `addresses` into the entry layer.
+    pub(crate) fn remove_layer(&mut self, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
+        let targets: Vec<String> = addresses.iter().map(|address| format!("{address}/32")).collect();
+        let mut kept = Vec::new();
+        for args in std::mem::take(&mut self.rules) {
+            if args.windows(2).any(|pair| pair[0] == "to" && targets.contains(&pair[1])) {
+                checked(&System, "ip", &args.iter().map(String::as_str).collect::<Vec<_>>(), 4)?;
+            } else { kept.push(args); }
+        }
+        self.rules = kept;
+        Ok(())
+    }
+}
+
+/// Addresses an entry layer carries only until its own check passes: the
+/// egress probe's and Proton's connectivity check's. Left in place they would
+/// send the exit VPN's encrypted DNS (Quad9, Google) into the entry, where
+/// Proton refuses it (rcode 5) and which would see the lookups.
+#[cfg(unix)]
+fn probe_only() -> Vec<std::net::Ipv4Addr> {
+    PROBE.into_iter().chain(crate::wireguard::PROTON_LAYER_ROUTES)
+        .filter(|address| *address != std::net::Ipv4Addr::new(10, 2, 0, 1)).collect()
 }
 
 #[cfg(unix)]
@@ -214,6 +246,22 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     }
     let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
     if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
+    // As an entry layer, use the MASQUE layer's 1280. The exit VPN's own
+    // packets then stay small: through Proton Stealth, OpenVPN over TCP kept
+    // 1420-byte segments that never arrived, while UDP (mssfix 1200) worked.
+    let mtu = if layer.is_some() { mtu.min(LAYER_MTU) } else { mtu };
+    let stealth = crate::wireguard::stealth(provider);
+    if stealth { eprintln!("Mustela VPN WireGuard: using Proton Stealth (TLS) to {endpoint}"); }
+    // Proton's local agent and connectivity check must answer through an
+    // entry layer too, so route their addresses into it.
+    let layer = layer.map(|mut addresses| {
+        if provider == Provider::Proton {
+            for address in crate::wireguard::PROTON_LAYER_ROUTES {
+                if !addresses.contains(&address) { addresses.push(address); }
+            }
+        }
+        addresses
+    });
     let iface = if layer.is_some() { crate::LAYER_TUNNEL } else { provider.interface() };
     if layer.as_ref().is_some_and(|addresses| addresses.contains(&match endpoint.ip() {
         IpAddr::V4(ip) => ip, IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED })) {
@@ -247,10 +295,9 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         if tun.name().map_err(|error| error.to_string())? != iface {
             return Err("GotaTun returned an unexpected interface name".into());
         }
-        #[cfg(unix)]
-        let builder = gotatun::device::build().with_default_udp();
-        #[cfg(windows)]
-        let builder = gotatun::device::build().with_udp(crate::sys::udp::Factory::default());
+        let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) }
+            else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };
+        let builder = gotatun::device::build().with_udp(outer);
         let builder = builder.with_ip(tun).with_private_key(private_key)
             .with_peer(peer.clone());
         #[cfg(unix)]
@@ -366,8 +413,14 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             }
         })?;
         crate::attempt::check()?;
+        #[cfg(unix)]
+        if layer.is_some() { routes.remove_layer(&probe_only())?; }
         let uuid = crate::sys::random_uuid()?;
-        if layer.is_some() { fs::write(crate::sys::path(LAYER), iface).map_err(|error| error.to_string())?; }
+        // A Stealth layer says so, for the status line.
+        if layer.is_some() {
+            let marker = if stealth { format!("{iface}\nstealth") } else { iface.to_owned() };
+            fs::write(crate::sys::path(LAYER), marker).map_err(|error| error.to_string())?;
+        }
         fs::write(crate::sys::path(STATUS), format!("{} {} {mode}", provider.id(), uuid)).map_err(|error| error.to_string())
     })();
     if let Err(error) = setup {

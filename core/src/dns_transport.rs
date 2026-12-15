@@ -14,6 +14,10 @@ use tokio_rustls::TlsConnector;
 const LIMIT: usize = u16::MAX as usize;
 const DNS_TYPE: &str = "application/dns-message";
 const ATTEMPT: Duration = Duration::from_millis(1100);
+/// A new DNS-over-HTTPS (TCP) connection needs three round trips (TCP, TLS,
+/// the query). Through a layered VPN (Proton Stealth, then OpenVPN over TCP)
+/// one round trip can reach 300 ms, so HTTPS/2 gets most of its budget.
+const ATTEMPT_H2: Duration = Duration::from_millis(2000);
 
 #[derive(Clone, Copy)]
 pub(crate) enum ProtocolKind { H3, H2, Doq }
@@ -79,7 +83,8 @@ impl Upstream {
             if pool.as_ref().is_some_and(|(current, _)| current == index) { *pool = None; }
         }
         let attempts = self.addresses.iter().enumerate().map(|(index, ip)| async move {
-            tokio::time::timeout(ATTEMPT, async {
+            let limit = if matches!(protocol, ProtocolKind::H2) { ATTEMPT_H2 } else { ATTEMPT };
+            tokio::time::timeout(limit, async {
                 // Give IPv6 a chance without making a broken IPv6 path delay IPv4.
                 if self.addresses.len() == 4 && index % 2 == 1 { tokio::time::sleep(Duration::from_millis(30)).await; }
                 let conn = self.connect(ip.parse().expect("fixed resolver IP"), protocol).await?;

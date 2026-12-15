@@ -128,29 +128,66 @@ pub(crate) fn service_enroll_warp() -> Result<(), String> {
 
 /// Enroll a Proton guest profile for `region` (a 2-letter country code, or
 /// empty / "auto" for any) after the user accepts the provider's terms.
-pub(crate) fn enroll_proton<R: Runner>(r: &R, region: &str) -> Result<String, String> {
+/// `transport` is "wireguard" (UDP) or "stealth" (WireGuard over TLS).
+pub(crate) fn enroll_proton<R: Runner>(r: &R, region: &str, transport: &str) -> Result<String, String> {
     let region = if region.is_empty() { "auto" } else { region };
     if region != "auto" && !(region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase())) {
         return Err("Choose a Proton region.".into());
     }
+    let transport = if transport.is_empty() { "wireguard" } else { transport };
+    if !matches!(transport, "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
     let _lock=user::lock()?;
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::kill_switch::request(&format!("proton-enroll {region}"))?;
+    crate::kill_switch::request(&format!("proton-enroll {region} {transport}"))?;
     Ok("Connected to Proton as a guest.".into())
 }
 
-pub(crate) fn service_enroll_proton(region: &str) -> Result<(), String> {
+/// Service side of `enroll_proton`: `request` is "<region> [wireguard|stealth]".
+pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
+    let mut fields = request.split_ascii_whitespace();
+    let region = fields.next().unwrap_or("auto");
+    let stealth = match fields.next().unwrap_or("wireguard") {
+        "wireguard" => false,
+        "stealth" => true,
+        _ => return Err("Invalid Proton protocol.".into()),
+    };
+    if fields.next().is_some() { return Err("Invalid Proton request.".into()); }
     crate::ensure_other_vpn_idle()?;
-    if crate::sys::interface_exists(crate::TUNNEL) {
+    if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
         return Err("Disconnect the current VPN before connecting to Proton.".into());
     }
     // A guest profile is short-lived, so each enrollment fetches a fresh one.
     let dir=service_directory(Provider::Proton);
-    let config=crate::proton::enroll(&crate::System,&dir,region)?;
+    let config=crate::proton::enroll(&crate::System,&dir,region,stealth)?;
     service_import(Provider::Proton,&config,false)?;
+    set_stealth(Provider::Proton, stealth)?;
     refresh_profile_status()
 }
+
+/// Marks, beside the profile, that `provider` connects through Proton Stealth.
+fn stealth_marker(provider: Provider) -> std::path::PathBuf { service_directory(provider).join("transport") }
+
+fn set_stealth(provider: Provider, stealth: bool) -> Result<(), String> {
+    let marker = stealth_marker(provider);
+    if stealth { user::write_private(&marker, b"stealth\n") }
+    else { match fs::remove_file(&marker) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()), _ => Ok(()) } }
+}
+
+/// Whether `provider`'s saved profile connects through Proton Stealth
+/// (WireGuard over TLS on TCP) instead of UDP. Service side.
+pub(crate) fn stealth(provider: Provider) -> bool {
+    provider == Provider::Proton && fs::read_to_string(stealth_marker(provider)).is_ok_and(|text| text.trim() == "stealth")
+}
+
+/// Addresses a Proton entry layer routes besides the exit servers: the local
+/// agent that lifts a new guest's jail, and the connectivity check's servers.
+pub(crate) const PROTON_LAYER_ROUTES: [std::net::Ipv4Addr; 6] = [
+    std::net::Ipv4Addr::new(10, 2, 0, 1),
+    std::net::Ipv4Addr::new(8, 8, 8, 8), std::net::Ipv4Addr::new(8, 8, 4, 4),
+    std::net::Ipv4Addr::new(9, 9, 9, 9), std::net::Ipv4Addr::new(149, 112, 112, 112),
+    std::net::Ipv4Addr::new(1, 0, 0, 1),
+];
 
 pub(crate) fn validate(config: &str) -> Result<String, String> {
     if config.len() > 16384 { return Err("WireGuard profile is too large.".into()); }
@@ -398,12 +435,19 @@ pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
 }
 /// The addresses and ports the service may try for `provider`'s server.
 pub(crate) fn service_endpoints(provider: Provider) -> Result<Vec<std::net::SocketAddr>,String> {
-    let endpoint=crate::kill_switch::read_service_data(&format!("wireguard-endpoint {}",provider.id()))?;
-    let endpoint=endpoint.parse().map_err(|_| "Invalid WireGuard endpoint returned by the service.")?;
-    Ok(endpoints(provider,endpoint))
+    service_peer(provider).map(|(endpoints, _)| endpoints)
+}
+/// The server addresses, and whether the profile uses Proton Stealth (TCP).
+fn service_peer(provider: Provider) -> Result<(Vec<std::net::SocketAddr>, bool),String> {
+    let reply=crate::kill_switch::read_service_data(&format!("wireguard-endpoint {}",provider.id()))?;
+    let mut lines=reply.lines();
+    let endpoint=lines.next().unwrap_or("").trim().parse().map_err(|_| "Invalid WireGuard endpoint returned by the service.")?;
+    let stealth=lines.next().is_some_and(|line| line.trim()=="stealth");
+    Ok((endpoints(provider,endpoint),stealth))
 }
 fn prepare_endpoint(provider: Provider, guard: bool) -> Result<(),String> {
-    crate::kill_switch::prepare(provider.interface(),"wireguard",&service_endpoints(provider)?,guard)
+    let (endpoints, stealth) = service_peer(provider)?;
+    crate::kill_switch::prepare(provider.interface(),if stealth {"stealth"} else {"wireguard"},&endpoints,guard)
 }
 /// Connects `provider`, directly or inside an entry layer such as Warp MASQUE.
 pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool,
