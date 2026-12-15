@@ -220,10 +220,36 @@ pub(crate) fn regions() -> Result<String, String> {
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
-/// Servers to try for a region and protocol (udp, tcp or auto), best score first.
+/// Servers where encrypted DNS setup failed. Some VPN Gate servers block the
+/// encrypted resolvers, so later connects skip them for a while.
+static DNS_FAILED: std::sync::Mutex<Vec<(Ipv4Addr, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+const DNS_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// Records that encrypted DNS failed on the server of session `uuid`.
+/// Returns true when that server was not already known to fail, so another
+/// server is worth trying.
+pub(crate) fn record_dns_failure(uuid: &str) -> bool {
+    let Some(ip) = crate::openvpn::connected_gateway(uuid) else { return false; };
+    let Ok(mut failed) = DNS_FAILED.lock() else { return false; };
+    failed.retain(|(_, when)| when.elapsed() < DNS_RETRY_AFTER);
+    if failed.iter().any(|(known, _)| *known == ip) { return false; }
+    crate::diagnostic("WARN", &format!("Encrypted DNS failed on VPN Gate server {ip}; skipping it for 30 minutes."));
+    failed.push((ip, std::time::Instant::now()));
+    true
+}
+
+fn dns_failed(ip: Ipv4Addr) -> bool {
+    DNS_FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, when)| *known == ip && when.elapsed() < DNS_RETRY_AFTER))
+}
+
+/// Servers to try for a region and protocol (udp, tcp or auto), best score
+/// first, leaving out servers where encrypted DNS recently failed unless no
+/// others are left.
 fn candidates(list: Vec<Server>, region: &str, protocol: &str) -> Vec<Server> {
-    list.into_iter().filter(|server| (region == "auto" || server.country == region)
-        && (protocol == "auto" || server.protocol() == protocol)).take(3).collect()
+    let matching: Vec<Server> = list.into_iter().filter(|server| (region == "auto" || server.country == region)
+        && (protocol == "auto" || server.protocol() == protocol)).collect();
+    let working: Vec<Server> = matching.iter().filter(|server| !dns_failed(server.ip)).cloned().collect();
+    if working.is_empty() { matching } else { working }.into_iter().take(3).collect()
 }
 
 pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,

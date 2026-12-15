@@ -432,14 +432,19 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 // resolver, outside the tunnel. Disconnect and say why.
                 Err(error) => {
                     static RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    let other_gateway = provider == "riseup" && riseup::record_dns(&uuid, false);
+                    let other_gateway = match provider {
+                        "riseup" => riseup::record_dns(&uuid, false),
+                        "vpngate" => vpngate::record_dns_failure(&uuid),
+                        _ => false,
+                    };
                     let _ = change(runner, false, provider, value);
-                    // Try up to three more Riseup gateways, each avoiding the
-                    // gateways and cities that already failed.
+                    // Try up to three more Riseup gateways or VPN Gate servers,
+                    // each avoiding the ones where encrypted DNS already failed.
                     if other_gateway && !RETRYING.swap(true, std::sync::atomic::Ordering::SeqCst) {
                         let mut retry = Err(error.clone());
+                        let other = if provider == "riseup" { "Riseup gateway" } else { "VPN Gate server" };
                         for _ in 0..3 {
-                            crate::diagnostic("WARN", &format!("{} Retrying on another Riseup gateway.",
+                            crate::diagnostic("WARN", &format!("{} Retrying on another {other}.",
                                 retry.as_ref().err().map_or("", String::as_str)));
                             retry = change(runner, true, provider, value);
                             if retry.is_ok() { break; }
