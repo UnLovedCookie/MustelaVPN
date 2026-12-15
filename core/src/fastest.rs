@@ -12,8 +12,10 @@
 //! 3. orders measured candidates by round trip × hint, then the rest by
 //!    estimated round trip from distance × hint.
 //!
-//! A refused connection (RST) still measures the round trip, so the port only
-//! has to be one the server answers on, open or closed. Results are cached
+//! A refused connection (RST) still measures the round trip on Linux, so the
+//! port only has to be one the server answers on, open or closed (Windows
+//! retries a refused connect for about a second, so there it has to be open).
+//! Results are cached
 //! briefly, so a reconnect does not time the same servers again.
 //!
 //! Timing a server shows it this computer's address, which a direct tunnel
@@ -289,8 +291,11 @@ mod tests {
         let closed = { let l = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(); l.local_addr().unwrap() };
         let started = Instant::now();
         let times = measure(&[open, closed], Duration::from_millis(300), 4.0, None);
-        assert!(times.iter().all(Option::is_some), "{times:?}");
-        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(times[0].is_some(), "{times:?}");
+        // Windows retries a refused connect for about a second before it
+        // reports the reset, so there only open ports measure in time.
+        if cfg!(unix) { assert!(times[1].is_some(), "{times:?}"); }
+        assert!(started.elapsed() < Duration::from_millis(400));
     }
 
     #[test]
