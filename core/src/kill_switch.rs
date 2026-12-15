@@ -62,6 +62,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         || message.starts_with("wireguard-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
+        || message == crate::proton::REGIONS
         { 90 } else { 16 };
     stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
     let mut output = Vec::new();
@@ -486,6 +487,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if let Some(payload)=message.strip_prefix("riseup-migrate ") {
                                 let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
                                 return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
+                            }
+                            if message == crate::proton::REGIONS {
+                                return crate::proton::regions().map(|regions| format!("data\n{regions}"));
                             }
                             if message == crate::vpngate::RESOURCE {
                                 return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));
