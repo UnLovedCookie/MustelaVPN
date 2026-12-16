@@ -48,9 +48,9 @@ fn check(condition: bool, what: &str) -> Result<(), String> { if condition { Ok(
 
 fn scenario(h: &mut Harness) -> Result<(), String> {
     h.frames(2);
-    check(h.app.dns_selection() == "auto-h3-fallback", "Automatic DNS is selected by default")?;
+    check(h.app.dns_selection() == "auto-auto", "Automatic DNS and protocol are selected by default")?;
     check(h.app.selected_provider == "auto" && h.app.provider().is_empty(), "Automatic is the default provider")?;
-    check(h.app.view().endpoint == "Automatic - Automatic DNS DoH3", &format!("Automatic summary: {}", h.app.view().endpoint))?;
+    check(h.app.view().endpoint == "Automatic - Automatic DNS", &format!("Automatic summary: {}", h.app.view().endpoint))?;
     // Include the Proton setup panel and the missing-profile state.
     h.app.latest.insert("proton".into(), serde_json::json!({"state": "needs_setup"}));
     h.app.initialized = true;
@@ -81,22 +81,22 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(view.custom_dns && view.dns_editable && view.offline_lock_enabled, "encrypted DNS options")?;
     h.app.dns_state.insert("global_route".into(), true.into());
     let view = h.app.view();
-    check(view.endpoint == "Proton WireGuard - Quad9 DoH3" && view.endpoint_tip == "Active resolver: System DNS",
+    check(view.endpoint == "Proton WireGuard - Quad9" && view.endpoint_tip == "Active resolver: System DNS",
         &format!("route summary with the system resolver: {} / {}", view.endpoint, view.endpoint_tip))?;
     h.app.dns_state = serde_json::json!({"running": true, "selected": true, "mode": "adguard-doq"}).as_object().unwrap().clone();
     h.app.dns_provider = "adguard".into();
     let view = h.app.view();
-    check(view.endpoint == "Proton WireGuard - AdGuard DoH3" && view.endpoint_tip == "Active resolver: AdGuard DNS", "AdGuard route summary")?;
+    check(view.endpoint == "Proton WireGuard - AdGuard" && view.endpoint_tip == "Active resolver: AdGuard DNS", "AdGuard route summary")?;
     h.app.dns_state = serde_json::json!({
-        "running": true, "selected": true, "mode": "auto-h3-fallback", "resolver": "controld"
+        "running": true, "selected": true, "mode": "auto-auto", "resolver": "controld"
     }).as_object().unwrap().clone();
     h.app.dns_provider = "auto".into();
     check(h.app.view().endpoint_tip == "Active resolver: Control D", "Automatic DNS displays its winner")?;
-    h.app.dns_mode_index = 1;
+    h.app.dns_mode_index = 2;
     h.app.dns_provider = "cloudflare".into();
-    check(h.app.dns_selection() == "cloudflare-h3-fallback", "Cloudflare uses DoH3 with DoQ saved")?;
+    check(h.app.dns_selection() == "cloudflare-auto", "Cloudflare uses Automatic protocol with DoQ saved")?;
     h.app.dns_provider = "adguard".into();
-    check(h.app.dns_selection() == "adguard-doq-fallback", "DoQ preference survives a switch to Cloudflare")?;
+    check(h.app.dns_selection() == "adguard-doq", "DoQ preference survives a switch to Cloudflare")?;
     h.app.dns_mode_index = 0;
     h.app.dns_state.clear();
     h.app.intent = Intent::Connect;
@@ -221,11 +221,24 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.tab = 2;
     h.frames(2);
     let combo = *h.placed("combo").first().ok_or("DNS dropdown missing")?;
-    let before = h.app.dns_mode_index;
     h.click(combo.center());
-    let row = popup_option(h, (1 - before) as f32);
+    let row = popup_option(h, 1.0);
     h.click(row);
-    check(h.app.dns_mode_index != before, "DNS dropdown did not select the other protocol")?;
+    check(h.app.dns_mode_index == 1, "DNS protocol dropdown did not select DoH3")?;
+
+    let cards = h.placed("card");
+    h.click(cards[3].center());
+    let configuration = *h.placed("combo").get(1).ok_or("DNS configuration dropdown missing")?;
+    check(h.app.dns_selection() == "controld-h3", "Control D starts in its unfiltered configuration")?;
+    check(h.placed("switch").is_empty(), "DNS page still displays a fallback toggle")?;
+    h.click(configuration.center());
+    let row = popup_option(h, 2.0);
+    h.click(row);
+    check(h.app.dns_selection() == "controld_ads-h3", "Control D configuration dropdown did not select Ads & Tracking")?;
+    h.click(cards[2].center());
+    check(h.app.dns_selection() == "adguard-h3", "Control D configuration should not affect AdGuard")?;
+    h.click(cards[3].center());
+    check(h.app.dns_selection() == "controld_ads-h3", "Control D configuration was not remembered")?;
 
     // A setting's name shows the setting's tooltip.
     h.app.tab = 3;

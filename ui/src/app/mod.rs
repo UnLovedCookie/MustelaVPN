@@ -227,7 +227,6 @@ pub struct App {
     auto_warmed: Option<Instant>,
     pub(crate) dns_provider: String,
     pub(crate) dns_mode_index: usize,
-    dns_fallback: bool,
     pub(crate) offline_lock: bool,
     tor_setup: bool,
     auto_connect: bool,
@@ -258,6 +257,7 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
 
 const DEFAULT_DNS_PROVIDER: &str = "auto";
 const DNS_PROVIDERS: [&str; 6] = [DEFAULT_DNS_PROVIDER, "quad9", "adguard", "controld", "cloudflare", "default"];
+const DNS_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("h3", "DoH3"), ("doq", "DoQ")];
 
 fn dns_title(id: &str) -> &'static str {
     match id {
@@ -328,7 +328,8 @@ pub fn route_summary(provider: &str, options: &str) -> String {
     let dns = field(2);
     let resolver = if dns.is_empty() || dns == "default" { "VPN Default".to_owned() } else {
         let mut parts = dns.split('-');
-        let id = parts.next().unwrap_or("");
+        let configuration = parts.next().unwrap_or("");
+        let id = configuration.split_once('_').map_or(configuration, |(provider, _)| provider);
         let title = if id == "adguard" { "AdGuard" } else { dns_title(id) };
         let protocol = name(parts.next().unwrap_or(""));
         if protocol.is_empty() { title.to_owned() } else { format!("{title} {protocol}") }
@@ -453,8 +454,7 @@ impl App {
             auto_failed: Vec::new(),
             picking: false,
             auto_warmed: None,
-            dns_mode_index: usize::from(settings.text("dnsMode", "h3") == "doq"),
-            dns_fallback: settings.flag("dnsFallback", true),
+            dns_mode_index: DNS_PROTOCOLS.iter().position(|(id, _)| settings.string("dnsMode") == Some(*id)).unwrap_or(0),
             dns_provider,
             offline_lock: false,
             tor_setup: true,

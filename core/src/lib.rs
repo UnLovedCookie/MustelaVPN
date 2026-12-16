@@ -5,6 +5,7 @@ mod dns_transport;
 mod tor_setup;
 mod json;
 mod dns;
+pub use dns::dns_configurations;
 mod session;
 mod dns_setup;
 mod routing_service;

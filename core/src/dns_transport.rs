@@ -31,40 +31,70 @@ pub(crate) enum ProtocolKind { H3, H2, Doq }
 #[derive(Clone, Copy)]
 pub(crate) struct Resolver {
     pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
     https_host: &'static str,
     https_path: &'static str,
     quic_host: Option<&'static str>,
     addresses: [&'static str; 4],
 }
 
-pub(crate) const RESOLVERS: [Resolver; 4] = [
-    Resolver {
-        id: "quad9", https_host: "dns.quad9.net", https_path: "/dns-query",
-        quic_host: Some("dns.quad9.net"),
-        addresses: ["2620:fe::fe", "9.9.9.9", "2620:fe::9", "149.112.112.112"],
-    },
-    Resolver {
-        id: "adguard", https_host: "dns.adguard-dns.com", https_path: "/dns-query",
-        quic_host: Some("dns.adguard-dns.com"),
-        addresses: ["2a10:50c0::ad1:ff", "94.140.14.14", "2a10:50c0::ad2:ff", "94.140.15.15"],
-    },
-    Resolver {
-        id: "controld", https_host: "freedns.controld.com", https_path: "/p0",
-        quic_host: Some("p0.freedns.controld.com"),
-        addresses: ["2606:1a40::11", "76.76.2.11", "2606:1a40:1::11", "76.76.10.11"],
-    },
-    Resolver {
-        id: "cloudflare", https_host: "cloudflare-dns.com", https_path: "/dns-query",
-        quic_host: None,
-        addresses: ["2606:4700:4700::1111", "1.1.1.1", "2606:4700:4700::1001", "1.0.0.1"],
-    },
-];
-
 impl Resolver {
+    const fn doh(
+        id: &'static str, label: &'static str, host: &'static str,
+        doq: bool, addresses: [&'static str; 4],
+    ) -> Self {
+        Self {
+            id, label, https_host: host, https_path: "/dns-query",
+            quic_host: if doq { Some(host) } else { None }, addresses,
+        }
+    }
+
+    const fn control_d(id: &'static str, label: &'static str, path: &'static str, quic_host: &'static str) -> Self {
+        Self {
+            id, label, https_host: "freedns.controld.com", https_path: path, quic_host: Some(quic_host),
+            addresses: ["2606:1a40::11", "76.76.2.11", "2606:1a40:1::11", "76.76.10.11"],
+        }
+    }
+
+    pub(crate) fn provider(&self) -> &'static str {
+        self.id.split_once('_').map_or(self.id, |(provider, _)| provider)
+    }
+
     pub(crate) fn supports(&self, protocol: ProtocolKind) -> bool {
         !matches!(protocol, ProtocolKind::Doq) || self.quic_host.is_some()
     }
 }
+
+// Each provider's first configuration is its default and the only one used
+// in the automatic provider race.
+pub(crate) const RESOLVERS: &[Resolver] = &[
+    Resolver::doh("quad9", "Malware Blocking", "dns.quad9.net", true,
+        ["2620:fe::fe", "9.9.9.9", "2620:fe::9", "149.112.112.112"]),
+    Resolver::doh("quad9_unfiltered", "Unfiltered", "dns10.quad9.net", true,
+        ["2620:fe::10", "9.9.9.10", "2620:fe::fe:10", "149.112.112.10"]),
+    Resolver::doh("quad9_ecs", "Malware + ECS", "dns11.quad9.net", true,
+        ["2620:fe::11", "9.9.9.11", "2620:fe::fe:11", "149.112.112.11"]),
+    Resolver::doh("quad9_unfiltered_ecs", "Unfiltered + ECS", "dns12.quad9.net", true,
+        ["2620:fe::12", "9.9.9.12", "2620:fe::fe:12", "149.112.112.12"]),
+    Resolver::doh("adguard", "Ads & Tracking", "dns.adguard-dns.com", true,
+        ["2a10:50c0::ad1:ff", "94.140.14.14", "2a10:50c0::ad2:ff", "94.140.15.15"]),
+    Resolver::doh("adguard_unfiltered", "Unfiltered", "unfiltered.adguard-dns.com", true,
+        ["2a10:50c0::1:ff", "94.140.14.140", "2a10:50c0::2:ff", "94.140.14.141"]),
+    Resolver::doh("adguard_family", "Family Protection", "family.adguard-dns.com", true,
+        ["2a10:50c0::bad1:ff", "94.140.14.15", "2a10:50c0::bad2:ff", "94.140.15.16"]),
+    Resolver::control_d("controld", "Unfiltered", "/p0", "p0.freedns.controld.com"),
+    Resolver::control_d("controld_malware", "Malware Blocking", "/p1", "p1.freedns.controld.com"),
+    Resolver::control_d("controld_ads", "Ads & Tracking", "/p2", "p2.freedns.controld.com"),
+    Resolver::control_d("controld_social", "Social Blocking", "/p3", "p3.freedns.controld.com"),
+    Resolver::control_d("controld_family", "Family Friendly", "/family", "family.freedns.controld.com"),
+    Resolver::control_d("controld_uncensored", "Uncensored", "/uncensored", "uncensored.freedns.controld.com"),
+    Resolver::doh("cloudflare", "Unfiltered", "cloudflare-dns.com", false,
+        ["2606:4700:4700::1111", "1.1.1.1", "2606:4700:4700::1001", "1.0.0.1"]),
+    Resolver::doh("cloudflare_malware", "Malware Blocking", "security.cloudflare-dns.com", false,
+        ["2606:4700:4700::1112", "1.1.1.2", "2606:4700:4700::1002", "1.0.0.2"]),
+    Resolver::doh("cloudflare_family", "Malware & Adult Sites", "family.cloudflare-dns.com", false,
+        ["2606:4700:4700::1113", "1.1.1.3", "2606:4700:4700::1003", "1.0.0.3"]),
+];
 
 #[derive(Clone)]
 enum Connection {

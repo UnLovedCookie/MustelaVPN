@@ -63,15 +63,15 @@ impl App {
     }
 
     pub(super) fn set_dns_mode(&mut self, index: usize) {
-        if index == self.dns_mode_index { return; }
+        if index == self.dns_protocol_index() { return; }
         self.dns_mode_index = index;
-        self.settings.set("dnsMode", self.dns_mode());
+        self.settings.set("dnsMode", DNS_PROTOCOLS[index].0);
         self.queue_refresh();
     }
 
-    pub(super) fn set_dns_fallback(&mut self, enabled: bool) {
-        self.dns_fallback = enabled;
-        self.settings.set_flag("dnsFallback", enabled);
+    pub(super) fn set_dns_configuration(&mut self, configuration: &str) {
+        if configuration == self.dns_configuration() { return; }
+        self.settings.set(&self.dns_configuration_key(), configuration);
         self.queue_refresh();
     }
 

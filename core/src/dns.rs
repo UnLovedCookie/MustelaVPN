@@ -12,19 +12,20 @@ pub const ADDRESS: &str = "127.0.0.2:5053";
 #[cfg(windows)]
 pub const ADDRESS: &str = "127.0.0.2:53";
 struct Transport {
-    provider: &'static str,
+    resolver: &'static str,
     protocol: ProtocolKind,
     fallback: bool,
 }
 
 impl Transport {
     fn compatible(&self, resolver: &Resolver) -> bool {
-        (self.provider == "auto" || self.provider == resolver.id) && resolver.supports(self.protocol)
+        let selected = if self.resolver == "auto" { resolver.provider() } else { self.resolver };
+        resolver.id == selected && resolver.supports(self.protocol)
     }
 }
 
 fn transport(mode: &str) -> Option<Transport> {
-    let (provider, kind) = match mode {
+    let (resolver, kind) = match mode {
         "h3" | "auto" | "h3-fallback" | "h2" | "doq" | "doq-fallback" => ("quad9", mode),
         _ => mode.split_once('-')?,
     };
@@ -36,23 +37,29 @@ fn transport(mode: &str) -> Option<Transport> {
         "doq-fallback" => (ProtocolKind::Doq, true),
         _ => return None,
     };
-    let provider = if provider == "auto" {
+    let resolver = if resolver == "auto" {
         "auto"
     } else {
-        RESOLVERS.iter().find(|resolver| resolver.id == provider && resolver.supports(protocol))?.id
+        RESOLVERS.iter().find(|entry| entry.id == resolver && entry.supports(protocol))?.id
     };
-    Some(Transport { provider, protocol, fallback })
+    Some(Transport { resolver, protocol, fallback })
+}
+
+/// Public DNS configurations in display order, with the provider's default first.
+pub fn dns_configurations(provider: &str) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+    RESOLVERS.iter().filter(move |resolver| resolver.provider() == provider)
+        .map(|resolver| (resolver.id, resolver.label))
 }
 
 pub fn valid_mode(mode: &str) -> bool { transport(mode).is_some() }
 
 pub(crate) fn valid_status_resolver(mode: &str, winner: Option<&str>) -> bool {
     let Some(transport) = transport(mode) else { return false; };
-    match (transport.provider, winner) {
+    match (transport.resolver, winner) {
         ("auto", Some(winner)) => RESOLVERS.iter().any(|resolver| {
             resolver.id == winner && transport.compatible(resolver)
         }),
-        (provider, None) => provider != "auto",
+        (resolver, None) => resolver != "auto",
         _ => false,
     }
 }
@@ -194,7 +201,7 @@ impl Forwarder {
     pub fn select(&self, device: &'static str, mode: &str) -> Result<&'static str, String> {
         let transport = transport(mode).ok_or("Invalid DNS mode.")?;
         // Through Proton Stealth, HTTP/2 avoids a stalled QUIC handshake over TCP.
-        let (protocol, fallback) = if matches!(transport.protocol, ProtocolKind::H3) && crate::gota::over_stealth() {
+        let (protocol, fallback) = if transport.fallback && matches!(transport.protocol, ProtocolKind::H3) && crate::gota::over_stealth() {
             (ProtocolKind::H2, false)
         } else {
             (transport.protocol, transport.fallback)
@@ -202,7 +209,7 @@ impl Forwarder {
         let ipv6 = crate::openvpn::active().is_none();
         let query = example_query();
         let (resolver, upstream) = crate::control_http::runtime()?.block_on(async {
-            let mut pending: FuturesUnordered<_> = RESOLVERS.into_iter()
+            let mut pending: FuturesUnordered<_> = RESOLVERS.iter().copied()
                 .filter(|resolver| transport.compatible(resolver))
                 .map(|resolver| {
                     let query = &query;
@@ -331,7 +338,7 @@ mod tests {
     }
     #[test] fn fallback_is_explicit_and_provider_scoped() {
         let doq=transport("adguard-doq").unwrap();
-        assert_eq!(doq.provider, "adguard");
+        assert_eq!(doq.resolver, "adguard");
         assert!(matches!(doq.protocol, ProtocolKind::Doq));
         assert!(!doq.fallback);
         assert!(transport("adguard-doq-fallback").unwrap().fallback);
@@ -359,14 +366,22 @@ mod tests {
             RESOLVERS.iter().filter(|resolver| transport.compatible(resolver))
                 .map(|resolver| resolver.id).collect::<Vec<_>>()
         };
-        assert_eq!(eligible("auto-h3"), ["quad9", "adguard", "controld", "cloudflare"]);
+        assert_eq!(eligible("auto-auto"), ["quad9", "adguard", "controld", "cloudflare"]);
         assert_eq!(eligible("auto-doq-fallback"), ["quad9", "adguard", "controld"]);
         assert_eq!(eligible("doq-fallback"), ["quad9"]);
+        assert_eq!(eligible("controld_ads-auto"), ["controld_ads"]);
+        assert_eq!(eligible("controld_family-doq"), ["controld_family"]);
+        assert_eq!(eligible("cloudflare_family-h3"), ["cloudflare_family"]);
+        assert_eq!(dns_configurations("controld").next(), Some(("controld", "Unfiltered")));
         assert!(!valid_mode("cloudflare-doq"));
+        assert!(!valid_mode("cloudflare_family-doq"));
+        assert!(!valid_mode("controld_unknown-auto"));
         assert!(!valid_mode("unknown-h3"));
         assert!(valid_status_resolver("auto-doq", Some("controld")));
         assert!(!valid_status_resolver("auto-doq", Some("cloudflare")));
         assert!(!valid_status_resolver("auto-doq", None));
+        assert!(!valid_status_resolver("auto-auto", Some("controld_ads")));
+        assert!(valid_status_resolver("controld_ads-auto", None));
         assert!(valid_status_resolver("quad9-h3", None));
     }
 

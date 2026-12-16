@@ -290,10 +290,10 @@ impl App {
         let selected = self.dns_provider.clone();
         let providers: [(&str, &[&str], &str); 6] = [
             (DEFAULT_DNS_PROVIDER, &["Fastest Response"], "Try compatible encrypted resolvers when connecting. The winner may be unfiltered."),
-            ("quad9", &["Malware Filtering", "No Logs"], "Use Quad9’s encrypted resolver on the Mustela VPN connection."),
-            ("adguard", &["Ad Blocking", "Minimal Logs"], "Use AdGuard’s encrypted resolver on the Mustela VPN connection."),
-            ("controld", &["Unfiltered"], "Use Control D’s free unfiltered encrypted resolver."),
-            ("cloudflare", &["Unfiltered"], "Use Cloudflare’s standard encrypted resolver."),
+            ("quad9", &["No Logs"], "Use Quad9’s encrypted resolver on the Mustela VPN connection."),
+            ("adguard", &["Minimal Logs"], "Use AdGuard’s encrypted resolver on the Mustela VPN connection."),
+            ("controld", &[], "Use one of Control D’s free encrypted DNS configurations."),
+            ("cloudflare", &[], "Use the standard or Families configuration of Cloudflare’s encrypted resolver."),
             ("default", &[], "Use DNS from the VPN profile."),
         ];
         let cards = providers.map(|(id, tags, tip)| (id, super::dns_title(id), tags, tip));
@@ -303,17 +303,22 @@ impl App {
         if !self.custom_dns() { return; }
         let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
-        let modes = ["DoH3".to_owned(), "DoQ".to_owned()];
-        let unavailable: &[usize] = if self.dns_provider == "cloudflare" { &[1] } else { &[] };
-        let current = usize::from(self.dns_mode() == "doq");
-        if let Some(index) = self.combo_row_with(ui, panel, &mut y, "DNS protocol", &modes, current, view.dns_editable,
-            "DoH3 uses HTTP/3 over QUIC. DoQ sends DNS directly over QUIC and is unavailable for Cloudflare.", unavailable) {
-            if index != current { self.set_dns_mode(index); }
+        let modes = DNS_PROTOCOLS.map(|(_, label)| label.to_owned());
+        let unavailable: &[usize] = if self.dns_provider == "cloudflare" { &[2] } else { &[] };
+        if let Some(index) = self.combo_row_with(ui, panel, &mut y, "DNS protocol", &modes, self.dns_protocol_index(), view.dns_editable,
+            "Automatic uses DoH3 with encrypted DoH2 fallback. DoQ is unavailable for Cloudflare.", unavailable) {
+            self.set_dns_mode(index);
         }
-        if self.switch_row(ui, panel, &mut y, "Enable Fallbacks", self.dns_fallback, view.dns_editable,
-            "Try encrypted DNS over HTTP/2 with the same provider if the preferred protocol fails.") {
-            let enabled = !self.dns_fallback;
-            self.set_dns_fallback(enabled);
+
+        let configurations: Vec<_> = mustela_core::dns_configurations(&self.dns_provider).collect();
+        if !configurations.is_empty() {
+            let labels: Vec<_> = configurations.iter().map(|(_, label)| (*label).to_owned()).collect();
+            let selected = self.dns_configuration();
+            let current = configurations.iter().position(|(id, _)| *id == selected).unwrap_or(0);
+            if let Some(index) = self.combo_row(ui, panel, &mut y, "Configuration", &labels, current, view.dns_editable,
+                "Choose the provider’s filtering policy. Quad9’s ECS presets send part of the client subnet to authoritative DNS servers.") {
+                self.set_dns_configuration(configurations[index].0);
+            }
         }
     }
 
