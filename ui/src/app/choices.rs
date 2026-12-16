@@ -62,8 +62,10 @@ impl App {
         self.queue_refresh();
     }
 
-    pub(super) fn set_dns_mode(&mut self, index: usize) {
-        if index == self.dns_protocol_index() { return; }
+    pub(crate) fn set_dns_mode(&mut self, index: usize) {
+        // Compare with the saved choice too: Cloudflare shows a saved DoQ as
+        // Automatic, and picking Automatic there must replace it.
+        if index == self.dns_protocol_index() && index == self.dns_mode_index { return; }
         self.dns_mode_index = index;
         self.settings.set("dnsMode", DNS_PROTOCOLS[index].0);
         self.queue_refresh();

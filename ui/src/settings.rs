@@ -26,6 +26,9 @@ impl Settings {
         self.save();
     }
     pub fn set_flag(&mut self, key: &str, value: bool) { self.set(key, if value { "true" } else { "false" }); }
+    pub fn remove(&mut self, key: &str) {
+        if self.values.remove(key).is_some() { self.save(); }
+    }
 
     /// Writes a temporary file and renames it over settings.ini.
     pub fn save(&self) -> bool {
