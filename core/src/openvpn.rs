@@ -283,7 +283,7 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(25));
         }
         Err(format!("OpenVPN did not establish a tunnel route within {} seconds. See the Mustela VPN service journal.", wait.as_secs()))
     })();

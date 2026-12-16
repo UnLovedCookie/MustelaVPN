@@ -10,6 +10,8 @@ const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-service.conf";
 #[cfg(unix)]
 const CONFIG: &str = "# Mustela VPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/mustela-dns-version";
+/// The last DNS setup failure: connection id, mode, message.
+pub const DNS_ERROR: &str = "/run/mustela-dns-error";
 static RESOLVER_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when a request may have started or stopped a tunnel, so the service
 /// loop applies DNS at once instead of on its next poll.
@@ -75,13 +77,14 @@ pub fn cleanup() -> Result<(),String> {
         if restored().unwrap_or(true) { return Ok(()); }
     }
     if reload(&System).is_ok() {
-        for _ in 0..12 {
+        // resolved applies a HUP within tens of milliseconds, so check often.
+        for _ in 0..36 {
             match restored() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {},
                 Err(_) => break,
             }
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(20));
         }
     }
     checked(&System, "systemctl", &["restart", "systemd-resolved"], 20)?;
@@ -127,13 +130,13 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
         }
         fs::write(OVERRIDE,CONFIG).map_err(|e|e.to_string())?;
         reload(r)?;
-        for _ in 0..10 {
+        for _ in 0..50 {
             let current=checked(r,"resolvectl",&["dns"],5)?;
             if current.lines().any(|line|line.strip_prefix("Global:").is_some_and(|v|v.trim()==dns::ADDRESS)) {
                 fs::write(crate::sys::path(STATUS),format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())?;
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(20));
         }
         Err("systemd-resolved did not apply the service DNS listener.".into())
     })();
@@ -282,11 +285,17 @@ pub fn serve() -> Result<(),String> {
                     match setup {
                         Ok(()) => {
                             eprintln!("Mustela VPN DNS applied on {} ({})",choice.device,choice.mode);
+                            let _ = fs::remove_file(crate::sys::path(DNS_ERROR));
                             previous_error.clear();
                             active=Some(choice);
                         }
+                        // The tunnel changed while DNS was set up, as when a
+                        // connect follows a disconnect at once: set up for the
+                        // new one on the next pass instead of reporting an
+                        // error and pausing 2 s.
+                        Err(_) if selected(&r) != Some(choice.clone()) => continue,
                         Err(error) => {
-                            fs::write(crate::sys::path("/run/mustela-dns-error"),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
+                            fs::write(crate::sys::path(DNS_ERROR),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
                             // The next pass cleans up again before retrying.
                             if let Err(error) = cleanup() { if cfg!(unix) { return Err(error); } }
                             if error!=previous_error {eprintln!("Mustela VPN DNS setup failed: {error}"); previous_error=error;}

@@ -18,6 +18,10 @@ pub(crate) const LIST_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const RESOURCE: &str = "vpngate-servers";
 /// The directory answers with the same list for about ten minutes.
 const FRESH: Duration = Duration::from_secs(15 * 60);
+/// An older copy is still used at once while a new one downloads in the
+/// background: the download took about 9 s over Tor, before any server was
+/// tried. A server that has left since then just fails over to the next.
+const USABLE: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_SERVERS: usize = 200;
 const MAX_PROFILE: usize = 16_384;
 
@@ -148,23 +152,36 @@ pub(crate) fn parse(text: &str) -> Result<Vec<(Server, String)>, String> {
     Ok(servers)
 }
 
-/// The service's copy of the list, downloaded again when it is stale.
+/// The service's copy of the list. A stale copy is refreshed in the
+/// background while it is still usable; only with none does a caller wait.
 fn service_list() -> Result<Vec<(Server, String)>, String> {
     let file = cache_file();
-    let fresh = fs::metadata(&file).and_then(|meta| meta.modified()).ok()
-        .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < FRESH);
-    if !fresh {
-        match crate::control_http::control_get(RESOURCE).and_then(|text| parse(&text).map(|_| text)) {
-            Ok(text) => user::write_private(&file, text.as_bytes())?,
-            Err(error) => {
-                crate::attempt::check()?;
-                eprintln!("Mustela VPN: could not refresh the VPN Gate list: {error}");
-                if !file.is_file() { return Err(format!("Could not download the VPN Gate server list: {error}")); }
-            }
+    let age = fs::metadata(&file).and_then(|meta| meta.modified()).ok()
+        .and_then(|modified| modified.elapsed().ok()).unwrap_or(Duration::MAX);
+    if age >= USABLE || fs::read_to_string(&file).map_err(|error| error.to_string()).and_then(|text| parse(&text)).is_err() {
+        if let Err(error) = refresh_list() {
+            crate::attempt::check()?;
+            if !file.is_file() { return Err(format!("Could not download the VPN Gate server list: {error}")); }
+        }
+    } else if age >= FRESH {
+        static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::thread::spawn(|| {
+                let _ = refresh_list();
+                REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
         }
     }
     let text = fs::read_to_string(&file).map_err(|error| error.to_string())?;
     parse(&text)
+}
+
+/// Downloads the list and saves it if it parses.
+fn refresh_list() -> Result<(), String> {
+    let result = crate::control_http::control_get(RESOURCE).and_then(|text| parse(&text).map(|_| text))
+        .and_then(|text| user::write_private(&cache_file(), text.as_bytes()));
+    if let Err(error) = &result { eprintln!("Mustela VPN: could not refresh the VPN Gate list: {error}"); }
+    result
 }
 
 /// The service's answer to `vpngate-servers`: one tab-separated line per server.

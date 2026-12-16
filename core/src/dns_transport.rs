@@ -1,6 +1,6 @@
 //! Encrypted DNS connections belong to a single tunnel session.
 use bytes::{Buf, Bytes};
-use futures::{stream, StreamExt};
+use futures::{future::{self, Either}, stream, StreamExt};
 use http::{header, Request, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http2;
@@ -14,6 +14,12 @@ use tokio_rustls::TlsConnector;
 const LIMIT: usize = u16::MAX as usize;
 const DNS_TYPE: &str = "application/dns-message";
 const ATTEMPT: Duration = Duration::from_millis(1100);
+/// How long a query waits on the pooled connection before it also tries a new
+/// one. Most answers come back within 150 ms; a slower one is an uncached
+/// lookup at the resolver or a connection that died silently. Racing a new
+/// connection covers the second without giving up on the first, which used to
+/// cost a full `ATTEMPT` (about 1.2 s in bursts of lookups).
+const HEDGE: Duration = Duration::from_millis(600);
 /// A new DNS-over-HTTPS (TCP) connection needs three round trips (TCP, TLS,
 /// the query). Through a layered VPN (Proton Stealth, then OpenVPN over TCP)
 /// one round trip can reach 300 ms, so HTTPS/2 gets most of its budget.
@@ -24,9 +30,20 @@ pub(crate) enum ProtocolKind { H3, H2, Doq }
 
 #[derive(Clone)]
 enum Connection {
-    H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, Arc<Endpoint>),
+    H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, quinn::Connection, Arc<Endpoint>),
     H2(http2::SendRequest<Full<Bytes>>),
     Doq(quinn::Connection, Arc<Endpoint>),
+}
+
+impl Connection {
+    /// False once the connection is known to be closed (idle timeout, GOAWAY,
+    /// reset), so a query goes straight to a new one.
+    fn alive(&self) -> bool {
+        match self {
+            Connection::H3(_, quic, _) | Connection::Doq(quic, _) => quic.close_reason().is_none(),
+            Connection::H2(sender) => !sender.is_closed(),
+        }
+    }
 }
 
 pub(crate) struct Upstream {
@@ -70,18 +87,31 @@ impl Upstream {
 
     async fn try_protocol(&self, protocol: ProtocolKind, pool: &Mutex<Option<(usize, Connection)>>,
                           query: &[u8]) -> Result<(Vec<u8>, i32), String> {
-        let cached = pool.lock().await.clone();
-        let mut last = String::from("No reachable encrypted DNS address.");
-        if let Some((index, conn)) = &cached {
-            match tokio::time::timeout(ATTEMPT, self.exchange(conn.clone(), query)).await {
-                Ok(Ok(reply)) => return Ok(reply),
-                Ok(Err(error)) => last = error,
-                Err(_) => {}
+        let cached = pool.lock().await.clone().filter(|(_, connection)| connection.alive());
+        let Some((index, connection)) = cached else { return self.fresh(protocol, pool, query).await };
+        let reused = tokio::time::timeout(ATTEMPT, self.exchange(connection, query));
+        tokio::pin!(reused);
+        match tokio::time::timeout(HEDGE, &mut reused).await {
+            Ok(Ok(Ok(reply))) => return Ok(reply),
+            Ok(_) => {
+                // A different worker might already have published a new connection.
+                let mut pooled = pool.lock().await;
+                if pooled.as_ref().is_some_and(|(current, _)| *current == index) { *pooled = None; }
+                drop(pooled);
+                return self.fresh(protocol, pool, query).await;
             }
-            // A different worker might already have published a new connection.
-            let mut pool = pool.lock().await;
-            if pool.as_ref().is_some_and(|(current, _)| current == index) { *pool = None; }
+            Err(_) => {}
         }
+        let reused = async { reused.await.unwrap_or_else(|_| Err("Encrypted DNS query timed out.".into())) };
+        let fresh = self.fresh(protocol, pool, query);
+        future::select_ok([Either::Left(Box::pin(reused)), Either::Right(Box::pin(fresh))]).await.map(|(reply, _)| reply)
+    }
+
+    /// Opens a new connection (two addresses at a time, IPv6 first), asks it,
+    /// and pools it for the next query.
+    async fn fresh(&self, protocol: ProtocolKind, pool: &Mutex<Option<(usize, Connection)>>,
+                   query: &[u8]) -> Result<(Vec<u8>, i32), String> {
+        let mut last = String::from("No reachable encrypted DNS address.");
         let attempts = self.addresses.iter().enumerate().map(|(index, ip)| async move {
             let limit = if matches!(protocol, ProtocolKind::H2) { ATTEMPT_H2 } else { ATTEMPT };
             tokio::time::timeout(limit, async {
@@ -138,9 +168,10 @@ impl Upstream {
         if port == 853 {
             return Ok(Connection::Doq(conn, Arc::new(endpoint)));
         }
+        let quic = conn.clone();
         let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(conn)).await.map_err(|e| e.to_string())?;
         tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
-        Ok(Connection::H3(sender, Arc::new(endpoint)))
+        Ok(Connection::H3(sender, quic, Arc::new(endpoint)))
     }
 
     fn doh<T>(&self, body: T) -> Result<Request<T>, String> {
@@ -158,7 +189,7 @@ impl Upstream {
                 let body = Limited::new(reply.into_body(), LIMIT).collect().await.map_err(|e| e.to_string())?;
                 (body.to_bytes().to_vec(), 2)
             }
-            Connection::H3(mut sender, _endpoint) => {
+            Connection::H3(mut sender, _, _endpoint) => {
                 let mut stream = sender.send_request(self.doh(())?).await.map_err(|e| e.to_string())?;
                 stream.send_data(Bytes::copy_from_slice(query)).await.map_err(|e| e.to_string())?;
                 stream.finish().await.map_err(|e| e.to_string())?;
