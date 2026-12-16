@@ -242,7 +242,8 @@ fn tunnel_request(message: &str) -> Option<Result<(), String>> {
         "masque-layer" => crate::masque::start_layer(args),
         "masque-prepare" if args.is_empty() => crate::masque::endpoint().map(drop),
         "live-masque" if args == crate::masque::DEVICE && crate::masque::active().is_some() =>
-            crate::masque::endpoint().and_then(|endpoint| crate::kill_switch::apply(&System, &format!("live arm {args} udp {endpoint}"))),
+            crate::masque::endpoint().and_then(|endpoint| crate::kill_switch::apply(&System,
+                &format!("live {}", crate::kill_switch::masque_rule(args, endpoint)))),
         "live-masque" => Err("No active MASQUE tunnel".into()),
         // Stopping a tunnel stops the entry layer it ran inside too.
         "wireguard-stop" if args.is_empty() => {

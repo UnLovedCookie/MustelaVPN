@@ -3626,6 +3626,7 @@ dependencies = [
  "curve25519-dalek",
  "futures",
  "gotatun",
+ "h2",
  "h3",
  "h3-quinn",
  "http",

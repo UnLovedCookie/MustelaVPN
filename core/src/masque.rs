@@ -100,14 +100,14 @@ fn narrow(name: &str) -> Result<(),String> {
 }
 
 /// Raises the full tunnel above 1280 bytes when the QUIC connection's path
-/// carries more. quinn's path MTU discovery finds how large a datagram the
+/// carries more (over HTTP/2, the TCP stream carries any size, so up to 1420). quinn's path MTU discovery finds how large a datagram the
 /// path takes (up to 1452 bytes of UDP payload, so about 1400-byte packets on
 /// a 1500-byte network). The device goes to that size while the routes still
 /// hold traffic at 1280, and an echo of the full size has to come back
 /// through WARP (`mtu::fits`) before the routes let go. `generation` stops a
 /// raise from an older connection once the tunnel has reconnected.
 #[cfg(all(unix, not(test)))]
-async fn widen(connection: quinn::Connection, prefix: usize, name: &'static str,
+async fn widen(room: crate::connect_ip::Room, name: &'static str,
     generation: std::sync::Arc<std::sync::atomic::AtomicU64>, current: u64) {
     use std::sync::atomic::Ordering;
     let started = std::time::Instant::now();
@@ -115,7 +115,7 @@ async fn widen(connection: quinn::Connection, prefix: usize, name: &'static str,
     // Discovery sends a few probes after the handshake; wait until it settles.
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-        let size = connection.max_datagram_size().unwrap_or(0).saturating_sub(prefix);
+        let size = room.current().unwrap_or(0);
         if (size == last && size > 0) || started.elapsed() > std::time::Duration::from_secs(10) { last = size; break; }
         last = size;
     }
@@ -152,7 +152,7 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
     if !crate::tunnel_released(DEVICE){return Err("MASQUE interface already exists.".into());}
     let addr=endpoint()?;
     // The layer's firewall already admits the entry server and both adapters.
-    if guard && !inside { kill_switch::service_arm(DEVICE,addr)?; }
+    if guard && !inside { kill_switch::service_arm_masque(DEVICE,addr)?; }
     crate::attempt::check()?;
     native::start(false,inside)?;
     let result=(|| {
@@ -297,7 +297,9 @@ mod native {
         let widens = !layer && !inside;
         let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         #[cfg(unix)]
-        if widens { runtime.spawn(super::widen(tunnel.connection.clone(), tunnel.prefix_len(), name, generation.clone(), 0)); }
+        if widens { runtime.spawn(super::widen(tunnel.room(), name, generation.clone(), 0)); }
+        #[cfg(not(unix))]
+        let widens = false;
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (finished, done) = mpsc::channel::<()>();
         runtime.spawn(async move {
@@ -308,6 +310,7 @@ mod native {
                 let error = tokio::select! {
                     Err(error) = upload(&tunnel, &tun) => error,
                     Err(error) = download(&tunnel, &tun) => error,
+                    error = roam(&tunnel, &identity, inside, name, widens, &generation) => error,
                     _ = &mut stopped => return,
                 };
                 // WARP closes a connection now and then, and a sleep or a
@@ -317,20 +320,16 @@ mod native {
                 eprintln!("Mustela VPN MASQUE: tunnel ended: {error}; reconnecting");
                 let round = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 #[cfg(unix)]
-                if widens {
-                    if let Err(error) = tokio::task::spawn_blocking(move || super::narrow(name)).await.unwrap_or(Ok(())) {
-                        eprintln!("Mustela VPN MASQUE: could not reset the tunnel MTU: {error}");
-                    }
-                }
+                if widens { narrow(name).await; }
                 let mut delay = Duration::from_millis(500);
                 tunnel = loop {
                     let attempt = async { open(&Identity::load()?, inside).await };
                     tokio::select! {
                         result = attempt => match result {
                             Ok(tunnel) => {
-                                eprintln!("Mustela VPN MASQUE: reconnected");
+                                eprintln!("Mustela VPN MASQUE: reconnected over {}", tunnel.transport());
                                 #[cfg(unix)]
-                                if widens { tokio::spawn(super::widen(tunnel.connection.clone(), tunnel.prefix_len(), name, generation.clone(), round)); }
+                                if widens { tokio::spawn(super::widen(tunnel.room(), name, generation.clone(), round)); }
                                 let _ = round;
                                 break tunnel;
                             }
@@ -350,23 +349,135 @@ mod native {
         Ok(())
     }
 
-    /// Opens the QUIC connection and the CONNECT-IP tunnel. Outside an entry
-    /// layer the socket is bound to the physical uplink, found again on each
-    /// connect since a network change can move it.
+    /// UDP gets this head start before HTTP/2 over TCP is tried beside it. A
+    /// QUIC handshake with WARP normally takes well under 500 ms; UDP that is
+    /// blocked never answers, and throttled UDP answers late.
+    const TCP_HEAD_START: Duration = Duration::from_millis(1500);
+    const TCP_CONNECT: Duration = Duration::from_secs(6);
+
+    /// Opens the CONNECT-IP tunnel: over HTTP/3, or over HTTP/2 on TCP 443
+    /// when HTTP/3 has not connected within `TCP_HEAD_START`, whichever
+    /// connects first. Outside an entry layer the sockets are bound to the
+    /// physical uplink, found again on each connect since a network change
+    /// can move it. Inside Proton Stealth the layer carries only the HTTP/3
+    /// endpoint, so HTTP/2 is not tried.
     async fn open(identity: &Identity, inside: bool) -> Result<connect_ip::Tunnel, String> {
         let uplink = if inside { None } else { Some(crate::sys::transport::uplink(identity.endpoint)?) };
+        let quic = open_quic(identity, uplink.clone());
+        let tcp = async {
+            if inside { return std::future::pending().await; }
+            tokio::time::sleep(TCP_HEAD_START).await;
+            open_tcp(identity, uplink).await
+        };
+        tokio::pin!(quic, tcp);
+        let (mut quic_error, mut tcp_error) = (None::<String>, None::<String>);
+        loop {
+            tokio::select! {
+                result = &mut quic, if quic_error.is_none() => match result {
+                    Ok(tunnel) => return Ok(tunnel),
+                    Err(error) => quic_error = Some(error),
+                },
+                result = &mut tcp, if tcp_error.is_none() => match result {
+                    Ok(tunnel) => {
+                        eprintln!("Mustela VPN MASQUE: HTTP/3 had not connected ({}), using HTTP/2 over TCP",
+                            quic_error.as_deref().unwrap_or("still waiting"));
+                        return Ok(tunnel);
+                    }
+                    Err(error) => tcp_error = Some(error),
+                },
+            }
+            match (&quic_error, &tcp_error) {
+                (Some(quic), Some(tcp)) => return Err(format!("{quic} (over HTTP/2: {tcp})")),
+                (Some(quic), None) if inside => return Err(quic.clone()),
+                _ => {}
+            }
+        }
+    }
+
+    fn quic_socket(uplink: Option<&str>) -> Result<std::net::UdpSocket, String> {
         let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
             .map_err(|error| error.to_string())?;
         socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
         socket.set_nonblocking(true).map_err(|error| error.to_string())?;
         crate::sys::grow_udp_buffers(socket2::SockRef::from(&socket));
-        let outer = socket.try_clone().map_err(|error| error.to_string())?;
-        let tunnel = tokio::time::timeout(HANDSHAKE, connect_ip::connect(identity, socket.into())).await
-            .map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())??;
-        if let Some(uplink) = &uplink {
-            crate::sys::transport::bind_uplink(socket2::SockRef::from(&outer), uplink).map_err(|error| error.to_string())?;
+        // Bound before the handshake: on a reconnect the tunnel's routes
+        // already exist and would otherwise carry the handshake into itself.
+        if let Some(uplink) = uplink {
+            crate::sys::transport::bind_uplink(socket2::SockRef::from(&socket), uplink).map_err(|error| error.to_string())?;
         }
-        Ok(tunnel)
+        Ok(socket.into())
+    }
+
+    async fn open_quic(identity: &Identity, uplink: Option<String>) -> Result<connect_ip::Tunnel, String> {
+        let socket = quic_socket(uplink.as_deref())?;
+        tokio::time::timeout(HANDSHAKE, connect_ip::connect(identity, socket)).await
+            .map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())?
+    }
+
+    async fn open_tcp(identity: &Identity, uplink: Option<String>) -> Result<connect_ip::Tunnel, String> {
+        let socket = tokio::net::TcpSocket::new_v4().map_err(|error| error.to_string())?;
+        if let Some(uplink) = &uplink {
+            #[cfg(unix)]
+            crate::sys::mark_socket(socket2::SockRef::from(&socket), crate::gota::MARK.parse().expect("numeric mark"))
+                .map_err(|error| error.to_string())?;
+            crate::sys::bind_device(socket2::SockRef::from(&socket), uplink, false).map_err(|error| error.to_string())?;
+        }
+        crate::sys::use_bbr(socket2::SockRef::from(&socket));
+        let peer = identity.tcp_peer();
+        let tcp = tokio::time::timeout(TCP_CONNECT, socket.connect(peer)).await
+            .map_err(|_| format!("TCP connect to {peer} timed out"))?.map_err(|error| format!("TCP connect to {peer}: {error}"))?;
+        tokio::time::timeout(HANDSHAKE, crate::connect_ip_h2::connect(identity, tcp)).await
+            .map_err(|_| "Timed out opening CONNECT-IP over HTTP/2".to_owned())?
+    }
+
+    /// Follows the computer onto another network without reconnecting. When
+    /// the uplink or its address changes (another Wi-Fi network, Ethernet
+    /// plugged in), an HTTP/3 tunnel moves its QUIC connection to a new socket
+    /// on the new uplink: the CONNECT-IP session, the device and every
+    /// connection inside stay, and QUIC validates the new path. An HTTP/2
+    /// tunnel's TCP connection cannot move, so it ends at once and reconnects
+    /// instead of waiting for PING to time out. Returns only to end the tunnel.
+    async fn roam(tunnel: &connect_ip::Tunnel, identity: &Identity, inside: bool, name: &'static str, widens: bool,
+        generation: &std::sync::Arc<std::sync::atomic::AtomicU64>) -> String {
+        if inside { return std::future::pending().await; }
+        let peer = identity.endpoint;
+        let path = || async move { tokio::task::spawn_blocking(move || crate::sys::transport::path(peer)).await.ok().flatten() };
+        let mut current = path().await;
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let Some(next) = path().await else { continue };
+            if current.as_ref() == Some(&next) { continue; }
+            let (device, source) = &next;
+            if current.is_none() { current = Some(next); continue; }
+            current = Some(next.clone());
+            if matches!(tunnel, connect_ip::Tunnel::Http2(_)) {
+                return format!("the network changed to {device} ({source})");
+            }
+            match quic_socket(Some(device)).and_then(|socket| tunnel.rebind(socket)) {
+                Ok(()) => {
+                    eprintln!("Mustela VPN MASQUE: moved the tunnel to {device} ({source}) without reconnecting");
+                    // The new path may carry less; measure it again.
+                    if widens {
+                        let round = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        narrow(name).await;
+                        #[cfg(unix)]
+                        tokio::spawn(super::widen(tunnel.room(), name, generation.clone(), round));
+                        let _ = round;
+                    }
+                }
+                Err(error) => return format!("could not move to {device}: {error}"),
+            }
+        }
+    }
+
+    /// Puts the device back at 1280 bytes (Linux).
+    async fn narrow(name: &'static str) {
+        #[cfg(unix)]
+        if let Err(error) = tokio::task::spawn_blocking(move || super::narrow(name)).await.unwrap_or(Ok(())) {
+            eprintln!("Mustela VPN MASQUE: could not reset the tunnel MTU: {error}");
+        }
+        #[cfg(not(unix))]
+        let _ = name;
     }
 
     /// Packets from the device to WARP. A packet too big for the path gets an
@@ -422,7 +533,9 @@ mod windows {
         // An armed kill switch can now admit the adapter.
         crate::kill_switch::refresh_tunnel()?;
         let mut routes=crate::sys::net::Routes::default();
-        routes.tunnel_all(DEVICE,&[endpoint.ip()])?;
+        // The HTTP/2 endpoint stays outside the tunnel too, for the fallback.
+        let tcp=match endpoint { SocketAddr::V4(v4)=>crate::connect_ip::tcp_peer(*v4.ip()).ip(), other=>other.ip() };
+        routes.tunnel_all(DEVICE,&[endpoint.ip(),tcp])?;
         *ROUTES.lock().map_err(|_|"MASQUE route state unavailable")?=Some(routes);
         if mode=="default" {
             let servers:[IpAddr;2]=["1.1.1.1".parse().unwrap(),"2606:4700:4700::1111".parse().unwrap()];

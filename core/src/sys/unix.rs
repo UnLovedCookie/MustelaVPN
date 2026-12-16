@@ -244,12 +244,38 @@ pub(crate) mod transport {
         tun::create_as_async(&config).map(|device| Tun { device }).map_err(|error| format!("Could not open {name}: {error}"))
     }
 
-    /// The physical link that reaches the WARP server before the tunnel routes exist.
-    pub(crate) fn uplink(peer: Ipv4Addr) -> Result<String, String> {
-        let route = crate::checked(&crate::System, "ip", &["-4", "route", "get", &peer.to_string()], 4)
-            .map_err(|_| "no route to WARP")?;
-        let words: Vec<_> = route.split_whitespace().collect();
-        words.windows(2).find(|pair| pair[0] == "dev").map(|pair| pair[1].to_owned()).ok_or_else(|| "no route to WARP".into())
+    /// The physical link that reaches the WARP server: the main table's
+    /// IPv4 default route with the lowest metric, leaving out Mustela's own
+    /// adapters. `ip route get` would name the tunnel once its routes exist,
+    /// so a reconnect used to bind its socket to the tunnel itself.
+    pub(crate) fn uplink(_peer: Ipv4Addr) -> Result<String, String> {
+        let routes = std::fs::read_to_string("/proc/net/route").map_err(|_| "no route to WARP")?;
+        uplink_from(&routes).ok_or_else(|| "No network connection reaches WARP.".into())
+    }
+
+    /// Reads /proc/net/route: Iface, Destination, Gateway, Flags, RefCnt,
+    /// Use, Metric, Mask, ... in hex. A default route is up (flag 1) with
+    /// destination and mask 0.
+    pub(crate) fn uplink_from(routes: &str) -> Option<String> {
+        routes.lines().skip(1).filter_map(|line| {
+            let fields: Vec<_> = line.split_whitespace().collect();
+            let flags = u32::from_str_radix(fields.get(3)?, 16).ok()?;
+            let default = fields.get(1) == Some(&"00000000") && fields.get(7) == Some(&"00000000") && flags & 1 != 0;
+            if !default || fields[0].starts_with("mustela") { return None; }
+            Some((fields.get(6)?.parse::<u32>().ok()?, fields[0]))
+        }).min_by_key(|(metric, _)| *metric).map(|(_, device)| device.to_owned())
+    }
+
+    /// The uplink and the source address packets to `peer` leave it with.
+    /// Either changes when the computer joins another network. Connecting a
+    /// UDP socket only picks the route and sends nothing.
+    pub(crate) fn path(peer: Ipv4Addr) -> Option<(String, std::net::IpAddr)> {
+        let device = uplink(peer).ok()?;
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).ok()?;
+        socket.bind_device(Some(device.as_bytes())).ok()?;
+        socket.connect(&std::net::SocketAddr::from((peer, 443)).into()).ok()?;
+        let source = socket.local_addr().ok()?.as_socket()?.ip();
+        Some((device, source))
     }
 
     /// Keeps the outer QUIC packets on that link once full-tunnel routes are
@@ -259,5 +285,20 @@ pub(crate) mod transport {
     pub(crate) fn bind_uplink(socket: socket2::SockRef<'_>, uplink: &str) -> io::Result<()> {
         socket.set_mark(crate::gota::MARK.parse().expect("numeric mark"))?;
         socket.bind_device(Some(uplink.as_bytes()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_uplink_is_the_lowest_metric_physical_default_route() {
+        let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            mustela0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n\
+            wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+            eth0\t00000000\t0100000A\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+            eth0\t0000000A\t00000000\t0001\t0\t0\t100\t0000FFFF\t0\t0\t0\n\
+            down0\t00000000\t0100000A\t0002\t0\t0\t1\t00000000\t0\t0\t0\n";
+        assert_eq!(super::transport::uplink_from(routes).as_deref(), Some("eth0"));
+        assert_eq!(super::transport::uplink_from("Iface\tDestination\n"), None);
     }
 }

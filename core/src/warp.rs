@@ -180,11 +180,19 @@ fn masque_identity(secret: &str, pin: &str, endpoint: &str, ipv4: &str, ipv6: &s
 const MASQUE_IDENTITY: &str = crate::connect_ip::IDENTITY;
 
 pub(crate) fn prepare_masque() -> Result<(), String> {
-    use p256::{pkcs8::EncodePublicKey, SecretKey};
     let path = crate::sys::path(MASQUE_IDENTITY);
-    const REGISTER: &str = "/v0a4471/reg";
     let path = path.as_path();
     if path.is_file() { return Ok(()); }
+    let identity = enroll_masque()?;
+    user::write_private_file(path, identity.as_bytes())?;
+    crate::sys::restrict_file(path)
+}
+
+/// Registers a new WARP device with a MASQUE key and returns the identity
+/// to save (see `connect_ip::Identity`).
+pub(crate) fn enroll_masque() -> Result<String, String> {
+    use p256::{pkcs8::EncodePublicKey, SecretKey};
+    const REGISTER: &str = "/v0a4471/reg";
     let (_, public) = key_pair()?;
     let mut serial = [0u8; 8];
     crate::sys::random(&mut serial)
@@ -212,10 +220,8 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     let host = text(peer.get("endpoint").ok_or(ERR)?, "v4")?;
     let endpoint = host.parse::<Ipv4Addr>().or_else(|_| host.parse::<std::net::SocketAddrV4>()
         .map(|addr| *addr.ip())).map_err(|_| ERR)?;
-    let identity = masque_identity(&STANDARD.encode(secret), pin,
-        &endpoint.to_string(), &ipv4.to_string(), &ipv6.to_string());
-    user::write_private_file(path, identity.as_bytes())?;
-    crate::sys::restrict_file(path)
+    Ok(masque_identity(&STANDARD.encode(secret), pin,
+        &endpoint.to_string(), &ipv4.to_string(), &ipv6.to_string()))
 }
 
 /// The tunnel addresses Cloudflare assigned to the saved MASQUE identity.

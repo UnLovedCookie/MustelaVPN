@@ -123,6 +123,10 @@ mod windows {
         if protocol == "layer" {
             rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: true }));
         }
+        // MASQUE uses UDP (HTTP/3) and falls back to TCP (HTTP/2).
+        if protocol == "masque" {
+            rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: false }));
+        }
         let endpoints = rules;
         // A layered VPN uses both adapters; only the entry layer's server is reached directly.
         let tunnels: &[&str] = if protocol == "layer" { &[device, crate::LAYER_TUNNEL] } else { &[device] };
@@ -198,6 +202,7 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
             "wireguard" => &["meta mark 42427 udp"],
             "stealth" => &["meta mark 42427 tcp"],
             "layer" => &["meta skuid 0 udp", "meta skuid 0 tcp"],
+            "masque" => &["udp", "tcp"],
             other => &[other],
         };
         for socket in sockets {
@@ -213,8 +218,15 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     script
 }
 
-pub(crate) fn service_arm(device:&str,endpoint:SocketAddr) -> Result<(),String> {
-    apply(&System,&format!("arm {device} udp {endpoint}"))
+/// The rule for a MASQUE tunnel: UDP to its HTTP/3 endpoint and TCP to the
+/// HTTP/2 endpoint it falls back to, both on port 443.
+pub(crate) fn masque_rule(device: &str, endpoint: SocketAddr) -> String {
+    let tcp = match endpoint { SocketAddr::V4(v4) => crate::connect_ip::tcp_peer(*v4.ip()), other => other };
+    format!("arm {device} masque {endpoint} {tcp}")
+}
+
+pub(crate) fn service_arm_masque(device:&str,endpoint:SocketAddr) -> Result<(),String> {
+    apply(&System,&masque_rule(device, endpoint))
 }
 
 pub(crate) fn after_disconnect_service() -> Result<(), String> {
@@ -279,7 +291,7 @@ fn clear<R: Runner>(r: &R) -> Result<(), String> {
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "wireguard" | "stealth" | "layer"))) =
+    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "masque" | "wireguard" | "stealth" | "layer"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
     if device != crate::TUNNEL { return Err("Invalid firewall request.".into()); }
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
@@ -338,6 +350,13 @@ mod tests {
         assert!(!script.contains("oifname \"wlan0\" accept"));
         assert!(!script.contains(crate::LAYER_TUNNEL));
         // Proton Stealth admits only the service's marked TCP connection to its server.
+        let masque = rules("mustela0", "masque", &["162.159.198.1:443".parse().unwrap(), "162.159.198.2:443".parse().unwrap()]);
+        for host in ["162.159.198.1", "162.159.198.2"] {
+            assert!(masque.contains(&format!("ip daddr {host} udp dport 443 accept;")));
+            assert!(masque.contains(&format!("ip daddr {host} tcp dport 443 accept;")));
+        }
+        assert_eq!(masque_rule("mustela0", "162.159.198.1:443".parse().unwrap()),
+            "arm mustela0 masque 162.159.198.1:443 162.159.198.2:443");
         let stealth = rules("mustela0", "stealth", &["192.0.2.5:443".parse().unwrap()]);
         assert!(stealth.contains("ip daddr 192.0.2.5 meta mark 42427 tcp dport 443 accept"));
         assert!(!stealth.contains("udp dport 443"));

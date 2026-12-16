@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The identity `warp::prepare_masque` saves after enrolling.
 pub(crate) const IDENTITY: &str = "/usr/local/mustela/state/masque.json";
-const SNI: &str = "consumer-masque.cloudflareclient.com";
+pub(crate) const SNI: &str = "consumer-masque.cloudflareclient.com";
 const AUTHORITY: &str = "cloudflareaccess.com";
 const PROTOCOL: &str = "cf-connect-ip";
 /// The smallest MTU an IPv6 link may have, and the tunnel's own MTU.
@@ -30,6 +30,14 @@ pub(crate) const MTU: u16 = 1280;
 /// discovery has run: 1280 + 2 (quarter stream ID, context ID) + 1 (frame
 /// type) + 25 (short header with a 20-byte connection ID) + 16 (AEAD tag).
 const INITIAL_MTU: u16 = 1350;
+/// The largest packet offered over HTTP/2, the usual WireGuard size. TCP
+/// carries more, but WARP still has to send each packet on to the Internet.
+const STREAM_PACKET: usize = 1420;
+/// A keep-alive this often, and a connection silent for `IDLE` ends. With
+/// QUIC's default 30 s a dead path (a lost network the service did not see
+/// change) held the tunnel for half a minute before it reconnected.
+const KEEP_ALIVE: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(15);
 
 pub(crate) struct Identity {
     /// SEC1 DER of the enrolled P-256 key.
@@ -48,7 +56,7 @@ impl Identity {
         Self::parse(&stored)
     }
 
-    fn parse(stored: &str) -> Result<Self, String> {
+    pub(crate) fn parse(stored: &str) -> Result<Self, String> {
         const INVALID: &str = "The saved MASQUE identity is invalid";
         let json = crate::json::parse(stored)?;
         let field = |name: &str| json.get(name).and_then(crate::json::Json::text).ok_or(INVALID);
@@ -64,6 +72,15 @@ impl Identity {
     }
 
     pub(crate) fn peer(&self) -> SocketAddr { SocketAddr::new(self.endpoint.into(), 443) }
+
+    /// WARP's HTTP/2 endpoint for this account. The `.1` hosts serve only
+    /// HTTP/3; their `.2` neighbours take HTTP/2 on TCP 443 (as usque found).
+    pub(crate) fn tcp_peer(&self) -> SocketAddr { tcp_peer(self.endpoint) }
+}
+
+pub(crate) fn tcp_peer(endpoint: Ipv4Addr) -> SocketAddr {
+    let [a, b, c, d] = endpoint.octets();
+    SocketAddr::new(Ipv4Addr::new(a, b, c, if d == 1 { 2 } else { d }).into(), 443)
 }
 
 /// The DER inside a PEM "PUBLIC KEY" block, checked to be a P-256 key.
@@ -188,7 +205,7 @@ impl ServerCertVerifier for Pinned {
     }
 }
 
-fn tls(identity: &Identity) -> Result<rustls::ClientConfig, String> {
+pub(crate) fn tls(identity: &Identity) -> Result<rustls::ClientConfig, String> {
     let provider = Arc::new(aws_lc_rs::default_provider());
     let certificate = client_certificate(identity, &provider)?;
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
@@ -202,7 +219,7 @@ fn tls(identity: &Identity) -> Result<rustls::ClientConfig, String> {
 
 // --- HTTP/3 --------------------------------------------------------------
 
-fn put_varint(out: &mut BytesMut, value: u64) {
+pub(crate) fn put_varint(out: &mut BytesMut, value: u64) {
     match value {
         0..=0x3f => out.put_u8(value as u8),
         0x40..=0x3fff => out.put_u16(0x4000 | value as u16),
@@ -383,8 +400,15 @@ fn response_status(section: &[u8]) -> Result<u16, String> {
 
 // --- Tunnel --------------------------------------------------------------
 
-/// An established CONNECT-IP tunnel. Dropping it closes the connection.
-pub(crate) struct Tunnel {
+/// An established CONNECT-IP tunnel, over HTTP/3 (QUIC) or, where UDP does
+/// not get through, over HTTP/2 on TCP 443. Dropping it closes the connection.
+pub(crate) enum Tunnel {
+    Quic(QuicTunnel),
+    Http2(crate::connect_ip_h2::Http2Tunnel),
+}
+
+/// CONNECT-IP over HTTP/3.
+pub(crate) struct QuicTunnel {
     pub endpoint: Endpoint,
     pub connection: Connection,
     /// The request stream stays open for the life of the tunnel.
@@ -394,7 +418,7 @@ pub(crate) struct Tunnel {
     prefix: Bytes,
 }
 
-impl Drop for Tunnel {
+impl Drop for QuicTunnel {
     fn drop(&mut self) {
         self.connection.close(0u32.into(), b"");
         self.endpoint.close(0u32.into(), b"");
@@ -403,38 +427,85 @@ impl Drop for Tunnel {
 
 pub(crate) enum Sent { Ok, TooLarge, Closed(String) }
 
-impl Tunnel {
-    /// Bytes of datagram prefix before each IP packet.
-    #[cfg(unix)]
-    pub(crate) fn prefix_len(&self) -> usize { self.prefix.len() }
+/// How large a packet the tunnel carries, readable from another task.
+#[derive(Clone)]
+pub(crate) enum Room {
+    /// One QUIC datagram, less its prefix. Path MTU discovery changes it.
+    Datagram(Connection, usize),
+    /// A TCP stream carries any packet the device sends.
+    Stream,
+}
 
-    /// The largest IP packet one datagram carries now, never below 1280.
+impl Room {
+    /// The largest IP packet the tunnel carries now, or `None` while the
+    /// transport has not settled on it.
+    pub(crate) fn current(&self) -> Option<usize> {
+        match self {
+            Self::Datagram(connection, prefix) => connection.max_datagram_size().map(|size| size.saturating_sub(*prefix)),
+            Self::Stream => Some(STREAM_PACKET),
+        }
+    }
+}
+
+impl Tunnel {
+    pub(crate) fn transport(&self) -> &'static str {
+        match self { Self::Quic(_) => "HTTP/3", Self::Http2(_) => "HTTP/2" }
+    }
+
+    pub(crate) fn room(&self) -> Room {
+        match self {
+            Self::Quic(quic) => Room::Datagram(quic.connection.clone(), quic.prefix.len()),
+            Self::Http2(_) => Room::Stream,
+        }
+    }
+
+    /// The largest IP packet the tunnel carries now, never below 1280.
     pub(crate) fn largest_packet(&self) -> u16 {
-        let room = self.connection.max_datagram_size().unwrap_or(0).saturating_sub(self.prefix.len());
-        room.clamp(usize::from(MTU), usize::from(u16::MAX)) as u16
+        self.room().current().unwrap_or(0).clamp(usize::from(MTU), usize::from(u16::MAX)) as u16
+    }
+
+    /// Moves a QUIC tunnel onto `socket`, for a new network. The connection,
+    /// its keys and the CONNECT-IP session stay; QUIC validates the new path.
+    /// A TCP tunnel cannot move and has to reconnect.
+    pub(crate) fn rebind(&self, socket: std::net::UdpSocket) -> Result<(), String> {
+        match self {
+            Self::Quic(quic) => quic.endpoint.rebind(socket).map_err(|error| error.to_string()),
+            Self::Http2(_) => Err("an HTTP/2 tunnel cannot move to another network".into()),
+        }
     }
 
     /// Sends one IP packet. The packet's TTL or hop limit is decremented,
     /// as a router would; packets that cannot be forwarded are dropped.
     pub(crate) fn send(&self, packet: &mut [u8]) -> Sent {
         if forward(packet).is_err() { return Sent::Ok; }
-        let mut datagram = BytesMut::with_capacity(self.prefix.len() + packet.len());
-        datagram.extend_from_slice(&self.prefix);
-        datagram.extend_from_slice(packet);
-        match self.connection.send_datagram(datagram.freeze()) {
-            Ok(()) => Sent::Ok,
-            Err(quinn::SendDatagramError::TooLarge) => Sent::TooLarge,
-            Err(error) => Sent::Closed(error.to_string()),
+        match self {
+            Self::Quic(quic) => {
+                let mut datagram = BytesMut::with_capacity(quic.prefix.len() + packet.len());
+                datagram.extend_from_slice(&quic.prefix);
+                datagram.extend_from_slice(packet);
+                match quic.connection.send_datagram(datagram.freeze()) {
+                    Ok(()) => Sent::Ok,
+                    Err(quinn::SendDatagramError::TooLarge) => Sent::TooLarge,
+                    Err(error) => Sent::Closed(error.to_string()),
+                }
+            }
+            Self::Http2(stream) => stream.send(packet),
         }
     }
 
     /// The next IP packet from WARP.
     pub(crate) async fn receive(&self) -> Result<Bytes, String> {
-        loop {
-            let datagram = self.connection.read_datagram().await.map_err(|error| error.to_string())?;
-            if let Some(packet) = datagram.strip_prefix(&self.prefix[..]) {
-                if valid_packet(packet) { return Ok(datagram.slice(self.prefix.len()..)); }
-            }
+        match self {
+            Self::Quic(quic) => loop {
+                let datagram = quic.connection.read_datagram().await.map_err(|error| error.to_string())?;
+                if let Some(packet) = datagram.strip_prefix(&quic.prefix[..]) {
+                    if valid_packet(packet) { return Ok(datagram.slice(quic.prefix.len()..)); }
+                }
+            },
+            Self::Http2(stream) => loop {
+                let packet = stream.receive().await?;
+                if valid_packet(&packet) { return Ok(packet); }
+            },
         }
     }
 }
@@ -460,7 +531,8 @@ pub(crate) async fn connect(identity: &Identity, socket: std::net::UdpSocket) ->
     config.cid_generator(|| Box::new(LongConnectionIds));
     let endpoint = Endpoint::new(config, None, socket, Arc::new(quinn::TokioRuntime)).map_err(|error| error.to_string())?;
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(25)))
+    transport.keep_alive_interval(Some(KEEP_ALIVE))
+        .max_idle_timeout(Some(IDLE.try_into().expect("idle timeout fits")))
         .initial_mtu(INITIAL_MTU)
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls(identity)?).map_err(|error| error.to_string())?));
@@ -499,7 +571,7 @@ pub(crate) async fn connect(identity: &Identity, socket: std::net::UdpSocket) ->
     let mut prefix = BytesMut::new();
     put_varint(&mut prefix, u64::from(request.id()) / 4);
     put_varint(&mut prefix, 0);
-    Ok(Tunnel { endpoint, connection, _request: request, _control: control, prefix: prefix.freeze() })
+    Ok(Tunnel::Quic(QuicTunnel { endpoint, connection, _request: request, _control: control, prefix: prefix.freeze() }))
 }
 
 /// Reads the server's unidirectional streams: its control stream reports

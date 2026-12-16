@@ -29,6 +29,11 @@ pub(crate) fn uplink(peer: Ipv4Addr) -> Result<String, String> {
     super::net::route_alias(peer.into()).ok_or_else(|| "no route to WARP".into())
 }
 
+/// Network changes are not followed on Windows: the tunnel's host route to
+/// the server keeps the old gateway, so a QUIC tunnel cannot just move. A
+/// dead connection is noticed by its idle timeout and opened again.
+pub(crate) fn path(_peer: Ipv4Addr) -> Option<(String, std::net::IpAddr)> { None }
+
 /// IP_UNICAST_IF keeps the socket on the physical interface. Windows would
 /// also report an ICMP unreachable for an earlier datagram as a reset on the
 /// next receive, which would end the QUIC connection, so that is turned off.
