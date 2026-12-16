@@ -335,11 +335,15 @@ pub(crate) fn after_disconnect_service() -> Result<(), String> {
 fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message == "sync" { return Ok(()); }
     if message == "wireguard-stop" {
+        let started = std::time::Instant::now();
         crate::gota::stop()?;
+        crate::timing("WireGuard stop", started);
         // A WireGuard exit may run inside a MASQUE entry layer.
         crate::layer::stop_service()?;
         let firewall = after_disconnect_service();
-        return firewall.and(crate::routing_service::cleanup());
+        let dns = crate::routing_service::cleanup();
+        crate::timing("WireGuard disconnect in the service", started);
+        return firewall.and(dns);
     }
     if let Some(args) = message.strip_prefix("wireguard ") {
         return crate::gota::start(args);

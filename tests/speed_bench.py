@@ -60,9 +60,13 @@ def ping(host="9.9.9.9"):
     line = [l for l in p.stdout.splitlines() if "min/avg" in l]
     return float(line[0].split("=")[1].split("/")[1]) if line else None
 
-def lookup_ms(name, limit=10):
+def lookup_ms(name, limit=10, retry=True):
     """Time until the system resolver answers name (retrying while it fails)."""
     t = time.monotonic()
+    if not retry:  # any answer or error counts: unique names can be slow upstream
+        try: socket.getaddrinfo(name, 443, socket.AF_INET)
+        except Exception: pass
+        return round((time.monotonic() - t) * 1000)
     while time.monotonic() - t < limit:
         try: socket.getaddrinfo(name, 443, socket.AF_INET); break
         except socket.gaierror as error:
@@ -72,7 +76,7 @@ def lookup_ms(name, limit=10):
     return round((time.monotonic() - t) * 1000)
 
 # Plain DNS with no VPN, to compare "dns_back" against.
-print(json.dumps(dict(label=LABEL, idle_unique=lookup_ms(f"m{random.randrange(10**6)}-idle.{random.choice(NAMES)}"),
+print(json.dumps(dict(label=LABEL, idle_unique=lookup_ms(f"m{random.randrange(10**6)}-idle.{random.choice(NAMES)}", retry=False),
                       idle_popular=lookup_ms("wikipedia.org"))), flush=True)
 rows = []
 for provider, settings in CASES:
@@ -91,7 +95,7 @@ for provider, settings in CASES:
             # how soon normal DNS answers again after disconnect: a popular
             # name (the router has it cached) and a unique one (full lookup)
             row["dns_back_ms"] = lookup_ms("wikipedia.org")
-            row["dns_back_unique_ms"] = lookup_ms(f"{tag}-after.{random.choice(NAMES)}")
+            row["dns_back_unique_ms"] = lookup_ms(f"{tag}-after.{random.choice(NAMES)}", retry=False)
         else:
             row["connect_out"] = c_out
         print(json.dumps(row), flush=True); rows.append(row)
