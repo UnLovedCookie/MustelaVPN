@@ -289,7 +289,7 @@ impl App {
         let mut y = page.min.y + 4.0;
         let selected = self.dns_provider.clone();
         let providers: [(&str, &[&str], &str); 6] = [
-            ("auto", &["Fastest Response"], "Try compatible encrypted resolvers when connecting. The winner may be unfiltered."),
+            (DEFAULT_DNS_PROVIDER, &["Fastest Response"], "Try compatible encrypted resolvers when connecting. The winner may be unfiltered."),
             ("quad9", &["Malware Filtering", "No Logs"], "Use Quad9’s encrypted resolver on the Mustela VPN connection."),
             ("adguard", &["Ad Blocking", "Minimal Logs"], "Use AdGuard’s encrypted resolver on the Mustela VPN connection."),
             ("controld", &["Unfiltered"], "Use Control D’s free unfiltered encrypted resolver."),

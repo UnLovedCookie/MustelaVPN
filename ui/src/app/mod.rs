@@ -256,7 +256,8 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
     })
 }
 
-const DNS_PROVIDERS: [&str; 6] = ["auto", "quad9", "adguard", "controld", "cloudflare", "default"];
+const DEFAULT_DNS_PROVIDER: &str = "auto";
+const DNS_PROVIDERS: [&str; 6] = [DEFAULT_DNS_PROVIDER, "quad9", "adguard", "controld", "cloudflare", "default"];
 
 fn dns_title(id: &str) -> &'static str {
     match id {
@@ -365,8 +366,8 @@ impl App {
         let waker = Waker::default();
         waker.set_context(Some(ctx.clone()));
         if let Some(tray) = &tray { tray.set_waker(waker.clone()); }
-        let mut dns_provider = settings.text("dnsProfile", "quad9");
-        if !DNS_PROVIDERS.contains(&dns_provider.as_str()) { dns_provider = "quad9".into(); }
+        let mut dns_provider = settings.text("dnsProfile", DEFAULT_DNS_PROVIDER);
+        if !DNS_PROVIDERS.contains(&dns_provider.as_str()) { dns_provider = DEFAULT_DNS_PROVIDER.into(); }
         let mut app = Self {
             ctx: ctx.clone(),
             smoke,

@@ -48,9 +48,9 @@ fn check(condition: bool, what: &str) -> Result<(), String> { if condition { Ok(
 
 fn scenario(h: &mut Harness) -> Result<(), String> {
     h.frames(2);
-    check(h.app.dns_selection() == "quad9-h3-fallback", "default DNS selection")?;
+    check(h.app.dns_selection() == "auto-h3-fallback", "Automatic DNS is selected by default")?;
     check(h.app.selected_provider == "auto" && h.app.provider().is_empty(), "Automatic is the default provider")?;
-    check(h.app.view().endpoint == "Automatic - Quad9 DoH3", &format!("Automatic summary: {}", h.app.view().endpoint))?;
+    check(h.app.view().endpoint == "Automatic - Automatic DNS DoH3", &format!("Automatic summary: {}", h.app.view().endpoint))?;
     // Include the Proton setup panel and the missing-profile state.
     h.app.latest.insert("proton".into(), serde_json::json!({"state": "needs_setup"}));
     h.app.initialized = true;
