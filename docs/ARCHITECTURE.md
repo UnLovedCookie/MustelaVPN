@@ -75,4 +75,4 @@ Route through runs the exit VPN inside an entry layer. **Warp MASQUE** carries R
 3. The exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer. OpenVPN adds `mssfix 1200` to fit the entry's MTU. A WireGuard exit's own rules (priority 11027) come after the layer's, so its packets to its server take the layer too.
 4. With the kill switch on, the firewall admits both adapters and only the entry layer's server directly (`arm <tunnel> layer ...`).
 
-Stopping the exit stops its entry layer too, and DNS follows the exit's session. Settings from earlier versions that name a WireGuard entry (`warp>` or `proton>`, served by `wireguard-layer`) still connect.
+Stopping the exit stops its entry layer too, and DNS follows the exit's session. The service starts a Proton Stealth entry with `wireguard-layer proton <addresses>`.

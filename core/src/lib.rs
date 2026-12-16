@@ -557,7 +557,7 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
         }
         ensure_nm_clear(r)?;
         if let Some(entry) = entry {
-            layer::prime(r, entry).map_err(|error| format!("Could not prepare the entry layer before enabling the kill switch: {error}"))?;
+            layer::prime(entry).map_err(|error| format!("Could not prepare the entry layer before enabling the kill switch: {error}"))?;
         }
         let prepared = match provider {
             "riseup" => riseup::prime(r, region, protocol),
@@ -592,13 +592,6 @@ fn check_updates<R: Runner>(r: &R) -> String {
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
-        "startup" => {
-            if kill_switch::available() {
-                wireguard::migrate_legacy();
-                riseup::migrate_legacy();
-            }
-            Ok(success("Mustela VPN ready"))
-        }
         "lock_on" => enable_lock(runner,arg1,arg2),
         "tor_setup_on" => kill_switch::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
         "tor_setup_off" => kill_switch::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
@@ -648,7 +641,7 @@ pub extern "C" fn mustela_headless() -> i32 {
     let result = std::panic::catch_unwind(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let admin = sys::is_admin();
-        let result = (|| match args.first().map(String::as_str) {
+        let result = match args.first().map(String::as_str) {
             Some("--recover-network") if args.len()==1 && admin => routing_service::recover_network().map(|_|String::new()),
             Some("--restore-firewall") if args.len()==1 && admin => kill_switch::restore().map(|_|String::new()),
             #[cfg(unix)]
@@ -667,7 +660,7 @@ pub extern "C" fn mustela_headless() -> i32 {
             #[cfg(windows)]
             Some("--uninstall-service") if args.len()==1 && admin => sys::service::uninstall().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),
-        })();
+        };
         match result { Ok(message) => { if !message.is_empty() { println!("{message}"); } 0 },
             Err(message) => {
                 // The Windows build has no console, so keep setup errors where the installer can show them.
@@ -679,6 +672,7 @@ pub extern "C" fn mustela_headless() -> i32 {
     result.unwrap_or(1)
 }
 
+/// # Safety
 /// Inputs must be valid NUL-terminated C strings or null.
 /// The returned allocation must be released exactly once with mustela_free.
 #[no_mangle]
@@ -691,6 +685,7 @@ pub unsafe extern "C" fn mustela_request(action: *const c_char, arg1: *const c_c
     }).unwrap_or_else(|_| failure("Internal controller error"));
     CString::new(result).unwrap_or_default().into_raw()
 }
+/// # Safety
 /// Only pass an allocation returned by mustela_request, exactly once.
 #[no_mangle]
 pub unsafe extern "C" fn mustela_free(value: *mut c_char) {

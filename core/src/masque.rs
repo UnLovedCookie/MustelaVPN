@@ -15,122 +15,6 @@ pub(crate) const ENDPOINT_REQUEST: &str = "masque-endpoint";
 /// server take the layer too.
 #[cfg(unix)] const LAYER_TABLE: &str = "42426";
 #[cfg(unix)] const LAYER_PRIORITY: &str = "11026";
-
-/// The CONNECT-IP transport (see `connect_ip`) and the tun device it feeds.
-#[cfg(not(test))]
-mod native {
-    use crate::connect_ip::{self, Identity, Sent};
-    use std::sync::{mpsc, Mutex};
-    use std::time::Duration;
-
-    /// A connected tunnel. Its packet pumps run on the session's runtime and
-    /// end when the connection or the device fails, or when `stop` asks.
-    struct Session {
-        runtime: tokio::runtime::Runtime,
-        stop: Option<tokio::sync::oneshot::Sender<()>>,
-        done: mpsc::Receiver<()>,
-    }
-
-    impl Session {
-        fn finished(&self) -> bool { matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Disconnected)) }
-        fn end(mut self) {
-            if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
-            let _ = self.done.recv_timeout(Duration::from_secs(5));
-            self.runtime.shutdown_timeout(Duration::from_secs(1));
-        }
-    }
-
-    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-    const HANDSHAKE: Duration = Duration::from_secs(12);
-
-    pub fn endpoint() -> Result<String,String> { Ok(Identity::load()?.peer().to_string()) }
-
-    /// Connects and creates the tunnel device: the full tunnel, or with
-    /// `layer` set, an entry layer on its own adapter that carries another VPN.
-    /// With `inside` set the full tunnel runs inside an entry layer (Proton
-    /// Stealth), so its QUIC socket follows the layer's routes instead of
-    /// being bound to the physical uplink.
-    pub fn start(layer: bool, inside: bool) -> Result<(),String> {
-        let mut current = SESSION.lock().map_err(|_| "MASQUE state unavailable")?;
-        if current.as_ref().is_some_and(|session| !session.finished()) { return Err("MASQUE is already active".into()); }
-        if let Some(session) = current.take() { session.end(); }
-        let identity = Identity::load()?;
-        let uplink = if inside { None } else { Some(crate::sys::transport::uplink(identity.endpoint)?) };
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
-            .build().map_err(|error| error.to_string())?;
-        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
-            .map_err(|error| error.to_string())?;
-        socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
-        socket.set_nonblocking(true).map_err(|error| error.to_string())?;
-        let outer = socket.try_clone().map_err(|error| error.to_string())?;
-        // The desktop request that started the handshake can abandon it.
-        let tunnel = runtime.block_on(async {
-            let cancelled = async {
-                while !crate::attempt::cancelled() { tokio::time::sleep(Duration::from_millis(80)).await; }
-            };
-            tokio::select! {
-                result = tokio::time::timeout(HANDSHAKE, connect_ip::connect(&identity, socket.into())) =>
-                    result.map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())?,
-                () = cancelled => Err(crate::attempt::CANCELLED.to_owned()),
-            }
-        })?;
-        if let Some(uplink) = &uplink {
-            crate::sys::transport::bind_uplink(socket2::SockRef::from(&outer), uplink).map_err(|error| error.to_string())?;
-        }
-        let name = if layer { crate::LAYER_TUNNEL } else { crate::TUNNEL };
-        let tun = { let _context = runtime.enter(); crate::sys::transport::open_tun(name)? };
-        #[cfg(unix)]
-        super::configure(&identity, name, layer)?;
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let (finished, done) = mpsc::channel::<()>();
-        runtime.spawn(async move {
-            let _finished = finished;
-            tokio::select! {
-                Err(error) = upload(&tunnel, &tun) => eprintln!("Mustela VPN MASQUE: tunnel ended: {error}"),
-                Err(error) = download(&tunnel, &tun) => eprintln!("Mustela VPN MASQUE: tunnel ended: {error}"),
-                _ = stopped => {}
-            }
-        });
-        *current = Some(Session { runtime, stop: Some(stop), done });
-        Ok(())
-    }
-
-    /// Packets from the device to WARP. A packet too big for the path gets an
-    /// ICMP reply so its sender lowers its size.
-    async fn upload(tunnel: &connect_ip::Tunnel, tun: &crate::sys::transport::Tun) -> Result<(), String> {
-        let mut packet = vec![0u8; 65535];
-        loop {
-            let size = tun.device.recv(&mut packet).await.map_err(|error| error.to_string())?;
-            match tunnel.send(&mut packet[..size]) {
-                Sent::Ok => {}
-                Sent::TooLarge => if let Some(reply) = connect_ip::too_big(&packet[..size], connect_ip::MTU) {
-                    tun.device.send(&reply).await.map_err(|error| error.to_string())?;
-                },
-                Sent::Closed(error) => return Err(error),
-            }
-        }
-    }
-
-    /// Packets from WARP to the device.
-    async fn download(tunnel: &connect_ip::Tunnel, tun: &crate::sys::transport::Tun) -> Result<(), String> {
-        loop {
-            let packet = tunnel.receive().await?;
-            tun.device.send(&packet).await.map_err(|error| error.to_string())?;
-        }
-    }
-
-    pub fn stop() {
-        let session = SESSION.lock().ok().and_then(|mut current| current.take());
-        if let Some(session) = session { session.end(); }
-    }
-}
-#[cfg(test)]
-mod native {
-    const UNAVAILABLE: &str = "No live MASQUE transport in unit tests";
-    pub fn endpoint() -> Result<String,String> { Err(UNAVAILABLE.into()) }
-    pub fn start(_: bool, _: bool) -> Result<(),String> { Err(UNAVAILABLE.into()) }
-    pub fn stop() {}
-}
 pub fn active() -> Option<(String,String)> {
     if !crate::sys::interface_exists(DEVICE) { return None; }
     let data=fs::read_to_string(crate::sys::path(STATUS)).ok()?;
@@ -288,6 +172,122 @@ pub fn start_layer(list:&str) -> Result<(),String> {
 fn write_status(mode:&str)->Result<(),String>{
     let uuid=crate::sys::random_uuid()?;
     fs::write(crate::sys::path(STATUS),format!("{} {mode}",uuid.trim())).map_err(|e|e.to_string())
+}
+
+/// The CONNECT-IP transport (see `connect_ip`) and the tun device it feeds.
+#[cfg(not(test))]
+mod native {
+    use crate::connect_ip::{self, Identity, Sent};
+    use std::sync::{mpsc, Mutex};
+    use std::time::Duration;
+
+    /// A connected tunnel. Its packet pumps run on the session's runtime and
+    /// end when the connection or the device fails, or when `stop` asks.
+    struct Session {
+        runtime: tokio::runtime::Runtime,
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        done: mpsc::Receiver<()>,
+    }
+
+    impl Session {
+        fn finished(&self) -> bool { matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Disconnected)) }
+        fn end(mut self) {
+            if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
+            let _ = self.done.recv_timeout(Duration::from_secs(5));
+            self.runtime.shutdown_timeout(Duration::from_secs(1));
+        }
+    }
+
+    static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+    const HANDSHAKE: Duration = Duration::from_secs(12);
+
+    pub fn endpoint() -> Result<String,String> { Ok(Identity::load()?.peer().to_string()) }
+
+    /// Connects and creates the tunnel device: the full tunnel, or with
+    /// `layer` set, an entry layer on its own adapter that carries another VPN.
+    /// With `inside` set the full tunnel runs inside an entry layer (Proton
+    /// Stealth), so its QUIC socket follows the layer's routes instead of
+    /// being bound to the physical uplink.
+    pub fn start(layer: bool, inside: bool) -> Result<(),String> {
+        let mut current = SESSION.lock().map_err(|_| "MASQUE state unavailable")?;
+        if current.as_ref().is_some_and(|session| !session.finished()) { return Err("MASQUE is already active".into()); }
+        if let Some(session) = current.take() { session.end(); }
+        let identity = Identity::load()?;
+        let uplink = if inside { None } else { Some(crate::sys::transport::uplink(identity.endpoint)?) };
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
+            .build().map_err(|error| error.to_string())?;
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+            .map_err(|error| error.to_string())?;
+        socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
+        socket.set_nonblocking(true).map_err(|error| error.to_string())?;
+        let outer = socket.try_clone().map_err(|error| error.to_string())?;
+        // The desktop request that started the handshake can abandon it.
+        let tunnel = runtime.block_on(async {
+            let cancelled = async {
+                while !crate::attempt::cancelled() { tokio::time::sleep(Duration::from_millis(80)).await; }
+            };
+            tokio::select! {
+                result = tokio::time::timeout(HANDSHAKE, connect_ip::connect(&identity, socket.into())) =>
+                    result.map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())?,
+                () = cancelled => Err(crate::attempt::CANCELLED.to_owned()),
+            }
+        })?;
+        if let Some(uplink) = &uplink {
+            crate::sys::transport::bind_uplink(socket2::SockRef::from(&outer), uplink).map_err(|error| error.to_string())?;
+        }
+        let name = if layer { crate::LAYER_TUNNEL } else { crate::TUNNEL };
+        let tun = { let _context = runtime.enter(); crate::sys::transport::open_tun(name)? };
+        #[cfg(unix)]
+        super::configure(&identity, name, layer)?;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let (finished, done) = mpsc::channel::<()>();
+        runtime.spawn(async move {
+            let _finished = finished;
+            tokio::select! {
+                Err(error) = upload(&tunnel, &tun) => eprintln!("Mustela VPN MASQUE: tunnel ended: {error}"),
+                Err(error) = download(&tunnel, &tun) => eprintln!("Mustela VPN MASQUE: tunnel ended: {error}"),
+                _ = stopped => {}
+            }
+        });
+        *current = Some(Session { runtime, stop: Some(stop), done });
+        Ok(())
+    }
+
+    /// Packets from the device to WARP. A packet too big for the path gets an
+    /// ICMP reply so its sender lowers its size.
+    async fn upload(tunnel: &connect_ip::Tunnel, tun: &crate::sys::transport::Tun) -> Result<(), String> {
+        let mut packet = vec![0u8; 65535];
+        loop {
+            let size = tun.device.recv(&mut packet).await.map_err(|error| error.to_string())?;
+            match tunnel.send(&mut packet[..size]) {
+                Sent::Ok => {}
+                Sent::TooLarge => if let Some(reply) = connect_ip::too_big(&packet[..size], connect_ip::MTU) {
+                    tun.device.send(&reply).await.map_err(|error| error.to_string())?;
+                },
+                Sent::Closed(error) => return Err(error),
+            }
+        }
+    }
+
+    /// Packets from WARP to the device.
+    async fn download(tunnel: &connect_ip::Tunnel, tun: &crate::sys::transport::Tun) -> Result<(), String> {
+        loop {
+            let packet = tunnel.receive().await?;
+            tun.device.send(&packet).await.map_err(|error| error.to_string())?;
+        }
+    }
+
+    pub fn stop() {
+        let session = SESSION.lock().ok().and_then(|mut current| current.take());
+        if let Some(session) = session { session.end(); }
+    }
+}
+#[cfg(test)]
+mod native {
+    const UNAVAILABLE: &str = "No live MASQUE transport in unit tests";
+    pub fn endpoint() -> Result<String,String> { Err(UNAVAILABLE.into()) }
+    pub fn start(_: bool, _: bool) -> Result<(),String> { Err(UNAVAILABLE.into()) }
+    pub fn stop() {}
 }
 
 /// The adapter exists once the transport has connected. The service then

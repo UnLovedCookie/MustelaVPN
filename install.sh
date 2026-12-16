@@ -262,13 +262,6 @@ install_source() {
             rm -f -- "$login_entry"
         fi
     fi
-    # Retire only the AppImage cache created by older Mustela installers.
-    legacy=$data/desktop
-    if [ -d "$legacy" ] && [ ! -L "$legacy" ] && [ -f "$legacy/MustelaVPN.AppImage" ]; then
-        rm -rf -- "$legacy/app"
-        rm -f -- "$legacy/launch" "$legacy/MustelaVPN.AppImage"
-        rmdir -- "$legacy" 2>/dev/null || :
-    fi
     mv -f -- "$entry" "$apps/mustela.desktop"
     rm -f -- "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps/mustela.png"
     echo "Installed $bindir/mustela"

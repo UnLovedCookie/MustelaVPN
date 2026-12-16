@@ -78,13 +78,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("Mustela VPN is already running in the tray.");
         return std::process::ExitCode::SUCCESS;
     };
-    if let Some(previous) = platform::legacy_lock().filter(|p| p.exists()) {
-        if lock(&previous).is_none() {
-            return run_message("Mustela VPN is running", "Quit the previous Mustela VPN from the tray before opening this copy.");
-        }
-    }
-    let mut settings = settings::Settings::open(data.join("settings.ini"));
-    platform::migrate(&data, &mut settings);
+    let settings = settings::Settings::open(data.join("settings.ini"));
     let log_path = diagnostics::initialize();
     diagnostics::info(&format!("Mustela VPN {} started; PID {} log: {}", app::VERSION, std::process::id(),
         log_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));

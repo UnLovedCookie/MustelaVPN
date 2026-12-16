@@ -151,7 +151,6 @@ pub(crate) fn github_host(host: &str) -> bool {
 /// With the Tor setting on, everything the app fetches itself (provider
 /// registration, server and region lists) uses Tor, except GitHub update
 /// checks and downloads, whether or not the kill switch blocks traffic.
-
 fn uses_tor(route: SetupRoute, host: &str) -> bool {
     if github_host(host) { return false; }
     match route {

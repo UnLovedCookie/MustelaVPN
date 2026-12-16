@@ -24,10 +24,6 @@ impl Provider {
         match self { Self::Warp => "warp", Self::Proton => "proton" }
     }
 
-    fn legacy_profile(self) -> Result<std::path::PathBuf, String> {
-        Ok(user::data_dir()?.join("wireguard").join(format!("{}.conf", self.id())))
-    }
-
     fn service_profile(self) -> std::path::PathBuf {
         service_directory(self).join("profile.conf")
     }
@@ -49,15 +45,9 @@ pub(crate) fn refresh_profile_status() -> Result<(), String> {
     fs::write(crate::sys::path(PROFILES), status).map_err(|error| error.to_string())
 }
 
-pub(crate) fn service_import(provider: Provider, config: &str, legacy: bool) -> Result<(), String> {
+pub(crate) fn service_import(provider: Provider, config: &str) -> Result<(), String> {
     let config=validate(config)?;
-    let profile=provider.service_profile();
-    if legacy && profile.is_file() {
-        let previous=fs::read_to_string(&profile).map_err(|error| error.to_string())?;
-        if validate(&previous)?!=config { return Err("A different profile is already saved in the service.".into()); }
-    } else {
-        user::write_private(&profile,config.as_bytes())?;
-    }
+    user::write_private(&provider.service_profile(),config.as_bytes())?;
     refresh_profile_status()
 }
 
@@ -86,22 +76,6 @@ pub(crate) fn import(provider: Provider, path: &str) -> Result<String, String> {
     Ok("WireGuard profile saved in the system service.".into())
 }
 
-pub(crate) fn migrate_legacy() {
-    for provider in [Provider::Warp,Provider::Proton] {
-        let Ok(path)=provider.legacy_profile() else { continue; };
-        if !path.is_file() || path.is_symlink() { continue; }
-        let result=read_profile(&path).and_then(|config|
-            crate::kill_switch::request(&format!("wireguard-migrate {} {config}",provider.id())));
-        if result.is_ok() {
-            if let Err(error)=fs::remove_file(&path) {
-                crate::diagnostic("WARN",&format!("Could not remove legacy WireGuard profile: {error}"));
-            }
-        } else {
-            crate::diagnostic("WARN","Kept an existing WireGuard profile because the service could not migrate it.");
-        }
-    }
-}
-
 /// Enroll after the user accepts the provider's terms in the GUI.
 pub(crate) fn enroll_warp<R: Runner>(r: &R) -> Result<String, String> {
     let _lock=user::lock()?;
@@ -119,8 +93,8 @@ pub(crate) fn service_enroll_warp() -> Result<(), String> {
     }
     let dir=service_directory(Provider::Warp);
     if !Provider::Warp.service_profile().is_file() {
-        let config=crate::warp::enroll(&crate::System,&dir)?;
-        service_import(Provider::Warp,&config,false)?;
+        let config=crate::warp::enroll(&dir)?;
+        service_import(Provider::Warp,&config)?;
         let _=fs::remove_file(dir.join("wireguard-registration.json"));
     }
     refresh_profile_status()
@@ -169,9 +143,8 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
         return Err("Disconnect the current VPN before connecting to Proton.".into());
     }
     // A guest profile is short-lived, so each enrollment fetches a fresh one.
-    let dir=service_directory(Provider::Proton);
-    let config=crate::proton::enroll(&crate::System,&dir,region,stealth,another)?;
-    service_import(Provider::Proton,&config,false)?;
+    let config=crate::proton::enroll(region,stealth,another)?;
+    service_import(Provider::Proton,&config)?;
     set_stealth(Provider::Proton, stealth)?;
     refresh_profile_status()
 }

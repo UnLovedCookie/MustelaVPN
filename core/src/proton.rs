@@ -11,11 +11,10 @@
 //! response shapes here follow Proton's open-source clients
 //! (github.com/ProtonVPN) and are exercised by the unit tests below rather
 //! than against the network.
-use crate::{json::{self, Json}, quote, Runner};
+use crate::{json::{self, Json}, quote};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use curve25519_dalek::edwards::EdwardsPoint;
 use sha2::{Digest, Sha512};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,11 +39,11 @@ const LOGICALS_LIMIT: usize = 2 << 20;
 /// carries no install, device or locale identifiers that could link separate
 /// guest sessions from one computer.
 fn challenge_frame() -> String {
-    format!(concat!(
-        r#"{{"v":"4","appLang":"en","timezone":"UTC","deviceName":0,"regionCode":"US","#,
+    concat!(
+        r#"{"v":"4","appLang":"en","timezone":"UTC","deviceName":0,"regionCode":"US","#,
         r#""timezoneOffset":0,"isJailbreak":false,"preferredContentSize":"","#,
-        r#""storageCapacity":0,"isDarkmodeOn":false,"keyboards":[]}}"#
-    ))
+        r#""storageCapacity":0,"isDarkmodeOn":false,"keyboards":[]}"#
+    ).to_string()
 }
 
 /// Generate an Ed25519 identity. Returns the WireGuard private key (the
@@ -588,7 +587,7 @@ pub(crate) fn regions() -> Result<String, String> {
             None => countries.push((code, 1)),
         }
     }
-    countries.sort_by(|a, b| country_name(&a.0).cmp(&country_name(&b.0)));
+    countries.sort_by_key(|a| country_name(&a.0));
     let rows = countries.iter().map(|(code, count)| crate::object(&[
         ("id", quote(code)), ("name", quote(&country_name(code))), ("servers", count.to_string()),
     ])).collect::<Vec<_>>().join(",");
@@ -627,7 +626,7 @@ fn config_profile(secret: &str, server: &Server, stealth: bool) -> String {
 ///
 /// With `another`, the server handed out last failed (no egress, or encrypted
 /// DNS failed on it), so it is skipped for a while.
-pub(crate) fn enroll<R: Runner>(_r: &R, _dir: &Path, region: &str, stealth: bool, another: bool) -> Result<String, String> {
+pub(crate) fn enroll(region: &str, stealth: bool, another: bool) -> Result<String, String> {
     if !valid_region(region) { return Err("Choose a Proton region.".into()); }
     // Reuse the session, key and server list warmed by the region list when it
     // is still fresh, so a connect normally needs no Tor round trips at all.

@@ -8,10 +8,7 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 [ "$(id -u)" = 0 ] || die 'Administrator approval is required to install the service.'
 directory=/usr/local/mustela
 unit=/etc/systemd/system/mustela.service
-legacy_policy=/usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
 owner=$directory/owner
-legacy_owner=/etc/mustela-firewall-owner
-legacy_state=/var/lib/mustela
 if [ "$#" = 2 ] && [ -n "${PKEXEC_UID-}" ]; then
     approval=$2
     uid=$PKEXEC_UID
@@ -34,7 +31,7 @@ for path in /usr/local /etc/systemd /etc/systemd/system; do
     [ -d "$path" ] && [ ! -L "$path" ] && [ "$(stat -c %u "$path")" = 0 ] &&
         [ "$((0$(stat -c %a "$path") & 022))" -eq 0 ] || die "Unsafe directory: $path"
 done
-for path in "$directory" "$directory/mustela-service" "$directory/state" "$owner" "$directory/mustela.service" "$legacy_state"; do
+for path in "$directory" "$directory/mustela-service" "$directory/state" "$owner" "$directory/mustela.service"; do
     [ ! -L "$path" ] || die "Refusing symbolic link: $path"
 done
 if [ -e "$directory" ]; then
@@ -107,7 +104,6 @@ printf '%s\n' "$uid" > "$temp/new-owner"
 install -m 0644 "$temp/new-owner" "$temp/new/owner"
 
 state=$directory/state
-if [ ! -d "$state" ]; then state=$legacy_state; fi
 if [ -d "$state" ]; then
     [ "$(stat -c %u "$state")" = 0 ] && [ "$((0$(stat -c %a "$state") & 022))" -eq 0 ] ||
         die "Unsafe Mustela state directory: $state"
@@ -171,5 +167,3 @@ if ! apply_install; then
     systemctl daemon-reload
     die 'The Mustela VPN service could not start.'
 fi
-rm -f -- "$legacy_policy" "$legacy_owner"
-rm -rf -- "$legacy_state"

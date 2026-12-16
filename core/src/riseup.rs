@@ -227,38 +227,6 @@ pub(crate) fn credential_directory() -> std::path::PathBuf {
     crate::sys::path("/usr/local/mustela/state/riseup")
 }
 
-pub(crate) fn service_import(name: &str, pem: &str) -> Result<(),String> {
-    if pem.len()>12_288 { return Err("Riseup credential file is too large.".into()); }
-    let (file,validate): (&str,fn(&[u8])->Result<(),String>)=match name {
-        "ca" => ("ca.pem",crate::riseup_pem::validate_ca),
-        "client" => ("client.pem",crate::riseup_pem::validate_client),
-        _ => return Err("Unknown Riseup credential.".into()),
-    };
-    let destination=credential_directory().join(file);
-    if read_credential(&destination).and_then(|bytes| validate(&bytes)).is_ok() { return Ok(()); }
-    validate(pem.as_bytes())?;
-    user::write_private(&destination,pem.as_bytes())
-}
-
-pub(crate) fn migrate_legacy() {
-    let Ok(data)=user::data_dir() else { return; };
-    for (name,file) in [("ca","ca.pem"),("client","client.pem")] {
-        let path=data.join("riseup").join(file);
-        if !path.is_file() || path.is_symlink() { continue; }
-        let result=read_credential(&path).and_then(|bytes| {
-            let pem=std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-            crate::kill_switch::request(&format!("riseup-migrate {name} {pem}"))
-        });
-        if result.is_ok() {
-            if let Err(error)=fs::remove_file(&path) {
-                crate::diagnostic("WARN",&format!("Could not remove legacy Riseup credential: {error}"));
-            }
-        } else {
-            crate::diagnostic("WARN","Kept an existing Riseup credential because the service could not migrate it.");
-        }
-    }
-}
-
 pub(crate) fn service_credentials() -> Result<(), String> {
     prepare_credentials(&credential_directory(), crate::kill_switch::control_get)
 }
@@ -355,8 +323,11 @@ pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
     Ok(crate::object(&[("ok","true".into()),("regions",format!("[{rows}]"))]))
 }
 
-fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)->Result<Vec<(Gateway,Option<f64>)>,String> {
-    static ORDER:OnceLock<Mutex<Option<Memo<Vec<(Gateway,Option<f64>)>>>>>=OnceLock::new();
+/// Gateways in connect order, each with its measured round trip.
+type Ranked=Vec<(Gateway,Option<f64>)>;
+
+fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)->Result<Ranked,String> {
+    static ORDER:OnceLock<Mutex<Option<Memo<Ranked>>>>=OnceLock::new();
     let network=network_key();
     let metadata=gateway_directory(r)?;
     let mut hash=std::collections::hash_map::DefaultHasher::new(); metadata.hash(&mut hash);

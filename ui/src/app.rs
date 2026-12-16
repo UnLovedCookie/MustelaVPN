@@ -259,14 +259,8 @@ fn choice(options: &[(&str, &str)], saved: Option<&str>) -> usize {
 
 /// A provider's saved "Route through" choice. VPN Gate routes through Warp
 /// MASQUE unless set otherwise, since its volunteer servers keep logs.
-/// Earlier versions kept one entry layer for Riseup and VPN Gate; WARP
-/// (WireGuard) there becomes Warp MASQUE.
 fn saved_route(settings: &Settings, provider: &str) -> usize {
-    let saved = settings.string(&format!("{provider}Route")).or_else(|| match (provider, settings.string("layerEntry")) {
-        ("riseup" | "vpngate", Some("warp")) => Some("masque"),
-        ("riseup" | "vpngate", Some("proton" | "")) => Some("direct"),
-        _ => None,
-    });
+    let saved = settings.string(&format!("{provider}Route"));
     let default = if provider == "vpngate" { "masque" } else { "direct" };
     let index = ROUTES.iter().position(|route| route.0 == saved.unwrap_or(default)).unwrap_or(0);
     if route_available(provider, index) { index } else { 0 }
@@ -421,9 +415,7 @@ impl App {
             proton_regions_refreshed: None,
             proton_regions_requested: false,
             route_index: VPN_PROVIDERS.map(|provider| saved_route(&settings, provider)),
-            // Earlier versions saved only whether WARP used MASQUE.
-            warp_protocol_index: choice(&WARP_PROTOCOLS, settings.string("warpProtocol")
-                .or(settings.flag("warpMasque", false).then_some("masque"))),
+            warp_protocol_index: choice(&WARP_PROTOCOLS, settings.string("warpProtocol")),
             proton_protocol_index: choice(&PROTON_PROTOCOLS, settings.string("protonProtocol")),
             auto_regions: vec![("Automatic".into(), "auto".into())],
             auto_region_index: 0,
@@ -1647,7 +1639,7 @@ impl App {
         let now = Instant::now();
         if self.startup_at.is_some_and(|t| now >= t) {
             self.startup_at = None;
-            self.run("startup", "", "");
+            self.poll();
             self.refresh_regions();
         }
         if self.reconnect_at.is_some_and(|t| now >= t) { self.reconnect_at = None; self.refresh_connection(); }

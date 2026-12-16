@@ -523,19 +523,13 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 return crate::wireguard::pinned_profile(provider,false)
                                     .map(|(_,endpoint)| format!("data\n{endpoint}{stealth}"));
                             }
-                            for (prefix,legacy) in [("wireguard-import ",false),("wireguard-migrate ",true)] {
-                                if let Some(payload)=message.strip_prefix(prefix) {
-                                    let (id,profile)=payload.split_once(' ').ok_or("Missing WireGuard profile")?;
-                                    let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
-                                    return crate::wireguard::service_import(provider,profile,legacy).map(|()| String::from("ok"));
-                                }
+                            if let Some(payload)=message.strip_prefix("wireguard-import ") {
+                                let (id,profile)=payload.split_once(' ').ok_or("Missing WireGuard profile")?;
+                                let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
+                                return crate::wireguard::service_import(provider,profile).map(|()| String::from("ok"));
                             }
                             if message=="riseup-prepare" {
                                 return crate::riseup::service_credentials().map(|()| String::from("ok"));
-                            }
-                            if let Some(payload)=message.strip_prefix("riseup-migrate ") {
-                                let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
-                                return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
                             }
                             if message == crate::proton::REGIONS {
                                 return crate::proton::regions().map(|regions| format!("data\n{regions}"));
