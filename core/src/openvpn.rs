@@ -22,16 +22,13 @@ const DIRECTORY: &str = "/run/mustela-openvpn";
 pub(crate) const STATUS: &str = "/run/mustela-openvpn-status";
 /// Which provider the running OpenVPN session belongs to: riseup or vpngate.
 const PROVIDER: &str = "/run/mustela-openvpn-provider";
-const READY: &str = "/run/mustela-openvpn/core-ready";
+use crate::openvpn3_client::{PROFILE_END, READY};
 static PROCESS: Mutex<Option<Child>> = Mutex::new(None);
 /// The servers of the current session. OpenVPN routes each one it tries
 /// through the physical network; a client that is killed, or that was
 /// reconnecting, can leave those host routes behind.
 #[cfg_attr(windows, allow(dead_code))]
 static SERVERS: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
-/// Ends the profile on Windows, where standard input stays open afterwards.
-#[cfg(windows)]
-const PROFILE_END: &str = "</mustela-profile>";
 /// The Wintun adapter the Windows client attaches to. Dropping it removes the adapter.
 #[cfg(windows)]
 static ADAPTER: Mutex<Option<std::sync::Arc<wintun_bindings::Adapter>>> = Mutex::new(None);
@@ -229,18 +226,10 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
             command.arg("--openvpn3-client").stdin(Stdio::piped()).spawn().map_err(|error| error.to_string())?
         };
         *process = Some(child);
-        #[cfg(unix)]
-        {
-            let mut input = process.as_mut().and_then(|child| child.stdin.take()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
-            input.write_all(config.as_bytes()).map_err(|error| error.to_string())?;
-            drop(input);
-        }
-        #[cfg(windows)]
-        {
-            let input = process.as_mut().and_then(|child| child.stdin.as_mut()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
-            input.write_all(format!("{config}{PROFILE_END}\n").as_bytes()).and_then(|_| input.flush())
-                .map_err(|error| error.to_string())?;
-        }
+        // Standard input stays open: closing it asks the client to disconnect.
+        let input = process.as_mut().and_then(|child| child.stdin.as_mut()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
+        input.write_all(format!("{config}{PROFILE_END}\n").as_bytes()).and_then(|_| input.flush())
+            .map_err(|error| error.to_string())?;
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             crate::attempt::check()?;
@@ -287,8 +276,7 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
     #[cfg(windows)]
     if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS cleanup: {error}"); }
     if let Some(mut child) = process.take() {
-        // Closing standard input asks the Windows client to disconnect and
-        // remove its routes.
+        // Closing standard input asks the client to disconnect and remove its routes.
         drop(child.stdin.take());
         if child.try_wait().map_err(|e| e.to_string())?.is_none() {
             // The child is still unreaped, so its PID is ours even if it exits

@@ -3651,6 +3651,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mustela-service"
+version = "0.0.0"
+dependencies = [
+ "mustela-core",
+]
+
+[[package]]
 name = "mustela-ui"
 version = "0.0.0"
 dependencies = [

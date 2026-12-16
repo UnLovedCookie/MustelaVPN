@@ -10,7 +10,6 @@ use crate::platform;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, ViewportCommand};
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -46,11 +45,7 @@ pub type Object = Map<String, Value>;
 
 /// Runs one controller request and returns its JSON reply.
 pub fn invoke(action: &str, a: &str, b: &str) -> Object {
-    let text = |s: &str| CString::new(s).unwrap_or_default();
-    let (action, a, b) = (text(action), text(a), text(b));
-    let raw = unsafe { mustela_core::mustela_request(action.as_ptr(), a.as_ptr(), b.as_ptr()) };
-    let reply = if raw.is_null() { String::new() } else { unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned() };
-    unsafe { mustela_core::mustela_free(raw) };
+    let reply = mustela_core::invoke(action, a, b);
     match serde_json::from_str::<Value>(&reply) {
         Ok(Value::Object(object)) => object,
         _ => {

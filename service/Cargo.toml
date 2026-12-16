@@ -1,0 +1,13 @@
+[package]
+name = "mustela-service"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "mustela-service"
+path = "src/main.rs"
+
+[dependencies]
+mustela-core = { path = "../core" }

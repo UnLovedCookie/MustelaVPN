@@ -13,6 +13,7 @@ mod kill_switch;
 mod masque;
 mod connect_ip;
 mod openvpn;
+pub mod openvpn3_client;
 mod user;
 mod wireguard;
 mod update;
@@ -27,7 +28,6 @@ mod vpngate;
 mod riseup_pem;
 mod sys;
 pub mod riseup;
-use std::ffi::{c_char, CStr, CString};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -194,16 +194,16 @@ pub(crate) fn timing(step: &str, since: Instant) {
     eprintln!("Mustela VPN timing: {step} took {} ms", since.elapsed().as_millis());
 }
 
+static LOGGER: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
+
+/// Sends the core's diagnostics to `logger` (the desktop's app.log) instead of standard error.
+pub fn set_logger(logger: fn(&str, &str)) { let _ = LOGGER.set(logger); }
+
 pub(crate) fn diagnostic(level: &str, message: &str) {
-    #[cfg(not(test))]
-    {
-        extern "C" { fn mustela_log_backend(level: *const c_char, message: *const c_char); }
-        if let (Ok(level),Ok(message))=(CString::new(level),CString::new(message)) {
-            unsafe { mustela_log_backend(level.as_ptr(),message.as_ptr()); }
-        }
+    match LOGGER.get() {
+        Some(logger) => logger(level, message),
+        None => eprintln!("[{level}] {message}"),
     }
-    #[cfg(test)]
-    let _=(level,message);
 }
 
 fn quote(value: &str) -> String {
@@ -626,9 +626,8 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
     result.unwrap_or_else(|e| failure(&e))
 }
 
-/// System-service entry point, which does not require a desktop session.
-#[no_mangle]
-pub extern "C" fn mustela_headless() -> i32 {
+/// The service executable's modes, which need no desktop session.
+pub fn run_service() -> i32 {
     let result = std::panic::catch_unwind(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let admin = sys::is_admin();
@@ -663,24 +662,10 @@ pub extern "C" fn mustela_headless() -> i32 {
     result.unwrap_or(1)
 }
 
-/// # Safety
-/// Inputs must be valid NUL-terminated C strings or null.
-/// The returned allocation must be released exactly once with mustela_free.
-#[no_mangle]
-pub unsafe extern "C" fn mustela_request(action: *const c_char, arg1: *const c_char, arg2: *const c_char) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        let read = |p: *const c_char| -> String {
-            if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
-        };
-        request(&System, &read(action), &read(arg1), &read(arg2))
-    }).unwrap_or_else(|_| failure("Internal controller error"));
-    CString::new(result).unwrap_or_default().into_raw()
-}
-/// # Safety
-/// Only pass an allocation returned by mustela_request, exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn mustela_free(value: *mut c_char) {
-    if !value.is_null() { drop(CString::from_raw(value)); }
+/// Runs one desktop request and returns its JSON reply.
+pub fn invoke(action: &str, arg1: &str, arg2: &str) -> String {
+    std::panic::catch_unwind(|| request(&System, action, arg1, arg2))
+        .unwrap_or_else(|_| failure("Internal controller error"))
 }
 
 #[cfg(test)]
@@ -696,13 +681,7 @@ mod tests {
         assert_eq!(quote("a\"\\\n\u{0}é"), "\"a\\\"\\\\\\n\\u0000é\"");
     }
     #[test]
-    fn ffi_round_trip_owns_and_frees_response() {
-        let action = CString::new("unsupported").unwrap();
-        unsafe {
-            let value = mustela_request(action.as_ptr(), std::ptr::null(), std::ptr::null());
-            assert!(!value.is_null());
-            assert!(CStr::from_ptr(value).to_str().unwrap().contains("Unsupported operation"));
-            mustela_free(value);
-        }
+    fn unknown_requests_fail_cleanly() {
+        assert!(invoke("unsupported", "", "").contains("Unsupported operation"));
     }
 }

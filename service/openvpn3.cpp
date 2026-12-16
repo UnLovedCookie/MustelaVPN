@@ -1,0 +1,125 @@
+// OpenVPN 3 Core for the service's --openvpn3-client process, on Linux and
+// Windows. The Rust side (core/src/openvpn3_client.rs) reads the profile,
+// handles stopping and writes the ready file; this file only drives the
+// OpenVPN 3 client and reports what it connected to.
+#define OPENVPN_CORE_API_VISIBILITY_HIDDEN
+#ifndef _WIN32
+#define OPENVPN_USE_SITNL
+#endif
+#include <client/ovpncli.cpp>
+#include <openvpn/common/stop.hpp>
+#include <openvpn/tun/builder/capture.hpp>
+
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
+#ifndef _WIN32
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#endif
+
+extern "C" typedef void (*MustelaReady)(void *context, const char *report);
+
+namespace {
+using namespace openvpn::ClientAPI;
+openvpn::Stop stopper;
+
+class Client final : public OpenVPNClient {
+    std::vector<std::string> dnsServers;
+    MustelaReady ready;
+    void *context;
+
+public:
+    Client(MustelaReady callback, void *data) : ready(callback), context(data) {}
+    bool pause_on_connection_timeout() override { return false; }
+    openvpn::Stop *get_async_stop() override { return &stopper; }
+    void acc_event(const AppCustomControlMessageEvent &) override {}
+    void external_pki_cert_request(ExternalPKICertRequest &request) override { request.error = true; }
+    void external_pki_sign_request(ExternalPKISignRequest &request) override { request.error = true; }
+    void log(const LogInfo &info) override { std::cerr << "OpenVPN 3: " << info.text << '\n'; }
+
+#ifndef _WIN32
+    // OpenVPN 3 hands over each transport socket before it connects. A TCP
+    // tunnel asks for BBR (BBRv3 where the kernel carries it), which keeps its
+    // rate on lossy links where CUBIC backs off. Without BBR the socket keeps
+    // the system default; the system setting itself is left alone.
+    bool socket_protect(openvpn_io::detail::socket_type socket, std::string, bool) override {
+        int type = 0;
+        socklen_t size = sizeof type;
+        if (getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &size) == 0 && type == SOCK_STREAM) {
+            constexpr char bbr[] = "bbr";
+            (void)setsockopt(socket, IPPROTO_TCP, TCP_CONGESTION, bbr, sizeof bbr - 1);
+        }
+        return true;
+    }
+#endif
+
+    void event(const Event &event) override {
+        constexpr std::string_view capture = "TUN_BUILDER_CAPTURE:";
+        if (event.name == "INFO_JSON" && event.info.rfind(capture, 0) == 0) {
+            // The pushed resolvers. The Windows profile filters them out.
+            try {
+                Json::Value data;
+                Json::CharReaderBuilder builder;
+                auto reader = std::unique_ptr<Json::CharReader>(builder.newCharReader());
+                if (reader->parse(event.info.data() + capture.size(),
+                                  event.info.data() + event.info.size(), &data, nullptr)) {
+                    dnsServers.clear();
+                    auto options = openvpn::TunBuilderCapture::from_json(data);
+                    for (const auto &[priority, server] : options->dns_options.servers)
+                        for (const auto &address : server.addresses)
+                            dnsServers.push_back(address.address);
+                }
+            } catch (const std::exception &error) {
+                std::cerr << "OpenVPN 3 DNS capture: " << error.what() << '\n';
+            }
+            return;
+        }
+        std::cerr << "OpenVPN 3 " << event.name << ": " << event.info << '\n';
+        if (event.name == "CONNECTED") {
+            const auto session = connection_info();
+            std::ostringstream report;
+            report << "tun " << session.tunName << "\nremote " << session.serverIp << '\n';
+            if (!session.gw4.empty()) report << "gateway " << session.gw4 << '\n';
+            for (const auto &server : dnsServers) report << "dns " << server << '\n';
+            ready(context, report.str().c_str());
+        }
+        if (event.name == "DISCONNECTED" || event.fatal) ready(context, nullptr);
+    }
+};
+}
+
+extern "C" void mustela_openvpn3_stop() noexcept { stopper.stop(); }
+
+extern "C" int mustela_openvpn3_run(const char *profile, int dco, MustelaReady ready, void *context) noexcept {
+    try {
+        Config config;
+        config.content = profile;
+        config.guiVersion = "Mustela VPN";
+        config.connTimeout = 30;
+        config.dco = dco != 0;
+#ifdef _WIN32
+        config.wintun = true;
+#endif
+        config.compressionMode = "no";
+        config.googleDnsFallback = false;
+        config.generateTunBuilderCaptureEvent = true;
+        Client client(ready, context);
+        const auto evaluation = client.eval_config(config);
+        if (evaluation.error || !evaluation.autologin) {
+            std::cerr << "OpenVPN 3 profile rejected: " << evaluation.message << '\n';
+            return 1;
+        }
+        const auto result = client.connect();
+        if (result.error)
+            std::cerr << "OpenVPN 3 connection failed: " << result.status << ' ' << result.message << '\n';
+        std::cerr.flush();
+        return result.error ? 1 : 0;
+    } catch (const std::exception &error) {
+        std::cerr << "OpenVPN 3: " << error.what() << '\n';
+        return 1;
+    }
+}

@@ -1,9 +1,9 @@
 # Mustela VPN architecture
 
-Mustela VPN is a desktop app and a privileged service. Most logic is Rust in `core/`, which builds one static library that both executables link.
+Mustela VPN is a desktop app and a privileged service, both Rust. Nearly all logic is in the `core/` crate, which both executables use. The only C++ is the small OpenVPN 3 Core adapter in `service/openvpn3.cpp`.
 
 ```
-mustela (egui desktop, user)  ──mustela_request()──>  core (Rust, in-process)
+mustela (egui desktop, user)  ──mustela_core::invoke()──>  core (Rust, in-process)
                                                        │ kill_switch::request(...)
                                                        ▼
 mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe (Windows)
@@ -11,22 +11,24 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
    ├─ GotaTun (WireGuard: WARP, Proton)          core/src/gota.rs
    │    └─ over TLS for Proton Stealth           core/src/stealth.rs
    ├─ CONNECT-IP over QUIC (WARP MASQUE)        core/src/connect_ip.rs, masque.rs
-   └─ OpenVPN 3 client (Riseup, VPN Gate)        ui/openvpn3*.cpp, core/src/openvpn.rs
+   └─ OpenVPN 3 client (Riseup, VPN Gate)        core/src/openvpn.rs, openvpn3_client.rs, service/openvpn3.cpp
 ```
 
 ## Executables
 
 | | Linux | Windows |
 |---|---|---|
-| Desktop | `mustela` from `ui/src` (egui, built by Cargo) | `mustela.exe`, same source |
-| Service | `mustela-service` from `ui/service_main.cpp`, run by systemd as `--dns-router` | `mustela-service.exe`, same source, run by the SCM as `--dns-router` |
+| Desktop | `mustela` from `ui/` (egui) | `mustela.exe`, same source |
+| Service | `mustela-service` from `service/`, run by systemd as `--dns-router` | `mustela-service.exe`, same source, run by the SCM as `--dns-router` |
 | OpenVPN 3 client | the service re-runs itself with `--openvpn3-client` | same |
+
+Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds OpenVPN 3 Core: it fetches the source, applies the per-platform overlays, builds `service/openvpn3.cpp` into a static library, and hands the link line to `service/build.rs`. A plain `cargo build` works too and gives a service without the OpenVPN 3 client.
 
 ## Where things live
 
 | Path | What it does |
 |---|---|
-| `core/src/lib.rs` | C entry points (`mustela_request`, `mustela_headless`) and the desktop actions: connect, disconnect, status, updates |
+| `core/src/lib.rs` | `invoke` (the desktop's one entry point), `run_service` (the service's modes) and the desktop actions: connect, disconnect, status, updates |
 | `core/src/routing_service.rs` | The service loop: accepts requests and owns DNS and tunnel state |
 | `core/src/kill_switch.rs` | Request protocol between desktop and service, and the firewall rules |
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
@@ -40,9 +42,9 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not, except GitHub update checks and downloads (GitHub blocks Tor) |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
 | `ui/src/` | The egui desktop app. `app.rs` is the window and holds no VPN logic: everything goes through `invoke()`. `widgets.rs` and `theme.rs` draw the controls, `tray.rs` the tray icon, `wake.rs` wakes the app from background threads, `platform.rs` login items and updates, `smoke.rs` the headless `--smoke-test` |
-| `ui/openvpn3*.cpp` | The OpenVPN 3 Core client, one file per platform |
+| `core/src/openvpn3_client.rs`, `service/openvpn3.cpp` | The `--openvpn3-client` process. Rust reads the profile, handles stopping (standard input closed, or SIGTERM on Linux) and writes the ready file; the C++ file, shared by both platforms, only drives OpenVPN 3 Core and reports the tunnel |
 | `core/src/connect_ip.rs` | WARP MASQUE: HTTP/3 CONNECT-IP (RFC 9484) on quinn, with the client certificate, key pinning and datagram framing |
-| `packaging/` | CMake modules, the systemd unit, the AppImage, the Inno Setup installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh` |
+| `packaging/` | CMake modules (`OpenVPN3*.cmake` for the C++ library, `Rust.cmake` for Cargo), the systemd unit, the AppImage, the Inno Setup installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh` |
 | `.github/workflows/build.yml` | Build, tests and releases |
 
 ## Rules of thumb

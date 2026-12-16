@@ -8,7 +8,9 @@ mkdir -m 0700 /run/mustela-openvpn
 work=$(mktemp -d)
 client=
 server=
+feeder=
 cleanup() {
+    [[ -z $feeder ]] || kill "$feeder" 2>/dev/null || :
     [[ -z $client ]] || kill "$client" 2>/dev/null || :
     [[ -z $server ]] || kill "$server" 2>/dev/null || :
     if [[ -n $client ]]; then wait "$client" 2>/dev/null || :; fi
@@ -69,7 +71,12 @@ done
         printf '</%s>\n' "${item%%:*}"
     done
 } > "$work/client.ovpn"
-"$binary" --openvpn3-client < "$work/client.ovpn" > "$work/client.log" 2>&1 &
+# As the service does: the profile and its end marker, then standard input
+# stays open until the service asks the client to stop.
+mkfifo "$work/input"
+{ cat "$work/client.ovpn"; echo '</mustela-profile>'; exec sleep 600; } > "$work/input" 2>/dev/null &
+feeder=$!
+"$binary" --openvpn3-client < "$work/input" > "$work/client.log" 2>&1 &
 client=$!
 for _ in $(seq 1 100); do
     if [[ -e /run/mustela-openvpn/core-ready ]]; then break; fi
@@ -92,7 +99,9 @@ if [[ ${MUSTELA_REQUIRE_OVPN:-0} == 1 ]]; then
     ip netns exec mustela-smoke ping -w 4 -c 1 10.67.0.2
 fi
 stage=graceful-stop
-kill -TERM "$client"
+# Closing standard input asks the client to disconnect.
+kill "$feeder"
+feeder=
 for _ in $(seq 1 30); do
     if ! kill -0 "$client" 2>/dev/null; then break; fi
     sleep .1

@@ -12,20 +12,8 @@ mod widgets;
 
 use eframe::egui;
 use std::cell::RefCell;
-use std::ffi::{c_char, CStr};
 use std::fs::OpenOptions;
 use std::rc::Rc;
-
-/// The core reports its diagnostics here; they go to app.log.
-///
-/// # Safety
-/// Both pointers must be null or valid NUL-terminated strings.
-#[no_mangle]
-pub unsafe extern "C" fn mustela_log_backend(level: *const c_char, message: *const c_char) {
-    if level.is_null() || message.is_null() { return; }
-    let (level, message) = unsafe { (CStr::from_ptr(level), CStr::from_ptr(message)) };
-    let _ = std::panic::catch_unwind(|| diagnostics::append(&level.to_string_lossy(), &message.to_string_lossy()));
-}
 
 fn fail(title: &str, body: &str) -> std::process::ExitCode {
     diagnostics::warn(&format!("{title}: {body}"));
@@ -80,6 +68,7 @@ fn main() -> std::process::ExitCode {
     };
     let settings = settings::Settings::open(data.join("settings.ini"));
     let log_path = diagnostics::initialize();
+    mustela_core::set_logger(diagnostics::append);
     diagnostics::info(&format!("Mustela VPN {} started; PID {} log: {}", app::VERSION, std::process::id(),
         log_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
 
