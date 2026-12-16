@@ -119,6 +119,8 @@ mod tests {
         let legacy = parse_status(&format!("{uuid}\nauto-auto\ncontrold\n")).unwrap();
         assert_eq!(legacy.resolver.as_deref(), Some("controld"));
         assert_eq!(legacy.protocol, None);
+        assert!(parse_status(&format!("{uuid}\nquad9-doq\n")).is_some());
+        assert!(parse_status(&format!("{uuid}\nauto-auto\ncontrold\nprotocol=udp\n")).is_none());
     }
     #[test]
     fn global_route_conflicts_depend_on_servers_and_domains() {
