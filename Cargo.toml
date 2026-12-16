@@ -7,4 +7,5 @@ resolver = "2"
 [profile.release]
 opt-level = "s"
 lto = false
-strip = "debuginfo"
+# Symbols are a third of the desktop executable. Panic messages keep their file and line.
+strip = true
