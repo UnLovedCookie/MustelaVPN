@@ -340,7 +340,7 @@ index 5b7fe8d..680d152 100644
 +
 +#endif /* _UAPI_LINUX_OVPN_H */
 diff --git a/openvpn/dco/ovpndcocli.hpp b/openvpn/dco/ovpndcocli.hpp
-index be11da7..03eba99 100644
+index be11da7..b2e6b32 100644
 --- a/openvpn/dco/ovpndcocli.hpp
 +++ b/openvpn/dco/ovpndcocli.hpp
 @@ -76,17 +76,17 @@ class OvpnDcoClient : public Client,
@@ -394,7 +394,19 @@ index be11da7..03eba99 100644
          TunBuilderBase *tb = config->builder;
          if (tb)
          {
-@@ -215,6 +222,8 @@ class OvpnDcoClient : public Client,
+@@ -203,9 +210,10 @@ class OvpnDcoClient : public Client,
+             return;
+         }
+ 
++        const bool tcp = config->transport.protocol.is_tcp();
+         genl->new_peer(peer_id,
+                        transport->native_handle(),
+-                       (struct sockaddr *)&sa,
++                       tcp ? nullptr : reinterpret_cast<sockaddr *>(&sa),
+                        salen,
+                        ipv4,
+                        ipv6);
+@@ -215,6 +223,8 @@ class OvpnDcoClient : public Client,
      {
          const SessionStats::DCOTransportSource::Data old_stats = last_stats;
  
@@ -403,7 +415,7 @@ index be11da7..03eba99 100644
          if (peer_id == OVPN_PEER_ID_UNDEF)
              return;
  
-@@ -296,29 +305,31 @@ class OvpnDcoClient : public Client,
+@@ -296,29 +306,31 @@ class OvpnDcoClient : public Client,
          switch (rktype)
          {
          case CryptoDCInstance::ACTIVATE_PRIMARY:
@@ -440,7 +452,7 @@ index be11da7..03eba99 100644
              break;
  
          default:
-@@ -381,7 +392,7 @@ class OvpnDcoClient : public Client,
+@@ -381,7 +393,7 @@ class OvpnDcoClient : public Client,
  
          switch (cmd)
          {
@@ -449,7 +461,7 @@ index be11da7..03eba99 100644
              {
                  uint32_t peer_id;
                  buf.read(&peer_id, sizeof(peer_id));
-@@ -433,7 +444,7 @@ class OvpnDcoClient : public Client,
+@@ -433,7 +445,7 @@ class OvpnDcoClient : public Client,
                  break;
              }
  
@@ -458,7 +470,7 @@ index be11da7..03eba99 100644
              {
                  struct OvpnDcoPeer peer;
                  buf.read(&peer, sizeof(peer));
-@@ -564,7 +575,7 @@ class OvpnDcoClient : public Client,
+@@ -564,7 +576,7 @@ class OvpnDcoClient : public Client,
              OPENVPN_LOG("DCO: attempting to open iface " + n);
  
              std::ostringstream os;
@@ -467,7 +479,7 @@ index be11da7..03eba99 100644
              if (res)
              {
                  OPENVPN_LOG("DCO: couldn't open iface " + n + ": " << os.str());
-@@ -684,6 +695,8 @@ class OvpnDcoClient : public Client,
+@@ -684,6 +696,8 @@ class OvpnDcoClient : public Client,
              }
              else
              {
@@ -477,7 +489,7 @@ index be11da7..03eba99 100644
                  genl->set_peer(peer_id, keepalive_interval, keepalive_timeout);
              }
 diff --git a/openvpn/tun/linux/client/genl.hpp b/openvpn/tun/linux/client/genl.hpp
-index cdf1fb6..f4a4da4 100644
+index cdf1fb6..993b83b 100644
 --- a/openvpn/tun/linux/client/genl.hpp
 +++ b/openvpn/tun/linux/client/genl.hpp
 @@ -33,6 +33,15 @@ namespace openvpn {
@@ -523,37 +535,44 @@ index cdf1fb6..f4a4da4 100644
          if (ovpn_dco_id < 0)
              OPENVPN_THROW(netlink_error,
                            " cannot find ovpn_dco netlink component: " << ovpn_dco_id);
-@@ -182,23 +191,38 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -182,23 +191,44 @@ class GeNL : public RC<thread_unsafe_refcount>
                    IPv4::Addr vpn4,
                    IPv6::Addr vpn6)
      {
 -        auto msg_ptr = create_msg(OVPN_CMD_NEW_PEER);
-+        struct sockaddr_in *sin = (struct sockaddr_in *)sa;
 +        auto msg_ptr = create_msg(OVPN_CMD_PEER_NEW);
          auto *msg = msg_ptr.get();
 -        struct nlattr *attr = nla_nest_start(msg, OVPN_ATTR_NEW_PEER);
-+        struct nlattr *attr = nla_nest_start(msg, OVPN_A_PEER);
- 
+-
 -        NLA_PUT_U32(msg, OVPN_NEW_PEER_ATTR_PEER_ID, peer_id);
 -        NLA_PUT_U32(msg, OVPN_NEW_PEER_ATTR_SOCKET, fd);
 -        NLA_PUT(msg, OVPN_NEW_PEER_ATTR_SOCKADDR_REMOTE, salen, sa);
++        struct nlattr *attr = nla_nest_start(msg, OVPN_A_PEER);
++
 +        NLA_PUT_U32(msg, OVPN_A_PEER_ID, peer_id);
 +        NLA_PUT_U32(msg, OVPN_A_PEER_SOCKET, fd);
-+        if (sa->sa_family == AF_INET)
++        // The kernel takes a TCP peer's endpoint from its connected socket
++        // and rejects an explicit one, so TCP callers pass a null sa
++        // (backport of upstream 0fdb6281).
++        if (sa)
 +        {
-+            NLA_PUT_U32(msg, OVPN_A_PEER_REMOTE_IPV4, sin->sin_addr.s_addr);
++            struct sockaddr_in *sin = (struct sockaddr_in *)sa;
++            if (sa->sa_family == AF_INET)
++            {
++                NLA_PUT_U32(msg, OVPN_A_PEER_REMOTE_IPV4, sin->sin_addr.s_addr);
++            }
++            else if (sa->sa_family == AF_INET6)
++            {
++                struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)sa;
++                NLA_PUT(msg, OVPN_A_PEER_REMOTE_IPV6, sizeof(sin6->sin6_addr), &sin6->sin6_addr);
++                NLA_PUT_U32(msg, OVPN_A_PEER_REMOTE_IPV6_SCOPE_ID, sin6->sin6_scope_id);
++            }
++            else
++            {
++                OPENVPN_THROW(netlink_error, " new_peer() bogus remote address family " << sa->sa_family);
++            }
++            NLA_PUT_U16(msg, OVPN_A_PEER_REMOTE_PORT, sin->sin_port);
 +        }
-+        else if (sa->sa_family == AF_INET6)
-+        {
-+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)sa;
-+            NLA_PUT(msg, OVPN_A_PEER_REMOTE_IPV6, sizeof(sin6->sin6_addr), &sin6->sin6_addr);
-+            NLA_PUT_U32(msg, OVPN_A_PEER_REMOTE_IPV6_SCOPE_ID, sin6->sin6_scope_id);
-+        }
-+        else
-+        {
-+            OPENVPN_THROW(netlink_error, " new_peer() bogus remote address family " << sa->sa_family);
-+        }
-+        NLA_PUT_U16(msg, OVPN_A_PEER_REMOTE_PORT, sin->sin_port);
  
          if (vpn4.specified())
          {
@@ -569,7 +588,7 @@ index cdf1fb6..f4a4da4 100644
          }
  
          nla_nest_end(msg, attr);
-@@ -219,45 +243,45 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -219,45 +249,45 @@ class GeNL : public RC<thread_unsafe_refcount>
       */
      void new_key(unsigned int key_slot, const KoRekey::KeyConfig *kc)
      {
@@ -627,7 +646,7 @@ index cdf1fb6..f4a4da4 100644
          }
          nla_nest_end(msg, key_dir);
  
-@@ -279,13 +303,13 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -279,13 +309,13 @@ class GeNL : public RC<thread_unsafe_refcount>
       */
      void swap_keys(int peer_id)
      {
@@ -644,7 +663,7 @@ index cdf1fb6..f4a4da4 100644
  
          nla_nest_end(msg, attr);
  
-@@ -305,14 +329,14 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -305,14 +335,14 @@ class GeNL : public RC<thread_unsafe_refcount>
       */
      void del_key(int peer_id, unsigned int key_slot)
      {
@@ -663,7 +682,7 @@ index cdf1fb6..f4a4da4 100644
  
          nla_nest_end(msg, attr);
  
-@@ -335,15 +359,15 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -335,15 +365,15 @@ class GeNL : public RC<thread_unsafe_refcount>
       */
      void set_peer(int peer_id, unsigned int keepalive_interval, unsigned int keepalive_timeout)
      {
@@ -684,7 +703,7 @@ index cdf1fb6..f4a4da4 100644
  
          nla_nest_end(msg, attr);
  
-@@ -362,13 +386,13 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -362,13 +392,13 @@ class GeNL : public RC<thread_unsafe_refcount>
       */
      void del_peer(int peer_id)
      {
@@ -701,7 +720,7 @@ index cdf1fb6..f4a4da4 100644
  
          nla_nest_end(msg, attr);
  
-@@ -388,13 +412,13 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -388,13 +418,13 @@ class GeNL : public RC<thread_unsafe_refcount>
       */
      void get_peer(int peer_id, bool sync)
      {
@@ -718,7 +737,7 @@ index cdf1fb6..f4a4da4 100644
  
          nla_nest_end(msg, attr);
  
-@@ -493,8 +517,8 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -493,8 +523,8 @@ class GeNL : public RC<thread_unsafe_refcount>
      }
  
      /**
@@ -729,7 +748,7 @@ index cdf1fb6..f4a4da4 100644
       *
       * @return int multicast group id
       */
-@@ -502,7 +526,7 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -502,7 +532,7 @@ class GeNL : public RC<thread_unsafe_refcount>
      {
          int ret = 1;
          struct mcast_handler_args grp = {
@@ -738,7 +757,7 @@ index cdf1fb6..f4a4da4 100644
              .id = -ENOENT,
          };
          NlMsgPtr msg_ptr(nlmsg_alloc(), nlmsg_free);
-@@ -514,7 +538,7 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -514,7 +544,7 @@ class GeNL : public RC<thread_unsafe_refcount>
          int ctrlid = genl_ctrl_resolve(sock, "nlctrl");
  
          genlmsg_put(msg, 0, 0, ctrlid, 0, 0, CTRL_CMD_GETFAMILY, 0);
@@ -747,7 +766,7 @@ index cdf1fb6..f4a4da4 100644
  
          send_netlink_message(msg);
  
-@@ -590,11 +614,11 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -590,11 +620,11 @@ class GeNL : public RC<thread_unsafe_refcount>
                             });
      }
  
@@ -761,7 +780,7 @@ index cdf1fb6..f4a4da4 100644
          return msg_ptr;
  
      nla_put_failure:
-@@ -639,7 +663,7 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -639,7 +669,7 @@ class GeNL : public RC<thread_unsafe_refcount>
          struct genlmsghdr *gnlh = static_cast<genlmsghdr *>(
              nlmsg_data(reinterpret_cast<const nlmsghdr *>(nlmsg_hdr(msg))));
          struct nlmsghdr *nlh = nlmsg_hdr(msg);
@@ -770,7 +789,7 @@ index cdf1fb6..f4a4da4 100644
  
          if (!genlmsg_valid_hdr(nlh, 0))
          {
-@@ -647,7 +671,7 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -647,7 +677,7 @@ class GeNL : public RC<thread_unsafe_refcount>
              return NL_SKIP;
          }
  
@@ -779,7 +798,7 @@ index cdf1fb6..f4a4da4 100644
          {
              OPENVPN_LOG("received bogus data from ovpn-dco");
              return NL_SKIP;
-@@ -655,91 +679,94 @@ class GeNL : public RC<thread_unsafe_refcount>
+@@ -655,91 +685,94 @@ class GeNL : public RC<thread_unsafe_refcount>
  
          switch (gnlh->cmd)
          {

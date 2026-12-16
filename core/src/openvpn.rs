@@ -143,7 +143,7 @@ struct Plan {
 
 /// A comment line that tells the OpenVPN 3 client (openvpn3_client.rs) not to
 /// use the kernel offload (DCO) for this profile.
-const NO_OFFLOAD: &str = "# mustela: no-dco";
+pub(crate) const NO_OFFLOAD: &str = "# mustela: no-dco";
 
 fn valid_mode(mode: &str) -> bool { mode == "default" || dns::valid_mode(mode) }
 

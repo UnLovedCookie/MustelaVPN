@@ -90,12 +90,9 @@ pub fn run(engine: Engine) -> i32 {
     let mut input = std::io::stdin().lock();
     let Some(profile) = read_profile(&mut input) else { return 1; };
     drop(input);
-    // The Linux kernel offload (ovpn) carries UDP only, and servers that push
-    // no peer-id (VPN Gate's SoftEther) cannot use it.
-    let dco = cfg!(unix)
-        && !profile.lines().any(|line| {
-            (line.starts_with("remote ") && line.ends_with(" tcp-client")) || line == "# mustela: no-dco"
-        });
+    // The Linux kernel offload (ovpn) carries both UDP and TCP sessions.
+    // Servers that push no peer-id (VPN Gate's SoftEther) cannot use it.
+    let dco = cfg!(unix) && !profile.lines().any(|line| line == crate::openvpn::NO_OFFLOAD);
     let Ok(profile) = CString::new(profile) else { return 1; };
     if crate::sys::install_stop_handler(stop_signal).is_err() { return 1; }
     // Standard input reaches its end when the service disconnects or exits.

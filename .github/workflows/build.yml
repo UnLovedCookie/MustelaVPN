@@ -105,7 +105,9 @@ jobs:
         if: steps.changes.outputs.tunnel == 'true'
         run: |
           sudo modprobe ovpn 2>/dev/null || true
-          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela-service"
+          for protocol in udp tcp; do
+            sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela-service" "$protocol"
+          done
       - name: Package and test the AppImage
         if: github.event_name != 'pull_request'
         env:

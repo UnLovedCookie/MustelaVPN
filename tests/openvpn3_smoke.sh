@@ -2,6 +2,13 @@
 # Run inside a disposable mount and network namespace, as root.
 set -euo pipefail
 binary=$1
+# udp (default) or tcp. Both use the kernel offload where ovpn is loaded.
+protocol=${2:-udp}
+case $protocol in
+    udp) server_proto=udp4 client_proto=udp4 ;;
+    tcp) server_proto=tcp4-server client_proto=tcp-client ;;
+    *) printf 'Unknown protocol %s\n' "$protocol"; exit 2 ;;
+esac
 mount -t tmpfs tmpfs /run
 mount -t sysfs sysfs /sys
 mkdir -m 0700 /run/mustela-openvpn
@@ -55,7 +62,7 @@ for peer in server client; do
     openssl x509 -req -in "$work/$peer.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key"         -CAcreateserial -days 1 -extfile "$work/$peer.ext" -out "$work/$peer.crt" 2>/dev/null
 done
 
-ip netns exec mustela-smoke openvpn --local 192.0.2.1 --proto udp4 --port 1194     --dev smoke-tun --dev-type tun --topology subnet --server 10.67.0.0 255.255.255.0     --dh none --ca "$work/ca.crt" --cert "$work/server.crt" --key "$work/server.key"     --disable-dco --push 'dhcp-option DNS 10.67.0.1' --verb 3 > "$work/server.log" 2>&1 &
+ip netns exec mustela-smoke openvpn --local 192.0.2.1 --proto $server_proto --port 1194     --dev smoke-tun --dev-type tun --topology subnet --server 10.67.0.0 255.255.255.0     --dh none --ca "$work/ca.crt" --cert "$work/server.crt" --key "$work/server.key"     --disable-dco --push 'dhcp-option DNS 10.67.0.1' --verb 3 > "$work/server.log" 2>&1 &
 server=$!
 for _ in $(seq 1 30); do
     if grep -q 'Initialization Sequence Completed' "$work/server.log"; then break; fi
@@ -64,7 +71,7 @@ for _ in $(seq 1 30); do
 done
 
 {
-    printf '%s\n' client 'dev mustela0' 'dev-type tun' nobind 'remote-cert-tls server' 'tls-version-min 1.2' 'redirect-gateway def1' 'remote 192.0.2.1 1194 udp4'
+    printf '%s\n' client 'dev mustela0' 'dev-type tun' nobind 'remote-cert-tls server' 'tls-version-min 1.2' 'redirect-gateway def1' "remote 192.0.2.1 1194 $client_proto"
     for item in ca:ca.crt cert:client.crt key:client.key; do
         printf '<%s>\n' "${item%%:*}"
         cat "$work/${item#*:}"
