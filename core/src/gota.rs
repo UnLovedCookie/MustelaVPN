@@ -476,13 +476,15 @@ pub fn stop() -> Result<(), String> {
 /// Where and how long to wait for each handshake initiation. WireGuard sends
 /// one initiation and resends it only after 5 s, so a single lost packet used
 /// to cost the whole wait (2.5 s per WARP port, 9 s for one endpoint). A
-/// handshake normally completes in 70 to 500 ms, so first try each endpoint
-/// briefly, resending to the next one (or again to the only one), then wait
-/// longer for a slow network.
+/// handshake normally completes in 60 to 150 ms (500 ms at worst on the
+/// laptop), so first try each endpoint briefly, resending to the next one (or
+/// again to the only one), then wait longer for a slow network. Right after a
+/// disconnect WARP sometimes ignores the first two ports' initiations while
+/// the third answers at once, so its ports get 500 ms each.
 fn handshake_attempts(endpoints: &[std::net::SocketAddr]) -> Vec<(std::net::SocketAddr, Duration)> {
-    let quick = Duration::from_millis(800);
     if let [only] = endpoints {
-        return vec![(*only, quick), (*only, Duration::from_millis(1500)), (*only, Duration::from_secs(6))];
+        return vec![(*only, Duration::from_millis(800)), (*only, Duration::from_millis(1500)), (*only, Duration::from_secs(6))];
     }
-    endpoints.iter().map(|e| (*e, quick)).chain(endpoints.iter().map(|e| (*e, Duration::from_millis(2500)))).collect()
+    endpoints.iter().map(|e| (*e, Duration::from_millis(500)))
+        .chain(endpoints.iter().map(|e| (*e, Duration::from_millis(2500)))).collect()
 }
