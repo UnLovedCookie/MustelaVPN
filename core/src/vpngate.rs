@@ -229,26 +229,35 @@ pub(crate) fn regions() -> Result<String, String> {
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
-/// Servers where encrypted DNS setup failed. Some VPN Gate servers block the
-/// encrypted resolvers, so later connects skip them for a while.
-static DNS_FAILED: std::sync::Mutex<Vec<(Ipv4Addr, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
-const DNS_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+/// Servers that failed recently: encrypted DNS did not work through them
+/// (some block the encrypted resolvers), or they did not connect or forward
+/// traffic. Later connects, and Automatic, skip them for a while, so a retry
+/// does not spend another 10 s or more on the same dead server.
+static FAILED: std::sync::Mutex<Vec<(Ipv4Addr, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// Remembers that `ip` failed. Returns true when it was not already known to
+/// fail, so another server is worth trying.
+fn remember_failure(ip: Ipv4Addr) -> bool {
+    let Ok(mut failed) = FAILED.lock() else { return false; };
+    failed.retain(|(_, when)| when.elapsed() < RETRY_AFTER);
+    if failed.iter().any(|(known, _)| *known == ip) { return false; }
+    failed.push((ip, std::time::Instant::now()));
+    true
+}
 
 /// Records that encrypted DNS failed on the server of session `uuid`.
 /// Returns true when that server was not already known to fail, so another
 /// server is worth trying.
 pub(crate) fn record_dns_failure(uuid: &str) -> bool {
     let Some(ip) = crate::openvpn::connected_gateway(uuid) else { return false; };
-    let Ok(mut failed) = DNS_FAILED.lock() else { return false; };
-    failed.retain(|(_, when)| when.elapsed() < DNS_RETRY_AFTER);
-    if failed.iter().any(|(known, _)| *known == ip) { return false; }
-    crate::diagnostic("WARN", &format!("Encrypted DNS failed on VPN Gate server {ip}; skipping it for 30 minutes."));
-    failed.push((ip, std::time::Instant::now()));
-    true
+    let first = remember_failure(ip);
+    if first { crate::diagnostic("WARN", &format!("Encrypted DNS failed on VPN Gate server {ip}; skipping it for 30 minutes.")); }
+    first
 }
 
-fn dns_failed(ip: Ipv4Addr) -> bool {
-    DNS_FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, when)| *known == ip && when.elapsed() < DNS_RETRY_AFTER))
+fn recently_failed(ip: Ipv4Addr) -> bool {
+    FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, when)| *known == ip && when.elapsed() < RETRY_AFTER))
 }
 
 /// Servers to try for a region and protocol (udp, tcp or auto), fastest
@@ -268,7 +277,7 @@ fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> V
 fn working(list: Vec<Server>, region: &str, protocol: &str) -> Vec<Server> {
     let matching: Vec<Server> = list.into_iter().filter(|server| (region == "auto" || server.country == region)
         && (protocol == "auto" || server.protocol() == protocol)).collect();
-    let working: Vec<Server> = matching.iter().filter(|server| !dns_failed(server.ip)).cloned().collect();
+    let working: Vec<Server> = matching.iter().filter(|server| !recently_failed(server.ip)).cloned().collect();
     if working.is_empty() { matching } else { working }
 }
 
@@ -331,6 +340,7 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
                 if cancelled || entry.is_none() { crate::kill_switch::after_disconnect()?; }
                 if cancelled { crate::layer::close(); return Err(error); }
                 crate::diagnostic("WARN", &format!("VPN Gate server {} failed: {error}", server.ip));
+                remember_failure(server.ip);
                 last = error;
             }
         }
