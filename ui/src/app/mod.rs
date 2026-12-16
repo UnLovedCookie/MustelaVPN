@@ -250,8 +250,24 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
         "vpngate" => "https://www.vpngate.net/en/about_abuse.aspx",
         "quad9" => "https://quad9.net/privacy/policy/",
         "adguard" => "https://adguard-dns.io/en/privacy.html",
+        "controld" => "https://docs.controld.com/docs/free-dns",
+        "cloudflare" => "https://developers.cloudflare.com/1.1.1.1/privacy/public-dns-resolver/",
         _ => return None,
     })
+}
+
+const DNS_PROVIDERS: [&str; 6] = ["auto", "quad9", "adguard", "controld", "cloudflare", "default"];
+
+fn dns_title(id: &str) -> &'static str {
+    match id {
+        "auto" => "Automatic DNS",
+        "quad9" => "Quad9",
+        "adguard" => "AdGuard DNS",
+        "controld" => "Control D",
+        "cloudflare" => "Cloudflare 1.1.1.1",
+        "default" => "VPN Default",
+        _ => "Encrypted DNS",
+    }
 }
 
 fn provider_title(id: &str) -> &'static str {
@@ -302,7 +318,7 @@ pub fn route_summary(provider: &str, options: &str) -> String {
     let name = |key: &str| -> String {
         match key {
             "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
-            "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth", "quad9" => "Quad9", "adguard" => "AdGuard",
+            "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth",
             "h3" => "DoH3", "doq" => "DoQ", _ => "",
         }.to_owned()
     };
@@ -311,7 +327,10 @@ pub fn route_summary(provider: &str, options: &str) -> String {
     let dns = field(2);
     let resolver = if dns.is_empty() || dns == "default" { "VPN Default".to_owned() } else {
         let mut parts = dns.split('-');
-        format!("{} {}", name(parts.next().unwrap_or("")), name(parts.next().unwrap_or("")))
+        let id = parts.next().unwrap_or("");
+        let title = if id == "adguard" { "AdGuard" } else { dns_title(id) };
+        let protocol = name(parts.next().unwrap_or(""));
+        if protocol.is_empty() { title.to_owned() } else { format!("{title} {protocol}") }
     };
     let provider_name = if provider == AUTO { "Automatic".to_owned() } else { let n = name(provider); if n.is_empty() { provider.to_owned() } else { n } };
     let entry_name = match entry { "masque" => "Warp Masque".to_owned(), "stealth" => "Proton Stealth".to_owned(), other => name(other) };
@@ -347,7 +366,7 @@ impl App {
         waker.set_context(Some(ctx.clone()));
         if let Some(tray) = &tray { tray.set_waker(waker.clone()); }
         let mut dns_provider = settings.text("dnsProfile", "quad9");
-        if !["default", "quad9", "adguard"].contains(&dns_provider.as_str()) { dns_provider = "quad9".into(); }
+        if !DNS_PROVIDERS.contains(&dns_provider.as_str()) { dns_provider = "quad9".into(); }
         let mut app = Self {
             ctx: ctx.clone(),
             smoke,

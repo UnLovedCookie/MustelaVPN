@@ -1,5 +1,6 @@
 //! Loopback-only DNS forwarder for systemd-resolved or the Windows DNS client.
-use crate::dns_transport::{ProtocolKind, Upstream};
+use crate::dns_transport::{ProtocolKind, Resolver, Upstream, RESOLVERS};
+use futures::{stream::FuturesUnordered, StreamExt};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex, RwLock};
@@ -10,23 +11,73 @@ pub const ADDRESS: &str = "127.0.0.2:5053";
 // The Windows DNS client only queries port 53.
 #[cfg(windows)]
 pub const ADDRESS: &str = "127.0.0.2:53";
-#[derive(Clone, Copy)]
-struct Transport { provider: i32, protocol: i32, fallback: bool }
-fn transport(mode: &str) -> Option<Transport> {
-    let (provider, protocol) = mode.split_once('-').unwrap_or(("quad9",mode));
-    let provider = match provider {"quad9"=>0,"adguard"=>1,_=>return None};
-    let (protocol, fallback) = match protocol {
-        "h3"=>(0,false), "auto"|"h3-fallback"=>(0,true), "h2"=>(2,false),
-        "doq"=>(3,false), "doq-fallback"=>(3,true), _=>return None,
-    };
-    Some(Transport {provider,protocol,fallback})
+struct Transport {
+    provider: &'static str,
+    protocol: ProtocolKind,
+    fallback: bool,
 }
+
+impl Transport {
+    fn compatible(&self, resolver: &Resolver) -> bool {
+        (self.provider == "auto" || self.provider == resolver.id) && resolver.supports(self.protocol)
+    }
+}
+
+fn transport(mode: &str) -> Option<Transport> {
+    let (provider, kind) = match mode {
+        "h3" | "auto" | "h3-fallback" | "h2" | "doq" | "doq-fallback" => ("quad9", mode),
+        _ => mode.split_once('-')?,
+    };
+    let (protocol, fallback) = match kind {
+        "h3" => (ProtocolKind::H3, false),
+        "auto" | "h3-fallback" => (ProtocolKind::H3, true),
+        "h2" => (ProtocolKind::H2, false),
+        "doq" => (ProtocolKind::Doq, false),
+        "doq-fallback" => (ProtocolKind::Doq, true),
+        _ => return None,
+    };
+    let provider = if provider == "auto" {
+        "auto"
+    } else {
+        RESOLVERS.iter().find(|resolver| resolver.id == provider && resolver.supports(protocol))?.id
+    };
+    Some(Transport { provider, protocol, fallback })
+}
+
 pub fn valid_mode(mode: &str) -> bool { transport(mode).is_some() }
+
+pub(crate) fn valid_status_resolver(mode: &str, winner: Option<&str>) -> bool {
+    let Some(transport) = transport(mode) else { return false; };
+    match (transport.provider, winner) {
+        ("auto", Some(winner)) => RESOLVERS.iter().any(|resolver| {
+            resolver.id == winner && transport.compatible(resolver)
+        }),
+        (provider, None) => provider != "auto",
+        _ => false,
+    }
+}
 
 fn example_query() -> Vec<u8> {
     vec![0x54,0x51,1,0,0,1,0,0,0,0,0,0,7,b'e',b'x',b'a',b'm',b'p',b'l',b'e',
          3,b'c',b'o',b'm',0,0,1,0,1]
 }
+fn check_probe(reply: &[u8], query: &[u8]) -> Result<(), String> {
+    let end = query.len();
+    if reply.len() < end || reply[..2] != query[..2] || reply[2] & 0xfa != 0x80
+        || reply[4..6] != [0, 1] || reply[12..end] != query[12..]
+    {
+        return Err("Invalid or truncated DNS probe response.".into());
+    }
+    let rcode = reply[3] & 15;
+    if rcode != 0 { return Err(format!("DNS probe returned rcode {rcode}.")); }
+    if reply[6..8] == [0, 0] { return Err("DNS probe returned no answer.".into()); }
+    let complete_answer = skip_name(reply, end)
+        .and_then(|record| u16_at(reply, record + 8).map(|length| record + 10 + length))
+        .is_some_and(|end| end <= reply.len());
+    if !complete_answer { return Err("Incomplete DNS probe answer.".into()); }
+    Ok(())
+}
+
 fn u16_at(data: &[u8], p: usize) -> Option<usize> {
     Some(u16::from_be_bytes([*data.get(p)?, *data.get(p+1)?]) as usize)
 }
@@ -138,40 +189,43 @@ impl Forwarder {
             self.stats.h3.load(Ordering::Relaxed), self.stats.h2.load(Ordering::Relaxed),
             self.stats.doq.load(Ordering::Relaxed), self.stats.errors.load(Ordering::Relaxed));
     }
-    pub fn select(&self, device: &'static str, mode: &str) -> Result<(), String> {
-        let transport=transport(mode).ok_or("Invalid DNS mode.")?;
-        let generation=self.generation.fetch_add(1,Ordering::Relaxed)+1;
-        let primary = match transport.protocol {
-            3 => ProtocolKind::Doq,
-            2 => ProtocolKind::H2,
-            _ => ProtocolKind::H3,
-        };
-        // Over Proton Stealth every packet already crosses TCP, and QUIC's
-        // handshake stalled there (HTTP/3 used its whole 2.3 s through a far
-        // server). Start on HTTPS/2 with its full budget instead.
-        let (primary, fallback) = if matches!(primary, ProtocolKind::H3) && crate::gota::over_stealth() {
+    /// Probes each eligible resolver through the tunnel, then installs the
+    /// winner with its warmed connection pool.
+    pub fn select(&self, device: &'static str, mode: &str) -> Result<&'static str, String> {
+        let transport = transport(mode).ok_or("Invalid DNS mode.")?;
+        // Through Proton Stealth, HTTP/2 avoids a stalled QUIC handshake over TCP.
+        let (protocol, fallback) = if matches!(transport.protocol, ProtocolKind::H3) && crate::gota::over_stealth() {
             (ProtocolKind::H2, false)
-        } else { (primary, transport.fallback) };
+        } else {
+            (transport.protocol, transport.fallback)
+        };
         let ipv6 = crate::openvpn::active().is_none();
-        let upstream = Arc::new(Upstream::new(device, transport.provider == 1, ipv6, primary, fallback));
-        *self.selection.write().unwrap()=Some(Selection {upstream,device,generation});
-        Ok(())
-    }
-    pub fn probe(&self) -> Result<(), String> {
-        let chosen = self.selection.read().unwrap().clone().ok_or("No encrypted DNS upstream is configured.")?;
         let query = example_query();
-        let (reply, _) = chosen.upstream.query(&query)
-            .map_err(|error| format!("Encrypted upstream on {} failed: {error}", chosen.device))?;
-        if reply.len() < 12 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 || reply[3] & 15 != 0 {
-            let rcode=reply.get(3).map(|byte| byte & 15);
-            return Err(match rcode {
-                Some(5) => format!("Encrypted upstream on {} refused the DNS probe (REFUSED, rcode 5).", chosen.device),
-                Some(2) => format!("Encrypted upstream on {} failed to resolve the DNS probe (SERVFAIL, rcode 2).", chosen.device),
-                Some(code) if code != 0 => format!("Encrypted upstream on {} returned DNS rcode {code}.", chosen.device),
-                _ => format!("Encrypted upstream on {} returned an invalid DNS probe response.", chosen.device),
-            });
-        }
-        Ok(())
+        let (resolver, upstream) = crate::control_http::runtime()?.block_on(async {
+            let mut pending: FuturesUnordered<_> = RESOLVERS.into_iter()
+                .filter(|resolver| transport.compatible(resolver))
+                .map(|resolver| {
+                    let query = &query;
+                    async move {
+                        let upstream = Upstream::new(device, resolver, ipv6, protocol, fallback);
+                        let result = upstream.query_async(query).await
+                            .and_then(|(reply, _)| check_probe(&reply, query));
+                        (resolver.id, upstream, result)
+                    }
+                }).collect();
+
+            let mut errors = Vec::new();
+            while let Some((resolver, upstream, result)) = pending.next().await {
+                match result {
+                    Ok(()) => return Ok((resolver, upstream)),
+                    Err(error) => errors.push(format!("{resolver}: {error}")),
+                }
+            }
+            Err(format!("Encrypted DNS probe on {device} failed: {}", errors.join("; ")))
+        })?;
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.selection.write().unwrap() = Some(Selection { upstream: Arc::new(upstream), device, generation });
+        Ok(resolver)
     }
     pub fn clear(&self) { *self.selection.write().unwrap()=None; }
     pub fn start() -> Result<Self,String> {
@@ -277,11 +331,45 @@ mod tests {
     }
     #[test] fn fallback_is_explicit_and_provider_scoped() {
         let doq=transport("adguard-doq").unwrap();
-        assert_eq!((doq.provider,doq.protocol,doq.fallback),(1,3,false));
+        assert_eq!(doq.provider, "adguard");
+        assert!(matches!(doq.protocol, ProtocolKind::Doq));
+        assert!(!doq.fallback);
         assert!(transport("adguard-doq-fallback").unwrap().fallback);
         assert!(transport("quad9-h3-fallback").unwrap().fallback);
         assert!(!valid_mode("quad9-udp"));
     }
+    #[test]
+    fn probe_requires_a_matching_complete_answer() {
+        let query = example_query();
+        let mut reply = query.clone();
+        reply[2] = 0x81;
+        assert!(check_probe(&reply, &query).is_err());
+        reply[7] = 1;
+        reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1]);
+        assert!(check_probe(&reply, &query).is_ok());
+        assert!(check_probe(&reply[..reply.len() - 1], &query).is_err());
+        reply[12] = 6;
+        assert!(check_probe(&reply, &query).is_err());
+    }
+
+    #[test]
+    fn automatic_dns_filters_resolvers_by_protocol() {
+        let eligible = |mode| {
+            let transport = transport(mode).unwrap();
+            RESOLVERS.iter().filter(|resolver| transport.compatible(resolver))
+                .map(|resolver| resolver.id).collect::<Vec<_>>()
+        };
+        assert_eq!(eligible("auto-h3"), ["quad9", "adguard", "controld", "cloudflare"]);
+        assert_eq!(eligible("auto-doq-fallback"), ["quad9", "adguard", "controld"]);
+        assert_eq!(eligible("doq-fallback"), ["quad9"]);
+        assert!(!valid_mode("cloudflare-doq"));
+        assert!(!valid_mode("unknown-h3"));
+        assert!(valid_status_resolver("auto-doq", Some("controld")));
+        assert!(!valid_status_resolver("auto-doq", Some("cloudflare")));
+        assert!(!valid_status_resolver("auto-doq", None));
+        assert!(valid_status_resolver("quad9-h3", None));
+    }
+
     #[test] fn edns_udp_budget_is_bounded() {
         let mut q = example_query();
         assert_eq!(udp_limit(&q, q.len()), 512);
