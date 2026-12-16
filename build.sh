@@ -23,8 +23,8 @@ if [ -n "${MUSTELA_UPDATE_CRATE:-}" ]; then
     cargo update --manifest-path "$manifest" -p "$MUSTELA_UPDATE_CRATE"
 fi
 if [ -n "${MUSTELA_BUILD_JOBS:-}" ]; then
-    cmake --build build --target mustela mustela-service --parallel "$MUSTELA_BUILD_JOBS"
+    cmake --build build --target mustela --parallel "$MUSTELA_BUILD_JOBS"
 else
-    cmake --build build --target mustela mustela-service --parallel
+    cmake --build build --target mustela --parallel
 fi
 printf '\nRun: ./build/mustela 2>&1 | tee mustela-run.log\n'

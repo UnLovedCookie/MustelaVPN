@@ -2,7 +2,7 @@
 //! section that earlier builds wrote, so existing settings carry over.
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub struct Settings {
     path: PathBuf,
@@ -14,7 +14,6 @@ impl Settings {
         let values = fs::read_to_string(&path).map(|text| parse(&text)).unwrap_or_default();
         Self { path, values }
     }
-    pub fn path(&self) -> &Path { &self.path }
     pub fn string(&self, key: &str) -> Option<&str> { self.values.get(key).map(String::as_str) }
     pub fn text(&self, key: &str, default: &str) -> String { self.string(key).unwrap_or(default).to_owned() }
     pub fn flag(&self, key: &str, default: bool) -> bool {
@@ -27,10 +26,6 @@ impl Settings {
         self.save();
     }
     pub fn set_flag(&mut self, key: &str, value: bool) { self.set(key, if value { "true" } else { "false" }); }
-    pub fn insert_all(&mut self, values: impl IntoIterator<Item = (String, String)>) {
-        self.values.extend(values);
-        self.save();
-    }
 
     /// Writes a temporary file and renames it over settings.ini.
     pub fn save(&self) -> bool {
@@ -42,7 +37,7 @@ impl Settings {
     }
 }
 
-pub fn parse(text: &str) -> BTreeMap<String, String> {
+fn parse(text: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     let mut general = true;
     for line in text.lines() {

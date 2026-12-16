@@ -198,11 +198,12 @@ pub fn start(request: &str) -> Result<(), String> {
     launch(provider, mode, None)
 }
 
-/// `wireguard-layer <provider> <address,...>`: a WireGuard entry layer that
+/// `wireguard-layer proton <address,...>`: a Proton Stealth entry layer that
 /// carries only the connection to the next VPN's servers at those addresses.
 pub fn start_layer(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
-    let provider = fields.next().and_then(Provider::from_id).ok_or("Invalid WireGuard provider")?;
+    let provider = fields.next().and_then(Provider::from_id).filter(|p| *p == Provider::Proton)
+        .ok_or("Only Proton Stealth runs as a WireGuard entry layer.")?;
     let (Some(list), None) = (fields.next(), fields.next()) else { return Err("Invalid layer request.".into()); };
     launch(provider, "default", Some(layer_addresses(list)?))
 }
@@ -233,7 +234,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         endpoint.ip().is_multicast() || matches!(endpoint, SocketAddr::V6(addr) if addr.scope_id() != 0) {
         return Err("Invalid WireGuard endpoint.".into());
     }
-    let mut peer = Peer::new(public_key.clone()).with_endpoint(endpoint)
+    let mut peer = Peer::new(public_key).with_endpoint(endpoint)
         .with_allowed_ips(["0.0.0.0/0".parse::<IpNetwork>().unwrap(), "::/0".parse().unwrap()]);
     if let Some(psk) = get("PresharedKey") { peer = peer.with_preshared_key(key(psk)?); }
     if let Some(seconds) = get("PersistentKeepalive") {

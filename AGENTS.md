@@ -12,7 +12,8 @@ Read `docs/ARCHITECTURE.md` first. It shows where each part lives.
 
 ## Conventions
 
-- Most logic is Rust in `core/`. The egui interface in `ui/src/app.rs` only calls `invoke(action, ...)`.
+- Most logic is Rust in `core/`. The egui interface in `ui/src/app/` only calls `invoke(action, ...)`. `service/` is a thin executable around the core.
+- Keep C++ to `service/openvpn3.cpp`, the OpenVPN 3 Core adapter. Put anything else, such as parsing, files or process control, in Rust (`core/src/openvpn3_client.rs`).
 - OS-specific code goes in `core/src/sys/`, not in shared modules.
 - `Cargo.lock` pins every crate, so builds and CI caches stay reproducible. Commit it when it changes, and update crates on purpose with `cargo update`.
 - Do not commit binaries, provider profiles or keys.

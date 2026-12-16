@@ -154,7 +154,7 @@ fn service_list() -> Result<Vec<(Server, String)>, String> {
     let fresh = fs::metadata(&file).and_then(|meta| meta.modified()).ok()
         .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < FRESH);
     if !fresh {
-        match crate::kill_switch::control_get(RESOURCE).and_then(|text| parse(&text).map(|_| text)) {
+        match crate::control_http::control_get(RESOURCE).and_then(|text| parse(&text).map(|_| text)) {
             Ok(text) => user::write_private(&file, text.as_bytes())?,
             Err(error) => {
                 crate::attempt::check()?;
@@ -203,7 +203,7 @@ fn parse_summary(text: &str) -> Vec<Server> {
 }
 
 fn servers() -> Result<Vec<Server>, String> {
-    let text = crate::kill_switch::read_service_data(RESOURCE)?;
+    let text = crate::control::read_service_data(RESOURCE)?;
     let list = parse_summary(&text);
     if list.is_empty() { return Err("VPN Gate listed no usable servers.".into()); }
     Ok(list)
@@ -318,7 +318,7 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
     for server in list {
         if let Err(error) = crate::attempt::check() { crate::layer::close(); return Err(error); }
         let attempt = crate::layer::firewall(entry, "vpngate", server.protocol(), &[server.endpoint()], guard)
-            .and_then(|()| crate::kill_switch::request(&format!("openvpn-vpngate {mode} {}", server.ip)));
+            .and_then(|()| crate::control::request(&format!("openvpn-vpngate {mode} {}", server.ip)));
         match attempt {
             Ok(()) => {
                 let (uuid, _) = crate::openvpn::active().ok_or("OpenVPN stopped during activation.")?;
@@ -354,7 +354,7 @@ pub(crate) fn status() -> (State, String) {
 pub(crate) fn location() -> Option<String> {
     let (uuid, _) = crate::openvpn::active()?;
     let ip = crate::openvpn::connected_gateway(&uuid)?;
-    let text = crate::kill_switch::read_service_data(RESOURCE).ok()?;
+    let text = crate::control::read_service_data(RESOURCE).ok()?;
     parse_summary(&text).into_iter().find(|server| server.ip == ip).map(|server| server.country_name)
 }
 

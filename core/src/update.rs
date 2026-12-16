@@ -1,6 +1,6 @@
 //! Downloads release assets from the configured repository and verifies the
 //! digest published by GitHub before making them available to the desktop.
-use crate::{json, kill_switch, sys};
+use crate::{json, sys};
 use std::{fs, path::PathBuf, sync::Mutex};
 #[cfg(unix)]
 use std::path::Path;
@@ -115,7 +115,7 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
 
 pub(crate) fn download(tag: &str, kind: &str) -> Result<PathBuf, String> {
     let name = asset_name(tag, kind)?;
-    let path = PathBuf::from(kill_switch::read_service_data(&format!("release-download {kind} {tag}"))?);
+    let path = PathBuf::from(crate::control::read_service_data(&format!("release-download {kind} {tag}"))?);
     if path != sys::path(CACHE).join(name) { return Err("Unexpected update cache path.".into()); }
     Ok(path)
 }
@@ -156,7 +156,7 @@ pub(crate) fn apply_service_update(package: &std::path::Path) -> Result<(), Stri
     if package.parent() != Some(cache.as_path()) || asset_name(tag, "service").ok().as_deref() != Some(name) {
         return Err("The service package is not in the Mustela VPN update cache.".into());
     }
-    let owner = kill_switch::owner().ok_or("The Mustela VPN service has no authorized user.")?;
+    let owner = crate::control::owner().ok_or("The Mustela VPN service has no authorized user.")?;
     sys::start_service_update(package, &owner)
 }
 
@@ -167,8 +167,8 @@ pub(crate) fn update_service_to_desktop() -> Result<String, String> {
     let installed = || fs::read_to_string(sys::path(crate::routing_service::VERSION))
         .map(|text| text.trim().to_owned()).unwrap_or_default();
     if installed() == running { return Ok("The Mustela VPN service is up to date.".into()); }
-    if !kill_switch::available() { return Err("The Mustela VPN service is not running.".into()); }
-    kill_switch::request(&format!("service-update v{running}"))?;
+    if !crate::control::available() { return Err("The Mustela VPN service is not running.".into()); }
+    crate::control::request(&format!("service-update v{running}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(500));

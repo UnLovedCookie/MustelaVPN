@@ -207,7 +207,7 @@ impl Forwarder {
                     }
                     Err(error) => {
                         let mut last=last_error.lock().unwrap();
-                        if last.map_or(true,|time|time.elapsed()>=Duration::from_secs(5)){
+                        if last.is_none_or(|time|time.elapsed()>=Duration::from_secs(5)){
                             eprintln!("Mustela VPN upstream DNS on {}: {error}",chosen.device);
                             *last=Some(Instant::now());
                         }

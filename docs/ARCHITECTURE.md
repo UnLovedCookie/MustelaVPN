@@ -1,55 +1,58 @@
 # Mustela VPN architecture
 
-Mustela VPN is a desktop app and a privileged service. Most logic is Rust in `core/`, which builds one static library that both executables link.
+Mustela VPN is a desktop app and a privileged service, both Rust. Nearly all logic is in the `core/` crate, which both executables use. The only C++ is the small OpenVPN 3 Core adapter in `service/openvpn3.cpp`.
 
 ```
-mustela (egui desktop, user)  ──mustela_request()──>  core (Rust, in-process)
-                                                       │ kill_switch::request(...)
+mustela (egui desktop, user)  ──mustela_core::invoke()──>  core (Rust, in-process)
+                                                       │ control::request(...)
                                                        ▼
 mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe (Windows)
    │ routing_service::serve: firewall, routes, DNS forwarder, tunnels
    ├─ GotaTun (WireGuard: WARP, Proton)          core/src/gota.rs
    │    └─ over TLS for Proton Stealth           core/src/stealth.rs
    ├─ CONNECT-IP over QUIC (WARP MASQUE)        core/src/connect_ip.rs, masque.rs
-   └─ OpenVPN 3 client (Riseup, VPN Gate)        ui/openvpn3*.cpp, core/src/openvpn.rs
+   └─ OpenVPN 3 client (Riseup, VPN Gate)        core/src/openvpn.rs, openvpn3_client.rs, service/openvpn3.cpp
 ```
 
 ## Executables
 
 | | Linux | Windows |
 |---|---|---|
-| Desktop | `mustela` from `ui/src` (egui, built by Cargo) | `mustela.exe`, same source |
-| Service | `mustela-service` from `ui/service_main.cpp`, run by systemd as `--dns-router` | `mustela-service.exe`, same source, run by the SCM as `--dns-router` |
+| Desktop | `mustela` from `ui/` (egui) | `mustela.exe`, same source |
+| Service | `mustela-service` from `service/`, run by systemd as `--dns-router` | `mustela-service.exe`, same source, run by the SCM as `--dns-router` |
 | OpenVPN 3 client | the service re-runs itself with `--openvpn3-client` | same |
+
+Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds OpenVPN 3 Core: it fetches the source, applies the per-platform overlays, builds `service/openvpn3.cpp` into a static library, and hands the link line to `service/build.rs`. A plain `cargo build` works too and gives a service without the OpenVPN 3 client.
 
 ## Where things live
 
 | Path | What it does |
 |---|---|
-| `core/src/lib.rs` | C entry points (`mustela_request`, `mustela_headless`) and the desktop actions: connect, disconnect, status, updates |
+| `core/src/lib.rs` | `invoke` (the desktop's one entry point), `run_service` (the service's modes) and the desktop actions: connect, disconnect, status, updates |
 | `core/src/routing_service.rs` | The service loop: accepts requests and owns DNS and tunnel state |
-| `core/src/kill_switch.rs` | Request protocol between desktop and service, and the firewall rules |
+| `core/src/control.rs` | The request channel between desktop and service: sending requests, the service's listener, and which module handles each request |
+| `core/src/kill_switch.rs` | The firewall rules (nftables, or WFP on Windows) and the kill switch states |
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
-| `core/src/riseup.rs`, `openvpn.rs` | Riseup gateway discovery, certificates and the OpenVPN lifecycle |
+| `core/src/riseup.rs`, `riseup_pem.rs`, `openvpn.rs` | Riseup gateway discovery, credential checks (pure Rust, no OpenSSL) and the OpenVPN lifecycle |
 | `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
 | `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE or Proton Stealth entry layer on its own adapter that carries only the exit VPN's connection |
 | `core/src/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |
 | `core/src/auto.rs` | The Automatic provider: compares every provider's fastest server and picks the provider, region and protocol |
 | `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP setup, WireGuard profiles, and the WireGuard and MASQUE tunnels |
-| `core/src/proton.rs`, `stealth.rs` | Proton guest sign-in, server list and profiles, and Stealth (WireGuard over TLS, TunSafe framing) as GotaTun's outer transport |
+| `core/src/proton/`, `stealth.rs` | Proton: the API and profiles (`mod.rs`), the cached guest session (`guest.rs`), server choice (`servers.rs`), the local agent sign-in and certificate refresh (`agent.rs`), and Stealth (WireGuard over TLS, TunSafe framing) as GotaTun's outer transport |
 | `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not, except GitHub update checks and downloads (GitHub blocks Tor) |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
-| `ui/src/` | The egui desktop app. `app.rs` is the window and holds no VPN logic: everything goes through `invoke()`. `widgets.rs` and `theme.rs` draw the controls, `tray.rs` the tray icon, `wake.rs` wakes the app from background threads, `platform.rs` login items and updates, `smoke.rs` the headless `--smoke-test` |
-| `ui/openvpn3*.cpp` | The OpenVPN 3 Core client, one file per platform |
+| `ui/src/` | The egui desktop app. `app/` is the window and holds no VPN logic: everything goes through `invoke()`. `app/mod.rs` has the state, `view.rs` what the settings select, `choices.rs` changing them, `connection.rs` connecting and its fallbacks, `updates.rs` app updates, `window.rs` the window, tray and timers, and `pages.rs` the drawing. `widgets.rs` and `theme.rs` draw the controls, `tray.rs` the tray icon, `wake.rs` wakes the app from background threads, `platform.rs` login items and updates, `smoke.rs` the headless `--smoke-test` |
+| `core/src/openvpn3_client.rs`, `service/openvpn3.cpp` | The `--openvpn3-client` process. Rust reads the profile, handles stopping (standard input closed, or SIGTERM on Linux) and writes the ready file; the C++ file, shared by both platforms, only drives OpenVPN 3 Core and reports the tunnel |
 | `core/src/connect_ip.rs` | WARP MASQUE: HTTP/3 CONNECT-IP (RFC 9484) on quinn, with the client certificate, key pinning and datagram framing |
-| `packaging/` | CMake modules, the systemd unit, the AppImage, the Inno Setup installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh` |
+| `packaging/` | CMake modules (`OpenVPN3*.cmake` for the C++ library, `Rust.cmake` for Cargo), the systemd unit, the AppImage, the Inno Setup installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh` |
 | `.github/workflows/build.yml` | Build, tests and releases |
 
 ## Rules of thumb
 
 - Put new logic in Rust in `core/`, not in `ui/`. The interface only shows state and calls actions.
 - Platform differences belong in `core/src/sys/`. Shared modules call `crate::sys::...` and stay free of `#[cfg]` where possible.
-- The service trusts nothing from the desktop: every request is parsed and validated in `routing_service.rs`, `kill_switch.rs` or `openvpn.rs`.
+- The service trusts nothing from the desktop: every request is parsed and validated in `control.rs`, `kill_switch.rs` or the module it is handed to.
 - CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
 - Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together.
 
@@ -75,4 +78,4 @@ Route through runs the exit VPN inside an entry layer. **Warp MASQUE** carries R
 3. The exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer. OpenVPN adds `mssfix 1200` to fit the entry's MTU. A WireGuard exit's own rules (priority 11027) come after the layer's, so its packets to its server take the layer too.
 4. With the kill switch on, the firewall admits both adapters and only the entry layer's server directly (`arm <tunnel> layer ...`).
 
-Stopping the exit stops its entry layer too, and DNS follows the exit's session. Settings from earlier versions that name a WireGuard entry (`warp>` or `proton>`, served by `wireguard-layer`) still connect.
+Stopping the exit stops its entry layer too, and DNS follows the exit's session. The service starts a Proton Stealth entry with `wireguard-layer proton <addresses>`.

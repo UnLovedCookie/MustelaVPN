@@ -198,11 +198,11 @@ pub(crate) fn countries<R:Runner>(r:&R) -> Result<Vec<String>,String> {
     Ok(codes)
 }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
-    let url = crate::kill_switch::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
+    let url = crate::control_http::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
     // The service fetches it while the kill switch blocks traffic, and over Tor
     // whenever the Tor setting is on.
-    if crate::kill_switch::offline_armed() || (crate::kill_switch::available() && crate::kill_switch::tor_setup_enabled()) {
-        return crate::kill_switch::fetch_https(resource).map_err(|e|format!("Riseup HTTPS {url}: {e}"));
+    if crate::kill_switch::offline_armed() || (crate::control::available() && crate::kill_switch::tor_setup_enabled()) {
+        return crate::control::fetch_https(resource).map_err(|e|format!("Riseup HTTPS {url}: {e}"));
     }
     let fetch=|| checked(r, "curl", &["--disable", "--ipv4", "--noproxy", "*", "--fail", "--silent", "--show-error",
         "--proto", "=https", "--tlsv1.2", "--connect-timeout", "5", "--max-time", "25",
@@ -227,40 +227,8 @@ pub(crate) fn credential_directory() -> std::path::PathBuf {
     crate::sys::path("/usr/local/mustela/state/riseup")
 }
 
-pub(crate) fn service_import(name: &str, pem: &str) -> Result<(),String> {
-    if pem.len()>12_288 { return Err("Riseup credential file is too large.".into()); }
-    let (file,validate): (&str,fn(&[u8])->Result<(),String>)=match name {
-        "ca" => ("ca.pem",crate::riseup_pem::validate_ca),
-        "client" => ("client.pem",crate::riseup_pem::validate_client),
-        _ => return Err("Unknown Riseup credential.".into()),
-    };
-    let destination=credential_directory().join(file);
-    if read_credential(&destination).and_then(|bytes| validate(&bytes)).is_ok() { return Ok(()); }
-    validate(pem.as_bytes())?;
-    user::write_private(&destination,pem.as_bytes())
-}
-
-pub(crate) fn migrate_legacy() {
-    let Ok(data)=user::data_dir() else { return; };
-    for (name,file) in [("ca","ca.pem"),("client","client.pem")] {
-        let path=data.join("riseup").join(file);
-        if !path.is_file() || path.is_symlink() { continue; }
-        let result=read_credential(&path).and_then(|bytes| {
-            let pem=std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-            crate::kill_switch::request(&format!("riseup-migrate {name} {pem}"))
-        });
-        if result.is_ok() {
-            if let Err(error)=fs::remove_file(&path) {
-                crate::diagnostic("WARN",&format!("Could not remove legacy Riseup credential: {error}"));
-            }
-        } else {
-            crate::diagnostic("WARN","Kept an existing Riseup credential because the service could not migrate it.");
-        }
-    }
-}
-
 pub(crate) fn service_credentials() -> Result<(), String> {
-    prepare_credentials(&credential_directory(), crate::kill_switch::control_get)
+    prepare_credentials(&credential_directory(), crate::control_http::control_get)
 }
 
 fn prepare_credentials(dir: &std::path::Path, fetch: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
@@ -355,8 +323,11 @@ pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
     Ok(crate::object(&[("ok","true".into()),("regions",format!("[{rows}]"))]))
 }
 
-fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)->Result<Vec<(Gateway,Option<f64>)>,String> {
-    static ORDER:OnceLock<Mutex<Option<Memo<Vec<(Gateway,Option<f64>)>>>>>=OnceLock::new();
+/// Gateways in connect order, each with its measured round trip.
+type Ranked=Vec<(Gateway,Option<f64>)>;
+
+fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)->Result<Ranked,String> {
+    static ORDER:OnceLock<Mutex<Option<Memo<Ranked>>>>=OnceLock::new();
     let network=network_key();
     let metadata=gateway_directory(r)?;
     let mut hash=std::collections::hash_map::DefaultHasher::new(); metadata.hash(&mut hash);
@@ -379,7 +350,7 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)-
 }
 
 pub(crate) fn prime<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<(),String>{
-    crate::kill_switch::request("riseup-prepare")?;
+    crate::control::request("riseup-prepare")?;
     prepare_gateways(r,region,protocol,false).map(drop)
 }
 
@@ -489,7 +460,7 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
     let dir = user::data_dir()?.join("riseup"); user::private_dir(&dir)?;
     let source = crate::attempt::source();
     let mut ranked=std::thread::scope(|scope| {
-        let certificates=scope.spawn(||crate::attempt::scoped(source, || crate::kill_switch::request("riseup-prepare")));
+        let certificates=scope.spawn(||crate::attempt::scoped(source, || crate::control::request("riseup-prepare")));
         let list=prepare_gateways(r,region,protocol,entry.is_some());
         certificates.join().map_err(|_|"Credential preparation failed".to_string())??;
         list
@@ -514,7 +485,7 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mode = mode.unwrap_or("default");
     let started = crate::layer::firewall(entry, "riseup", protocol, &endpoints, guard)
-        .and_then(|()| crate::kill_switch::request(&format!("openvpn {mode} {protocol} {remotes}")));
+        .and_then(|()| crate::control::request(&format!("openvpn {mode} {protocol} {remotes}")));
     if let Err(error) = started {
         crate::layer::close();
         crate::kill_switch::after_disconnect()?;
@@ -538,12 +509,12 @@ pub fn disconnect() -> Result<String, String> {
     // its adapter can be gone then, so active() alone would miss it.
     if crate::openvpn::active().is_none() && crate::openvpn::provider().is_none() {
         if crate::layer::layered() {
-            crate::kill_switch::request(if crate::masque::layered() { "masque-stop" } else { "wireguard-stop" })?;
+            crate::control::request(if crate::masque::layered() { "masque-stop" } else { "wireguard-stop" })?;
             return Ok("Entry layer disconnected.".into());
         }
         return Err("No active OpenVPN connection.".into());
     }
-    crate::kill_switch::request("openvpn-stop")?;
+    crate::control::request("openvpn-stop")?;
     Ok("OpenVPN disconnected.".into())
 }
 #[cfg(test)]

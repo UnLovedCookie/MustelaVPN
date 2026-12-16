@@ -1,5 +1,5 @@
 //! Cloudflare WARP enrollment for WireGuard and MASQUE.
-use crate::{json::{self, Json}, quote, user, Runner};
+use crate::{json::{self, Json}, quote, user};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use gotatun::x25519::{PublicKey, StaticSecret};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -127,10 +127,10 @@ fn credentials(device: &Json) -> Result<(&str, &str), String> {
     }
     Ok((id, token))
 }
-pub(crate) fn enroll<R:Runner>(r: &R, dir: &Path) -> Result<String,String> {
-    enroll_once(r, dir, true)
+pub(crate) fn enroll(dir: &Path) -> Result<String,String> {
+    enroll_once(dir, true)
 }
-fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String> {
+fn enroll_once(dir: &Path, renew: bool) -> Result<String,String> {
     let pending=dir.join("wireguard-registration.json");
     let (secret,device)=match std::fs::read_to_string(&pending) {
         Ok(stored) => {
@@ -156,7 +156,7 @@ fn enroll_once<R:Runner>(r: &R, dir: &Path, renew: bool) -> Result<String,String
         }) => {
             crate::diagnostic("INFO","Cloudflare invalidated the pending WARP registration. Registering a new identity.");
             std::fs::remove_file(&pending).map_err(|e| format!("Could not discard the stale registration: {e}"))?;
-            enroll_once(r, dir, false)
+            enroll_once(dir, false)
         }
         result => Ok(config_profile(&result?,&secret)?)
     }

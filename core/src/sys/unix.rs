@@ -41,7 +41,7 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
     OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
 }
 pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new().create(true).read(true).write(true).mode(0o600).custom_flags(0x20000)
+    let file = OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).custom_flags(0x20000)
         .open(path).map_err(|e| e.to_string())?;
     if unsafe { flock(file.as_raw_fd(), 2 | 4) } != 0 { return Err("Another app operation is in progress.".into()); }
     Ok(file)

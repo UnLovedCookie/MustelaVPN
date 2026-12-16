@@ -18,15 +18,12 @@ pub fn scoped<T>(source: c_int, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-#[no_mangle]
-pub extern "C" fn mustela_stream_cancelled(fd: c_int) -> c_int {
-    if fd < 0 { return 0; }
-    crate::sys::ipc::abandoned(fd) as c_int
-}
+/// Whether the desktop closed the service request stream `fd`.
+fn stream_cancelled(fd: c_int) -> bool { fd >= 0 && crate::sys::ipc::abandoned(fd) }
 
 pub fn cancelled() -> bool {
     if source() == DESKTOP { DESKTOP_CANCELLED.load(Ordering::Acquire) }
-    else { mustela_stream_cancelled(source()) != 0 }
+    else { stream_cancelled(source()) }
 }
 
 pub fn check() -> Result<(), String> {
@@ -42,8 +39,8 @@ mod tests {
     fn a_completed_request_frame_is_distinct_from_cancellation() {
         let (desktop, service) = UnixStream::pair().unwrap();
         desktop.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(mustela_stream_cancelled(service.as_raw_fd()), 0);
+        assert!(!stream_cancelled(service.as_raw_fd()));
         drop(desktop);
-        assert_eq!(mustela_stream_cancelled(service.as_raw_fd()), 1);
+        assert!(stream_cancelled(service.as_raw_fd()));
     }
 }

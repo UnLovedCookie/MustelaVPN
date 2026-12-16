@@ -1,6 +1,5 @@
 //! Desktop integration that differs between Linux and Windows: login items,
-//! the AppImage service installer, update installers and settings migration.
-use crate::diagnostics;
+//! the AppImage service installer and update installers.
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -33,12 +32,6 @@ mod registry {
     pub struct Key(HKEY);
     impl Drop for Key { fn drop(&mut self) { unsafe { RegCloseKey(self.0); } } }
     impl Key {
-        pub fn open(path: &str, write: bool) -> Option<Key> {
-            let mut key = std::ptr::null_mut();
-            let access = if write { KEY_READ | KEY_SET_VALUE } else { KEY_READ };
-            (unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, wide(path).as_ptr(), 0, access, &mut key) } == ERROR_SUCCESS)
-                .then_some(Key(key))
-        }
         pub fn create(path: &str) -> Option<Key> {
             let mut key = std::ptr::null_mut();
             (unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, wide(path).as_ptr(), 0, std::ptr::null(), 0,
@@ -58,28 +51,6 @@ mod registry {
             let result = unsafe { RegDeleteValueW(self.0, wide(name).as_ptr()) };
             result == ERROR_SUCCESS || result == windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND
         }
-        /// Every string value, as name and text.
-        pub fn strings(&self) -> Vec<(String, String)> {
-            let mut values = Vec::new();
-            for index in 0.. {
-                let mut name = [0u16; 512];
-                let mut name_len = name.len() as u32;
-                let mut data = vec![0u16; 8192];
-                let mut data_len = (data.len() * 2) as u32;
-                let mut kind = 0;
-                let result = unsafe { RegEnumValueW(self.0, index, name.as_mut_ptr(), &mut name_len, std::ptr::null(),
-                    &mut kind, data.as_mut_ptr().cast(), &mut data_len) };
-                if result != ERROR_SUCCESS { break; }
-                if kind != REG_SZ { continue; }
-                data.truncate((data_len as usize / 2).saturating_sub(1));
-                values.push((String::from_utf16_lossy(&name[..name_len as usize]), String::from_utf16_lossy(&data)));
-            }
-            values
-        }
-    }
-    pub fn delete_tree(path: &str) {
-        unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(path).as_ptr()); }
-        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, wide(path).as_ptr()); }
     }
 }
 
@@ -236,69 +207,6 @@ pub fn service_version() -> Option<String> {
 
 #[cfg(not(windows))]
 pub const INSTALLED_SERVICE: &str = "/usr/local/mustela/mustela-service";
-
-/// Where builds before 1.0 kept settings and the instance lock.
-fn legacy_app_data() -> Option<PathBuf> {
-    #[cfg(windows)]
-    { std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("Mustela VPN").join("Mustela VPN")) }
-    #[cfg(not(windows))]
-    {
-        let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
-        Some(data.join("Mustela VPN").join("Mustela VPN"))
-    }
-}
-
-pub fn legacy_lock() -> Option<PathBuf> { legacy_app_data().map(|dir| dir.join("instance.lock")) }
-
-/// Moves settings and logs that earlier builds kept elsewhere into the data directory.
-pub fn migrate(data: &Path, settings: &mut crate::settings::Settings) {
-    if !settings.path().exists() {
-        #[cfg(windows)]
-        {
-            // Earlier Windows builds kept settings in the registry.
-            const PREVIOUS: &str = r"Software\Mustela VPN\Mustela VPN";
-            if let Some(key) = registry::Key::open(PREVIOUS, false) {
-                let values = key.strings();
-                drop(key);
-                if !values.is_empty() {
-                    settings.insert_all(values);
-                    if settings.path().exists() { registry::delete_tree(PREVIOUS); }
-                }
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")));
-            if let Some(dir) = config.map(|c| c.join("Mustela VPN")) {
-                let previous = dir.join("Mustela VPN.conf");
-                if let Ok(text) = fs::read_to_string(&previous) {
-                    settings.insert_all(crate::settings::parse(&text));
-                    if settings.path().exists() { let _ = fs::remove_file(&previous); }
-                }
-                let _ = fs::remove_dir(&dir);
-            }
-        }
-    }
-    let state = std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")));
-    if let Some(old_logs) = state.map(|s| s.join("mustela")) {
-        for name in ["app.log", "app.log.1"] {
-            let old = old_logs.join(name);
-            let mut destination = data.join(name);
-            if destination.exists() { destination = data.join(format!("{name}.previous")); }
-            let regular = fs::symlink_metadata(&old).is_ok_and(|m| m.is_file());
-            if regular && !destination.exists() { let _ = fs::rename(&old, &destination); }
-        }
-        let _ = fs::remove_dir(&old_logs);
-    }
-    if let Some(old) = legacy_app_data() {
-        let _ = fs::remove_dir(&old);
-        if let Some(parent) = old.parent() { let _ = fs::remove_dir(parent); }
-    }
-    let _ = diagnostics::data_directory;
-}
 
 #[cfg(all(test, not(windows)))]
 mod tests {

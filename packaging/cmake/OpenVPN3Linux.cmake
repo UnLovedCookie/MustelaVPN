@@ -1,6 +1,7 @@
+# Include overlays for OpenVPN 3 Core on Linux.
 # OpenVPN 3 Core 3.11.8 predates upstream's OpenSSL 4 support (28469efe3).
 # Use an include overlay so the downloaded or locally supplied source stays intact.
-set(OPENVPN3_COMPAT_DIR "${CMAKE_CURRENT_BINARY_DIR}/openvpn3-compat")
+set(OPENVPN3_OVERLAY_DIR "${CMAKE_CURRENT_BINARY_DIR}/openvpn3-overlay")
 # Backport OpenVPN 3 Core e4c0ae73 (Linux 6.16+ ovpn netlink interface).
 # Apply only to the released source that needs it. A newer upstream tree
 # with native ovpn support already supplies these headers.
@@ -22,11 +23,11 @@ if(legacy_dco)
         message(FATAL_ERROR "Could not apply the Linux ovpn compatibility patch:\n${dco_patch_output}")
     endif()
     foreach(header IN LISTS dco_headers)
-        configure_file("${dco_stage}/${header}" "${OPENVPN3_COMPAT_DIR}/${header}" COPYONLY)
+        configure_file("${dco_stage}/${header}" "${OPENVPN3_OVERLAY_DIR}/${header}" COPYONLY)
     endforeach()
 else()
     foreach(header IN LISTS dco_headers)
-        file(REMOVE "${OPENVPN3_COMPAT_DIR}/${header}")
+        file(REMOVE "${OPENVPN3_OVERLAY_DIR}/${header}")
     endforeach()
 endif()
 set(cert_header "openvpn/openssl/pki/x509certinfo.hpp")
@@ -46,7 +47,7 @@ string(REPLACE "X509_EXTENSION *ext = X509_get_ext(cert, i);"
 string(REPLACE "render_hex_sep(asn1_i->data, asn1_i->length, ':', false)"
     "render_hex_sep(ASN1_STRING_get0_data(asn1_i), ASN1_STRING_length(asn1_i), ':', false)"
     contents "${contents}")
-file(CONFIGURE OUTPUT "${OPENVPN3_COMPAT_DIR}/${cert_header}" CONTENT "${contents}" @ONLY)
+file(CONFIGURE OUTPUT "${OPENVPN3_OVERLAY_DIR}/${cert_header}" CONTENT "${contents}" @ONLY)
 
 file(READ "${openvpn3_SOURCE_DIR}/${ssl_header}" contents)
 string(REPLACE [=[        if (ai->type == V_ASN1_NEG_INTEGER) // negative serial number is considered to be undefined
@@ -56,4 +57,4 @@ string(REPLACE [=[        BN_bn2binpad(bn, authcert.serial.number(), static_cast
     [=[        if (!BN_is_negative(bn))
             BN_bn2binpad(bn, authcert.serial.number(), static_cast<int>(authcert.serial.size()));]=]
     contents "${contents}")
-file(CONFIGURE OUTPUT "${OPENVPN3_COMPAT_DIR}/${ssl_header}" CONTENT "${contents}" @ONLY)
+file(CONFIGURE OUTPUT "${OPENVPN3_OVERLAY_DIR}/${ssl_header}" CONTENT "${contents}" @ONLY)

@@ -1,0 +1,144 @@
+//! Choosing a Proton server: which free servers fit a region, skipping ones
+//! that failed, and timing them for Automatic.
+use super::*;
+
+/// True when a free logical is online and in the chosen region ("" / "auto"
+/// matches any country).
+pub(super) fn usable(logical: &Json, region: &str) -> bool {
+    number(logical, "Tier") == Some(0.0)
+        && !number(logical, "Status").is_some_and(|s| s == 0.0)
+        && (region.is_empty() || region == "auto"
+            || exit_country(logical).as_deref() == Some(region))
+}
+
+/// All online free-tier servers in `region` ("" / "auto" matches any country).
+pub(super) fn candidates(logicals: &Json, region: &str) -> Vec<Server> {
+    let Some(logicals) = logicals.get("LogicalServers").and_then(Json::array) else { return Vec::new() };
+    let mut found = Vec::new();
+    for logical in logicals {
+        if !usable(logical, region) { continue; }
+        let Some(servers) = logical.get("Servers").and_then(Json::array) else { continue; };
+        for server in servers {
+            if number(server, "Status").is_some_and(|s| s == 0.0) { continue; }
+            let (Ok(entry), Ok(public)) = (text(server, "EntryIP"), text(server, "X25519PublicKey")) else { continue; };
+            let Ok(entry) = entry.parse::<std::net::Ipv4Addr>() else { continue; };
+            if !valid_key(public) { continue; }
+            found.push(Server {
+                entry, public: public.to_owned(), stealth: stealth_entry(server, entry),
+                country: exit_country(logical).unwrap_or_default(), place: place(logical),
+                load: number(logical, "Load").filter(|load| (0.0..=100.0).contains(load)).unwrap_or(50.0),
+            });
+        }
+    }
+    found
+}
+
+/// A logical server's position from its "Location", when given.
+pub(super) fn place(logical: &Json) -> Option<(f64, f64)> {
+    let location = logical.get("Location")?;
+    let (lat, long) = (number(location, "Lat")?, number(location, "Long")?);
+    ((-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&long)).then_some((lat, long))
+}
+
+/// Servers handed out recently that then failed, skipped for a while so a
+/// retry lands elsewhere. The last pick moves here when the desktop asks for
+/// another server.
+pub(super) static FAILED: Mutex<Vec<(std::net::Ipv4Addr, Instant)>> = Mutex::new(Vec::new());
+pub(super) static LAST_PICK: Mutex<Option<std::net::Ipv4Addr>> = Mutex::new(None);
+pub(super) const FAILED_FOR: Duration = Duration::from_secs(15 * 60);
+
+/// Marks the server handed out last as failed, so the next pick avoids it.
+pub(super) fn skip_last_pick() {
+    let Some(last) = LAST_PICK.lock().ok().and_then(|mut last| last.take()) else { return };
+    if let Ok(mut failed) = FAILED.lock() {
+        failed.retain(|(ip, at)| *ip != last && at.elapsed() < FAILED_FOR);
+        failed.push((last, Instant::now()));
+    }
+}
+
+pub(super) fn recently_failed(ip: std::net::Ipv4Addr) -> bool {
+    FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, at)| *known == ip && at.elapsed() < FAILED_FOR))
+}
+
+/// Pick the fastest online free-tier server, in `region` when one is given.
+/// Servers are timed with a TCP handshake to their Stealth port (the same
+/// host as the WireGuard entry), and a busy server's round trip counts for
+/// more, as Proton's apps weigh load. A server that just failed is skipped.
+pub(super) fn pick_server(logicals: &Json, region: &str, probe: bool) -> Result<Server, String> {
+    let mut servers = working_candidates(logicals, region);
+    if servers.is_empty() {
+        return Err(if region.is_empty() || region == "auto" {
+            "Proton has no free guest servers available right now.".into()
+        } else {
+            "Proton has no free server in that region right now. Choose another region.".into()
+        });
+    }
+    let choices = timing_choices(&servers);
+    let ranked = crate::fastest::order(&choices, probe);
+    let (index, time) = ranked.first().copied().ok_or(ERR)?;
+    let server = servers.swap_remove(index);
+    crate::diagnostic("INFO", &format!("Proton chose {} ({}, load {:.0}%{}) from {} servers.",
+        server.entry, server.country.to_ascii_uppercase(), server.load,
+        time.map_or_else(|| ", not timed".to_owned(), |t| format!(", {} ms", t.as_millis())), choices.len()));
+    if let Ok(mut last) = LAST_PICK.lock() { *last = Some(server.entry); }
+    Ok(server)
+}
+
+/// The servers in `region`, leaving out ones that just failed unless no
+/// others are left.
+pub(super) fn working_candidates(logicals: &Json, region: &str) -> Vec<Server> {
+    let mut servers = candidates(logicals, region);
+    if servers.iter().any(|server| !recently_failed(server.entry)) {
+        servers.retain(|server| !recently_failed(server.entry));
+    }
+    servers
+}
+
+/// Each server as `crate::fastest` times it: a TCP handshake to its Stealth
+/// port, counting a busy server's round trip for more.
+pub(super) fn timing_choices(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
+    servers.iter().map(|server| crate::fastest::Candidate {
+        probe: server.stealth.into(),
+        group: server.country.clone(),
+        place: server.place,
+        // Load 0 is neutral, a full server counts as 50% slower.
+        factor: 1.0 + server.load / 200.0,
+    }).collect()
+}
+
+/// The service request for Automatic's Proton offer: "proton-fastest <region> <probe 0|1>".
+/// The guest session and its server list live in the service's state, which
+/// only the service can read, so the comparison runs there.
+pub(crate) const FASTEST: &str = "proton-fastest ";
+
+/// Service side of `FASTEST`: Proton's fastest free server in the region, as
+/// JSON with its cost, whether it was timed, its country and a description,
+/// or `{"none":true}` when no guest session is warm yet (one is then started
+/// in the background) or no server is free there.
+pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
+    let (region, probe) = request.split_once(' ').ok_or("Invalid Proton comparison request.")?;
+    if !valid_region(region) || region.is_empty() { return Err("Choose a Proton region.".into()); }
+    let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Proton comparison request.".into()) };
+    let Some((best, detail, country)) = fastest(region, probe) else { return Ok(crate::object(&[("none", "true".into())])) };
+    Ok(crate::object(&[
+        ("cost", best.cost_ms.map_or_else(|| "null".into(), |cost| format!("{cost:.3}"))),
+        ("measured", best.time.is_some().to_string()),
+        ("country", quote(&country)),
+        ("detail", quote(&detail)),
+    ]))
+}
+
+/// Proton's fastest free server in `region`: its cost (see
+/// `crate::fastest::best`), a description, and the server's country as Proton
+/// names it, the region to enroll in when one was asked for (Proton has used
+/// "uk" for the ISO code "gb"). None when no guest session is warm yet or no
+/// server is free there.
+pub(super) fn fastest(region: &str, probe: bool) -> Option<(crate::fastest::Best, String, String)> {
+    let guest = warm_guest()?;
+    let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).ok()?;
+    let mut servers = working_candidates(&list, region);
+    if servers.is_empty() && region == "gb" { servers = working_candidates(&list, "uk"); }
+    let best = crate::fastest::best(&timing_choices(&servers), probe)?;
+    let server = &servers[best.index];
+    Some((best, format!("{} {} load {:.0}%", server.entry, server.country.to_ascii_uppercase(), server.load), server.country.clone()))
+}
