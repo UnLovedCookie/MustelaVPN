@@ -26,6 +26,28 @@ pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
 }
 
 pub(crate) fn interface_exists(name: &str) -> bool { Path::new("/sys/class/net").join(name).exists() }
+/// The network this computer is on, as its default gateway's address and
+/// hardware address, so Automatic can keep what it learned per network (see
+/// `crate::protocol_history`). Mustela's own tunnels are left out.
+pub(crate) fn network_id() -> Option<String> {
+    let routes = fs::read_to_string("/proc/net/route").ok()?;
+    let arp = fs::read_to_string("/proc/net/arp").unwrap_or_default();
+    network_from(&routes, &arp)
+}
+pub(crate) fn network_from(routes: &str, arp: &str) -> Option<String> {
+    let (device, gateway) = routes.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (device, destination, gateway, mask) = (*fields.first()?, *fields.get(1)?, *fields.get(2)?, *fields.get(7)?);
+        (destination == "00000000" && mask == "00000000" && gateway != "00000000" && !device.starts_with("mustela"))
+            .then(|| Some((device, std::net::Ipv4Addr::from(u32::from_str_radix(gateway, 16).ok()?.swap_bytes()))))?
+    })?;
+    let gateway = gateway.to_string();
+    let hardware = arp.lines().skip(1).find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        (fields.first() == Some(&gateway.as_str()) && fields.get(5) == Some(&device)).then(|| fields.get(3).copied()).flatten()
+    }).filter(|mac| *mac != "00:00:00:00:00:00");
+    Some(format!("{gateway} {}", hardware.unwrap_or(device)))
+}
 /// Linux links do not outlive their owner, so a lingering one is still in use.
 pub(crate) fn remove_stale_tunnel(_: &str) -> Result<bool, String> { Ok(false) }
 
@@ -259,5 +281,20 @@ pub(crate) mod transport {
     pub(crate) fn bind_uplink(socket: socket2::SockRef<'_>, uplink: &str) -> io::Result<()> {
         socket.set_mark(crate::gota::MARK.parse().expect("numeric mark"))?;
         socket.bind_device(Some(uplink.as_bytes()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn network_is_the_physical_default_gateway() {
+        let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
+            mustela0\t00000000\t0100000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+            wlan0\t00000000\t01FEA8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+        let arp = "IP address       HW type     Flags       HW address            Mask     Device\n\
+            192.168.254.1    0x1         0x2         aa:bb:cc:dd:ee:ff     *        wlan0\n";
+        assert_eq!(super::network_from(routes, arp).as_deref(), Some("192.168.254.1 aa:bb:cc:dd:ee:ff"));
+        assert_eq!(super::network_from(routes, "").as_deref(), Some("192.168.254.1 wlan0"));
+        assert!(super::network_from("Iface\n", "").is_none());
     }
 }

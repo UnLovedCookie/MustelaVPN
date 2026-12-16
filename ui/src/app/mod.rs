@@ -44,9 +44,11 @@ const RISEUP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "Ope
 const VPNGATE_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
 const WARP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("masque", "MASQUE")];
 const PROTON_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth")];
-/// Automatic's protocols: each one limits the comparison to the providers that offer it.
-const AUTO_PROTOCOLS: [(&str, &str); 6] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Proton Stealth"),
-    ("masque", "Warp MASQUE"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
+/// Automatic's protocols: each one limits the comparison to the providers that
+/// offer it. "Stealth / MASQUE" covers both protocols made to get through
+/// blocking networks: Proton Stealth and Warp MASQUE.
+const AUTO_PROTOCOLS: [(&str, &str); 5] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth / MASQUE"),
+    ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
 const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
     the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
 
@@ -476,7 +478,8 @@ impl App {
             auto_region_index: 0,
             auto_regions_refreshed: None,
             auto_regions_requested: false,
-            auto_protocol_index: choice(&AUTO_PROTOCOLS, settings.string("autoProtocol")),
+            // "masque" was Warp MASQUE's own choice before it joined Proton Stealth's.
+            auto_protocol_index: choice(&AUTO_PROTOCOLS, settings.string("autoProtocol").map(|id| if id == "masque" { "stealth" } else { id })),
             auto_pick: None,
             auto_failed: Vec::new(),
             picking: false,

@@ -175,6 +175,8 @@ pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
 /// Windows names its time zones differently and ships no zone table, so
 /// Automatic server choice falls back to timing and provider hints there.
 pub(crate) fn time_zone() -> Option<String> { None }
+/// Windows keeps one set of learned protocol results for every network.
+pub(crate) fn network_id() -> Option<String> { None }
 pub(crate) fn mark_socket(_: socket2::SockRef<'_>, _: u32) -> io::Result<()> { Ok(()) }
 
 /// Windows chooses congestion control per TCP template for the whole system

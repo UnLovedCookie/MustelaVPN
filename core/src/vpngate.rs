@@ -314,13 +314,13 @@ fn timing_choices(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
 }
 
 /// VPN Gate's fastest server for a region and protocol, for Automatic: its
-/// cost (see `crate::fastest::best`) and a description.
-pub(crate) fn fastest(region: &str, protocol: &str, probe: bool) -> Result<Option<(crate::fastest::Best, String)>, String> {
+/// cost (see `crate::fastest::best`), a description and its OpenVPN address.
+pub(crate) fn fastest(region: &str, protocol: &str, probe: bool) -> Result<Option<(crate::fastest::Best, String, SocketAddr)>, String> {
     if !valid_region(region) { return Err("Choose a VPN Gate region.".into()); }
     let servers = working(servers()?, region, protocol);
     let Some(best) = crate::fastest::best(&timing_choices(&servers), probe) else { return Ok(None) };
     let server = &servers[best.index];
-    Ok(Some((best, format!("{} {} {}", server.ip, server.country.to_ascii_uppercase(), server.protocol()))))
+    Ok(Some((best, format!("{} {} {}", server.ip, server.country.to_ascii_uppercase(), server.protocol()), server.endpoint())))
 }
 
 /// The countries VPN Gate lists servers in: lowercase code and name.

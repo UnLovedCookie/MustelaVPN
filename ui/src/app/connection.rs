@@ -147,6 +147,7 @@ impl App {
                 self.connected_base = 0;
                 self.connected_clock = Some(Instant::now());
                 if !dns_error.is_empty() { self.error(&dns_error); }
+                self.measure_auto_speed(a);
             }
             if action == "disconnect" {
                 self.intent = Intent::None;
@@ -219,6 +220,9 @@ impl App {
         if provider == "proton" && (message.contains("egress") || message.contains("handshake")
             || message.contains("local agent")) {
             if self.provider() != provider || self.proton_retries >= 3 { return false; }
+            // Automatic moves on to the next fastest protocol instead, which is
+            // what a WireGuard handshake that never answers usually needs.
+            if self.auto() && transport == "wireguard" && message.contains("handshake") { return false; }
             self.proton_retries += 1;
             info(&format!("Proton server failed the connectivity check; trying another ({}/3)", self.proton_retries));
             self.start_proton_on_another_server();
@@ -246,17 +250,38 @@ impl App {
         false
     }
 
-    /// Under Automatic, a provider that failed to connect is left out and the
-    /// providers are compared again, up to three providers per connect.
+    /// Under Automatic, the protocol that failed to connect is left out (the
+    /// whole provider when its setup failed) and everything else is compared
+    /// again, up to four tries per connect. The core also remembers the failed
+    /// protocol for this network.
     pub(super) fn auto_retry(&mut self, action: &str, a: &str) -> bool {
         if !self.auto() || !matches!(action, "connect" | "warp_enroll" | "proton_enroll") { return false; }
-        let failed = if action == "connect" { a.to_owned() } else { self.provider().to_owned() };
-        if failed.is_empty() || self.auto_failed.contains(&failed) || self.auto_failed.len() >= 2 { return false; }
-        info(&format!("Automatic: {failed} failed to connect; comparing the other providers"));
+        let provider = if action == "connect" { a.to_owned() } else { self.provider().to_owned() };
+        let protocol = self.protocol_setting(&provider);
+        let failed = if action == "connect" && protocol != "auto" { format!("{provider}:{protocol}") } else { provider };
+        if failed.is_empty() || self.auto_failed.contains(&failed) || self.auto_failed.len() >= 3 { return false; }
+        info(&format!("Automatic: {failed} failed to connect; comparing the rest again"));
         self.auto_failed.push(failed);
         self.intent = Intent::Connect;
         self.pick_automatic();
         true
+    }
+
+    /// Once Automatic's connection is up, the core measures its download speed
+    /// when this network has none recent for that protocol, so the next
+    /// comparison knows how fast each protocol really runs here.
+    fn measure_auto_speed(&mut self, provider: &str) {
+        if !self.auto() || self.smoke { return; }
+        let protocol = self.protocol_setting(provider);
+        if protocol == "auto" { return; }
+        let provider = provider.to_owned();
+        self.background(move || {
+            // Let the tunnel's DNS settle first.
+            std::thread::sleep(Duration::from_secs(3));
+            invoke("protocol_speed", &provider, protocol)
+        }, |_, reply| {
+            if !flag(&reply, "ok") { info(&format!("Automatic speed check skipped: {}", text(&reply, "message"))); }
+        });
     }
 
     pub(super) fn riseup_tcp_fallback(&mut self) -> bool {
