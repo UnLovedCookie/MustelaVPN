@@ -22,6 +22,7 @@ mod stealth;
 mod gota;
 mod layer;
 mod fastest;
+mod auto;
 mod vpngate;
 // Riseup credentials are checked with the libcrypto that OpenVPN 3 uses. On
 // Windows that is the static OpenSSL linked into the application, which unit
@@ -611,6 +612,8 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "service_update" => update::update_service_to_desktop().map(|message| success(&message)),
         "riseup_regions" => riseup::regions(runner, arg1),
         "vpngate_regions" => vpngate::regions(),
+        "auto_regions" => auto::regions(),
+        "auto_pick" => auto::pick(arg1, arg2),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),

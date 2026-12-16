@@ -21,6 +21,9 @@ pub const HEIGHT: f32 = 500.0;
 
 const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
 const VPN_PROVIDERS: [&str; 4] = ["riseup", "warp", "proton", "vpngate"];
+/// The "Automatic" provider: the core compares every provider's fastest server
+/// and the desktop connects to the winner (see `core/src/auto.rs`).
+const AUTO: &str = "auto";
 /// "Route through" choices, the same for every provider: (setting, label).
 /// The connection runs inside the chosen one, such as You → Warp MASQUE → Riseup.
 const ROUTES: [(&str, &str); 3] = [("direct", "Direct"), ("masque", "Warp MASQUE"), ("stealth", "Proton Stealth")];
@@ -33,6 +36,9 @@ const RISEUP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "Ope
 const VPNGATE_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
 const WARP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("masque", "MASQUE")];
 const PROTON_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth")];
+/// Automatic's protocols: each one limits the comparison to the providers that offer it.
+const AUTO_PROTOCOLS: [(&str, &str); 6] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Proton Stealth"),
+    ("masque", "Warp MASQUE"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
 const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
     the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
 
@@ -66,6 +72,11 @@ fn state_object(state: &str) -> Value { serde_json::json!({ "state": state }) }
 pub enum Intent { None, Connect, Disconnect }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DnsSetup { Pending, Confirmed, Failed }
+
+/// What Automatic chose for this connect: a provider, the region id its
+/// connect takes, and its protocol setting.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct AutoPick { pub provider: String, pub region: String, pub protocol: String }
 
 type Job = Box<dyn FnOnce(&mut App) + Send>;
 type Answer = Box<dyn FnOnce(&mut App, bool)>;
@@ -194,6 +205,20 @@ pub struct App {
     route_index: [usize; 4],
     warp_protocol_index: usize,
     proton_protocol_index: usize,
+    auto_regions: Vec<(String, String)>,
+    auto_region_index: usize,
+    auto_regions_refreshed: Option<Instant>,
+    auto_regions_requested: bool,
+    auto_protocol_index: usize,
+    /// Automatic's choice for the current connect; None until it has compared.
+    pub(crate) auto_pick: Option<AutoPick>,
+    /// Providers that failed during this Automatic connect, skipped by the next comparison.
+    auto_failed: Vec<String>,
+    /// Automatic is comparing providers.
+    picking: bool,
+    /// When Automatic last compared in the background, so a connect finds
+    /// every round trip already measured.
+    auto_warmed: Option<Instant>,
     pub(crate) dns_provider: String,
     pub(crate) dns_mode_index: usize,
     dns_fallback: bool,
@@ -261,7 +286,7 @@ fn route_available(provider: &str, index: usize) -> bool {
     }
 }
 
-fn default_provider() -> &'static str { if cfg!(windows) { "warp" } else { "riseup" } }
+fn default_provider() -> &'static str { AUTO }
 
 fn active(state: &str) -> bool { matches!(state, "connected" | "connecting" | "disconnecting") }
 
@@ -288,7 +313,7 @@ pub fn route_summary(provider: &str, options: &str) -> String {
         let mut parts = dns.split('-');
         format!("{} {}", name(parts.next().unwrap_or("")), name(parts.next().unwrap_or("")))
     };
-    let provider_name = { let n = name(provider); if n.is_empty() { provider.to_owned() } else { n } };
+    let provider_name = if provider == AUTO { "Automatic".to_owned() } else { let n = name(provider); if n.is_empty() { provider.to_owned() } else { n } };
     let entry_name = match entry { "masque" => "Warp Masque".to_owned(), "stealth" => "Proton Stealth".to_owned(), other => name(other) };
     let provider_name = if entry.is_empty() { provider_name } else { format!("{entry_name} → {provider_name}") };
     let transport = name(field(1));
@@ -400,6 +425,15 @@ impl App {
             warp_protocol_index: choice(&WARP_PROTOCOLS, settings.string("warpProtocol")
                 .or(settings.flag("warpMasque", false).then_some("masque"))),
             proton_protocol_index: choice(&PROTON_PROTOCOLS, settings.string("protonProtocol")),
+            auto_regions: vec![("Automatic".into(), "auto".into())],
+            auto_region_index: 0,
+            auto_regions_refreshed: None,
+            auto_regions_requested: false,
+            auto_protocol_index: choice(&AUTO_PROTOCOLS, settings.string("autoProtocol")),
+            auto_pick: None,
+            auto_failed: Vec::new(),
+            picking: false,
+            auto_warmed: None,
             dns_mode_index: usize::from(settings.text("dnsMode", "h3") == "doq"),
             dns_fallback: settings.flag("dnsFallback", true),
             dns_provider,
@@ -416,7 +450,7 @@ impl App {
             notice: None,
             settings,
         };
-        if !VPN_PROVIDERS.contains(&app.selected_provider.as_str()) { app.selected_provider = default_provider().into(); }
+        if !VPN_PROVIDERS.contains(&app.selected_provider.as_str()) && app.selected_provider != AUTO { app.selected_provider = default_provider().into(); }
         let provider = app.selected_provider.clone();
         app.select_provider(&provider);
         if !smoke {
@@ -439,26 +473,48 @@ impl App {
 
     // ----- Settings-derived selections -----
 
+    /// Whether the Automatic provider is selected.
+    fn auto(&self) -> bool { self.selected_provider == AUTO }
+    /// The provider that connects: the selected one, or Automatic's choice
+    /// ("" before Automatic has compared).
+    pub(crate) fn provider(&self) -> &str {
+        if self.auto() { self.auto_pick.as_ref().map_or("", |pick| pick.provider.as_str()) } else { &self.selected_provider }
+    }
+    /// A provider's "VPN protocol" setting. Under Automatic it is what the
+    /// comparison chose, which is Automatic unless one protocol was asked for.
+    fn protocol_setting(&self, provider: &str) -> &'static str {
+        if self.auto() {
+            let chosen = self.auto_pick.as_ref().filter(|pick| pick.provider == provider).map(|pick| pick.protocol.as_str());
+            return AUTO_PROTOCOLS.iter().find(|p| Some(p.0) == chosen).map_or("auto", |p| p.0);
+        }
+        match provider {
+            "riseup" => RISEUP_PROTOCOLS[self.protocol_index].0,
+            "warp" => WARP_PROTOCOLS[self.warp_protocol_index].0,
+            "proton" => PROTON_PROTOCOLS[self.proton_protocol_index].0,
+            "vpngate" => VPNGATE_PROTOCOLS[self.vpngate_protocol_index].0,
+            _ => "auto",
+        }
+    }
+    /// The region id Automatic chose, under Automatic.
+    fn auto_pick_region(&self) -> Option<String> {
+        self.auto().then(|| self.auto_pick.as_ref().map_or_else(|| "auto".to_owned(), |pick| pick.region.clone()))
+    }
     /// Riseup's OpenVPN transport before any fallback: Automatic starts with UDP.
-    fn protocol(&self) -> &'static str { if RISEUP_PROTOCOLS[self.protocol_index].0 == "tcp" { "tcp" } else { "udp" } }
+    fn protocol(&self) -> &'static str { if self.protocol_setting("riseup") == "tcp" { "tcp" } else { "udp" } }
     fn route_slot(&self, provider: &str) -> usize { VPN_PROVIDERS.iter().position(|p| *p == provider).unwrap_or(0) }
-    /// The provider's "Route through" choice, as a ROUTES index.
-    fn route(&self, provider: &str) -> usize { self.route_index[self.route_slot(provider)] }
+    /// The provider's "Route through" choice, as a ROUTES index. Automatic
+    /// connects directly.
+    fn route(&self, provider: &str) -> usize { if self.auto() { 0 } else { self.route_index[self.route_slot(provider)] } }
     /// Automatic picks the transport and may fall back to another one, but a
     /// routed connection already gets past the network through its entry
     /// layer, so it keeps to UDP and skips the TCP-over-TCP fallback.
     fn automatic_fallback(&self, provider: &str) -> bool {
-        self.route(provider) == 0 && match provider {
-            "riseup" => RISEUP_PROTOCOLS[self.protocol_index].0 == "auto",
-            "warp" => WARP_PROTOCOLS[self.warp_protocol_index].0 == "auto",
-            "proton" => PROTON_PROTOCOLS[self.proton_protocol_index].0 == "auto",
-            _ => false,
-        }
+        self.route(provider) == 0 && matches!(provider, "riseup" | "warp" | "proton") && self.protocol_setting(provider) == "auto"
     }
     /// Proton over Stealth (WireGuard over TLS): chosen, or Automatic after
     /// WireGuard failed on this network.
     fn using_stealth(&self) -> bool {
-        match PROTON_PROTOCOLS[self.proton_protocol_index].0 {
+        match self.protocol_setting("proton") {
             "stealth" => true,
             "auto" => self.stealth_fallback,
             _ => false,
@@ -476,42 +532,43 @@ impl App {
         self.initialized && !self.operation_busy && self.intent == Intent::None && !self.active_transition()
     }
     fn using_masque(&self) -> bool {
-        self.selected_provider == "warp" && match WARP_PROTOCOLS[self.warp_protocol_index].0 {
+        self.provider() == "warp" && match self.protocol_setting("warp") {
             "masque" => true,
             // Automatic uses MASQUE inside Proton Stealth.
             "auto" => self.masque_fallback || self.layer_entry() == "stealth",
             _ => false,
         }
     }
-    fn using_wireguard(&self) -> bool { !matches!(self.selected_provider.as_str(), "riseup" | "vpngate") }
+    fn using_wireguard(&self) -> bool { !matches!(self.provider(), "riseup" | "vpngate") }
     /// The entry layer for the selected provider: "" for Direct, or for a
     /// choice this provider cannot run inside.
     fn layer_entry(&self) -> &'static str {
-        let route = self.route(&self.selected_provider);
+        let route = self.route(self.provider());
         if route == 0 || !self.route_usable(route) { "" } else { ROUTES[route].0 }
     }
     /// `route_available` for the selected provider and its protocol: WARP
     /// runs inside Proton Stealth over MASQUE (Automatic picks it), not over
     /// WireGuard, which shares Stealth's engine.
     fn route_usable(&self, index: usize) -> bool {
-        route_available(&self.selected_provider, index) && !(self.selected_provider == "warp" && index == STEALTH
-            && WARP_PROTOCOLS[self.warp_protocol_index].0 == "wireguard")
+        route_available(self.provider(), index) && !(self.provider() == "warp" && index == STEALTH
+            && self.protocol_setting("warp") == "wireguard")
     }
     fn dns_matches_selection(&self) -> bool {
         flag(&self.dns_state, "selected") && text(&self.dns_state, "mode") == self.dns_selection()
     }
 
     pub fn connection_options(&self) -> String {
-        let region = if self.regions_protocol == self.protocol() {
+        let region = if let Some(region) = self.auto_pick_region() { region }
+        else if self.regions_protocol == self.protocol() {
             self.regions.get(self.region_index).map_or("auto".to_owned(), |r| r.1.clone())
         } else { self.settings.text("region", "auto") };
         let transport = if self.using_masque() { "endpoint/masque".to_owned() }
-            else if self.selected_provider == "proton" && self.using_stealth() { "endpoint/stealth".to_owned() }
+            else if self.provider() == "proton" && self.using_stealth() { "endpoint/stealth".to_owned() }
             else if self.using_wireguard() { "endpoint/wireguard".to_owned() }
-            else if self.selected_provider == "vpngate" {
-                let country = self.vpngate_regions.get(self.vpngate_region_index).map_or_else(
-                    || self.settings.text("vpngateRegion", "auto"), |r| r.1.clone());
-                let protocol = match VPNGATE_PROTOCOLS[self.vpngate_protocol_index].0 {
+            else if self.provider() == "vpngate" {
+                let country = self.auto_pick_region().unwrap_or_else(|| self.vpngate_regions.get(self.vpngate_region_index)
+                    .map_or_else(|| self.settings.text("vpngateRegion", "auto"), |r| r.1.clone()));
+                let protocol = match self.protocol_setting("vpngate") {
                     "auto" if !self.layer_entry().is_empty() => "udp",
                     protocol => protocol,
                 };
@@ -534,7 +591,7 @@ impl App {
         let engaged = active(&self.vpn_state) || self.intent != Intent::None;
         let changing = self.active_transition() || self.intent != Intent::None || self.enrolling_warp || self.restart_after_disconnect;
         let ready = self.initialized && self.vpn_state != "unknown" && self.vpn_state != "unavailable";
-        let mut text = if self.enrolling_warp { if self.selected_provider == "proton" { "Connecting to Proton…" } else { "Registering WARP…" } } else { match display {
+        let mut text = if self.picking { "Finding the fastest VPN…" } else if self.enrolling_warp { if self.provider() == "proton" { "Connecting to Proton…" } else { "Registering WARP…" } } else { match display {
             "connected" => match self.dns_setup { DnsSetup::Failed => "VPN active", DnsSetup::Confirmed => "Connected", DnsSetup::Pending => "Applying DNS…" },
             "connecting" => "Connecting…",
             "disconnecting" => "Disconnecting…",
@@ -545,9 +602,9 @@ impl App {
         if self.restart_after_disconnect { text = "Reconnecting…"; }
         if self.cancelling { text = "Cancelling…"; }
         let profile_missing = self.selected_provider == "proton" && display == "needs_setup";
-        let connecting = self.enrolling_warp || display == "connecting";
+        let connecting = self.picking || self.enrolling_warp || display == "connecting";
         let phase = if online { Phase::Online } else if connecting { Phase::Connecting } else if profile_missing { Phase::Missing } else { Phase::Idle };
-        let can_cancel = self.operation_busy && (self.intent == Intent::Connect || self.enrolling_warp) && !self.cancelling;
+        let can_cancel = self.operation_busy && (self.intent == Intent::Connect || self.enrolling_warp || self.picking) && !self.cancelling;
         let power_enabled = can_cancel || (!self.operation_busy && ready && display != "disconnecting");
         let power_name = if can_cancel { "Cancel connection" } else if engaged { "Disconnect VPN" } else { "Connect VPN" };
         let system_route = self.system_owns_dns();
@@ -557,6 +614,11 @@ impl App {
             if mode.starts_with("adguard-") { "AdGuard DNS" } else if mode.starts_with("quad9-") { "Quad9" } else { "Encrypted DNS" }
         } else if self.default_dns() && online && !system_route { "VPN Default" } else { "System DNS" };
         let endpoint = if online && !self.active_provider.is_empty() { route_summary(&self.active_provider, &self.active_options) }
+            else if self.auto() {
+                // Automatic compares again on every connect, so until then it names no provider.
+                let dns = if self.default_dns() { "default".to_owned() } else { self.dns_selection() };
+                route_summary(AUTO, &format!("auto/auto/{dns}"))
+            }
             else { route_summary(&self.selected_provider, &self.connection_options()) };
         let editable = self.can_edit_dns();
         let open = !self.operation_busy && !self.active_transition();
@@ -591,7 +653,8 @@ impl App {
     /// Riseup reports its gateway's city; WireGuard and MASQUE report the exit
     /// country and the Cloudflare data center seen by the egress check.
     fn connected_location(&self) -> String {
-        let provider = if self.active_provider.is_empty() { &self.selected_provider } else { &self.active_provider };
+        let provider = if self.active_provider.is_empty() { self.provider() } else { &self.active_provider };
+        if provider.is_empty() { return String::new(); }
         let state = child(&self.latest, provider);
         let city = text(&state, "city");
         let via = match text(&state, "via").as_str() {
@@ -659,23 +722,26 @@ impl App {
 
     fn refresh_connection(&mut self) {
         if self.operation_busy || self.choosing_profile || self.vpn_state != "connected" || self.active_provider.is_empty() { return; }
-        if self.selected_provider == self.active_provider && self.connection_options() == self.active_options { return; }
+        if self.provider() == self.active_provider && self.connection_options() == self.active_options { return; }
         self.restart_after_disconnect = true;
         self.request_vpn(true);
     }
 
     pub fn select_provider(&mut self, id: &str) {
-        if !VPN_PROVIDERS.contains(&id) { return; }
+        if !VPN_PROVIDERS.contains(&id) && id != AUTO { return; }
         let changed = self.selected_provider != id;
         self.selected_provider = id.into();
         self.settings.set("provider", id);
+        // Choosing Automatic compares again, also while connected elsewhere.
+        if changed && id == AUTO { self.auto_pick = None; }
         if self.initialized {
             if id == "riseup" { self.refresh_regions(); }
             if id == "vpngate" { self.refresh_vpngate_regions(); }
             if id == "proton" { self.refresh_proton_regions(); }
+            if id == AUTO { self.refresh_auto_regions(); }
             if self.active_provider.is_empty() {
-                let state = state_of(&self.latest, id);
-                self.vpn_state = if state.is_empty() { "unknown".into() } else { state };
+                let state = state_of(&self.latest, self.provider());
+                self.vpn_state = if !state.is_empty() { state } else if self.provider().is_empty() { "disconnected".into() } else { "unknown".into() };
             }
             if changed { self.queue_refresh(); }
         }
@@ -742,8 +808,98 @@ impl App {
 
     /// The selected Proton region id ("auto", or a 2-letter country code).
     fn proton_region(&self) -> String {
-        self.proton_regions.get(self.proton_region_index).map_or_else(
-            || self.settings.text("protonRegion", "auto"), |r| r.1.clone())
+        self.auto_pick_region().unwrap_or_else(|| self.proton_regions.get(self.proton_region_index).map_or_else(
+            || self.settings.text("protonRegion", "auto"), |r| r.1.clone()))
+    }
+
+    /// Automatic's region setting ("auto", or a 2-letter country code).
+    fn auto_region(&self) -> String {
+        self.auto_regions.get(self.auto_region_index).filter(|_| self.auto_regions.len() > 1)
+            .map_or_else(|| self.settings.text("autoRegion", "auto"), |r| r.1.clone())
+    }
+
+    fn set_auto_region(&mut self, index: usize) {
+        if index == self.auto_region_index { return; }
+        self.auto_region_index = index;
+        if let Some((_, id)) = self.auto_regions.get(index) { let id = id.clone(); self.settings.set("autoRegion", id); }
+        self.auto_pick = None;
+        self.queue_refresh();
+    }
+
+    fn set_auto_protocol(&mut self, index: usize) {
+        if index == self.auto_protocol_index || index >= AUTO_PROTOCOLS.len() { return; }
+        self.auto_protocol_index = index;
+        self.settings.set("autoProtocol", AUTO_PROTOCOLS[index].0);
+        self.auto_pick = None;
+        self.queue_refresh();
+    }
+
+    /// While Automatic is selected and disconnected, compare in the
+    /// background every 100 s. Round trips stay cached for 120 s (see
+    /// `core/src/fastest.rs`), so a connect then picks without timing anything.
+    fn warm_automatic(&mut self) {
+        if !self.auto() || self.smoke || self.operation_busy || self.intent != Intent::None || active(&self.vpn_state)
+            || self.auto_warmed.is_some_and(|at| at.elapsed() < Duration::from_secs(100)) { return; }
+        self.auto_warmed = Some(Instant::now());
+        let (region, protocol) = (self.auto_region(), AUTO_PROTOCOLS[self.auto_protocol_index].0);
+        self.background(move || invoke("auto_pick", &region, protocol), |_, _| {});
+    }
+
+    /// Compare the providers, then connect to the fastest (see `finished`).
+    fn pick_automatic(&mut self) {
+        let region = self.auto_region();
+        let mut request = AUTO_PROTOCOLS[self.auto_protocol_index].0.to_owned();
+        if !self.auto_failed.is_empty() { request.push_str(&format!(" skip={}", self.auto_failed.join(","))); }
+        self.picking = true;
+        self.run("auto_pick", &region, &request);
+    }
+
+    /// Takes Automatic's choice: the provider then connects as it would on its
+    /// own page, with the chosen region and protocol and no fallback yet.
+    pub(crate) fn apply_pick(&mut self, pick: AutoPick) {
+        self.tcp_fallback = false;
+        self.masque_fallback = false;
+        self.stealth_fallback = false;
+        self.proton_retries = 0;
+        self.proton_dns_retried = false;
+        let state = state_of(&self.latest, &pick.provider);
+        self.auto_pick = Some(pick);
+        if self.active_provider.is_empty() { self.vpn_state = if state.is_empty() { "disconnected".into() } else { state }; }
+    }
+
+    /// Connects to the provider Automatic chose: Proton and WARP first set up
+    /// their WireGuard profile, as a connect from their own page does.
+    fn begin_connect(&mut self) {
+        if self.using_masque() { self.request_vpn(false); return; }
+        if self.provider() == "proton" { self.start_proton_guest(); return; }
+        if self.provider() == "warp" && self.vpn_state == "needs_setup" {
+            self.enrolling_warp = true;
+            self.run("warp_enroll", "", "");
+            return;
+        }
+        self.request_vpn(false);
+    }
+
+    /// The countries any provider serves, for Automatic's region menu. Asking
+    /// also warms a Proton guest session, so Proton is compared on connect.
+    fn refresh_auto_regions(&mut self) {
+        if !self.auto() || self.smoke || self.auto_regions_requested ||
+            self.auto_regions_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) { return; }
+        self.auto_regions_requested = true;
+        self.background(|| invoke("auto_regions", "", ""), |app, reply| {
+            app.auto_regions_requested = false;
+            app.auto_regions_refreshed = Some(Instant::now());
+            if !flag(&reply, "ok") { warn(&format!("Automatic regions: {}", text(&reply, "message"))); return; }
+            let previous = app.settings.text("autoRegion", "");
+            app.auto_regions = vec![("Automatic".into(), "auto".into())];
+            app.auto_region_index = 0;
+            for entry in reply.get("regions").and_then(Value::as_array).into_iter().flatten() {
+                let Some(item) = entry.as_object() else { continue };
+                let id = text(item, "id");
+                app.auto_regions.push((text(item, "name"), id.clone()));
+                if id == previous { app.auto_region_index = app.auto_regions.len() - 1; }
+            }
+        });
     }
 
     /// Start a Proton guest enrollment for the selected region. Each connect
@@ -868,7 +1024,10 @@ impl App {
 
     fn poll(&mut self) {
         if self.smoke || self.polling || (self.operation_busy && self.intent != Intent::None) { return; }
-        if self.window_visible && self.tab == 1 { self.refresh_regions(); self.refresh_vpngate_regions(); self.refresh_proton_regions(); }
+        if self.window_visible && self.tab == 1 {
+            self.refresh_regions(); self.refresh_vpngate_regions(); self.refresh_proton_regions(); self.refresh_auto_regions();
+        }
+        self.warm_automatic();
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));
@@ -883,9 +1042,12 @@ impl App {
         self.offline_lock = flag(&reply, "offline_lock") || flag(&reply, "firewall_armed");
         self.tor_setup = reply.get("tor_setup").and_then(Value::as_bool).unwrap_or(true);
         self.firewall_armed = flag(&reply, "firewall_armed");
-        if !self.initialized && !active(&state_of(&self.latest, &self.selected_provider)) {
+        if !self.initialized && !active(&state_of(&self.latest, self.provider())) {
             if let Some(provider) = VPN_PROVIDERS.iter().find(|p| active(&state_of(&self.latest, p))) {
-                self.select_provider(provider);
+                // Already connected at startup: Automatic keeps that provider
+                // until the next connect compares again.
+                if self.auto() { self.auto_pick = Some(AutoPick { provider: (*provider).into(), region: "auto".into(), protocol: "auto".into() }); }
+                else { self.select_provider(provider); }
             }
         }
         let connected = VPN_PROVIDERS.iter().find(|p| state_of(&reply, p) == "connected").map(|p| p.to_string()).unwrap_or_default();
@@ -893,9 +1055,13 @@ impl App {
             self.active_provider = connected;
             self.active_options = self.connection_options();
         }
-        let provider = if self.active_provider.is_empty() { self.selected_provider.clone() } else { self.active_provider.clone() };
+        let provider = if self.active_provider.is_empty() { self.provider().to_owned() } else { self.active_provider.clone() };
         let snapshot = child(&reply, &provider);
-        let next = { let s = text(&snapshot, "state"); if s.is_empty() { "unknown".to_owned() } else { s } };
+        let next = {
+            let s = text(&snapshot, "state");
+            // Automatic before it has compared: nothing of its own is connected.
+            if !s.is_empty() { s } else if provider.is_empty() { "disconnected".to_owned() } else { "unknown".to_owned() }
+        };
         if next == "connected" {
             self.connected_base = snapshot.get("connected_seconds").and_then(Value::as_i64).unwrap_or(0);
             self.connected_clock = Some(Instant::now());
@@ -903,7 +1069,7 @@ impl App {
         let first_online = next == "connected" && self.vpn_state != next;
         self.initialized = true;
         if next != self.vpn_state {
-            info(&format!("VPN state: {} {next} {}", self.selected_provider, text(&child(&reply, &self.selected_provider), "message")));
+            info(&format!("VPN state: {} {next} {}", self.selected_provider, text(&child(&reply, &provider), "message")));
         }
         self.vpn_state = next.clone();
         if next != "connected" {
@@ -926,7 +1092,7 @@ impl App {
 
     fn run(&mut self, action: &str, a: &str, b: &str) {
         if self.operation_busy { return; }
-        if action == "connect" || action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { invoke("reset_cancel", "", ""); }
+        if action == "connect" || action == "auto_pick" || action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { invoke("reset_cancel", "", ""); }
         self.operation_busy = true;
         self.generation += 1;
         self.notice = None;
@@ -941,6 +1107,7 @@ impl App {
         self.operation_busy = false;
         self.generation += 1;
         if action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { self.enrolling_warp = false; }
+        if action == "auto_pick" { self.picking = false; }
         let message = text(&reply, "message");
         let ok = flag(&reply, "ok");
         if self.cancelling {
@@ -956,6 +1123,7 @@ impl App {
             self.intent = Intent::None;
             self.restart_after_disconnect = false;
             if action == "connect" && self.fall_back(a, b, &message) { return; }
+            if self.auto_retry(action, a) { return; }
             // At login the network can come up after the app. Retry a few times before reporting it.
             if action == "connect" && std::mem::take(&mut self.auto_connecting) && self.auto_connect_retries < 4 {
                 self.auto_connect_retries += 1;
@@ -969,6 +1137,19 @@ impl App {
         } else {
             if action.starts_with("warp_enroll") || action.starts_with("proton_enroll") || (action == "wireguard_import" && a == "warp") {
                 self.toggle_vpn(true);
+                return;
+            }
+            if action == "auto_pick" {
+                let pick = AutoPick { provider: text(&reply, "provider"), region: text(&reply, "region"), protocol: text(&reply, "protocol") };
+                info(&format!("Automatic chose {} (region {}, protocol {}) in {} ms", pick.provider, pick.region, pick.protocol, started.elapsed().as_millis()));
+                self.intent = Intent::None;
+                if !VPN_PROVIDERS.contains(&pick.provider.as_str()) {
+                    self.error("Automatic did not choose a known provider.");
+                    self.poll();
+                    return;
+                }
+                self.apply_pick(pick);
+                self.begin_connect();
                 return;
             }
             info(&format!("{action} succeeded in {} ms: {message}", started.elapsed().as_millis()));
@@ -994,10 +1175,14 @@ impl App {
                 self.connected_clock = None;
                 self.firewall_armed = self.offline_lock;
                 if std::mem::take(&mut self.restart_after_disconnect) {
-                    if self.selected_provider == "warp" && !self.using_masque() && state_of(&self.latest, "warp") == "needs_setup" {
+                    if self.auto() && self.auto_pick.is_none() {
+                        self.auto_failed.clear();
+                        self.intent = Intent::Connect;
+                        self.pick_automatic();
+                    } else if self.provider() == "warp" && !self.using_masque() && state_of(&self.latest, "warp") == "needs_setup" {
                         self.enrolling_warp = true;
                         self.run("warp_enroll", "", "");
-                    } else if self.selected_provider == "proton" {
+                    } else if self.provider() == "proton" {
                         self.start_proton_guest();
                     } else { self.request_vpn(false); }
                     return;
@@ -1016,7 +1201,8 @@ impl App {
     fn fall_back(&mut self, provider: &str, options: &str, message: &str) -> bool {
         let transport = options.split('/').nth(1).unwrap_or("");
         if provider == "riseup" && transport == "udp" && message.starts_with("OpenVPN") && self.automatic_fallback(provider) {
-            if !self.settings.flag("riseupUdpAsked", false) {
+            // Automatic already compared WARP, so it moves on to TCP without asking.
+            if !self.auto() && !self.settings.flag("riseupUdpAsked", false) {
                 self.settings.set_flag("riseupUdpAsked", true);
                 self.choosing_profile = true;
                 let message = message.to_owned();
@@ -1040,7 +1226,7 @@ impl App {
         // through this network, once, before trying other servers.
         if provider == "proton" && transport == "wireguard" && !self.stealth_fallback && self.automatic_fallback(provider)
             && (message.contains("egress") || message.contains("handshake")) {
-            if self.selected_provider != provider { return false; }
+            if self.provider() != provider { return false; }
             info("Proton WireGuard failed; retrying over Stealth");
             self.stealth_fallback = true;
             self.start_proton_guest();
@@ -1051,7 +1237,7 @@ impl App {
         // which picks another server, before giving up.
         if provider == "proton" && (message.contains("egress") || message.contains("handshake")
             || message.contains("local agent")) {
-            if self.selected_provider != provider || self.proton_retries >= 3 { return false; }
+            if self.provider() != provider || self.proton_retries >= 3 { return false; }
             self.proton_retries += 1;
             info(&format!("Proton server failed the connectivity check; trying another ({}/3)", self.proton_retries));
             self.start_proton_on_another_server();
@@ -1060,7 +1246,7 @@ impl App {
         // Encrypted DNS can fail on one Proton server (a far or busy one) and
         // work on the next, so try one other server before giving up.
         if provider == "proton" && message.contains("so your DNS lookups stay private") {
-            if self.selected_provider != provider { return false; }
+            if self.provider() != provider { return false; }
             // Give up after one other server; the next connect may retry again.
             if std::mem::take(&mut self.proton_dns_retried) { return false; }
             self.proton_dns_retried = true;
@@ -1072,18 +1258,31 @@ impl App {
             if !self.automatic_fallback(provider) { return false; }
             info("WARP WireGuard failed; retrying over MASQUE");
             self.masque_fallback = true;
-            if self.selected_provider != provider { return false; }
+            if self.provider() != provider { return false; }
             self.request_vpn(false);
             return true;
         }
         false
     }
 
+    /// Under Automatic, a provider that failed to connect is left out and the
+    /// providers are compared again, up to three providers per connect.
+    fn auto_retry(&mut self, action: &str, a: &str) -> bool {
+        if !self.auto() || !matches!(action, "connect" | "warp_enroll" | "proton_enroll") { return false; }
+        let failed = if action == "connect" { a.to_owned() } else { self.provider().to_owned() };
+        if failed.is_empty() || self.auto_failed.contains(&failed) || self.auto_failed.len() >= 2 { return false; }
+        info(&format!("Automatic: {failed} failed to connect; comparing the other providers"));
+        self.auto_failed.push(failed);
+        self.intent = Intent::Connect;
+        self.pick_automatic();
+        true
+    }
+
     fn riseup_tcp_fallback(&mut self) -> bool {
         if !self.automatic_fallback("riseup") { return false; }
         info("Riseup UDP failed; retrying over TCP");
         self.tcp_fallback = true;
-        if self.selected_provider != "riseup" { return false; }
+        if self.provider() != "riseup" { return false; }
         self.request_vpn(false);
         true
     }
@@ -1108,7 +1307,7 @@ impl App {
         self.intent = if down { Intent::Disconnect } else { Intent::Connect };
         self.dns_setup = DnsSetup::Pending;
         if down { self.reconnect_at = None; }
-        let provider = if down && !self.active_provider.is_empty() { self.active_provider.clone() } else { self.selected_provider.clone() };
+        let provider = if down && !self.active_provider.is_empty() { self.active_provider.clone() } else { self.provider().to_owned() };
         let options = if down { String::new() } else { self.connection_options() };
         self.run(if down { "disconnect" } else { "connect" }, &provider, &options);
     }
@@ -1124,16 +1323,23 @@ impl App {
         self.auto_connecting = false;
         self.auto_connect_retry_at = None;
         let down = active(&self.vpn_state) || self.intent == Intent::Connect;
+        // Automatic compares the providers again on every connect.
+        if !down && self.auto() && !profile_saved {
+            self.auto_failed.clear();
+            self.intent = Intent::Connect;
+            self.pick_automatic();
+            return;
+        }
         // Warp MASQUE needs no setup here: the service registers it on first use.
         if !down && self.using_masque() { self.request_vpn(false); return; }
         // Proton re-enrolls on every connect, so the region takes effect and the
         // guest certificate stays fresh, rather than reusing a saved profile.
-        if !down && self.selected_provider == "proton" && !profile_saved {
+        if !down && self.provider() == "proton" && !profile_saved {
             self.start_proton_guest();
             return;
         }
         if !down && self.using_wireguard() && self.vpn_state == "needs_setup" && !profile_saved {
-            if self.selected_provider == "warp" {
+            if self.provider() == "warp" {
                 self.enrolling_warp = true;
                 self.run("warp_enroll", "", "");
             } else { self.set_tab(1); }
@@ -1622,7 +1828,7 @@ impl App {
         let palette = self.palette;
         let mut chosen = None;
         // VPN and DNS providers share one row size so both lists look the same.
-        let (height, gap) = (44.0, 8.0);
+        let (height, gap) = (42.0, 6.0);
         for (id, title, tags, tip) in cards {
             let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
@@ -1693,7 +1899,8 @@ impl App {
     fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let mut y = page.min.y + 12.0;
         let selected = self.selected_provider.clone();
-        let cards: [(&'static str, &'static str, &[&'static str], &str); 4] = [
+        let cards: [(&'static str, &'static str, &[&'static str], &str); 5] = [
+            ("auto", "Automatic", &["Fastest Provider"], "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol."),
             ("riseup", "Riseup VPN", &["Open Source", "No Logs"], ""),
             ("warp", "Cloudflare WARP", &["Closed Source", "Minimal Logs"], ""),
             ("proton", "Proton VPN", &["Open Source", "No Logs"], ""),
@@ -1707,6 +1914,18 @@ impl App {
         // Every provider shows the same rows in the same order: VPN region
         // (where the provider has regions), VPN protocol, Route through.
         match self.selected_provider.as_str() {
+            "auto" => {
+                let regions: Vec<String> = self.auto_regions.iter().map(|r| r.0.clone()).collect();
+                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.auto_region_index,
+                    view.protocol_enabled && regions.len() > 1,
+                    "Countries any provider serves. Automatic compares every provider's fastest server anywhere. A country leaves out Cloudflare WARP, which has no regions.") {
+                    self.set_auto_region(index);
+                }
+                if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &AUTO_PROTOCOLS, self.auto_protocol_index,
+                    "Automatic uses the chosen provider's fastest protocol (WireGuard, or OpenVPN over UDP) and falls back when this network blocks it. Choosing a protocol compares only the providers that offer it.") {
+                    self.set_auto_protocol(index);
+                }
+            }
             "riseup" => {
                 let regions: Vec<String> = self.regions.iter().map(|r| r.0.clone()).collect();
                 let tip = self.region_tip.clone();
@@ -1783,7 +2002,11 @@ impl App {
         let mut y = panel.min.y;
         if self.switch_row(ui, panel, &mut y, "Kill switch", self.offline_lock, view.offline_lock_enabled,
             "Block internet access even after disconnecting and at startup. Set up provider credentials first.") {
-            let (provider, options) = (self.selected_provider.clone(), self.connection_options());
+            // Automatic before it has compared primes Riseup's setup, as a
+            // Riseup connect would.
+            let (provider, options) = if self.provider().is_empty() {
+                ("riseup".to_owned(), format!("auto/udp/{}", if self.default_dns() { "default".to_owned() } else { self.dns_selection() }))
+            } else { (self.provider().to_owned(), self.connection_options()) };
             self.run(if self.offline_lock { "lock_off" } else { "lock_on" }, &provider, &options);
         }
         if self.switch_row(ui, panel, &mut y, "Use Tor in app", self.tor_setup, view.tor_enabled,

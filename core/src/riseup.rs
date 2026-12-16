@@ -163,16 +163,39 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
 /// TCP handshake to its first OpenVPN TCP port, else 443, or, without
 /// `probe`, ordered by distance from this computer's time zone.
 fn rank(list: Vec<Gateway>, tcp: &[Gateway], probe: bool) -> Vec<(Gateway, Option<f64>)> {
-    let choices: Vec<crate::fastest::Candidate> = list.iter().map(|gateway| {
+    crate::fastest::order(&timing_choices(&list, tcp), probe).into_iter()
+        .map(|(index, time)| (list[index].clone(), time.map(|time| time.as_secs_f64() * 1000.0))).collect()
+}
+fn timing_choices(list: &[Gateway], tcp: &[Gateway]) -> Vec<crate::fastest::Candidate> {
+    list.iter().map(|gateway| {
         let port = tcp.iter().find(|other| other.ip == gateway.ip)
             .and_then(|other| other.ports.iter().copied().min_by_key(|port| tcp_port_rank(*port))).unwrap_or(443);
         crate::fastest::Candidate {
             place: crate::fastest::country_place(&gateway.country),
             ..crate::fastest::Candidate::new((gateway.ip, port).into(), gateway.region.clone())
         }
-    }).collect();
-    crate::fastest::order(&choices, probe).into_iter()
-        .map(|(index, time)| (list[index].clone(), time.map(|time| time.as_secs_f64() * 1000.0))).collect()
+    }).collect()
+}
+/// Riseup's fastest gateway for `protocol` (udp or tcp) in `country` (a
+/// lowercase ISO code, or "auto"), for Automatic: its cost (see
+/// `crate::fastest::best`), the region id to connect to and a description.
+pub(crate) fn fastest<R:Runner>(r:&R, country:&str, protocol:&str, probe:bool) -> Result<Option<(crate::fastest::Best,String,String)>,String> {
+    if !matches!(protocol,"udp"|"tcp") { return Err("Unknown Riseup protocol.".into()); }
+    let data=gateway_directory(r)?;
+    let list:Vec<Gateway>=gateways(&data,"auto",protocol)?.into_iter()
+        .filter(|gateway| country=="auto" || gateway.country==country).collect();
+    let tcp=if protocol=="tcp" { list.clone() } else { gateways(&data,"auto","tcp").unwrap_or_default() };
+    let Some(best)=crate::fastest::best(&timing_choices(&list,&tcp),probe) else { return Ok(None) };
+    let gateway=&list[best.index];
+    Ok(Some((best, gateway.region.clone(), format!("{} {}", gateway.ip, gateway.label))))
+}
+/// The countries Riseup has gateways in, as lowercase ISO codes.
+pub(crate) fn countries<R:Runner>(r:&R) -> Result<Vec<String>,String> {
+    let data=gateway_directory(r)?;
+    let mut codes:Vec<String>=gateways(&data,"auto","udp").or_else(|_| gateways(&data,"auto","tcp"))?
+        .into_iter().map(|gateway| gateway.country).filter(|code| !code.is_empty()).collect();
+    codes.sort_unstable(); codes.dedup();
+    Ok(codes)
 }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
     let url = crate::kill_switch::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
@@ -258,18 +281,36 @@ fn prepare_credentials(dir: &std::path::Path, fetch: impl Fn(&str) -> Result<Str
     user::write_private(&client_path,client.as_bytes())
 }
 
+/// Riseup's gateway directory. It changes rarely, so a copy up to a day old
+/// is used at once (from memory, or saved from an earlier run) while a newer
+/// one downloads in the background; downloading it took 1.3 to 3.4 s on the
+/// laptop, most of a connect. Only with no usable copy does a caller wait.
 fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
-    static METADATA:Mutex<Option<(Instant,String)>>=Mutex::new(None);
-    let mut cache = METADATA.lock().map_err(|_| "Riseup directory cache is unavailable.")?;
-    if let Some((last, text)) = cache.as_ref() {
-        if last.elapsed() < Duration::from_secs(300) { return Ok(text.clone()); }
-    }
+    const FRESH:Duration=Duration::from_secs(300);
+    const USABLE:Duration=Duration::from_secs(24*60*60);
     let file=user::data_dir()?.join("riseup").join("gateways.json");
-    let result=download(r,"riseup-gateways").and_then(|text| {
-        gateways(&text,"auto","udp").or_else(|_|gateways(&text,"auto","tcp"))?;
-        user::write_private(&file,text.as_bytes())?;
-        Ok(text)
-    });
+    let mut cache = DIRECTORY.lock().map_err(|_| "Riseup directory cache is unavailable.")?;
+    if cache.is_none() {
+        // A saved copy from an earlier run, aged by its file time.
+        let age=fs::metadata(&file).and_then(|meta| meta.modified()).ok()
+            .and_then(|time| time.elapsed().ok()).unwrap_or(Duration::MAX);
+        if age<USABLE {
+            if let Ok(text)=fs::read_to_string(&file).map_err(|e| e.to_string())
+                .and_then(|text| gateways(&text,"auto","udp").or_else(|_|gateways(&text,"auto","tcp")).map(|_| text)) {
+                *cache=Some((Instant::now().checked_sub(age.max(FRESH)).unwrap_or_else(Instant::now),text));
+            }
+        }
+    }
+    if let Some((last, text)) = cache.as_ref() {
+        if last.elapsed() < FRESH { return Ok(text.clone()); }
+        if last.elapsed() < USABLE {
+            let text=text.clone();
+            drop(cache);
+            refresh_directory_later();
+            return Ok(text);
+        }
+    }
+    let result=fetch_directory(r,&file);
     let text=match result {
         Ok(text) => text,
         Err(error) => {
@@ -279,6 +320,27 @@ fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
     };
     *cache=Some((Instant::now(),text.clone()));
     Ok(text)
+}
+static DIRECTORY:Mutex<Option<(Instant,String)>>=Mutex::new(None);
+/// Downloads the directory, checks it lists gateways, and saves it.
+fn fetch_directory<R:Runner>(r:&R, file:&std::path::Path) -> Result<String,String> {
+    let text=download(r,"riseup-gateways")?;
+    gateways(&text,"auto","udp").or_else(|_|gateways(&text,"auto","tcp"))?;
+    user::write_private(file,text.as_bytes())?;
+    Ok(text)
+}
+/// Fetches a newer directory in the background, unless one is on its way.
+fn refresh_directory_later() {
+    static REFRESHING:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+    if REFRESHING.swap(true,std::sync::atomic::Ordering::SeqCst) { return; }
+    std::thread::spawn(|| {
+        let saved=user::data_dir().map(|dir| dir.join("riseup").join("gateways.json"));
+        match saved.and_then(|file| fetch_directory(&crate::System,&file)) {
+            Ok(text) => if let Ok(mut cache)=DIRECTORY.lock() { *cache=Some((Instant::now(),text)); },
+            Err(error) => crate::diagnostic("WARN",&format!("Riseup gateway directory refresh failed: {error}")),
+        }
+        REFRESHING.store(false,std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {

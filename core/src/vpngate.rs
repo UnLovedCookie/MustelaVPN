@@ -259,17 +259,44 @@ fn dns_failed(ip: Ipv4Addr) -> bool {
 /// computer's time zone. A slow listed line speed counts against a server,
 /// and the list's own score breaks ties.
 fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> Vec<Server> {
+    let servers = working(list, region, protocol);
+    crate::fastest::order(&timing_choices(&servers), probe).into_iter().take(3).map(|(index, _)| servers[index].clone()).collect()
+}
+
+/// The servers matching a region and protocol, leaving out servers where
+/// encrypted DNS recently failed unless no others are left.
+fn working(list: Vec<Server>, region: &str, protocol: &str) -> Vec<Server> {
     let matching: Vec<Server> = list.into_iter().filter(|server| (region == "auto" || server.country == region)
         && (protocol == "auto" || server.protocol() == protocol)).collect();
     let working: Vec<Server> = matching.iter().filter(|server| !dns_failed(server.ip)).cloned().collect();
-    let servers = if working.is_empty() { matching } else { working };
-    let choices: Vec<crate::fastest::Candidate> = servers.iter().map(|server| crate::fastest::Candidate {
+    if working.is_empty() { matching } else { working }
+}
+
+fn timing_choices(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
+    servers.iter().map(|server| crate::fastest::Candidate {
         probe: if server.tcp { server.endpoint() } else { SocketAddrV4::new(server.ip, 443).into() },
         group: server.country.clone(),
         place: crate::fastest::country_place(&server.country),
         factor: speed_factor(server.speed),
-    }).collect();
-    crate::fastest::order(&choices, probe).into_iter().take(3).map(|(index, _)| servers[index].clone()).collect()
+    }).collect()
+}
+
+/// VPN Gate's fastest server for a region and protocol, for Automatic: its
+/// cost (see `crate::fastest::best`) and a description.
+pub(crate) fn fastest(region: &str, protocol: &str, probe: bool) -> Result<Option<(crate::fastest::Best, String)>, String> {
+    if !valid_region(region) { return Err("Choose a VPN Gate region.".into()); }
+    let servers = working(servers()?, region, protocol);
+    let Some(best) = crate::fastest::best(&timing_choices(&servers), probe) else { return Ok(None) };
+    let server = &servers[best.index];
+    Ok(Some((best, format!("{} {} {}", server.ip, server.country.to_ascii_uppercase(), server.protocol()))))
+}
+
+/// The countries VPN Gate lists servers in: lowercase code and name.
+pub(crate) fn countries() -> Result<Vec<(String, String)>, String> {
+    let mut countries: Vec<(String, String)> = servers()?.into_iter().map(|server| (server.country, server.country_name)).collect();
+    countries.sort_unstable();
+    countries.dedup_by(|a, b| a.0 == b.0);
+    Ok(countries)
 }
 
 /// 1.0 for a line of 50 Mbit/s or more, up to 1.5 for an unknown or very slow one.

@@ -158,7 +158,7 @@ pub struct Card<'a> {
 
 pub struct CardResponse { pub choice: Response, pub policy: Option<Response> }
 
-/// A 44-pixel provider row: logo, name, muted tags and a privacy policy link.
+/// A provider row: logo, name, muted tags and a privacy policy link.
 pub fn card(ui: &mut Ui, rect: Rect, card: Card, palette: &Palette) -> CardResponse {
     let font_link = theme::regular(12.0);
     let link_width = text_width(ui, "Privacy Policy", font_link.clone());
@@ -248,7 +248,13 @@ pub fn combo(ui: &mut Ui, rect: Rect, id: Id, items: &[String], current: usize, 
         let row = text_height(ui, &font) + 14.0;
         let frame = egui::Frame::NONE.fill(palette.base).stroke(Stroke::new(1.0, palette.card_border))
             .corner_radius(12.0).inner_margin(4.0);
-        egui::Area::new(popup_id).order(egui::Order::Foreground).fixed_pos(rect.left_bottom() + vec2(0.0, 4.0))
+        // Below the box, or above it when the list would run past the window.
+        let height = row * items.len() as f32 + 8.0;
+        let below = rect.left_bottom() + vec2(0.0, 4.0);
+        let at = if below.y + height > ui.ctx().content_rect().max.y && rect.min.y - 4.0 - height >= 0.0 {
+            rect.left_top() - vec2(0.0, 4.0 + height)
+        } else { below };
+        egui::Area::new(popup_id).order(egui::Order::Foreground).fixed_pos(at)
             .show(ui.ctx(), |ui| {
                 frame.show(ui, |ui| {
                     let width = rect.width() - 8.0;

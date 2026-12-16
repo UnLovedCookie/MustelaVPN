@@ -36,11 +36,21 @@ impl Harness {
     }
 }
 
+/// The middle of row `index` in the open dropdown list, below or above its box.
+fn popup_option(h: &mut Harness, index: f32) -> Pos2 {
+    h.frames(2);
+    let area = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter()
+        .filter(|layer| layer.order == egui::Order::Foreground).find_map(|layer| m.area_rect(layer.id)));
+    area.map_or(Pos2::ZERO, |area| area.left_top() + egui::vec2(20.0, 4.0 + 16.0 + 32.0 * index))
+}
+
 fn check(condition: bool, what: &str) -> Result<(), String> { if condition { Ok(()) } else { Err(what.into()) } }
 
 fn scenario(h: &mut Harness) -> Result<(), String> {
     h.frames(2);
     check(h.app.dns_selection() == "quad9-h3-fallback", "default DNS selection")?;
+    check(h.app.selected_provider == "auto" && h.app.provider().is_empty(), "Automatic is the default provider")?;
+    check(h.app.view().endpoint == "Automatic - Quad9 DoH3", &format!("Automatic summary: {}", h.app.view().endpoint))?;
     // Include the Proton setup panel and the missing-profile state.
     h.app.latest.insert("proton".into(), serde_json::json!({"state": "needs_setup"}));
     h.app.initialized = true;
@@ -94,7 +104,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
     // Every fixed-size page fits with each provider's options and the error banner.
-    for provider in ["riseup", "warp", "proton", "vpngate"] {
+    for provider in ["auto", "riseup", "warp", "proton", "vpngate"] {
         for warning in [false, true] {
             h.app.select_provider(provider);
             h.app.notice = warning.then(|| ("A connection error appears here. Full details are available in the log.".into(), String::new()));
@@ -111,7 +121,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.notice = None;
 
     // Every provider shows the same rows: its regions, VPN protocol and Route through, and no fallback switches.
-    for (provider, rows) in [("riseup", 3), ("warp", 2), ("proton", 3), ("vpngate", 3)] {
+    for (provider, rows) in [("auto", 2), ("riseup", 3), ("warp", 2), ("proton", 3), ("vpngate", 3)] {
         h.app.select_provider(provider);
         h.app.tab = 1;
         h.frames(2);
@@ -124,24 +134,40 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
         let chosen = h.app.connection_options();
         check(chosen.starts_with(options), &format!("{provider} default options: {chosen}"))?;
     }
+    // Automatic connects to what it chose: that provider's region and
+    // protocol, directly, whatever that provider's own page says.
+    h.app.select_provider("auto");
+    use crate::app::AutoPick;
+    let pick = |provider: &str, region: &str, protocol: &str| AutoPick { provider: provider.into(), region: region.into(), protocol: protocol.into() };
+    for (chosen, options) in [
+        (pick("proton", "auto", "auto"), "endpoint/wireguard/"), (pick("proton", "de", "stealth"), "endpoint/stealth/"),
+        (pick("warp", "auto", "masque"), "endpoint/masque/"), (pick("riseup", "loc-6d6f6e", "tcp"), "loc-6d6f6e/tcp/"),
+        (pick("vpngate", "jp", "auto"), "jp/auto/"), (pick("riseup", "auto", "auto"), "auto/udp/"),
+    ] {
+        h.app.apply_pick(chosen.clone());
+        let got = h.app.connection_options();
+        check(got.starts_with(options) && h.app.provider() == chosen.provider, &format!("Automatic {chosen:?}: {got}"))?;
+    }
+    h.app.select_provider("vpngate");
+    check(h.app.connection_options().starts_with("masque>auto/udp/"), "VPN Gate keeps its own settings after Automatic")?;
+    h.app.select_provider("auto");
+    check(h.app.provider().is_empty(), "choosing Automatic again compares again")?;
     // Proton offers Stealth as a VPN protocol, so it cannot also pick it under
     // Route through; Warp MASQUE it can.
     h.app.select_provider("proton");
     h.frames(2);
     let route = *h.placed("combo").last().ok_or("Route through missing")?;
-    let option_at = |combo: egui::Rect, index: f32| combo.left_bottom() + egui::vec2(20.0, 4.0 + 4.0 + 16.0 + 32.0 * index);
-    let option = |index: f32| option_at(route, index);
     h.click(route.center());
-    h.click(option(2.0));
+    let at = popup_option(h, 2.0); h.click(at);
     check(h.app.connection_options().starts_with("endpoint/wireguard/"), "Proton Stealth could be picked")?;
     h.click(route.center());
-    h.click(option(1.0));
+    let at = popup_option(h, 1.0); h.click(at);
     let chosen = h.app.connection_options();
     check(chosen.starts_with("masque>endpoint/wireguard/"), &format!("Proton through Warp MASQUE: {chosen}"))?;
     // Proton's VPN protocol offers Stealth, the second combo on its page.
     let protocol = h.placed("combo")[1];
     h.click(protocol.center());
-    h.click(protocol.left_bottom() + egui::vec2(20.0, 4.0 + 4.0 + 16.0 + 32.0 * 2.0));
+    let at = popup_option(h, 2.0); h.click(at);
     let chosen = h.app.connection_options();
     check(chosen.starts_with("masque>endpoint/stealth/"), &format!("Proton over Stealth: {chosen}"))?;
     // Riseup can run inside Proton Stealth.
@@ -149,7 +175,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.frames(2);
     let route = *h.placed("combo").last().ok_or("Route through missing")?;
     h.click(route.center());
-    h.click(option_at(route, 2.0));
+    let at = popup_option(h, 2.0); h.click(at);
     let chosen = h.app.connection_options();
     check(chosen.starts_with("stealth>auto/udp/"), &format!("Riseup through Proton Stealth: {chosen}"))?;
     // WARP runs inside Proton Stealth over MASQUE: Automatic picks MASQUE there.
@@ -157,20 +183,20 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.frames(2);
     let route = *h.placed("combo").last().ok_or("Route through missing")?;
     h.click(route.center());
-    h.click(option_at(route, 2.0));
+    let at = popup_option(h, 2.0); h.click(at);
     let chosen = h.app.connection_options();
     check(chosen.starts_with("stealth>endpoint/masque/"), &format!("WARP through Proton Stealth: {chosen}"))?;
     check(crate::app::route_summary("warp", &chosen).starts_with("Proton Stealth → Warp Masque - "), &format!("WARP Stealth summary: {}", crate::app::route_summary("warp", &chosen)))?;
     // WARP's WireGuard shares Stealth's engine, so choosing it leaves the route Direct.
     let protocol = h.placed("combo")[0];
     h.click(protocol.center());
-    h.click(option_at(protocol, 1.0));
+    let at = popup_option(h, 1.0); h.click(at);
     let chosen = h.app.connection_options();
     check(chosen.starts_with("endpoint/wireguard/"), &format!("WARP WireGuard through Proton Stealth: {chosen}"))?;
     h.click(protocol.center());
-    h.click(option_at(protocol, 0.0));
+    let at = popup_option(h, 0.0); h.click(at);
     h.click(route.center());
-    h.click(option_at(route, 0.0));
+    let at = popup_option(h, 0.0); h.click(at);
     check(h.app.connection_options().starts_with("endpoint/wireguard/"), "WARP back to Direct")?;
 
     // Layered and VPN Gate connections name their entry layer and summarize it.
@@ -186,7 +212,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     let combo = *h.placed("combo").first().ok_or("DNS dropdown missing")?;
     let before = h.app.dns_mode_index;
     h.click(combo.center());
-    let row = combo.left_bottom() + egui::vec2(20.0, 4.0 + 4.0 + 16.0 + 32.0 * (1 - before) as f32);
+    let row = popup_option(h, (1 - before) as f32);
     h.click(row);
     check(h.app.dns_mode_index != before, "DNS dropdown did not select the other protocol")?;
 

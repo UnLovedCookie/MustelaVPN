@@ -34,6 +34,7 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
 | `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE or Proton Stealth entry layer on its own adapter that carries only the exit VPN's connection |
 | `core/src/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |
+| `core/src/auto.rs` | The Automatic provider: compares every provider's fastest server and picks the provider, region and protocol |
 | `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP setup, WireGuard profiles, and the WireGuard and MASQUE tunnels |
 | `core/src/proton.rs`, `stealth.rs` | Proton guest sign-in, server list and profiles, and Stealth (WireGuard over TLS, TunSafe framing) as GotaTun's outer transport |
 | `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not, except GitHub update checks and downloads (GitHub blocks Tor) |
@@ -58,6 +59,10 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 - On Windows the Inno Setup installer replaces both executables and asks for administrator approval.
 - On Linux the AppImage is replaced in place. The service then updates itself: the desktop sends `service-update vX.Y.Z`, the service downloads `MustelaService-vX.Y.Z-x86_64.tar.gz` from the release, checks GitHub's SHA-256 digest, and starts `/usr/local/mustela/install-service` as a transient systemd unit (`mustela-service-update`). Only newer releases are accepted, and only assets that the release workflow uploaded (`github-actions[bot]`). If any of that fails, the desktop says why and falls back to the Polkit installer.
 - CI tests that path on the runner's systemd: it installs the service, then runs `mustela-service --apply-service-update <package>` inside the unit's sandbox and waits for the service to come back replaced.
+
+## Automatic provider
+
+Automatic is the first provider and the default. Its page has only VPN region (countries any provider serves) and VPN protocol. On every connect the desktop asks `auto_pick <region> <protocol>`: the core times each provider's best server at once (`fastest::best`), compares round trip × the provider's own hint (Proton load, VPN Gate line speed) × a provider weight (Riseup 1.25 for OpenVPN, VPN Gate 1.5), and the desktop then connects to the winner directly, with that provider's region and Automatic protocol and its usual fallbacks. A provider that fails is skipped and the rest are compared again, up to three per connect. WARP is timed at its anycast entries and left out when a country is chosen. Proton is compared only once a guest session is warm; `auto_regions` starts one in the background.
 
 ## Layered VPN
 
