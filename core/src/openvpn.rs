@@ -181,6 +181,10 @@ pub fn start_vpngate(request: &str) -> Result<(), String> {
     launch(mode, Plan { provider: "vpngate", protocol: if tcp { "tcp" } else { "udp" }, endpoints: vec![endpoint], body })
 }
 
+/// Tells the OpenVPN 3 client (`ui/openvpn3.cpp`) not to use the kernel
+/// offload. OpenVPN reads it as a comment.
+const NO_DCO: &str = "# mustela: no-dco\n";
+
 fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     let Plan { provider, protocol, endpoints, body } = plan;
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
@@ -201,6 +205,9 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     // Inside a layer, keep OpenVPN's packets small enough for the entry
     // tunnel's 1280-byte MTU (MASQUE or Proton Stealth) so they are not fragmented.
     if crate::layer::layered() { config.push_str("mssfix 1200\n"); }
+    // VPN Gate's SoftEther servers push no peer-id, which the Linux kernel
+    // offload needs ("Cannot extract peer-id"), so their sessions stay in user space.
+    if provider == "vpngate" { config.push_str(NO_DCO); }
     // The service sets the resolvers and blocks IPv6 itself, as on Linux.
     // block-ipv6 also keeps the client from routing IPv6 to the adapter.
     #[cfg(windows)]
@@ -241,7 +248,11 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
             input.write_all(format!("{config}{PROFILE_END}\n").as_bytes()).and_then(|_| input.flush())
                 .map_err(|error| error.to_string())?;
         }
-        let deadline = Instant::now() + Duration::from_secs(30);
+        // VPN Gate lists one server per session and the desktop tries the
+        // next one after: a server that has not connected in 15 s (one 5 s
+        // poll timeout, then TLS) rarely does, and 30 s each overran the
+        // whole connect. Riseup's client walks its own list of remotes.
+        let deadline = Instant::now() + Duration::from_secs(if provider == "vpngate" { 15 } else { 30 });
         while Instant::now() < deadline {
             crate::attempt::check()?;
             if let Some(exit) = process.as_mut().unwrap().try_wait().map_err(|e| e.to_string())? {
@@ -265,9 +276,9 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(25));
         }
-        Err("OpenVPN did not establish a tunnel route within 30 seconds. See the Mustela VPN service journal.".into())
+        Err("OpenVPN did not establish a tunnel route in time. See the Mustela VPN service journal.".into())
     })();
     if result.is_err() {
         stop_process(&mut process)?;

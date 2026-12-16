@@ -75,13 +75,14 @@ pub fn cleanup() -> Result<(),String> {
         if restored().unwrap_or(true) { return Ok(()); }
     }
     if reload(&System).is_ok() {
-        for _ in 0..12 {
+        // resolved applies a HUP within tens of milliseconds, so check often.
+        for _ in 0..36 {
             match restored() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {},
                 Err(_) => break,
             }
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(20));
         }
     }
     checked(&System, "systemctl", &["restart", "systemd-resolved"], 20)?;
@@ -127,13 +128,13 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
         }
         fs::write(OVERRIDE,CONFIG).map_err(|e|e.to_string())?;
         reload(r)?;
-        for _ in 0..10 {
+        for _ in 0..50 {
             let current=checked(r,"resolvectl",&["dns"],5)?;
             if current.lines().any(|line|line.strip_prefix("Global:").is_some_and(|v|v.trim()==dns::ADDRESS)) {
                 fs::write(crate::sys::path(STATUS),format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())?;
                 return Ok(());
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(20));
         }
         Err("systemd-resolved did not apply the service DNS listener.".into())
     })();

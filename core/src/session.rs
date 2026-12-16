@@ -56,7 +56,7 @@ pub(crate) fn wait_for_service(uuid: &str, mode: &str) -> Result<(),String> {
             return Err(format!("Encrypted DNS setup failed: {message}"));
         }
         if Instant::now() >= deadline { break; }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
     if let Some(message)=setup_error(uuid,mode) { return Err(format!("Encrypted DNS setup failed: {message}")); }
     Err(if cfg!(windows) { "Mustela VPN DNS service did not confirm this profile. See the Mustela VPN service log." }

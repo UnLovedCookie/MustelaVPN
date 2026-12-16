@@ -138,9 +138,11 @@ int mustelaOpenVpn3Client() {
     if (!signals.open()) return 1;
     try {
         Config config;
-        bool udp = true;
+        bool udp = true, offload = true;
         for (std::string line; std::getline(std::cin, line);) {
             if (line.starts_with("remote ") && line.ends_with(" tcp-client")) udp = false;
+            // core/src/openvpn.rs marks servers that push no peer-id (VPN Gate).
+            if (line == "# mustela: no-dco") offload = false;
             config.content += line + '\n';
             if (config.content.size() > 65536) return 1;
         }
@@ -148,7 +150,7 @@ int mustelaOpenVpn3Client() {
         config.guiVersion = "Mustela VPN";
         config.connTimeout = 30;
         // The ovpn kernel offload is used for UDP only.
-        config.dco = udp;
+        config.dco = udp && offload;
         config.compressionMode = "no";
         config.googleDnsFallback = false;
         config.generateTunBuilderCaptureEvent = true;
