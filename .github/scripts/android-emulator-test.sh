@@ -46,6 +46,8 @@ for _ in $(seq 1 60); do
 done
 shot connect-result
 [ -n "$connected" ] || fail "The app did not connect within 3 minutes."
-adb shell dumpsys connectivity | grep -i "VPN" | head -20 | tee "$out/vpn.txt"
-grep -qi "VPN" "$out/vpn.txt" || fail "Android shows no VPN network."
+# Saved whole: a pipe into head would end dumpsys early, and pipefail
+# would count that as a failure.
+adb shell dumpsys connectivity > "$out/connectivity.txt"
+grep -q "Transports: VPN" "$out/connectivity.txt" || fail "Android shows no VPN network."
 echo "Connected to Riseup through the app."
