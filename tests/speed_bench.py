@@ -50,6 +50,11 @@ def dns_bench(tag):
                 burst_max=pct(burst, 1), burst_fail=burst.count(None),
                 after_idle=round(after_idle, 1) if after_idle else None)
 
+def stall_probe(tag, count):
+    """Sequential queries on one upstream connection; lists the slow ones by index."""
+    times = [query(f"{tag}-s{i}.{NAMES[i % len(NAMES)]}") for i in range(count)]
+    return [(i, round(t)) for i, t in enumerate(times) if t is None or t > 400]
+
 def ping(host="9.9.9.9"):
     p = subprocess.run(["ping", "-c", "5", "-i", "0.2", "-q", host], capture_output=True, text=True)
     line = [l for l in p.stdout.splitlines() if "min/avg" in l]
@@ -60,6 +65,9 @@ def lookup_ms(name, limit=10):
     t = time.monotonic()
     while time.monotonic() - t < limit:
         try: socket.getaddrinfo(name, 443, socket.AF_INET); break
+        except socket.gaierror as error:
+            if error.errno == socket.EAI_NONAME: break  # NXDOMAIN is an answer
+            time.sleep(0.05)
         except Exception: time.sleep(0.05)
     return round((time.monotonic() - t) * 1000)
 
@@ -76,6 +84,7 @@ for provider, settings in CASES:
         if c_ok:
             tag = f"m{random.randrange(10**6)}"
             row.update(dns_bench(tag)); row["ping_quad9"] = ping()
+            if os.environ.get("STALL"): row["slow"] = stall_probe(tag, int(os.environ["STALL"]))
             d_ms, d_ok, d_out = req("disconnect", provider, "", timeout=60)
             row.update(disconnect_ms=round(d_ms), disconnect_ok=d_ok)
             if not d_ok: row["disconnect_out"] = d_out

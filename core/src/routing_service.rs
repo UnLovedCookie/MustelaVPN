@@ -286,6 +286,11 @@ pub fn serve() -> Result<(),String> {
                             previous_error.clear();
                             active=Some(choice);
                         }
+                        // The tunnel changed while DNS was set up, as when a
+                        // connect follows a disconnect at once: set up for the
+                        // new one on the next pass instead of reporting an
+                        // error and pausing 2 s.
+                        Err(_) if selected(&r) != Some(choice.clone()) => continue,
                         Err(error) => {
                             fs::write(crate::sys::path("/run/mustela-dns-error"),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
                             // The next pass cleans up again before retrying.
