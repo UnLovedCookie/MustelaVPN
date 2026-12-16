@@ -2,7 +2,7 @@
   <img src="ui/assets/mustela.png" width="92" height="92" alt="Mustela VPN ferret">
 </p>
 <h1 align="center">Mustela VPN</h1>
-<p align="center">An open-source VPN client for Linux and Windows with encrypted DNS and a system-wide kill switch.</p>
+<p align="center">An open-source VPN client for Linux and Windows with encrypted DNS, a system-wide kill switch, and no account needed for any provider.</p>
 <p align="center"><a href="#quick-install">Quick install</a> · <a href="../../releases">Downloads</a> · <a href="#choose-a-vpn">VPN providers</a> · <a href="#dns-and-traffic-protection">DNS and traffic protection</a></p>
 
 ## Choose a VPN
@@ -10,15 +10,23 @@
 | Provider | Transport | Setup |
 | --- | --- | --- |
 | Riseup VPN | OpenVPN UDP or TCP | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
-| Cloudflare WARP | WireGuard or experimental MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. |
-| Proton VPN | WireGuard | Download a dual-stack Linux WireGuard profile from your Proton account and import it in **VPN Settings**. |
+| Cloudflare WARP | WireGuard or MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. |
+| Proton VPN | WireGuard or Stealth | Connect as a Proton guest with no account, on Proton's free servers. **Stealth** carries WireGuard over TLS, so it looks like ordinary HTTPS to a network filter. You can also import a WireGuard profile from your own Proton account in **VPN Settings**. |
 | VPN Gate | OpenVPN UDP or TCP | Choose a region from VPN Gate's live server list. Servers are run by volunteers, not a company, so they are **not private**: the operator can see traffic that is not encrypted end to end, and the VPN Gate project keeps connection logs for 3 months. |
+
+Every provider has the same options: **VPN region**, **VPN protocol** and **Route through**, all **Automatic** or **Direct** by default.
+
+- **Automatic region** picks the fastest server. Mustela VPN times a TCP handshake to a shortlist of servers spread over several countries, weighs it by each provider's load or speed figures, and connects to the best one. When it can't measure (for example while another VPN is in the way), it picks by distance from your time zone.
+- **Automatic protocol** starts with the fastest transport and falls back when a network blocks it: Riseup UDP to TCP, WARP WireGuard to MASQUE, and Proton WireGuard to Stealth.
 
 ### Layered VPN
 
-Every provider has the same options: **VPN region**, **VPN protocol** (Automatic by default) and **Route through**. Route through runs Riseup, VPN Gate or Proton VPN inside Cloudflare WARP over MASQUE, for example You → Warp MASQUE → Riseup. The exit server sees Cloudflare's address instead of yours, and Cloudflare sees only the exit VPN's encrypted traffic. VPN Gate uses it by default, since that is the safe way to use VPN Gate. Proton Stealth is coming later.
+**Route through** runs one VPN inside another, for example You → Warp MASQUE → Riseup. The exit server sees the entry's address instead of yours, and the entry sees only the exit VPN's encrypted traffic.
 
-With **Use Tor in app** on, everything Mustela VPN fetches itself (provider registration, Riseup's and VPN Gate's server lists, Proton's regions, update checks and downloads) goes through Tor, whether or not the kill switch is on.
+- **Warp MASQUE** can carry Riseup, VPN Gate and Proton VPN. VPN Gate uses it by default, since that is the safe way to use VPN Gate.
+- **Proton Stealth** can carry Riseup, VPN Gate and Cloudflare WARP (over MASQUE), so the network sees only TLS to a Proton server.
+
+With **Use Tor in app** on, everything Mustela VPN fetches itself (provider registration, Riseup's and VPN Gate's server lists, and Proton's regions) goes through Tor, whether or not the kill switch is on. Update checks and downloads always go directly to GitHub, because GitHub blocks Tor.
 
 ## Quick install
 
@@ -36,7 +44,7 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), check it against the release's SHA-256 checksums, and stop without installing anything if a checksum does not match. On Linux, the script asks for your password once to install the system service, saves the AppImage to `~/Applications/MustelaVPN.AppImage` and adds Mustela VPN to your application menu. On Windows, the script runs Setup, which asks for administrator approval, installs the service for your account and opens Mustela VPN.
 
-To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.2.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.2.0'` before the PowerShell command. Running the command again updates or repairs an existing installation.
+To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.3.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.3.0'` before the PowerShell command. Running the command again updates or repairs an existing installation.
 
 ## Install on Linux
 
@@ -45,8 +53,8 @@ To install a specific version, pass it to the script: `curl -fsSL https://raw.gi
 Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.2.0-x86_64.AppImage
-./MustelaVPN-v1.2.0-x86_64.AppImage
+chmod +x MustelaVPN-v1.3.0-x86_64.AppImage
+./MustelaVPN-v1.3.0-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
@@ -66,7 +74,7 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 ## Install on Windows
 
-Windows 10 version 2004 or later and Windows 11, x64. The Windows build supports **Riseup** (OpenVPN UDP or TCP), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN**, with encrypted DNS and the kill switch. Riseup on Windows runs OpenVPN 3 Core over Wintun without the Linux kernel offload.
+Windows 10 version 2004 or later and Windows 11, x64. The Windows build supports **Riseup** and **VPN Gate** (OpenVPN UDP or TCP), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN** over WireGuard or Stealth, with Route through, encrypted DNS and the kill switch. Riseup on Windows runs OpenVPN 3 Core over Wintun without the Linux kernel offload.
 
 Use the [quick install](#quick-install) command, or download `MustelaVPN-<version>-windows-x64.exe` from [GitHub Releases](../../releases) and run it as the account that will use Mustela VPN. It installs Mustela VPN in `C:\Program Files\Mustela VPN`, registers the `Mustela VPN` Windows service, and authorizes the account that ran Setup. To authorize a different account, run `"C:\Program Files\Mustela VPN\mustela-service.exe" --install-service DOMAIN\user` from an administrator prompt. The CI installer is unsigned. Sign `mustela.exe` and `mustela-service.exe` with your certificate before building the installer for others.
 
@@ -94,7 +102,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.2
 
 On Linux, **Check for updates** verifies the new AppImage and replaces the running AppImage at its existing path. When running a source build, choose where to save the AppImage. Automatic checks are on by default. You can also update through your package manager. Reopen the updated AppImage to approve installation of its bundled system service.
 
-Update checks and downloads use the VPN when connected. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception.
+Update checks and downloads use the VPN when connected, and never Tor, because GitHub blocks it. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception.
 
 On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
 
@@ -112,13 +120,15 @@ systemd links to the service unit. Sockets, status and the active DNS configurat
 ## DNS and traffic protection
 
 - **Quad9** with DoH3 and encrypted fallbacks is the default for new installations. **VPN Default** uses the VPN’s resolver. **Quad9** and **AdGuard DNS** support DoH3 and DoQ, with optional encrypted fallbacks to the same provider. Mustela VPN implements both transports in Rust, binds their sockets to the VPN tunnel, and uses systemd-resolved for local caching.
-- **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration and Riseup directory and certificate requests use embedded Arti by default. With **Use Tor in app** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint.
+- **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, server lists and Riseup certificate requests use embedded Arti by default. With **Use Tor in app** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint.
+- **BBR congestion control** is used for TCP tunnel sockets (OpenVPN TCP, Proton Stealth, Tor) on Linux, and for WARP MASQUE's QUIC connection on every platform, so speed holds up on lossy or long-distance links.
 - **IPv6** is available on the dual-stack transports. Riseup sessions temporarily block non-loopback IPv6. The guard is removed when the Riseup tunnel stops.
 
 ## Troubleshooting
 
 - **Riseup regions** are refreshed from the provider’s directory as needed. Mustela VPN uses the last saved directory if a refresh fails. The available locations depend on the transport you select.
 - **Kernel offload** is available for Riseup OpenVPN UDP with the Linux `ovpn` driver, included upstream since Linux 6.16. While connected, run `ip -d link show dev mustela0` and look for `ovpn mode p2p`.
+- **Tray on Wayland:** Wayland can't hide a window, so sending Mustela VPN to the tray closes its window while the app keeps running in the tray. Clicking the tray icon opens it again.
 - **Logs** are available from the tray. For the privileged service, run `journalctl -b -u mustela.service --no-pager`.
 - **Cloudflare enrollment** uses an undocumented API, so it can break if Cloudflare changes the service.
 
@@ -129,9 +139,9 @@ systemd links to the service unit. Sockets, status and the active DNS configurat
 ./build/mustela
 ```
 
-`core/` contains the Rust controller, certificate validation, DNS forwarding, and service orchestration. `ui/` contains the egui desktop application (`ui/src`) and the embedded OpenVPN adapter. `transport/` contains the Rust engine-version resolver. `packaging/` contains source-build and service-install files.
+`core/` contains the Rust controller, certificate validation, DNS forwarding, and service orchestration. `ui/` contains the egui desktop application (`ui/src`) and the embedded OpenVPN adapter. `packaging/` contains the CMake modules, service-install files, the AppImage and Windows installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh`. The whole client is Rust and C++: WireGuard runs on GotaTun, WARP MASQUE on Mustela VPN's own HTTP/3 CONNECT-IP client on quinn, and Riseup and VPN Gate on OpenVPN 3 Core. See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for where each part lives.
 
-The desktop runs as your user. Privileged requests use a local socket with kernel-checked peer credentials. Linux CI covers the Rust controller, the desktop UI, isolated network cleanup, and an OpenVPN client/server smoke test. The Arch job checks the native build against Arch’s toolchain and OpenSSL.
+The desktop runs as your user. Privileged requests use a local socket with kernel-checked peer credentials. CI builds Linux and Windows on every pull request and covers the Rust controller, the desktop UI, isolated network cleanup, an OpenVPN client/server smoke test, the service self-update under systemd, and the Windows service install. Every push to `main` with a new version publishes the release.
 
 ### License and upstream projects
 

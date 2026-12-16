@@ -2010,7 +2010,7 @@ impl App {
             self.run(if self.offline_lock { "lock_off" } else { "lock_on" }, &provider, &options);
         }
         if self.switch_row(ui, panel, &mut y, "Use Tor in app", self.tor_setup, view.tor_enabled,
-            "Send everything Mustela VPN fetches itself through Tor: provider setup, server and region lists, and update checks and downloads. Your VPN traffic does not use Tor.") {
+            "Send everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Update checks and downloads go directly to GitHub, which blocks Tor. Your VPN traffic does not use Tor.") {
             self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
         }
         if self.switch_row(ui, panel, &mut y, "Auto-connect at login", self.auto_connect, true,

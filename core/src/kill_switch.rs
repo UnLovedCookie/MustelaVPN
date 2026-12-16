@@ -58,7 +58,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         }
         format!("Mustela VPN firewall service is unavailable: {e}")
     })?;
-    // A release download can take several minutes over Tor.
+    // A release download can take several minutes.
     let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
@@ -221,16 +221,17 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::refresh_tunnel;
 
-pub(crate) fn with_control_https<T>(request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_control_https<T>(host: &str, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     if !offline_armed() { return request(SetupRoute::Normal); }
     let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
     if !locked() || !offline_armed() {
         return Err("Offline VPN setup requests require the kill switch to be idle.".into());
     }
     crate::attempt::check()?;
-    // With the Tor setting on, every request uses Tor, updates included.
-    // Otherwise they use the scoped direct HTTPS exception.
-    let route = if tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
+    // With the Tor setting on, every request uses Tor except GitHub's (update
+    // checks and downloads), which GitHub blocks over Tor. The rest use the
+    // scoped direct HTTPS exception.
+    let route = if tor_setup_enabled() && !crate::control_http::github_host(host) { SetupRoute::Tor } else { SetupRoute::Direct };
     crate::attempt::scoped(-1, || idle(&System, route))?;
     let result = request(route);
     // Restore the original block even when the desktop cancels the request.
@@ -595,6 +596,15 @@ mod tests {
         for rules in [offline, tor, direct] {
             assert_eq!(rules.matches("policy drop").count(), 2);
             assert!(!rules.contains("udp dport 53"));
+        }
+    }
+    #[test]
+    fn github_requests_never_use_tor() {
+        for host in ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"] {
+            assert!(crate::control_http::github_host(host), "{host}");
+        }
+        for host in ["api.black.riseup.net", "www.vpngate.net", "notgithub.com", "github.com.example"] {
+            assert!(!crate::control_http::github_host(host), "{host}");
         }
     }
     #[test]

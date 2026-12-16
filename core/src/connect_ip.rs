@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn client_certificate_is_self_signed_by_the_enrolled_key() {
-        use p256::{elliptic_curve::sec1::ToEncodedPoint, pkcs8::DecodePublicKey};
+        use p256::{elliptic_curve::sec1::ToSec1Point, pkcs8::DecodePublicKey};
         let identity = identity();
         let certificate = client_certificate(&identity, &aws_lc_rs::default_provider()).unwrap();
         let spki = certificate_spki(&certificate).unwrap();
@@ -668,7 +668,7 @@ mod tests {
         let provider = aws_lc_rs::default_provider();
         let algorithms = provider.signature_verification_algorithms.mapping.iter()
             .find(|(scheme, _)| *scheme == SignatureScheme::ECDSA_NISTP256_SHA256).unwrap().1;
-        let point = key.to_encoded_point(false);
+        let point = key.to_sec1_point(false);
         assert!(algorithms.iter().any(|algorithm| algorithm.verify_signature(point.as_bytes(), tbs, &bits[1..]).is_ok()));
         assert!(tls(&identity).is_ok());
     }

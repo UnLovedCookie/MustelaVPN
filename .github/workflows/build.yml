@@ -15,7 +15,7 @@ jobs:
   linux:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Find what changed
         # Tests below run only when files they cover changed; builds always run.
         id: changes
@@ -25,8 +25,8 @@ jobs:
         run: .github/scripts/changes.sh
       - name: Install Rust
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          rustup override set 1.95.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
           # CMake builds and tests the Rust crates in build/cargo.
@@ -37,10 +37,10 @@ jobs:
           sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Verify pinned installer engine selection
-        if: steps.changes.outputs.transport == 'true' || steps.changes.outputs.install == 'true'
+        if: steps.changes.outputs.engines == 'true' || steps.changes.outputs.install == 'true'
         run: |
           mkdir -p build
-          rustc --edition 2021 -D warnings transport/engines.rs -o build/engine-versions
+          rustc --edition 2021 -D warnings packaging/engines.rs -o build/engine-versions
           ./build/engine-versions --pinned
           ./build/engine-versions --pinned
           test -s build/engines.json
@@ -113,7 +113,7 @@ jobs:
         run: sh packaging/appimage/package.sh
       - name: Upload AppImage
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mustela-appimage
           path: |
@@ -168,7 +168,7 @@ jobs:
       WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
       WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Find what changed
         # Tests below run only when files they cover changed; builds always run.
         id: changes
@@ -178,14 +178,14 @@ jobs:
         run: .github/scripts/changes.sh
       - name: Install Rust
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          rustup override set 1.95.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
       - name: Cache OpenVPN 3 dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # vcpkg's binary cache misses whenever the runner image updates vcpkg,
           # so also keep the installed tree, which vcpkg install then skips.
@@ -238,7 +238,7 @@ jobs:
           if (-not $version) { throw 'Could not read the version from CMakeLists.txt' }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" "/DVersion=$version" packaging\windows\mustela.iss
       - name: Upload the unsigned installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mustela-windows-x64
           path: packaging/windows/Output/*.exe
@@ -271,11 +271,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: mustela-appimage
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: mustela-windows-x64
           path: dist/windows

@@ -9,6 +9,7 @@ mustela (egui desktop, user)  ──mustela_request()──>  core (Rust, in-pro
 mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe (Windows)
    │ routing_service::serve: firewall, routes, DNS forwarder, tunnels
    ├─ GotaTun (WireGuard: WARP, Proton)          core/src/gota.rs
+   │    └─ over TLS for Proton Stealth           core/src/stealth.rs
    ├─ CONNECT-IP over QUIC (WARP MASQUE)        core/src/connect_ip.rs, masque.rs
    └─ OpenVPN 3 client (Riseup, VPN Gate)        ui/openvpn3*.cpp, core/src/openvpn.rs
 ```
@@ -31,17 +32,18 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
 | `core/src/riseup.rs`, `openvpn.rs` | Riseup gateway discovery, certificates and the OpenVPN lifecycle |
 | `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
-| `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE entry layer on its own adapter that carries only the exit VPN's connection |
-| `core/src/fastest.rs`, `auto.rs` | Fastest-server choice within a provider, and the Automatic provider, which compares every provider's fastest server and picks the provider, region and protocol |
-| `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP and Proton setup, and the WireGuard and MASQUE tunnels |
-| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not |
+| `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE or Proton Stealth entry layer on its own adapter that carries only the exit VPN's connection |
+| `core/src/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |
+| `core/src/auto.rs` | The Automatic provider: compares every provider's fastest server and picks the provider, region and protocol |
+| `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP setup, WireGuard profiles, and the WireGuard and MASQUE tunnels |
+| `core/src/proton.rs`, `stealth.rs` | Proton guest sign-in, server list and profiles, and Stealth (WireGuard over TLS, TunSafe framing) as GotaTun's outer transport |
+| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not, except GitHub update checks and downloads (GitHub blocks Tor) |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
 | `ui/src/` | The egui desktop app. `app.rs` is the window and holds no VPN logic: everything goes through `invoke()`. `widgets.rs` and `theme.rs` draw the controls, `tray.rs` the tray icon, `wake.rs` wakes the app from background threads, `platform.rs` login items and updates, `smoke.rs` the headless `--smoke-test` |
 | `ui/openvpn3*.cpp` | The OpenVPN 3 Core client, one file per platform |
 | `core/src/connect_ip.rs` | WARP MASQUE: HTTP/3 CONNECT-IP (RFC 9484) on quinn, with the client certificate, key pinning and datagram framing |
-| `transport/` | `engines.rs`, which resolves the upstream engine versions for `install.sh` |
-| `packaging/` | CMake modules, the systemd unit, the AppImage, and the Inno Setup installer |
-| `.github/workflows/build.yml` | Build, tests, live connection tests and releases |
+| `packaging/` | CMake modules, the systemd unit, the AppImage, the Inno Setup installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh` |
+| `.github/workflows/build.yml` | Build, tests and releases |
 
 ## Rules of thumb
 
@@ -64,11 +66,11 @@ Automatic is the first provider and the default. Its page has only VPN region (c
 
 ## Layered VPN
 
-Every provider's page has the same rows: VPN region (where the provider has regions), VPN protocol (Automatic by default) and Route through (Direct by default; VPN Gate defaults to Warp MASQUE). Automatic may fall back to another transport (Riseup UDP to TCP, WARP WireGuard to MASQUE), but only on a Direct connection: a routed one keeps to UDP, since TCP inside the entry layer adds nothing but TCP-over-TCP. Proton Stealth is listed as a placeholder and cannot be picked yet.
+Every provider's page has the same rows: VPN region (where the provider has regions), VPN protocol (Automatic by default) and Route through (Direct by default; VPN Gate defaults to Warp MASQUE). Automatic may fall back to another transport (Riseup UDP to TCP, WARP WireGuard to MASQUE, Proton WireGuard to Stealth), but only on a Direct connection: a routed one keeps to UDP, since TCP inside the entry layer adds nothing but TCP-over-TCP.
 
-Route through runs the exit VPN (Riseup, VPN Gate or Proton) inside a Cloudflare WARP MASQUE entry layer. The desktop names the entry with a prefix on the connection settings, such as `masque>auto/udp/default` for `connect riseup` or `masque>endpoint/wireguard/default` for `connect proton`. WARP itself cannot be routed through WARP.
+Route through runs the exit VPN inside an entry layer. **Warp MASQUE** carries Riseup, VPN Gate or Proton. **Proton Stealth** carries Riseup, VPN Gate or WARP over MASQUE; it runs on the WireGuard engine, which carries one tunnel at a time, so neither WARP WireGuard nor Proton can run inside it (Proton picks Stealth as its protocol instead). The desktop names the entry with a prefix on the connection settings, such as `masque>auto/udp/default` for `connect riseup`, `masque>endpoint/wireguard/default` for `connect proton`, or `stealth>endpoint/masque/default` for `connect warp`.
 
-1. The desktop resolves the exit's servers, then asks the service for `masque-layer <addresses>`.
+1. The desktop resolves the exit's servers, then asks the service for `masque-layer <addresses>` (or opens a Proton guest Stealth layer for them).
 2. The service starts the MASQUE transport on a second adapter (`mustela1`, or `MustelaVPN-Entry` on Windows) that routes only those addresses and the Cloudflare egress probe: policy rules at priority 11026 (table 42426) on Linux, host routes on Windows. It verifies the layer with the WARP egress probe. The transport's QUIC socket carries the service's routing mark, 42427.
 3. The exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer. OpenVPN adds `mssfix 1200` to fit the entry's MTU. A WireGuard exit's own rules (priority 11027) come after the layer's, so its packets to its server take the layer too.
 4. With the kill switch on, the firewall admits both adapters and only the entry layer's server directly (`arm <tunnel> layer ...`).

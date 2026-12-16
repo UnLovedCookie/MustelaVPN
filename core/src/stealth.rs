@@ -169,6 +169,8 @@ async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> 
     let socket = if server.is_ipv4() { tokio::net::TcpSocket::new_v4()? } else { tokio::net::TcpSocket::new_v6()? };
     // The mark keeps the connection off the tunnel's routes, as for WireGuard's UDP.
     if let Some(mark) = fwmark { crate::sys::mark_socket(socket2::SockRef::from(&socket), mark)?; }
+    // BBR keeps the tunnel's rate on lossy links, where CUBIC backs off.
+    crate::sys::use_bbr(socket2::SockRef::from(&socket));
     // As an entry layer, the exit VPN (OpenVPN) then adds 0.0.0.0/1 and
     // 128.0.0.0/1 routes to the main table, which the mark still follows, so
     // the TLS connection would loop into the exit tunnel and the layer stalls.

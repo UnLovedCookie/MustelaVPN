@@ -70,7 +70,7 @@ install_release() {
     while [ "$#" -gt 0 ]; do
         case $1 in
             --release) ;;
-            --version) [ "$#" -ge 2 ] || die 'Specify a version, for example --version v1.2.0.'; tag=$2; shift ;;
+            --version) [ "$#" -ge 2 ] || die 'Specify a version, for example --version v1.3.0.'; tag=$2; shift ;;
             --version=*) tag=${1#--version=} ;;
             *) usage >&2; exit 1 ;;
         esac
@@ -215,9 +215,9 @@ install_source() {
     desktop=build/mustela
     icon=ui/assets/mustela.png
     mkdir -p build
-    if [ ! -x build/engine-versions ] || [ transport/engines.rs -nt build/engine-versions ] ||
+    if [ ! -x build/engine-versions ] || [ packaging/engines.rs -nt build/engine-versions ] ||
         [ core/src/json.rs -nt build/engine-versions ]; then
-        rustc --edition 2021 transport/engines.rs -o build/engine-versions.tmp
+        rustc --edition 2021 packaging/engines.rs -o build/engine-versions.tmp
         mv -f -- build/engine-versions.tmp build/engine-versions
     fi
     unset MUSTELA_UPDATE_CRATE
