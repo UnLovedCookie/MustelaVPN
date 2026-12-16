@@ -88,9 +88,11 @@ pub(crate) struct Session {
     pub(crate) exit: (String, String),
 }
 
-fn configure(resolver: Option<&Arc<Resolver>>) -> Result<(), String> {
+/// Gives the transport the identity file, the socket protector and the DNS
+/// hook. Everything it does reads the identity, so this comes first.
+fn configure(encrypted_dns: bool) -> Result<(), String> {
     let identity = CString::new(crate::sys::path(IDENTITY).to_string_lossy().into_owned()).map_err(|e| e.to_string())?;
-    let address = if resolver.is_some() { u32::from(crate::packet::DNS_V4) } else { 0 };
+    let address = if encrypted_dns { u32::from(crate::packet::DNS_V4) } else { 0 };
     unsafe { native::mustela_masque_android_configure(identity.as_ptr(), protect, intercept, address) };
     Ok(())
 }
@@ -119,6 +121,7 @@ fn start_session(fd: &OwnedFd) -> Result<(), String> {
 }
 
 pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String> {
+    configure(mode != "default")?;
     let endpoint = take(unsafe { native::mustela_masque_endpoint() }).unwrap_or_default();
     if let Some(error) = endpoint.strip_prefix("error: ") { return Err(error.to_owned()); }
     let resolver = if mode != "default" {
@@ -131,8 +134,7 @@ pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String
         stopping: Arc::new(AtomicBool::new(false)), restart: Arc::new(AtomicBool::new(false)),
         monitor: None, exit: Default::default(),
     };
-    let started = configure(session.resolver.as_ref())
-        .and_then(|()| start_session(session.fd.as_ref().expect("descriptor kept")))
+    let started = start_session(session.fd.as_ref().expect("descriptor kept"))
         .and_then(|()| crate::egress::trace_with_retry())
         .and_then(|trace| if crate::wireguard_profile::confirms_egress(true, &trace) { Ok(trace) }
             else { Err("WARP egress verification failed.".into()) });
