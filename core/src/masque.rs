@@ -206,6 +206,9 @@ pub fn recover() {
     let _ = fs::remove_file(crate::sys::path(LAYER));
 }
 
+/// The MASQUE server's address when WARP is already enrolled, without enrolling.
+pub(crate) fn known_endpoint() -> Option<SocketAddr> { native::endpoint().ok()?.parse().ok() }
+
 pub fn endpoint()->Result<SocketAddr,String>{
     crate::warp::prepare_masque()?;
     native::endpoint()?.parse().map_err(|_|"Invalid endpoint returned by Cloudflare".into())
@@ -259,7 +262,7 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
             checked(&System,"resolvectl",&["dns",DEVICE,"1.1.1.1","2606:4700:4700::1111"],5)?;
             checked(&System,"resolvectl",&["domain",DEVICE,"~."],5)?;
         }
-        let trace=checked(&System,"curl",&["--disable","--noproxy","*","--silent","--fail","--interface",&format!("if!{DEVICE}"),"--resolve","www.cloudflare.com:443:104.16.123.96","--max-time","6","https://www.cloudflare.com/cdn-cgi/trace"],8)?;
+        let trace=checked(&System,"curl",&["--disable","--noproxy","*","--silent","--show-error","--fail","--interface",&format!("if!{DEVICE}"),"--resolve","www.cloudflare.com:443:104.16.123.96","--max-time","6","https://www.cloudflare.com/cdn-cgi/trace"],8)?;
         if !trace.lines().any(|l|matches!(l,"warp=on"|"warp=plus")) { return Err("WARP egress verification failed.".into()); }
         write_status(mode)
         }

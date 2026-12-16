@@ -37,7 +37,9 @@ struct Session {
     adapter: std::sync::Arc<wintun_bindings::Adapter>,
 }
 
-pub fn active() -> Option<(Provider, String, String)> {
+pub fn active() -> Option<(Provider, String, String)> { active_status() }
+
+fn active_status() -> Option<(Provider, String, String)> {
     let status = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let mut fields = status.split_ascii_whitespace();
     let provider = Provider::from_id(fields.next()?)?;
@@ -174,6 +176,10 @@ pub(crate) fn remove_rules(family: &str, priority: &str) {
 pub fn recover() {
     #[cfg(unix)]
     for family in ["-4", "-6"] { remove_rules(family, PRIORITY); }
+    // The tunnel's own routes went with its device; only the IPv6
+    // unreachable route that `refuse_dead_ipv6` may add has none.
+    #[cfg(unix)]
+    let _ = checked(&System, "ip", &["-6", "route", "flush", "table", TABLE], 4);
     let _ = fs::remove_file(crate::sys::path(STATUS));
     let _ = fs::remove_file(crate::sys::path(LAYER));
 }
@@ -250,7 +256,13 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     // As an entry layer, use the MASQUE layer's 1280. The exit VPN's own
     // packets then stay small: through Proton Stealth, OpenVPN over TCP kept
     // 1420-byte segments that never arrived, while UDP (mssfix 1200) worked.
-    let mtu = if layer.is_some() { mtu.min(LAYER_MTU) } else { mtu };
+    // A MASQUE exit (WARP inside Proton Stealth) is the exception: its QUIC
+    // packets are up to 1378 bytes (1350 of UDP payload), which a 1280 layer
+    // dropped, so the connect timed out at WARP's egress check. Over Stealth
+    // the layer's packets cross a TCP stream, so the profile's MTU is safe.
+    let masque_exit = layer.as_ref().is_some_and(|addresses| crate::masque::known_endpoint()
+        .is_some_and(|endpoint| matches!(endpoint.ip(), IpAddr::V4(ip) if addresses.contains(&ip))));
+    let mtu = if layer.is_some() && !masque_exit { mtu.min(LAYER_MTU) } else { mtu };
     let stealth = crate::wireguard::stealth(provider);
     if stealth { eprintln!("Mustela VPN WireGuard: using Proton Stealth (TLS) to {endpoint}"); }
     // Proton's local agent and connectivity check must answer through an
@@ -440,6 +452,10 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         return Err(error);
     }
     *active = Some(Session {runtime, device, routes, #[cfg(windows)] adapter});
+    #[cfg(unix)]
+    if provider == Provider::Proton && layer.is_none() {
+        if let Some((_, uuid, _)) = active_status() { refuse_dead_ipv6(uuid, iface); }
+    }
     eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun{}", if layer.is_some() { " as an entry layer" } else { "" });
     crate::timing("WireGuard connect in the service", started);
     Ok(())
@@ -471,6 +487,38 @@ pub fn stop() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Proton carries IPv6 only on some servers (its list marks them), and every
+/// guest profile gets the same IPv6 address, so on the others IPv6 went into
+/// the tunnel and vanished: apps waited for it to time out before trying
+/// IPv4. Once the tunnel is up, check IPv6 through it in the background, and
+/// where nothing answers make IPv6 unreachable in the tunnel's table, so apps
+/// fall back to IPv4 at once. Nothing leaves outside the tunnel either way.
+#[cfg(unix)]
+fn refuse_dead_ipv6(uuid: String, iface: &'static str) {
+    std::thread::spawn(move || {
+        let answers = ["[2606:4700:4700::1111]:443", "[2620:fe::fe]:443"].iter().any(|target| {
+            let target: SocketAddr = target.parse().expect("fixed IPv6 address");
+            let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+                else { return false };
+            crate::sys::bind_device(socket2::SockRef::from(&socket), iface, true).is_ok()
+                && socket.connect_timeout(&target.into(), Duration::from_secs(3)).is_ok()
+        });
+        if answers { return; }
+        let Ok(mut active) = ACTIVE.lock() else { return };
+        // Only the tunnel that was checked, if it still runs.
+        let Some(session) = active.as_mut().filter(|_| active_status().is_some_and(|(_, current, _)| current == uuid))
+            else { return };
+        match checked(&System, "ip", &["-6", "route", "replace", "unreachable", "default", "table", TABLE], 4) {
+            Ok(_) => {
+                session.routes.rules.push(["-6", "route", "del", "unreachable", "default", "table", TABLE]
+                    .iter().map(|word| word.to_string()).collect());
+                eprintln!("Mustela VPN WireGuard: this Proton server carries no IPv6, so IPv6 is refused in the tunnel");
+            }
+            Err(error) => eprintln!("Mustela VPN WireGuard: could not refuse IPv6 on a server without it: {error}"),
+        }
+    });
 }
 
 /// Where and how long to wait for each handshake initiation. WireGuard sends
