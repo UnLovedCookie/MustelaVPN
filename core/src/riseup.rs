@@ -163,16 +163,39 @@ fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, St
 /// TCP handshake to its first OpenVPN TCP port, else 443, or, without
 /// `probe`, ordered by distance from this computer's time zone.
 fn rank(list: Vec<Gateway>, tcp: &[Gateway], probe: bool) -> Vec<(Gateway, Option<f64>)> {
-    let choices: Vec<crate::fastest::Candidate> = list.iter().map(|gateway| {
+    crate::fastest::order(&timing_choices(&list, tcp), probe).into_iter()
+        .map(|(index, time)| (list[index].clone(), time.map(|time| time.as_secs_f64() * 1000.0))).collect()
+}
+fn timing_choices(list: &[Gateway], tcp: &[Gateway]) -> Vec<crate::fastest::Candidate> {
+    list.iter().map(|gateway| {
         let port = tcp.iter().find(|other| other.ip == gateway.ip)
             .and_then(|other| other.ports.iter().copied().min_by_key(|port| tcp_port_rank(*port))).unwrap_or(443);
         crate::fastest::Candidate {
             place: crate::fastest::country_place(&gateway.country),
             ..crate::fastest::Candidate::new((gateway.ip, port).into(), gateway.region.clone())
         }
-    }).collect();
-    crate::fastest::order(&choices, probe).into_iter()
-        .map(|(index, time)| (list[index].clone(), time.map(|time| time.as_secs_f64() * 1000.0))).collect()
+    }).collect()
+}
+/// Riseup's fastest gateway for `protocol` (udp or tcp) in `country` (a
+/// lowercase ISO code, or "auto"), for Automatic: its cost (see
+/// `crate::fastest::best`), the region id to connect to and a description.
+pub(crate) fn fastest<R:Runner>(r:&R, country:&str, protocol:&str, probe:bool) -> Result<Option<(crate::fastest::Best,String,String)>,String> {
+    if !matches!(protocol,"udp"|"tcp") { return Err("Unknown Riseup protocol.".into()); }
+    let data=gateway_directory(r)?;
+    let list:Vec<Gateway>=gateways(&data,"auto",protocol)?.into_iter()
+        .filter(|gateway| country=="auto" || gateway.country==country).collect();
+    let tcp=if protocol=="tcp" { list.clone() } else { gateways(&data,"auto","tcp").unwrap_or_default() };
+    let Some(best)=crate::fastest::best(&timing_choices(&list,&tcp),probe) else { return Ok(None) };
+    let gateway=&list[best.index];
+    Ok(Some((best, gateway.region.clone(), format!("{} {}", gateway.ip, gateway.label))))
+}
+/// The countries Riseup has gateways in, as lowercase ISO codes.
+pub(crate) fn countries<R:Runner>(r:&R) -> Result<Vec<String>,String> {
+    let data=gateway_directory(r)?;
+    let mut codes:Vec<String>=gateways(&data,"auto","udp").or_else(|_| gateways(&data,"auto","tcp"))?
+        .into_iter().map(|gateway| gateway.country).filter(|code| !code.is_empty()).collect();
+    codes.sort_unstable(); codes.dedup();
+    Ok(codes)
 }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
     let url = crate::kill_switch::control_url(resource).ok_or("Unknown Riseup endpoint.")?;

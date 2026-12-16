@@ -460,7 +460,7 @@ fn recently_failed(ip: std::net::Ipv4Addr) -> bool {
 /// host as the WireGuard entry), and a busy server's round trip counts for
 /// more, as Proton's apps weigh load. A server that just failed is skipped.
 fn pick_server(logicals: &Json, region: &str, probe: bool) -> Result<Server, String> {
-    let mut servers = candidates(logicals, region);
+    let mut servers = working_candidates(logicals, region);
     if servers.is_empty() {
         return Err(if region.is_empty() || region == "auto" {
             "Proton has no free guest servers available right now.".into()
@@ -468,16 +468,7 @@ fn pick_server(logicals: &Json, region: &str, probe: bool) -> Result<Server, Str
             "Proton has no free server in that region right now. Choose another region.".into()
         });
     }
-    if servers.iter().any(|server| !recently_failed(server.entry)) {
-        servers.retain(|server| !recently_failed(server.entry));
-    }
-    let choices: Vec<crate::fastest::Candidate> = servers.iter().map(|server| crate::fastest::Candidate {
-        probe: server.stealth.into(),
-        group: server.country.clone(),
-        place: server.place,
-        // Load 0 is neutral, a full server counts as 50% slower.
-        factor: 1.0 + server.load / 200.0,
-    }).collect();
+    let choices = timing_choices(&servers);
     let ranked = crate::fastest::order(&choices, probe);
     let (index, time) = ranked.first().copied().ok_or(ERR)?;
     let server = servers.swap_remove(index);
@@ -487,6 +478,91 @@ fn pick_server(logicals: &Json, region: &str, probe: bool) -> Result<Server, Str
     if let Ok(mut last) = LAST_PICK.lock() { *last = Some(server.entry); }
     Ok(server)
 }
+
+/// The servers in `region`, leaving out ones that just failed unless no
+/// others are left.
+fn working_candidates(logicals: &Json, region: &str) -> Vec<Server> {
+    let mut servers = candidates(logicals, region);
+    if servers.iter().any(|server| !recently_failed(server.entry)) {
+        servers.retain(|server| !recently_failed(server.entry));
+    }
+    servers
+}
+
+/// Each server as `crate::fastest` times it: a TCP handshake to its Stealth
+/// port, counting a busy server's round trip for more.
+fn timing_choices(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
+    servers.iter().map(|server| crate::fastest::Candidate {
+        probe: server.stealth.into(),
+        group: server.country.clone(),
+        place: server.place,
+        // Load 0 is neutral, a full server counts as 50% slower.
+        factor: 1.0 + server.load / 200.0,
+    }).collect()
+}
+
+/// The guest session when one is already warm (in memory or saved, with a
+/// server list that can still pick a server), without signing up. Otherwise
+/// starts a sign-up in the background, so the next call has one, and returns
+/// None: Automatic does not hold a connect for a 5 to 16 s sign-up just to
+/// compare Proton with providers that answer at once.
+fn warm_guest() -> Option<Guest> {
+    static WARMING: AtomicBool = AtomicBool::new(false);
+    let in_memory = cache().clone();
+    let current = in_memory.or_else(|| {
+        let saved = load_guest()?;
+        *cache() = Some(saved.clone());
+        Some(saved)
+    });
+    if let Some(guest) = current.filter(|guest| age(guest.at) < GUEST_FOR && age(guest.listed) < LIST_USABLE) {
+        if age(guest.listed) >= LIST_FRESH { refresh_list_later(&guest); }
+        return Some(guest);
+    }
+    if !crate::kill_switch::armed() && !WARMING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            let start = Instant::now();
+            match cached_guest() {
+                Ok(_) => crate::timing("Proton guest sign-up for Automatic", start),
+                Err(error) => eprintln!("Mustela VPN Proton: guest sign-up for Automatic failed: {error}"),
+            }
+            WARMING.store(false, Ordering::SeqCst);
+        });
+    }
+    None
+}
+
+/// Starts a Proton guest sign-up in the background when none is warm, so
+/// Automatic can compare Proton by the time the user connects.
+pub(crate) fn warm() { let _ = warm_guest(); }
+
+/// Proton's fastest free server in `region`, for Automatic: its cost (see
+/// `crate::fastest::best`) and a description. None when no guest session is
+/// warm yet or no server is free there.
+/// Also returns the server's country as Proton names it, the region to enroll
+/// in when one was asked for (Proton has used "uk" for the ISO code "gb").
+pub(crate) fn fastest(region: &str, probe: bool) -> Option<(crate::fastest::Best, String, String)> {
+    if !valid_region(region) { return None; }
+    let guest = warm_guest()?;
+    let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).ok()?;
+    let mut servers = working_candidates(&list, region);
+    if servers.is_empty() && region == "gb" { servers = working_candidates(&list, "uk"); }
+    let best = crate::fastest::best(&timing_choices(&servers), probe)?;
+    let server = &servers[best.index];
+    Some((best, format!("{} {} load {:.0}%", server.entry, server.country.to_ascii_uppercase(), server.load), server.country.clone()))
+}
+
+/// The countries with free guest servers, from the warm session's list.
+pub(crate) fn countries() -> Vec<String> {
+    let Some(guest) = warm_guest() else { return Vec::new() };
+    let Ok(list) = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT) else { return Vec::new() };
+    let mut codes: Vec<String> = candidates(&list, "auto").into_iter().map(|server| server.country)
+        .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase())).collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes
+}
+
+pub(crate) fn country_title(code: &str) -> String { country_name(code) }
 
 /// The distinct free-tier regions, as a JSON reply for the desktop: each a
 /// country id, display name and online-server count, sorted by name.

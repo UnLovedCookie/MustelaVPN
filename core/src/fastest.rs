@@ -93,6 +93,30 @@ pub(crate) fn order(candidates: &[Candidate], probe: bool) -> Vec<(usize, Option
     ranked
 }
 
+/// The best of `candidates`, as `order` ranks them, with what it costs.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Best {
+    /// Index into the candidates.
+    pub index: usize,
+    /// Its measured round trip, when it was timed.
+    pub time: Option<Duration>,
+    /// Round trip × hint in milliseconds, or the distance estimate × hint
+    /// when it was not timed, or None when neither is known.
+    pub cost_ms: Option<f64>,
+}
+
+/// The candidate `order` would try first, and its cost, so that Automatic can
+/// compare one provider's best server with another's.
+pub(crate) fn best(candidates: &[Candidate], probe: bool) -> Option<Best> {
+    let (index, time) = order(candidates, probe).first().copied()?;
+    let candidate = &candidates[index];
+    let cost_ms = match time {
+        Some(time) => Some(time.as_secs_f64() * 1000.0 * candidate.factor),
+        None => home().zip(candidate.place).map(|(here, there)| estimate_ms(here, there) * candidate.factor),
+    };
+    Some(Best { index, time, cost_ms })
+}
+
 /// Up to `MAX_PROBES` candidates, at most a few per group, the most
 /// promising of each group first (by estimate × hint, else by hint).
 fn shortlist(candidates: &[Candidate], estimate: &[Option<f64>]) -> Vec<usize> {
