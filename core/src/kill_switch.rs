@@ -495,6 +495,17 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
+                    // Proton's region list can sign up a guest over Tor, which
+                    // has taken close to a minute. Run beside other requests,
+                    // so a disconnect never waits behind it.
+                    if request.as_deref() == Some(crate::proton::REGIONS) {
+                        thread::spawn(move || {
+                            let reply = crate::attempt::scoped(stream.source(), crate::proton::regions)
+                                .map(|regions| format!("data\n{regions}")).unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
                     if let Some(tag) = request.as_deref().and_then(|message| message.strip_prefix("service-update ")) {
                         let tag = tag.to_owned();
                         thread::spawn(move || {
@@ -537,9 +548,6 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
                                 return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
                             }
-                            if message == crate::proton::REGIONS {
-                                return crate::proton::regions().map(|regions| format!("data\n{regions}"));
-                            }
                             if message == crate::vpngate::RESOURCE {
                                 return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));
                             }
@@ -575,8 +583,19 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
     })))
 }
 
+/// Ends the request thread. A request still running (a connect, a Tor
+/// sign-up) is not waited for beyond a few seconds: systemd kills a service
+/// that takes 30 s to stop, before it can remove its tunnel and firewall.
 pub(crate) fn stop(handle: thread::JoinHandle<()>) {
     ipc::wake();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln!("Mustela VPN: stopping without waiting for the request in progress");
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     let _ = handle.join();
 }
 
