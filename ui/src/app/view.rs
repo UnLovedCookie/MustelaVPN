@@ -160,12 +160,14 @@ impl App {
         let active_dns = if dns_on {
             let configuration = mode.split_once('-').map_or("", |(configuration, _)| configuration);
             let winner = super::text(&self.dns_state, "resolver");
-            if let Some((provider, _)) = configuration.split_once('_') {
-                let title = dns_title(provider);
-                mustela_core::dns_configurations(provider).find(|(id, _)| *id == configuration)
+            let id = if winner.is_empty() { configuration } else { winner.as_str() };
+            let provider = id.split_once('_').map_or(id, |(provider, _)| provider);
+            let title = dns_title(provider);
+            if !winner.is_empty() || id != provider {
+                mustela_core::dns_configurations(provider).find(|(configuration, _)| *configuration == id)
                     .map_or_else(|| title.to_owned(), |(_, label)| format!("{title} ({label})"))
             } else {
-                dns_title(if winner.is_empty() { configuration } else { winner.as_str() }).to_owned()
+                title.to_owned()
             }
         } else if self.default_dns() && online && !system_route { "VPN Default".into() } else { "System DNS".into() };
         let endpoint = if online && !self.active_provider.is_empty() { route_summary(&self.active_provider, &self.active_options) }

@@ -106,10 +106,10 @@ fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
     Ok(owned)
 }
 
-fn publish_status(choice: &Selection, upstream: &str) -> Result<(), String> {
+fn publish_status(choice: &Selection, winner: Option<&str>) -> Result<(), String> {
     let mut status = format!("{}\n{}\n", choice.uuid, choice.mode);
-    if choice.mode.starts_with("auto-") {
-        status.push_str(upstream);
+    if let Some(winner) = winner {
+        status.push_str(winner);
         status.push('\n');
     }
     fs::write(crate::sys::path(STATUS), status).map_err(|error| error.to_string())

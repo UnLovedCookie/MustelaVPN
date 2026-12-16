@@ -65,8 +65,7 @@ impl Resolver {
     }
 }
 
-// Each provider's first configuration is its default and the only one used
-// in the automatic provider race.
+// Each provider's first configuration is its default when selected manually.
 pub(crate) const RESOLVERS: &[Resolver] = &[
     Resolver::doh("quad9", "Malware Blocking", "dns.quad9.net", true,
         ["2620:fe::fe", "9.9.9.9", "2620:fe::9", "149.112.112.112"]),

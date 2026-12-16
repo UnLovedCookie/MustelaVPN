@@ -289,7 +289,7 @@ impl App {
         let mut y = page.min.y + 4.0;
         let selected = self.dns_provider.clone();
         let providers: [(&str, &[&str], &str); 6] = [
-            (DEFAULT_DNS_PROVIDER, &["Fastest Response"], "Try compatible encrypted resolvers when connecting. The winner may be unfiltered."),
+            (DEFAULT_DNS_PROVIDER, &["Fastest Response"], "Choose the fastest compatible encrypted DNS configuration when connecting."),
             ("quad9", &["No Logs"], "Use Quad9’s encrypted resolver on the Mustela VPN connection."),
             ("adguard", &["Minimal Logs"], "Use AdGuard’s encrypted resolver on the Mustela VPN connection."),
             ("controld", &[], "Use one of Control D’s free encrypted DNS configurations."),
@@ -315,8 +315,12 @@ impl App {
             let labels: Vec<_> = configurations.iter().map(|(_, label)| (*label).to_owned()).collect();
             let selected = self.dns_configuration();
             let current = configurations.iter().position(|(id, _)| *id == selected).unwrap_or(0);
-            if let Some(index) = self.combo_row(ui, panel, &mut y, "Configuration", &labels, current, view.dns_editable,
-                "Choose the provider’s filtering policy. Quad9’s ECS presets send part of the client subnet to authoritative DNS servers.") {
+            let tip = if self.dns_provider == DEFAULT_DNS_PROVIDER {
+                "Choose a filtering policy or let Automatic use the fastest of the three policies."
+            } else {
+                "Choose the provider’s filtering policy. Quad9’s ECS presets can share part of the client subnet with authoritative DNS servers."
+            };
+            if let Some(index) = self.combo_row(ui, panel, &mut y, "Configuration", &labels, current, view.dns_editable, tip) {
                 self.set_dns_configuration(configurations[index].0);
             }
         }

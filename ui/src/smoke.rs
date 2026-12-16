@@ -88,10 +88,10 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     let view = h.app.view();
     check(view.endpoint == "Proton WireGuard - AdGuard" && view.endpoint_tip == "Active resolver: AdGuard DNS", "AdGuard route summary")?;
     h.app.dns_state = serde_json::json!({
-        "running": true, "selected": true, "mode": "auto-auto", "resolver": "controld"
+        "running": true, "selected": true, "mode": "auto_ads-auto", "resolver": "controld_ads"
     }).as_object().unwrap().clone();
     h.app.dns_provider = "auto".into();
-    check(h.app.view().endpoint_tip == "Active resolver: Control D", "Automatic DNS displays its winner")?;
+    check(h.app.view().endpoint_tip == "Active resolver: Control D (Ads & Tracking)", "Automatic DNS displays its winning provider and configuration")?;
     h.app.dns_mode_index = 2;
     h.app.dns_provider = "cloudflare".into();
     check(h.app.dns_selection() == "cloudflare-auto", "Cloudflare uses Automatic protocol with DoQ saved")?;
@@ -239,6 +239,16 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(h.app.dns_selection() == "adguard-h3", "Control D configuration should not affect AdGuard")?;
     h.click(cards[3].center());
     check(h.app.dns_selection() == "controld_ads-h3", "Control D configuration was not remembered")?;
+
+    h.click(cards[0].center());
+    check(h.app.dns_selection() == "auto-h3", "Automatic DNS starts with the Automatic configuration")?;
+    let configuration = *h.placed("combo").get(1).ok_or("Automatic DNS configuration dropdown missing")?;
+    for (index, expected) in [(1, "auto_ads-h3"), (2, "auto_malware-h3"), (3, "auto_unfiltered-h3"), (0, "auto-h3")] {
+        h.click(configuration.center());
+        let row = popup_option(h, index as f32);
+        h.click(row);
+        check(h.app.dns_selection() == expected, &format!("Automatic DNS Configuration did not select {expected}"))?;
+    }
 
     // A setting's name shows the setting's tooltip.
     h.app.tab = 3;
