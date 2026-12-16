@@ -364,13 +364,14 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         }
         crate::timing("WireGuard device and routes", started);
         let endpoints = crate::wireguard::endpoints(provider, endpoint);
-        let timeout = Duration::from_millis(if endpoints.len() == 1 { 9000 } else { 2500 });
-        let mut connected = false;
         let count = endpoints.len();
-        for (index, candidate) in endpoints.into_iter().enumerate() {
+        let attempts = handshake_attempts(&endpoints);
+        let tries = attempts.len();
+        let mut connected = false;
+        for (index, (candidate, timeout)) in attempts.into_iter().enumerate() {
             let result = runtime.block_on(async {
                 if index != 0 {
-                    // Reset the peer so force_handshake sends immediately to the new port.
+                    // Reset the peer so force_handshake sends a new initiation at once, to the next port or again.
                     device.remove_peer(&public_key).await.map_err(|error| error.to_string())?;
                     device.add_peer(peer.clone().with_endpoint(candidate)).await.map_err(|error| error.to_string())?;
                 }
@@ -394,8 +395,11 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
                     connected = true;
                     break;
                 }
-                Err(error) if crate::attempt::cancelled() || count == 1 => return Err(error),
-                Err(error) => eprintln!("Mustela VPN WireGuard: {error} (endpoint {}/{count})", index + 1),
+                Err(error) if crate::attempt::cancelled() || index + 1 == tries => {
+                    if count == 1 { return Err(error); }
+                    eprintln!("Mustela VPN WireGuard: {error} (attempt {}/{tries})", index + 1);
+                }
+                Err(error) => eprintln!("Mustela VPN WireGuard: {error} (attempt {}/{tries})", index + 1),
             }
         }
         if !connected { return Err(format!("WARP WireGuard could not handshake with {} on any of {count} UDP ports. See the Mustela VPN service journal.", endpoint.ip())); }
@@ -467,4 +471,18 @@ pub fn stop() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Where and how long to wait for each handshake initiation. WireGuard sends
+/// one initiation and resends it only after 5 s, so a single lost packet used
+/// to cost the whole wait (2.5 s per WARP port, 9 s for one endpoint). A
+/// handshake normally completes in 70 to 500 ms, so first try each endpoint
+/// briefly, resending to the next one (or again to the only one), then wait
+/// longer for a slow network.
+fn handshake_attempts(endpoints: &[std::net::SocketAddr]) -> Vec<(std::net::SocketAddr, Duration)> {
+    let quick = Duration::from_millis(800);
+    if let [only] = endpoints {
+        return vec![(*only, quick), (*only, Duration::from_millis(1500)), (*only, Duration::from_secs(6))];
+    }
+    endpoints.iter().map(|e| (*e, quick)).chain(endpoints.iter().map(|e| (*e, Duration::from_millis(2500)))).collect()
 }

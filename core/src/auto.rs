@@ -29,7 +29,12 @@ const PROVIDERS: [&str; 4] = ["proton", "warp", "riseup", "vpngate"];
 /// list already in memory answers at once and timing takes at most
 /// `fastest::BUDGET`; a provider still downloading its list after this is left
 /// out of this choice.
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(2);
+/// Once one provider has a timed offer, how much longer the others get. Each
+/// times its servers in parallel within `fastest::BUDGET`, and stops early
+/// once a fast one answered, so a provider still busy after this is one whose
+/// servers answer slowly.
+const GRACE: Duration = Duration::from_millis(450);
 
 /// Cloudflare WARP's anycast entries: its WireGuard endpoint and its MASQUE
 /// endpoint, which also answers HTTPS on TCP 443. Anycast reaches the nearest
@@ -114,11 +119,16 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
     let start = Instant::now();
     let offers = collect(&eligible, region, protocol, probe);
     crate::timing("Automatic provider comparison", start);
-    let choice = choose(&offers).cloned()
-        // Nothing answered in time: take the first eligible provider in tie
-        // order and let its own connect pick the server.
-        .unwrap_or_else(|| Offer { provider: eligible[0], region: region.to_owned(), cost: None, measured: false,
-            detail: "no provider answered in time".into() });
+    let choice = match choose(&offers) {
+        Some(choice) => choice.clone(),
+        // In a chosen country, no answer means no provider has a server there.
+        None if region != "auto" => return Err("No VPN provider has a server in that region right now. Choose another region.".into()),
+        // Nothing answered in time: WARP needs no list, so take it when it
+        // can serve, else the first eligible provider in tie order, and let
+        // its own connect pick the server.
+        None => Offer { provider: if eligible.contains(&"warp") { "warp" } else { eligible[0] }, region: "auto".into(),
+            cost: None, measured: false, detail: "no provider answered in time".into() },
+    };
     let summary = offers.iter().map(|offer| format!("{} {}", offer.provider, match offer.cost {
         Some(cost) if offer.measured => format!("{cost:.0}"),
         Some(cost) => format!("~{cost:.0} (not timed)"),
@@ -166,12 +176,15 @@ fn collect(eligible: &[&'static str], region: &str, protocol: &str, probe: bool)
         if spawned.is_err() { continue; }
     }
     drop(sender);
-    let deadline = Instant::now() + WAIT;
-    let mut offers = Vec::new();
+    let mut deadline = Instant::now() + WAIT;
+    let mut offers: Vec<Offer> = Vec::new();
     for _ in eligible {
         let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
         match receiver.recv_timeout(left) {
-            Ok(Some(offer)) => offers.push(offer),
+            Ok(Some(offer)) => {
+                if offer.measured && !offers.iter().any(|known| known.measured) { deadline = deadline.min(Instant::now() + GRACE); }
+                offers.push(offer);
+            }
             Ok(None) => {}
             Err(_) => break,
         }
@@ -184,8 +197,7 @@ fn offer(provider: &'static str, region: &str, protocol: &str, probe: bool) -> R
         provider, region, cost: best.cost_ms.map(|cost| cost * weight(provider)), measured: best.time.is_some(), detail,
     };
     Ok(match provider {
-        "proton" => crate::proton::fastest(region, probe).map(|(best, detail, country)|
-            make(best, if region == "auto" { "auto".into() } else { country }, detail)),
+        "proton" => proton(region, probe)?,
         "riseup" => {
             let transport = if protocol == "tcp" { "tcp" } else { "udp" };
             crate::riseup::fastest(&crate::System, region, transport, probe)?.map(|(best, location, detail)|
@@ -197,6 +209,22 @@ fn offer(provider: &'static str, region: &str, protocol: &str, probe: bool) -> R
         }
         _ => Some(warp(probe)),
     })
+}
+
+/// Proton's offer, from the service, which holds the guest session.
+fn proton(region: &str, probe: bool) -> Result<Option<Offer>, String> {
+    let reply = crate::kill_switch::read_service_data(&format!("{}{region} {}", crate::proton::FASTEST, u8::from(probe)))?;
+    let reply = crate::json::parse(&reply)?;
+    if reply.get("none").is_some() { return Ok(None); }
+    let cost = match reply.get("cost") { Some(crate::json::Json::Number(cost)) if cost.is_finite() && *cost >= 0.0 => Some(*cost), _ => None };
+    let measured = matches!(reply.get("measured"), Some(crate::json::Json::Bool(true)));
+    let country = reply.get("country").and_then(crate::json::Json::text).unwrap_or("").to_owned();
+    if region != "auto" && !valid_region(&country) && country != "uk" { return Err("Proton named an invalid country.".into()); }
+    let detail: String = reply.get("detail").and_then(crate::json::Json::text).unwrap_or("").chars().take(80).collect();
+    Ok(Some(Offer {
+        provider: "proton", region: if region == "auto" { "auto".into() } else { country },
+        cost: cost.map(|cost| cost * weight("proton")), measured, detail,
+    }))
 }
 
 fn warp(probe: bool) -> Offer {
@@ -215,14 +243,14 @@ fn warp(probe: bool) -> Offer {
 }
 
 /// `auto_regions`: the countries any provider serves, for the Automatic
-/// region menu. Also starts a Proton guest sign-up when none is warm, so
-/// Proton can be compared by the time the user connects.
+/// region menu. Proton's list comes from the service, which signs up a guest
+/// for it when none is warm, so Proton is compared by the time the user connects.
 pub(crate) fn regions() -> Result<String, String> {
-    crate::proton::warm();
-    let (vpngate, riseup) = std::thread::scope(|scope| {
+    let (vpngate, riseup, proton) = std::thread::scope(|scope| {
         let riseup = scope.spawn(|| crate::riseup::countries(&crate::System));
+        let proton = scope.spawn(proton_countries);
         let vpngate = crate::vpngate::countries();
-        (vpngate, riseup.join().unwrap_or_else(|_| Err("Riseup gateway list failed.".into())))
+        (vpngate, riseup.join().unwrap_or_else(|_| Err("Riseup gateway list failed.".into())), proton.join().unwrap_or_default())
     });
     let mut countries: Vec<(String, String)> = Vec::new();
     let mut add = |code: &str, name: Option<&str>| {
@@ -232,7 +260,7 @@ pub(crate) fn regions() -> Result<String, String> {
         countries.push((code, name));
     };
     // Proton's and Riseup's names first, as the other region menus show them.
-    for code in crate::proton::countries() { add(&code, None); }
+    for code in &proton { add(code, None); }
     for code in riseup.as_deref().unwrap_or_default() { add(code, None); }
     for (code, name) in vpngate.as_deref().unwrap_or_default() {
         let known = crate::proton::country_title(&iso(code));
@@ -247,6 +275,14 @@ pub(crate) fn regions() -> Result<String, String> {
         ("id", crate::quote(code)), ("name", crate::quote(name)),
     ])).collect::<Vec<_>>().join(",");
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
+}
+
+/// Proton's free countries, from the service's region list.
+fn proton_countries() -> Vec<String> {
+    let Ok(reply) = crate::kill_switch::read_service_data(crate::proton::REGIONS) else { return Vec::new() };
+    let Ok(reply) = crate::json::parse(&reply) else { return Vec::new() };
+    reply.get("regions").and_then(crate::json::Json::array).into_iter().flatten()
+        .filter_map(|region| region.get("id").and_then(crate::json::Json::text).map(str::to_owned)).collect()
 }
 
 #[cfg(test)]

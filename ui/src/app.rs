@@ -216,6 +216,9 @@ pub struct App {
     auto_failed: Vec<String>,
     /// Automatic is comparing providers.
     picking: bool,
+    /// When Automatic last compared in the background, so a connect finds
+    /// every round trip already measured.
+    auto_warmed: Option<Instant>,
     pub(crate) dns_provider: String,
     pub(crate) dns_mode_index: usize,
     dns_fallback: bool,
@@ -430,6 +433,7 @@ impl App {
             auto_pick: None,
             auto_failed: Vec::new(),
             picking: false,
+            auto_warmed: None,
             dns_mode_index: usize::from(settings.text("dnsMode", "h3") == "doq"),
             dns_fallback: settings.flag("dnsFallback", true),
             dns_provider,
@@ -830,6 +834,17 @@ impl App {
         self.queue_refresh();
     }
 
+    /// While Automatic is selected and disconnected, compare in the
+    /// background every 100 s. Round trips stay cached for 120 s (see
+    /// `core/src/fastest.rs`), so a connect then picks without timing anything.
+    fn warm_automatic(&mut self) {
+        if !self.auto() || self.smoke || self.operation_busy || self.intent != Intent::None || active(&self.vpn_state)
+            || self.auto_warmed.is_some_and(|at| at.elapsed() < Duration::from_secs(100)) { return; }
+        self.auto_warmed = Some(Instant::now());
+        let (region, protocol) = (self.auto_region(), AUTO_PROTOCOLS[self.auto_protocol_index].0);
+        self.background(move || invoke("auto_pick", &region, protocol), |_, _| {});
+    }
+
     /// Compare the providers, then connect to the fastest (see `finished`).
     fn pick_automatic(&mut self) {
         let region = self.auto_region();
@@ -1012,6 +1027,7 @@ impl App {
         if self.window_visible && self.tab == 1 {
             self.refresh_regions(); self.refresh_vpngate_regions(); self.refresh_proton_regions(); self.refresh_auto_regions();
         }
+        self.warm_automatic();
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));

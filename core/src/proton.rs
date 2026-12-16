@@ -531,17 +531,34 @@ fn warm_guest() -> Option<Guest> {
     None
 }
 
-/// Starts a Proton guest sign-up in the background when none is warm, so
-/// Automatic can compare Proton by the time the user connects.
-pub(crate) fn warm() { let _ = warm_guest(); }
+/// The service request for Automatic's Proton offer: "proton-fastest <region> <probe 0|1>".
+/// The guest session and its server list live in the service's state, which
+/// only the service can read, so the comparison runs there.
+pub(crate) const FASTEST: &str = "proton-fastest ";
 
-/// Proton's fastest free server in `region`, for Automatic: its cost (see
-/// `crate::fastest::best`) and a description. None when no guest session is
-/// warm yet or no server is free there.
-/// Also returns the server's country as Proton names it, the region to enroll
-/// in when one was asked for (Proton has used "uk" for the ISO code "gb").
-pub(crate) fn fastest(region: &str, probe: bool) -> Option<(crate::fastest::Best, String, String)> {
-    if !valid_region(region) { return None; }
+/// Service side of `FASTEST`: Proton's fastest free server in the region, as
+/// JSON with its cost, whether it was timed, its country and a description,
+/// or `{"none":true}` when no guest session is warm yet (one is then started
+/// in the background) or no server is free there.
+pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
+    let (region, probe) = request.split_once(' ').ok_or("Invalid Proton comparison request.")?;
+    if !valid_region(region) || region.is_empty() { return Err("Choose a Proton region.".into()); }
+    let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Proton comparison request.".into()) };
+    let Some((best, detail, country)) = fastest(region, probe) else { return Ok(crate::object(&[("none", "true".into())])) };
+    Ok(crate::object(&[
+        ("cost", best.cost_ms.map_or_else(|| "null".into(), |cost| format!("{cost:.3}"))),
+        ("measured", best.time.is_some().to_string()),
+        ("country", quote(&country)),
+        ("detail", quote(&detail)),
+    ]))
+}
+
+/// Proton's fastest free server in `region`: its cost (see
+/// `crate::fastest::best`), a description, and the server's country as Proton
+/// names it, the region to enroll in when one was asked for (Proton has used
+/// "uk" for the ISO code "gb"). None when no guest session is warm yet or no
+/// server is free there.
+fn fastest(region: &str, probe: bool) -> Option<(crate::fastest::Best, String, String)> {
     let guest = warm_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).ok()?;
     let mut servers = working_candidates(&list, region);
@@ -549,17 +566,6 @@ pub(crate) fn fastest(region: &str, probe: bool) -> Option<(crate::fastest::Best
     let best = crate::fastest::best(&timing_choices(&servers), probe)?;
     let server = &servers[best.index];
     Some((best, format!("{} {} load {:.0}%", server.entry, server.country.to_ascii_uppercase(), server.load), server.country.clone()))
-}
-
-/// The countries with free guest servers, from the warm session's list.
-pub(crate) fn countries() -> Vec<String> {
-    let Some(guest) = warm_guest() else { return Vec::new() };
-    let Ok(list) = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT) else { return Vec::new() };
-    let mut codes: Vec<String> = candidates(&list, "auto").into_iter().map(|server| server.country)
-        .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase())).collect();
-    codes.sort_unstable();
-    codes.dedup();
-    codes
 }
 
 pub(crate) fn country_title(code: &str) -> String { country_name(code) }
@@ -647,8 +653,9 @@ pub(crate) const AGENT_CONNECT: Duration = Duration::from_millis(5500);
 /// A renewal on a long-lived tunnel has no faster way out, so it waits longer.
 const AGENT_RENEW: Duration = Duration::from_secs(15);
 /// How long one sign-in attempt may take. The agent normally answers in under
-/// half a second.
-const AGENT_ATTEMPT: Duration = Duration::from_millis(2500);
+/// half a second, and a silent attempt rarely answers later (one waited 3 s
+/// on the laptop), so a new attempt starts after this.
+const AGENT_ATTEMPT: Duration = Duration::from_millis(1200);
 /// The error when the agent never answers. The desktop matches "local agent"
 /// to retry on another server, and it must not say "timed out", which would
 /// repeat the whole check in the same tunnel.

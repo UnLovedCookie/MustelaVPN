@@ -483,6 +483,17 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
+                    // Automatic's Proton comparison times servers for up to
+                    // a second, so it runs beside other requests.
+                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::proton::FASTEST)) {
+                        let args = args.to_owned();
+                        thread::spawn(move || {
+                            let reply = crate::proton::service_fastest(&args).map(|data| format!("data\n{data}"))
+                                .unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
                     if let Some(tag) = request.as_deref().and_then(|message| message.strip_prefix("service-update ")) {
                         let tag = tag.to_owned();
                         thread::spawn(move || {

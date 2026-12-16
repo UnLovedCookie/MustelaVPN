@@ -281,18 +281,36 @@ fn prepare_credentials(dir: &std::path::Path, fetch: impl Fn(&str) -> Result<Str
     user::write_private(&client_path,client.as_bytes())
 }
 
+/// Riseup's gateway directory. It changes rarely, so a copy up to a day old
+/// is used at once (from memory, or saved from an earlier run) while a newer
+/// one downloads in the background; downloading it took 1.3 to 3.4 s on the
+/// laptop, most of a connect. Only with no usable copy does a caller wait.
 fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
-    static METADATA:Mutex<Option<(Instant,String)>>=Mutex::new(None);
-    let mut cache = METADATA.lock().map_err(|_| "Riseup directory cache is unavailable.")?;
-    if let Some((last, text)) = cache.as_ref() {
-        if last.elapsed() < Duration::from_secs(300) { return Ok(text.clone()); }
-    }
+    const FRESH:Duration=Duration::from_secs(300);
+    const USABLE:Duration=Duration::from_secs(24*60*60);
     let file=user::data_dir()?.join("riseup").join("gateways.json");
-    let result=download(r,"riseup-gateways").and_then(|text| {
-        gateways(&text,"auto","udp").or_else(|_|gateways(&text,"auto","tcp"))?;
-        user::write_private(&file,text.as_bytes())?;
-        Ok(text)
-    });
+    let mut cache = DIRECTORY.lock().map_err(|_| "Riseup directory cache is unavailable.")?;
+    if cache.is_none() {
+        // A saved copy from an earlier run, aged by its file time.
+        let age=fs::metadata(&file).and_then(|meta| meta.modified()).ok()
+            .and_then(|time| time.elapsed().ok()).unwrap_or(Duration::MAX);
+        if age<USABLE {
+            if let Ok(text)=fs::read_to_string(&file).map_err(|e| e.to_string())
+                .and_then(|text| gateways(&text,"auto","udp").or_else(|_|gateways(&text,"auto","tcp")).map(|_| text)) {
+                *cache=Some((Instant::now().checked_sub(age.max(FRESH)).unwrap_or_else(Instant::now),text));
+            }
+        }
+    }
+    if let Some((last, text)) = cache.as_ref() {
+        if last.elapsed() < FRESH { return Ok(text.clone()); }
+        if last.elapsed() < USABLE {
+            let text=text.clone();
+            drop(cache);
+            refresh_directory_later();
+            return Ok(text);
+        }
+    }
+    let result=fetch_directory(r,&file);
     let text=match result {
         Ok(text) => text,
         Err(error) => {
@@ -302,6 +320,27 @@ fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
     };
     *cache=Some((Instant::now(),text.clone()));
     Ok(text)
+}
+static DIRECTORY:Mutex<Option<(Instant,String)>>=Mutex::new(None);
+/// Downloads the directory, checks it lists gateways, and saves it.
+fn fetch_directory<R:Runner>(r:&R, file:&std::path::Path) -> Result<String,String> {
+    let text=download(r,"riseup-gateways")?;
+    gateways(&text,"auto","udp").or_else(|_|gateways(&text,"auto","tcp"))?;
+    user::write_private(file,text.as_bytes())?;
+    Ok(text)
+}
+/// Fetches a newer directory in the background, unless one is on its way.
+fn refresh_directory_later() {
+    static REFRESHING:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+    if REFRESHING.swap(true,std::sync::atomic::Ordering::SeqCst) { return; }
+    std::thread::spawn(|| {
+        let saved=user::data_dir().map(|dir| dir.join("riseup").join("gateways.json"));
+        match saved.and_then(|file| fetch_directory(&crate::System,&file)) {
+            Ok(text) => if let Ok(mut cache)=DIRECTORY.lock() { *cache=Some((Instant::now(),text)); },
+            Err(error) => crate::diagnostic("WARN",&format!("Riseup gateway directory refresh failed: {error}")),
+        }
+        REFRESHING.store(false,std::sync::atomic::Ordering::SeqCst);
+    });
 }
 
 pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
