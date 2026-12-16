@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Installs the x86_64 APK on a running emulator, connects to Riseup through
+# the app's own UI and checks that the VPN comes up and nothing crashed.
+# Usage: android-emulator-test.sh APK OUTPUT_DIR
+set -euo pipefail
+apk=$1 out=$2
+package=net.mustela.vpn
+mkdir -p "$out"
+adb logcat -c
+adb logcat -v time > "$out/logcat.txt" 2>&1 &
+logcat=$!
+trap 'kill $logcat 2>/dev/null || true' EXIT
+
+shot() { adb exec-out screencap -p > "$out/$1.png" || true; }
+screen_text() {
+  adb shell uiautomator dump /sdcard/ui.xml >/dev/null 2>&1 || true
+  adb shell cat /sdcard/ui.xml 2>/dev/null || true
+}
+fail() { echo "::error::$1"; shot failure; screen_text > "$out/ui.xml"; exit 1; }
+crashed() { grep -E "FATAL EXCEPTION|Fatal signal|UnsatisfiedLinkError" "$out/logcat.txt" | grep -v "^--" || true; }
+
+adb install -r "$apk"
+# Grant what the first run would ask for: notifications, and the VPN
+# consent that Android otherwise shows as a dialog.
+adb shell pm grant "$package" android.permission.POST_NOTIFICATIONS
+adb shell appops set "$package" ACTIVATE_VPN allow
+adb shell am start -W -n "$package/.MainActivity"
+sleep 5
+[ -z "$(crashed)" ] || { crashed; fail "The app crashed on launch."; }
+adb shell pidof "$package" >/dev/null || fail "The app is not running after launch."
+shot launched
+
+# Tap Connect, with the default settings (Riseup, encrypted DNS).
+ui=$(screen_text)
+bounds=$(grep -o 'text="Connect"[^>]*bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' <<<"$ui" \
+  | grep -o '\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]' | head -1)
+[ -n "$bounds" ] || fail "No Connect button on screen."
+read -r x1 y1 x2 y2 < <(tr '[],' '   ' <<<"$bounds")
+adb shell input tap $(( (x1 + x2) / 2 )) $(( (y1 + y2) / 2 ))
+
+connected=
+for _ in $(seq 1 60); do
+  sleep 3
+  [ -z "$(crashed)" ] || { crashed; fail "The app crashed while connecting."; }
+  if screen_text | grep -q 'text="Connected to '; then connected=1; break; fi
+done
+shot connect-result
+[ -n "$connected" ] || fail "The app did not connect within 3 minutes."
+adb shell dumpsys connectivity | grep -i "VPN" | head -20 | tee "$out/vpn.txt"
+grep -qi "VPN" "$out/vpn.txt" || fail "Android shows no VPN network."
+echo "Connected to Riseup through the app."

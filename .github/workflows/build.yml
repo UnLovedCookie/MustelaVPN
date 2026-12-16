@@ -273,6 +273,37 @@ jobs:
             MustelaVPN-android-*.apk
             MustelaVPN-android-*.apk.sha256
           if-no-files-found: error
+  android-emulator:
+    # Runs the x86_64 APK on an Android 14 emulator: launch, connect to
+    # Riseup through the UI, and check for crashes.
+    needs: android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: android-apk
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: .github/scripts/android-emulator-test.sh apk/MustelaVPN-android-x86_64.apk emulator-test
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-emulator-test
+          path: emulator-test
+          if-no-files-found: ignore
   windows:
     runs-on: windows-latest
     env:
