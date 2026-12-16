@@ -277,9 +277,11 @@ fn parse_iso6709(text: &str) -> Option<(f64, f64)> {
 
 /// Whether servers can be timed directly now: not while the kill switch
 /// blocks direct traffic, nor through an entry layer that hides this
-/// computer's address from the exit.
+/// computer's address from the exit, nor while a VPN is up: its probes would
+/// time the path from the VPN's exit (a Proton server in the Netherlands
+/// measured 23 ms through WARP and 110 ms without it), and the result is cached.
 pub(crate) fn can_probe(layered: bool) -> bool {
-    !layered && !crate::kill_switch::armed()
+    !layered && !crate::kill_switch::armed() && !crate::sys::interface_exists(crate::TUNNEL)
 }
 
 #[cfg(test)]
