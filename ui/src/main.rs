@@ -42,7 +42,6 @@ fn lock(path: &std::path::Path) -> Option<std::fs::File> {
 
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    #[cfg(windows)]
     if args.len() > 1 && args.len() < 5 && args[0] == "--request" {
         // Diagnostics and CI: run one controller request as this user and print its JSON reply.
         let get = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
