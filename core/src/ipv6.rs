@@ -64,7 +64,7 @@ pub(crate) fn sync(_: &System, uuids: &[String]) -> Result<(), String> {
     if guard.is_none() {
         clear_confirmation()?;
         *guard = Some(crate::sys::wfp::Ipv6Guard::new()?);
-        eprintln!("Mustela VPN blocked non-loopback IPv6 for Riseup");
+        eprintln!("Mustela VPN blocked non-loopback IPv6 for OpenVPN");
     }
     confirm(uuids)
 }
@@ -78,7 +78,7 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
     if blocked && !present {
         clear_confirmation()?;
         checked(r, "nft", &[RULES], 5)?;
-        eprintln!("Mustela VPN blocked non-loopback IPv6 for Riseup");
+        eprintln!("Mustela VPN blocked non-loopback IPv6 for OpenVPN");
     }
     if blocked {
         confirm(uuids)?;

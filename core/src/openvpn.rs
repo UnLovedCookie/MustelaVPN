@@ -142,6 +142,10 @@ struct Plan {
     body: String,
 }
 
+/// A comment line that tells the OpenVPN 3 client (ui/openvpn3.cpp) not to
+/// use the kernel offload (DCO) for this profile.
+const NO_OFFLOAD: &str = "# mustela: no-dco";
+
 fn valid_mode(mode: &str) -> bool { mode == "default" || dns::valid_mode(mode) }
 
 /// `openvpn <mode> <protocol> <remotes>`: a Riseup session.
@@ -178,6 +182,10 @@ pub fn start_vpngate(request: &str) -> Result<(), String> {
     if !valid_mode(mode) { return Err("Invalid VPN Gate request.".into()); }
     let address = address.parse().map_err(|_| "Invalid VPN Gate server address.")?;
     let (endpoint, tcp, body) = crate::vpngate::service_profile(address)?;
+    // VPN Gate runs SoftEther, which never pushes the peer-id that the
+    // kernel's OpenVPN offload needs: with it the client restarted every
+    // 3 s ("No peer-id pushed by server") until the 30 s limit, on every server.
+    let body = format!("{NO_OFFLOAD}\n{body}");
     launch(mode, Plan { provider: "vpngate", protocol: if tcp { "tcp" } else { "udp" }, endpoints: vec![endpoint], body })
 }
 
