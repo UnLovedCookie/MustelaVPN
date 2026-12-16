@@ -498,12 +498,17 @@ pub fn stop() -> Result<(), String> {
 #[cfg(unix)]
 fn refuse_dead_ipv6(uuid: String, iface: &'static str) {
     std::thread::spawn(move || {
-        let answers = ["[2606:4700:4700::1111]:443", "[2620:fe::fe]:443"].iter().any(|target| {
-            let target: SocketAddr = target.parse().expect("fixed IPv6 address");
-            let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-                else { return false };
-            crate::sys::bind_device(socket2::SockRef::from(&socket), iface, true).is_ok()
-                && socket.connect_timeout(&target.into(), Duration::from_secs(3)).is_ok()
+        // Both at once, so the answer comes within 2.5 s (it took 6 s one
+        // after the other); a round trip over the tunnel is well under that.
+        let answers = std::thread::scope(|scope| {
+            let checks: Vec<_> = ["[2606:4700:4700::1111]:443", "[2620:fe::fe]:443"].iter().map(|target| scope.spawn(move || {
+                let target: SocketAddr = target.parse().expect("fixed IPv6 address");
+                let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+                    else { return false };
+                crate::sys::bind_device(socket2::SockRef::from(&socket), iface, true).is_ok()
+                    && socket.connect_timeout(&target.into(), Duration::from_millis(2500)).is_ok()
+            })).collect();
+            checks.into_iter().any(|check| check.join().unwrap_or(false))
         });
         if answers { return; }
         let Ok(mut active) = ACTIVE.lock() else { return };

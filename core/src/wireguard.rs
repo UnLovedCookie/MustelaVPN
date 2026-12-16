@@ -309,7 +309,7 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
             // sign-in renewed for the life of the tunnel.
             crate::proton::start_refresh(device);
             // Proton is verified by reaching any non-Cloudflare site through the tunnel.
-            probe_reachable(device)
+            probe_reachable(device, "Proton")
         }
     }
 }
@@ -333,10 +333,11 @@ fn probe_cloudflare<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
 }
 
 /// Egress check that passes when any of several non-Cloudflare sites answers
-/// through the tunnel. The sites are tried at once and the first answer wins:
-/// a Proton server sometimes cuts one site's TLS while the others load, and
-/// trying them in turn spent up to 4 s on each failure.
-fn probe_reachable(device: &str) -> Result<(), String> {
+/// through `device` (the tunnel called `name` in the error). The sites are
+/// tried at once and the first answer wins: a Proton server sometimes cuts one
+/// site's TLS while the others load, and trying them in turn spent up to 4 s
+/// on each failure. VPN Gate uses it too.
+pub(crate) fn probe_reachable(device: &str, name: &str) -> Result<(), String> {
     let interface = curl_interface(device)?;
     // Proton's exit colo is not read from these sites, so clear any stale value.
     let _ = fs::remove_file(crate::sys::path(EXIT));
@@ -360,7 +361,7 @@ fn probe_reachable(device: &str) -> Result<(), String> {
     for result in answers {
         match result { Ok(_) => return Ok(()), Err(error) => last = error }
     }
-    Err(format!("Could not verify egress through the Proton tunnel. Last check: {last}"))
+    Err(format!("Could not verify egress through the {name} tunnel. Last check: {last}"))
 }
 
 #[cfg(unix)]

@@ -186,7 +186,16 @@ pub fn start_vpngate(request: &str) -> Result<(), String> {
     // kernel's OpenVPN offload needs: with it the client restarted every
     // 3 s ("No peer-id pushed by server") until the 30 s limit, on every server.
     let body = format!("{NO_OFFLOAD}\n{body}");
-    launch(mode, Plan { provider: "vpngate", protocol: if tcp { "tcp" } else { "udp" }, endpoints: vec![endpoint], body })
+    launch(mode, Plan { provider: "vpngate", protocol: if tcp { "tcp" } else { "udp" }, endpoints: vec![endpoint], body })?;
+    // A volunteer server can finish the OpenVPN handshake and then forward
+    // nothing (one did on the laptop, and Automatic kept choosing it), so
+    // check that sites answer before the desktop calls it connected. On
+    // failure the desktop moves on to the next server.
+    let start = std::time::Instant::now();
+    let checked = crate::wireguard::probe_reachable(DEVICE, "VPN Gate");
+    crate::timing("VPN Gate egress check", start);
+    if checked.is_err() { stop()?; }
+    checked
 }
 
 fn launch(mode: &str, plan: Plan) -> Result<(), String> {
