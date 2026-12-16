@@ -75,10 +75,68 @@ fn configure(identity: &crate::connect_ip::Identity, name: &str, layer: bool) ->
     checked(&System, "ip", &["-6", "address", "add", &format!("{}/128", identity.ipv6), "dev", name, "nodad"], 4)?;
     checked(&System, "ip", &["link", "set", "dev", name, "up"], 4)?;
     if layer { return Ok(()); }
+    hold_routes(name, Some(crate::connect_ip::MTU))
+}
+
+/// Adds or replaces the full tunnel's half-default routes, held at `limit`
+/// bytes or, with none, at the device's MTU.
+#[cfg(all(unix, not(test)))]
+fn hold_routes(name: &str, limit: Option<u16>) -> Result<(),String> {
+    let limit = limit.map(|limit| limit.to_string());
     for (family, network) in [("-4", "0.0.0.0/1"), ("-4", "128.0.0.0/1"), ("-6", "::/1"), ("-6", "8000::/1")] {
-        checked(&System, "ip", &[family, "route", "add", network, "dev", name], 4)?;
+        let mut args = vec![family, "route", "replace", network, "dev", name];
+        if let Some(limit) = &limit { args.extend(["mtu", limit.as_str()]); }
+        checked(&System, "ip", &args, 4)?;
     }
     Ok(())
+}
+
+/// Puts the full tunnel back at 1280 bytes, as a new QUIC connection starts
+/// small. `widen` raises it again once the connection has measured its path.
+#[cfg(all(unix, not(test)))]
+fn narrow(name: &str) -> Result<(),String> {
+    hold_routes(name, Some(crate::connect_ip::MTU))?;
+    checked(&System, "ip", &["link", "set", "dev", name, "mtu", &crate::connect_ip::MTU.to_string()], 4).map(drop)
+}
+
+/// Raises the full tunnel above 1280 bytes when the QUIC connection's path
+/// carries more. quinn's path MTU discovery finds how large a datagram the
+/// path takes (up to 1452 bytes of UDP payload, so about 1400-byte packets on
+/// a 1500-byte network). The device goes to that size while the routes still
+/// hold traffic at 1280, and an echo of the full size has to come back
+/// through WARP (`mtu::fits`) before the routes let go. `generation` stops a
+/// raise from an older connection once the tunnel has reconnected.
+#[cfg(all(unix, not(test)))]
+async fn widen(connection: quinn::Connection, prefix: usize, name: &'static str,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>, current: u64) {
+    use std::sync::atomic::Ordering;
+    let started = std::time::Instant::now();
+    let mut last = 0;
+    // Discovery sends a few probes after the handshake; wait until it settles.
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let size = connection.max_datagram_size().unwrap_or(0).saturating_sub(prefix);
+        if (size == last && size > 0) || started.elapsed() > std::time::Duration::from_secs(10) { last = size; break; }
+        last = size;
+    }
+    let size = last.min(usize::from(crate::mtu::MAX)) as u16;
+    if size < crate::mtu::WORTHWHILE { return; }
+    let _ = tokio::task::spawn_blocking(move || {
+        let current = || generation.load(Ordering::SeqCst) == current;
+        if !current() { return; }
+        if let Err(error) = checked(&System, "ip", &["link", "set", "dev", name, "mtu", &size.to_string()], 4) {
+            eprintln!("Mustela VPN MASQUE: could not raise the tunnel MTU: {error}");
+            return;
+        }
+        let fits = crate::mtu::fits(name, size);
+        if !current() { return; }
+        let result = if fits { hold_routes(name, None) } else { narrow(name) };
+        match result {
+            Ok(()) if fits => eprintln!("Mustela VPN MASQUE: the path carries {size}-byte packets, so the tunnel uses them"),
+            Ok(()) => eprintln!("Mustela VPN MASQUE: {size}-byte packets did not cross WARP, so the tunnel stays at 1280"),
+            Err(error) => eprintln!("Mustela VPN MASQUE: could not set the tunnel MTU: {error}"),
+        }
+    }).await;
 }
 
 pub fn start(mode:&str,guard:bool) -> Result<(),String> {
@@ -232,6 +290,14 @@ mod native {
         let tun = { let _context = runtime.enter(); crate::sys::transport::open_tun(name)? };
         #[cfg(unix)]
         super::configure(&identity, name, layer)?;
+        // Only a full tunnel straight over the network grows past 1280:
+        // inside Proton Stealth or as an entry layer, it carries another
+        // tunnel whose size is set to fit 1280.
+        #[cfg(unix)]
+        let widens = !layer && !inside;
+        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        #[cfg(unix)]
+        if widens { runtime.spawn(super::widen(tunnel.connection.clone(), tunnel.prefix_len(), name, generation.clone(), 0)); }
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let (finished, done) = mpsc::channel::<()>();
         runtime.spawn(async move {
@@ -249,12 +315,25 @@ mod native {
                 // routes stay, so only the connection is opened again;
                 // without this the tunnel stayed up carrying nothing.
                 eprintln!("Mustela VPN MASQUE: tunnel ended: {error}; reconnecting");
+                let round = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                #[cfg(unix)]
+                if widens {
+                    if let Err(error) = tokio::task::spawn_blocking(move || super::narrow(name)).await.unwrap_or(Ok(())) {
+                        eprintln!("Mustela VPN MASQUE: could not reset the tunnel MTU: {error}");
+                    }
+                }
                 let mut delay = Duration::from_millis(500);
                 tunnel = loop {
                     let attempt = async { open(&Identity::load()?, inside).await };
                     tokio::select! {
                         result = attempt => match result {
-                            Ok(tunnel) => { eprintln!("Mustela VPN MASQUE: reconnected"); break tunnel; }
+                            Ok(tunnel) => {
+                                eprintln!("Mustela VPN MASQUE: reconnected");
+                                #[cfg(unix)]
+                                if widens { tokio::spawn(super::widen(tunnel.connection.clone(), tunnel.prefix_len(), name, generation.clone(), round)); }
+                                let _ = round;
+                                break tunnel;
+                            }
                             Err(error) => eprintln!("Mustela VPN MASQUE: reconnect failed: {error}"),
                         },
                         _ = &mut stopped => return,
@@ -280,6 +359,7 @@ mod native {
             .map_err(|error| error.to_string())?;
         socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
         socket.set_nonblocking(true).map_err(|error| error.to_string())?;
+        crate::sys::grow_udp_buffers(socket2::SockRef::from(&socket));
         let outer = socket.try_clone().map_err(|error| error.to_string())?;
         let tunnel = tokio::time::timeout(HANDSHAKE, connect_ip::connect(identity, socket.into())).await
             .map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())??;
@@ -297,7 +377,7 @@ mod native {
             let size = tun.device.recv(&mut packet).await.map_err(|error| error.to_string())?;
             match tunnel.send(&mut packet[..size]) {
                 Sent::Ok => {}
-                Sent::TooLarge => if let Some(reply) = connect_ip::too_big(&packet[..size], connect_ip::MTU) {
+                Sent::TooLarge => if let Some(reply) = connect_ip::too_big(&packet[..size], tunnel.largest_packet()) {
                     tun.device.send(&reply).await.map_err(|error| error.to_string())?;
                 },
                 Sent::Closed(error) => return Err(error),

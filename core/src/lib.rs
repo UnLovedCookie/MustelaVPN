@@ -12,6 +12,8 @@ mod ipv6;
 mod control;
 mod kill_switch;
 mod masque;
+#[cfg(unix)]
+mod mtu;
 mod connect_ip;
 mod openvpn;
 pub mod openvpn3_client;

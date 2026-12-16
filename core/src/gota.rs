@@ -264,6 +264,12 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     let masque_exit = layer.as_ref().is_some_and(|addresses| crate::masque::known_endpoint()
         .is_some_and(|endpoint| matches!(endpoint.ip(), IpAddr::V4(ip) if addresses.contains(&ip))));
     let mtu = if layer.is_some() && !masque_exit { mtu.min(LAYER_MTU) } else { mtu };
+    // A full WARP tunnel straight over the network tries a larger size: its
+    // device starts there while the routes hold traffic at the profile's
+    // 1280 until a probe shows the path carries it (see `mtu`). Linux only.
+    #[cfg(unix)]
+    let widen = (provider == Provider::Warp && layer.is_none() && !crate::masque::layered()
+        && mtu < crate::mtu::MAX).then_some(crate::mtu::MAX);
     let stealth = crate::wireguard::stealth(provider);
     if stealth { eprintln!("Mustela VPN WireGuard: using Proton Stealth (TLS) to {endpoint}"); }
     // Proton's local agent and connectivity check must answer through an
@@ -339,7 +345,8 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         }
         #[cfg(unix)]
         {
-        checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &mtu.to_string(), "up"], 4)?;
+        let device_mtu = widen.unwrap_or(mtu).to_string();
+        checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &device_mtu, "up"], 4)?;
         for addr in addresses {
             let ipv6 = addr.is_ipv6();
             let text = addr.to_string();
@@ -356,9 +363,11 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
                 // (TLS took 6 s or timed out through Proton). Advertise a TCP
                 // segment size that keeps each WireGuard packet within 1280:
                 // 1280 - 60 (outer IPv4, UDP, WireGuard) - 40 or 60 (inner headers).
+                let limit = mtu.to_string();
+                let held = ["mtu", limit.as_str()];
                 let (v4, v6): (&[&str], &[&str]) = if crate::masque::layered() {
                     (&["advmss", "1180"], &["advmss", "1160"])
-                } else { (&[], &[]) };
+                } else if widen.is_some() { (&held, &held) } else { (&[], &[]) };
                 routes.add("-4", iface, v4)?;
                 routes.add("-6", iface, v6)?;
             }
@@ -457,6 +466,8 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     if provider == Provider::Proton && layer.is_none() {
         if let Some((_, uuid, _)) = active_status() { refuse_dead_ipv6(uuid, iface); }
     }
+    #[cfg(unix)]
+    if let (Some(size), Some((_, uuid, _))) = (widen, active_status()) { widen_mtu(uuid, iface, mtu, size); }
     eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun{}", if layer.is_some() { " as an entry layer" } else { "" });
     crate::timing("WireGuard connect in the service", started);
     Ok(())
@@ -523,6 +534,30 @@ fn refuse_dead_ipv6(uuid: String, iface: &'static str) {
                 eprintln!("Mustela VPN WireGuard: this Proton server carries no IPv6, so IPv6 is refused in the tunnel");
             }
             Err(error) => eprintln!("Mustela VPN WireGuard: could not refuse IPv6 on a server without it: {error}"),
+        }
+    });
+}
+
+/// Lets a tunnel whose device is at `size` but whose routes hold `base` use
+/// `size` when a probe of that size crosses it, or puts the device back at
+/// `base`. Runs beside the tunnel, so the connect does not wait for it.
+#[cfg(unix)]
+fn widen_mtu(uuid: String, iface: &'static str, base: u16, size: u16) {
+    std::thread::spawn(move || {
+        let fits = crate::mtu::fits(iface, size);
+        let Ok(_active) = ACTIVE.lock() else { return };
+        // Only the tunnel that was probed, if it still runs.
+        if !active_status().is_some_and(|(_, current, _)| current == uuid) { return; }
+        let result = if fits {
+            ["-4", "-6"].iter().try_for_each(|family| checked(&System, "ip",
+                &[family, "route", "replace", "default", "dev", iface, "table", TABLE], 4).map(drop))
+        } else {
+            checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &base.to_string()], 4).map(drop)
+        };
+        match result {
+            Ok(()) if fits => eprintln!("Mustela VPN WireGuard: the path carries {size}-byte packets, so {iface} uses them"),
+            Ok(()) => eprintln!("Mustela VPN WireGuard: {size}-byte packets did not cross the tunnel, so {iface} stays at {base}"),
+            Err(error) => eprintln!("Mustela VPN WireGuard: could not set the tunnel MTU: {error}"),
         }
     });
 }
