@@ -495,17 +495,6 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
-                    // Proton's region list can sign up a guest over Tor, which
-                    // has taken close to a minute. Run beside other requests,
-                    // so a disconnect never waits behind it.
-                    if request.as_deref() == Some(crate::proton::REGIONS) {
-                        thread::spawn(move || {
-                            let reply = crate::attempt::scoped(stream.source(), crate::proton::regions)
-                                .map(|regions| format!("data\n{regions}")).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
                     if let Some(tag) = request.as_deref().and_then(|message| message.strip_prefix("service-update ")) {
                         let tag = tag.to_owned();
                         thread::spawn(move || {
@@ -547,6 +536,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if let Some(payload)=message.strip_prefix("riseup-migrate ") {
                                 let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
                                 return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
+                            }
+                            if message == crate::proton::REGIONS {
+                                return crate::proton::regions().map(|regions| format!("data\n{regions}"));
                             }
                             if message == crate::vpngate::RESOURCE {
                                 return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));
