@@ -50,13 +50,30 @@ impl App {
             _ => false,
         }
     }
-    pub(super) fn dns_mode(&self) -> &'static str { if self.dns_mode_index == 1 { "doq" } else { "h3" } }
+    pub(super) fn dns_protocol_index(&self) -> usize {
+        if DNS_PROTOCOLS[self.dns_mode_index].0 == "doq" && self.dns_provider == "cloudflare" {
+            0
+        } else {
+            self.dns_mode_index
+        }
+    }
+    pub(super) fn dns_configuration_key(&self) -> String {
+        format!("dnsConfiguration.{}", self.dns_provider)
+    }
+    pub(super) fn dns_configuration(&self) -> &str {
+        let saved = self.settings.string(&self.dns_configuration_key());
+        if let Some((id, _)) = mustela_core::dns_configurations(&self.dns_provider).find(|(id, _)| saved == Some(*id)) {
+            id
+        } else {
+            &self.dns_provider
+        }
+    }
     pub fn dns_selection(&self) -> String {
-        format!("{}-{}{}", self.dns_provider, self.dns_mode(), if self.dns_fallback { "-fallback" } else { "" })
+        format!("{}-{}", self.dns_configuration(), DNS_PROTOCOLS[self.dns_protocol_index()].0)
     }
     pub(super) fn system_owns_dns(&self) -> bool { flag(&self.dns_state, "global_route") }
     pub(super) fn default_dns(&self) -> bool { self.dns_provider == "default" }
-    pub(super) fn custom_dns(&self) -> bool { self.dns_provider == "quad9" || self.dns_provider == "adguard" }
+    pub(super) fn custom_dns(&self) -> bool { !self.default_dns() }
     pub(super) fn active_transition(&self) -> bool { self.vpn_state == "connecting" || self.vpn_state == "disconnecting" }
     pub(super) fn can_edit_dns(&self) -> bool {
         self.initialized && !self.operation_busy && self.intent == Intent::None && !self.active_transition()
@@ -141,8 +158,18 @@ impl App {
         let dns_on = !system_route && flag(&self.dns_state, "running") && flag(&self.dns_state, "selected");
         let mode = super::text(&self.dns_state, "mode");
         let active_dns = if dns_on {
-            if mode.starts_with("adguard-") { "AdGuard DNS" } else if mode.starts_with("quad9-") { "Quad9" } else { "Encrypted DNS" }
-        } else if self.default_dns() && online && !system_route { "VPN Default" } else { "System DNS" };
+            let configuration = mode.split_once('-').map_or("", |(configuration, _)| configuration);
+            let winner = super::text(&self.dns_state, "resolver");
+            let id = if winner.is_empty() { configuration } else { winner.as_str() };
+            let provider = id.split_once('_').map_or(id, |(provider, _)| provider);
+            let title = dns_title(provider);
+            if !winner.is_empty() || id != provider {
+                mustela_core::dns_configurations(provider).find(|(configuration, _)| *configuration == id)
+                    .map_or_else(|| title.to_owned(), |(_, label)| format!("{title} ({label})"))
+            } else {
+                title.to_owned()
+            }
+        } else if self.default_dns() && online && !system_route { "VPN Default".into() } else { "System DNS".into() };
         let endpoint = if online && !self.active_provider.is_empty() { route_summary(&self.active_provider, &self.active_options) }
             else if self.auto() {
                 // Automatic compares again on every connect, so until then it names no provider.

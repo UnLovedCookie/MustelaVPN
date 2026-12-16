@@ -30,12 +30,22 @@ fn resolver_state<R: Runner>(_: &R) -> Result<(bool,bool),String> {
 fn global_conflict(servers: &str, domains: &str) -> bool {
     !global_value(servers).is_empty() && global_value(domains).split_whitespace().any(|word|word=="~.")
 }
-fn service_mode() -> Option<(String,String)> {
-    let data=fs::read_to_string(crate::sys::path(routing_service::STATUS)).ok()?;
-    let mut fields=data.lines();
-    let uuid=fields.next()?;
-    let mode=fields.next()?;
-    (crate::valid_uuid(uuid) && dns::valid_mode(mode) && fields.next().is_none()).then(||(uuid.into(),mode.into()))
+struct DnsStatus {
+    uuid: String,
+    mode: String,
+    resolver: Option<String>,
+}
+
+fn service_mode() -> Option<DnsStatus> {
+    let data = fs::read_to_string(crate::sys::path(routing_service::STATUS)).ok()?;
+    let mut fields = data.lines();
+    let uuid = fields.next()?;
+    let mode = fields.next()?;
+    let resolver = fields.next();
+    if !crate::valid_uuid(uuid) || !dns::valid_status_resolver(mode, resolver) || fields.next().is_some() {
+        return None;
+    }
+    Some(DnsStatus { uuid: uuid.into(), mode: mode.into(), resolver: resolver.map(str::to_owned) })
 }
 /// The service's latest DNS setup error for this connection, if any.
 fn setup_error(uuid: &str, mode: &str) -> Option<String> {
@@ -47,7 +57,7 @@ pub(crate) fn wait_for_service(uuid: &str, mode: &str) -> Result<(),String> {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         crate::attempt::check()?;
-        if service_mode().is_some_and(|(active,configured)|active==uuid && configured==mode) {
+        if service_mode().is_some_and(|status| status.uuid == uuid && status.mode == mode) {
             return Ok(());
         }
         // The service retries a failed setup only after the same timeouts, so
@@ -67,7 +77,8 @@ pub fn status<R: Runner>(r: &R) -> String {
     let (ours,conflict)=if state.is_some() {resolver_state(r).unwrap_or_default()} else {Default::default()};
     let selected=state.is_some() && ours;
     object(&[("ok","true".into()),
-        ("mode",quote(state.as_ref().map(|(_,mode)|mode.as_str()).unwrap_or(""))),
+        ("mode", quote(state.as_ref().map(|status| status.mode.as_str()).unwrap_or(""))),
+        ("resolver", quote(state.as_ref().and_then(|status| status.resolver.as_deref()).unwrap_or(""))),
         ("running",selected.to_string()),("selected",selected.to_string()),
         ("global_route",(!selected && conflict).to_string())])
 }
