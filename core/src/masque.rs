@@ -55,28 +55,18 @@ mod native {
         if current.as_ref().is_some_and(|session| !session.finished()) { return Err("MASQUE is already active".into()); }
         if let Some(session) = current.take() { session.end(); }
         let identity = Identity::load()?;
-        let uplink = if inside { None } else { Some(crate::sys::transport::uplink(identity.endpoint)?) };
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
             .build().map_err(|error| error.to_string())?;
-        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
-            .map_err(|error| error.to_string())?;
-        socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
-        socket.set_nonblocking(true).map_err(|error| error.to_string())?;
-        let outer = socket.try_clone().map_err(|error| error.to_string())?;
         // The desktop request that started the handshake can abandon it.
         let tunnel = runtime.block_on(async {
             let cancelled = async {
                 while !crate::attempt::cancelled() { tokio::time::sleep(Duration::from_millis(80)).await; }
             };
             tokio::select! {
-                result = tokio::time::timeout(HANDSHAKE, connect_ip::connect(&identity, socket.into())) =>
-                    result.map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())?,
+                result = open(&identity, inside) => result,
                 () = cancelled => Err(crate::attempt::CANCELLED.to_owned()),
             }
         })?;
-        if let Some(uplink) = &uplink {
-            crate::sys::transport::bind_uplink(socket2::SockRef::from(&outer), uplink).map_err(|error| error.to_string())?;
-        }
         let name = if layer { crate::LAYER_TUNNEL } else { crate::TUNNEL };
         let tun = { let _context = runtime.enter(); crate::sys::transport::open_tun(name)? };
         #[cfg(unix)]
@@ -85,14 +75,57 @@ mod native {
         let (finished, done) = mpsc::channel::<()>();
         runtime.spawn(async move {
             let _finished = finished;
-            tokio::select! {
-                Err(error) = upload(&tunnel, &tun) => eprintln!("Mustela VPN MASQUE: tunnel ended: {error}"),
-                Err(error) = download(&tunnel, &tun) => eprintln!("Mustela VPN MASQUE: tunnel ended: {error}"),
-                _ = stopped => {}
+            let mut tunnel = tunnel;
+            tokio::pin!(stopped);
+            loop {
+                let error = tokio::select! {
+                    Err(error) = upload(&tunnel, &tun) => error,
+                    Err(error) = download(&tunnel, &tun) => error,
+                    _ = &mut stopped => return,
+                };
+                // WARP closes a connection now and then, and a sleep or a
+                // network change ends one too. The device, its addresses and
+                // routes stay, so only the connection is opened again;
+                // without this the tunnel stayed up carrying nothing.
+                eprintln!("Mustela VPN MASQUE: tunnel ended: {error}; reconnecting");
+                let mut delay = Duration::from_millis(500);
+                tunnel = loop {
+                    let attempt = async { open(&Identity::load()?, inside).await };
+                    tokio::select! {
+                        result = attempt => match result {
+                            Ok(tunnel) => { eprintln!("Mustela VPN MASQUE: reconnected"); break tunnel; }
+                            Err(error) => eprintln!("Mustela VPN MASQUE: reconnect failed: {error}"),
+                        },
+                        _ = &mut stopped => return,
+                    }
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        _ = &mut stopped => return,
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                };
             }
         });
         *current = Some(Session { runtime, stop: Some(stop), done });
         Ok(())
+    }
+
+    /// Opens the QUIC connection and the CONNECT-IP tunnel. Outside an entry
+    /// layer the socket is bound to the physical uplink, found again on each
+    /// connect since a network change can move it.
+    async fn open(identity: &Identity, inside: bool) -> Result<connect_ip::Tunnel, String> {
+        let uplink = if inside { None } else { Some(crate::sys::transport::uplink(identity.endpoint)?) };
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+            .map_err(|error| error.to_string())?;
+        socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
+        socket.set_nonblocking(true).map_err(|error| error.to_string())?;
+        let outer = socket.try_clone().map_err(|error| error.to_string())?;
+        let tunnel = tokio::time::timeout(HANDSHAKE, connect_ip::connect(identity, socket.into())).await
+            .map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())??;
+        if let Some(uplink) = &uplink {
+            crate::sys::transport::bind_uplink(socket2::SockRef::from(&outer), uplink).map_err(|error| error.to_string())?;
+        }
+        Ok(tunnel)
     }
 
     /// Packets from the device to WARP. A packet too big for the path gets an
