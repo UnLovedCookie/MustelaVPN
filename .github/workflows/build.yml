@@ -176,12 +176,23 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .github/scripts/changes.sh
+      - name: Speed up file access
+        # Cargo records build-script inputs by their 8.3 short names, which change
+        # each time the registry is unpacked, so every run rebuilt AWS-LC and
+        # everything above it. Turn short names off before Cargo unpacks crates,
+        # and keep Defender from scanning each file the build writes.
+        shell: pwsh
+        run: |
+          fsutil 8dot3name set C: 1
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
       - name: Install Rust
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
+          # v1: caches saved before short names were turned off name crates by them.
+          prefix-key: v1-rust
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
       - name: Cache OpenVPN 3 dependencies

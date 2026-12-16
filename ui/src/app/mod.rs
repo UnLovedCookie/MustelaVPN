@@ -146,6 +146,8 @@ pub struct App {
     waker: Waker,
     quitting: bool,
     jobs: (Sender<Job>, Receiver<Job>),
+    /// Background jobs whose result has not been handled yet.
+    jobs_running: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     modals: VecDeque<Modal>,
     next_modal: u64,
     logs: Option<String>,
@@ -362,6 +364,7 @@ impl App {
             waker,
             quitting: false,
             jobs: channel(),
+            jobs_running: Default::default(),
             modals: VecDeque::new(),
             next_modal: 0,
             logs: None,
@@ -475,10 +478,14 @@ impl App {
     }
 
     pub(super) fn background(&self, work: impl FnOnce() -> Object + Send + 'static, done: impl FnOnce(&mut App, Object) + Send + 'static) {
-        let (sender, waker) = (self.jobs.0.clone(), self.waker.clone());
+        let (sender, waker, running) = (self.jobs.0.clone(), self.waker.clone(), self.jobs_running.clone());
+        running.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::thread::spawn(move || {
             let reply = work();
-            let _ = sender.send(Box::new(move |app: &mut App| done(app, reply)));
+            let _ = sender.send(Box::new(move |app: &mut App| {
+                running.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                done(app, reply)
+            }));
             waker.wake();
         });
     }

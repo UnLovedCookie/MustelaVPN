@@ -84,9 +84,20 @@ fn main() -> std::process::ExitCode {
     // The app outlives its window: on Wayland, where a window cannot be hidden, going to the tray closes the
     // window and the app keeps running in `run_windowless` until the tray asks for a new one.
     let app = Rc::new(RefCell::new(app::App::new(&egui::Context::default(), settings, log_path, tray, visible, false)));
+    if args.iter().any(|a| a == RESTARTED) { app.borrow_mut().resume(); }
     let mut result = Ok(());
+    let mut graphics_loaded = false;
     loop {
-        if !app.borrow().window_wanted() && platform::wayland_window() { app.borrow_mut().run_windowless(); }
+        if !app.borrow().window_wanted() && platform::wayland_window() {
+            app.borrow_mut().run_windowless(graphics_loaded);
+            if graphics_loaded && !app.borrow().window_wanted() && !app.borrow().quitting() {
+                // The graphics driver stays loaded after its window closes, about 100 MB on a laptop
+                // with two GPUs. Once idle, start over in the tray, which loads none.
+                restart_in_tray();
+                graphics_loaded = false;
+                continue;
+            }
+        }
         if app.borrow().quitting() { break; }
         let viewport = egui::ViewportBuilder::default()
             .with_title("Mustela VPN")
@@ -102,11 +113,29 @@ fn main() -> std::process::ExitCode {
             window_app.borrow_mut().attach(&cc.egui_ctx);
             Ok(Box::new(app::Window(window_app)))
         }));
+        graphics_loaded = true;
         if result.is_err() || !app.borrow().closed_to_tray() { break; }
     }
     diagnostics::info(&format!("Application exiting: {}", if result.is_ok() { 0 } else { 1 }));
     if let Err(error) = result { return fail("Could not open the window", &error.to_string()); }
     std::process::ExitCode::SUCCESS
+}
+
+const RESTARTED: &str = "--restarted-in-tray";
+
+/// Replaces this process with a fresh copy in the tray. Returns only if that failed.
+fn restart_in_tray() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        diagnostics::info("Restarting in the tray to unload the graphics driver");
+        // Files open with close-on-exec, so the new copy can take the instance lock.
+        let error = match std::env::current_exe() {
+            Ok(exe) => std::process::Command::new(exe).args(["--tray", RESTARTED]).exec(),
+            Err(error) => error,
+        };
+        diagnostics::warn(&format!("Could not restart in the tray: {error}"));
+    }
 }
 
 /// At login the desktop's tray can come up after the app, so a start in the tray waits a little for it.
