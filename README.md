@@ -129,7 +129,7 @@ systemd links to the service unit. Sockets, status and the active DNS configurat
 ## Troubleshooting
 
 - **Riseup regions** are refreshed from the provider’s directory as needed. Mustela VPN uses the last saved directory if a refresh fails. The available locations depend on the transport you select.
-- **Kernel offload** is available for Riseup OpenVPN UDP with the Linux `ovpn` driver, included upstream since Linux 6.16. While connected, run `ip -d link show dev mustela0` and look for `ovpn mode p2p`.
+- **Kernel offload** is used for Riseup OpenVPN (UDP and TCP) with the Linux `ovpn` driver, included upstream since Linux 6.16: encryption and packet forwarding run in the kernel on every CPU core instead of in one userspace thread. While connected, run `ip -d link show dev mustela0` and look for `ovpn mode p2p`. VPN Gate servers (SoftEther) cannot use it.
 - **Tray on Wayland:** Wayland can't hide a window, so sending Mustela VPN to the tray closes its window while the app keeps running in the tray. Clicking the tray icon opens it again.
 - **Logs** are available from the tray. For the privileged service, run `journalctl -b -u mustela.service --no-pager`.
 - **Cloudflare enrollment** uses an undocumented API, so it can break if Cloudflare changes the service.
