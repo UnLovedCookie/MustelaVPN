@@ -14,7 +14,8 @@ NAMES = ["wikipedia.org","github.com","mozilla.org","kernel.org","archlinux.org"
 
 def req(*args, timeout=90):
     t = time.monotonic()
-    p = subprocess.run([BIN, "--request", *args], capture_output=True, text=True, timeout=timeout)
+    try: p = subprocess.run([BIN, "--request", *args], capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired: return (time.monotonic() - t) * 1000, False, "timed out"
     ms = (time.monotonic() - t) * 1000
     try: ok = json.loads(p.stdout.strip().splitlines()[-1]).get("ok", False)
     except Exception: ok = False
@@ -54,6 +55,17 @@ def ping(host="9.9.9.9"):
     line = [l for l in p.stdout.splitlines() if "min/avg" in l]
     return float(line[0].split("=")[1].split("/")[1]) if line else None
 
+def lookup_ms(name, limit=10):
+    """Time until the system resolver answers name (retrying while it fails)."""
+    t = time.monotonic()
+    while time.monotonic() - t < limit:
+        try: socket.getaddrinfo(name, 443, socket.AF_INET); break
+        except Exception: time.sleep(0.05)
+    return round((time.monotonic() - t) * 1000)
+
+# Plain DNS with no VPN, to compare "dns_back" against.
+print(json.dumps(dict(label=LABEL, idle_unique=lookup_ms(f"m{random.randrange(10**6)}-idle.{random.choice(NAMES)}"),
+                      idle_popular=lookup_ms("wikipedia.org"))), flush=True)
 rows = []
 for provider, settings in CASES:
     for run in range(RUNS):
@@ -67,12 +79,10 @@ for provider, settings in CASES:
             d_ms, d_ok, d_out = req("disconnect", provider, "", timeout=60)
             row.update(disconnect_ms=round(d_ms), disconnect_ok=d_ok)
             if not d_ok: row["disconnect_out"] = d_out
-            # how soon normal DNS works again after disconnect
-            t = time.monotonic()
-            while time.monotonic() - t < 10:
-                try: socket.getaddrinfo(f"{tag}-after.{random.choice(NAMES)}", 443); break
-                except Exception: time.sleep(0.05)
-            row["dns_back_ms"] = round((time.monotonic() - t) * 1000)
+            # how soon normal DNS answers again after disconnect: a popular
+            # name (the router has it cached) and a unique one (full lookup)
+            row["dns_back_ms"] = lookup_ms("wikipedia.org")
+            row["dns_back_unique_ms"] = lookup_ms(f"{tag}-after.{random.choice(NAMES)}")
         else:
             row["connect_out"] = c_out
         print(json.dumps(row), flush=True); rows.append(row)
@@ -83,5 +93,5 @@ for provider, settings in CASES:
     if not r: print(provider, settings, "all failed"); continue
     med = lambda k: statistics.median([x[k] for x in r if x.get(k) is not None]) if any(x.get(k) is not None for x in r) else None
     print(f"{provider:8} {settings:40} n={len(r)} connect={med('connect_ms')} disconnect={med('disconnect_ms')} "
-          f"dns_back={med('dns_back_ms')} first={med('first')} seq50={med('seq_p50')} seq90={med('seq_p90')} "
+          f"dns_back={med('dns_back_ms')}/{med('dns_back_unique_ms')} first={med('first')} seq50={med('seq_p50')} seq90={med('seq_p90')} "
           f"burst50={med('burst_p50')} burst90={med('burst_p90')} idle={med('after_idle')} ping={med('ping_quad9')}")
