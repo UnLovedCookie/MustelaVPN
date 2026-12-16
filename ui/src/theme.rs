@@ -131,6 +131,8 @@ pub struct Images {
     pub proton: egui::TextureHandle,
     pub quad9: egui::TextureHandle,
     pub adguard: egui::TextureHandle,
+    pub controld: egui::TextureHandle,
+    pub cloudflare: egui::TextureHandle,
 }
 
 pub const LOGO: &[u8] = include_bytes!("../assets/mustela.png");
@@ -155,6 +157,8 @@ impl Images {
             proton: texture("proton", include_bytes!("../assets/proton.png")),
             quad9: texture("quad9", include_bytes!("../assets/quad9.png")),
             adguard: texture("adguard", include_bytes!("../assets/adguard.png")),
+            controld: texture("controld", include_bytes!("../assets/controld.png")),
+            cloudflare: texture("cloudflare", include_bytes!("../assets/cloudflare.png")),
         }
     }
 }

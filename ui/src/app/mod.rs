@@ -316,22 +316,34 @@ fn parse_version(text: &str) -> Option<[u64; 3]> {
 /// "Warp Masque - Quad9 DoH3": provider and transport, then resolver and DNS protocol.
 /// A layered connection starts with its entry layer: "Warp → Riseup UDP - VPN Default".
 pub fn route_summary(provider: &str, options: &str) -> String {
+    route_summary_with_dns(provider, options, None)
+}
+
+fn route_summary_with_dns(provider: &str, options: &str, active_dns: Option<(&str, &str)>) -> String {
     let name = |key: &str| -> String {
         match key {
             "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
             "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth",
-            "h3" => "DoH3", "doq" => "DoQ", _ => "",
+            "h3" => "DoH3", "h2" => "DoH2", "doq" => "DoQ", _ => "",
         }.to_owned()
     };
     let (entry, options) = options.split_once('>').map_or(("", options), |(entry, rest)| (entry, rest));
     let field = |index: usize| options.split('/').nth(index).unwrap_or("");
-    let dns = field(2);
-    let resolver = if dns.is_empty() || dns == "default" { "VPN Default".to_owned() } else {
-        let mut parts = dns.split('-');
-        let configuration = parts.next().unwrap_or("");
+    let (configuration, protocol) = active_dns.unwrap_or_else(|| {
+        let mode = field(2);
+        mode.split_once('-').unwrap_or((mode, ""))
+    });
+    let resolver = if configuration.is_empty() || configuration == "default" {
+        "VPN Default".to_owned()
+    } else if configuration == "system" {
+        "System DNS".to_owned()
+    } else {
         let id = configuration.split_once('_').map_or(configuration, |(provider, _)| provider);
         let title = if id == "adguard" { "AdGuard" } else { dns_title(id) };
-        let protocol = name(parts.next().unwrap_or(""));
+        let protocol = name(protocol);
+        if provider == AUTO && entry.is_empty() && field(1) == "auto" && id == DEFAULT_DNS_PROVIDER && protocol.is_empty() {
+            return "Automatic".to_owned();
+        }
         if protocol.is_empty() { title.to_owned() } else { format!("{title} {protocol}") }
     };
     let provider_name = if provider == AUTO { "Automatic".to_owned() } else { let n = name(provider); if n.is_empty() { provider.to_owned() } else { n } };

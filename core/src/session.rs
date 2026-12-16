@@ -34,18 +34,34 @@ struct DnsStatus {
     uuid: String,
     mode: String,
     resolver: Option<String>,
+    protocol: Option<String>,
 }
 
 fn service_mode() -> Option<DnsStatus> {
     let data = fs::read_to_string(crate::sys::path(routing_service::STATUS)).ok()?;
-    let mut fields = data.lines();
+    parse_status(&data)
+}
+
+fn parse_status(data: &str) -> Option<DnsStatus> {
+    let mut fields = data.lines().peekable();
     let uuid = fields.next()?;
     let mode = fields.next()?;
-    let resolver = fields.next();
+    let resolver = if fields.peek().is_some_and(|value| !value.starts_with("protocol=")) {
+        fields.next()
+    } else {
+        None
+    };
+    let protocol = if let Some(field) = fields.next() {
+        let id = field.strip_prefix("protocol=")?;
+        if !matches!(id, "h3" | "h2" | "doq") { return None; }
+        Some(id.into())
+    } else {
+        None
+    };
     if !crate::valid_uuid(uuid) || !dns::valid_status_resolver(mode, resolver) || fields.next().is_some() {
         return None;
     }
-    Some(DnsStatus { uuid: uuid.into(), mode: mode.into(), resolver: resolver.map(str::to_owned) })
+    Some(DnsStatus { uuid: uuid.into(), mode: mode.into(), resolver: resolver.map(str::to_owned), protocol })
 }
 /// The service's latest DNS setup error for this connection, if any.
 fn setup_error(uuid: &str, mode: &str) -> Option<String> {
@@ -79,6 +95,7 @@ pub fn status<R: Runner>(r: &R) -> String {
     object(&[("ok","true".into()),
         ("mode", quote(state.as_ref().map(|status| status.mode.as_str()).unwrap_or(""))),
         ("resolver", quote(state.as_ref().and_then(|status| status.resolver.as_deref()).unwrap_or(""))),
+        ("protocol", quote(state.as_ref().and_then(|status| status.protocol.as_deref()).unwrap_or(""))),
         ("running",selected.to_string()),("selected",selected.to_string()),
         ("global_route",(!selected && conflict).to_string())])
 }
@@ -86,6 +103,23 @@ pub fn status<R: Runner>(r: &R) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dns_status_keeps_the_requested_mode_and_reports_the_live_protocol() {
+        let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+        let automatic = parse_status(&format!("{uuid}\nauto-auto\ncontrold\nprotocol=h2\n")).unwrap();
+        assert_eq!(automatic.mode, "auto-auto");
+        assert_eq!(automatic.resolver.as_deref(), Some("controld"));
+        assert_eq!(automatic.protocol.as_deref(), Some("h2"));
+
+        let manual = parse_status(&format!("{uuid}\nquad9-doq\nprotocol=doq\n")).unwrap();
+        assert_eq!(manual.resolver, None);
+        assert_eq!(manual.protocol.as_deref(), Some("doq"));
+
+        let legacy = parse_status(&format!("{uuid}\nauto-auto\ncontrold\n")).unwrap();
+        assert_eq!(legacy.resolver.as_deref(), Some("controld"));
+        assert_eq!(legacy.protocol, None);
+    }
     #[test]
     fn global_route_conflicts_depend_on_servers_and_domains() {
         assert!(global_conflict("Global: 127.0.0.1","Global: ~."));

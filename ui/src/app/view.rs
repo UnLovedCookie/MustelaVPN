@@ -157,10 +157,10 @@ impl App {
         let system_route = self.system_owns_dns();
         let dns_on = !system_route && flag(&self.dns_state, "running") && flag(&self.dns_state, "selected");
         let mode = super::text(&self.dns_state, "mode");
+        let (configuration, configured_protocol) = mode.split_once('-').unwrap_or((mode.as_str(), ""));
+        let winner = super::text(&self.dns_state, "resolver");
+        let id = if winner.is_empty() { configuration } else { winner.as_str() };
         let active_dns = if dns_on {
-            let configuration = mode.split_once('-').map_or("", |(configuration, _)| configuration);
-            let winner = super::text(&self.dns_state, "resolver");
-            let id = if winner.is_empty() { configuration } else { winner.as_str() };
             let provider = id.split_once('_').map_or(id, |(provider, _)| provider);
             let title = dns_title(provider);
             if !winner.is_empty() || id != provider {
@@ -170,8 +170,17 @@ impl App {
                 title.to_owned()
             }
         } else if self.default_dns() && online && !system_route { "VPN Default".into() } else { "System DNS".into() };
-        let endpoint = if online && !self.active_provider.is_empty() { route_summary(&self.active_provider, &self.active_options) }
-            else if self.auto() {
+        let endpoint = if online && !self.active_provider.is_empty() {
+            let protocol = super::text(&self.dns_state, "protocol");
+            let reported = if system_route {
+                Some(("system", ""))
+            } else if dns_on && !id.is_empty() {
+                Some((id, if protocol.is_empty() { configured_protocol } else { protocol.as_str() }))
+            } else {
+                None
+            };
+            route_summary_with_dns(&self.active_provider, &self.active_options, reported)
+        } else if self.auto() {
                 // Automatic compares again on every connect, so until then it names no provider.
                 let dns = if self.default_dns() { "default".to_owned() } else { self.dns_selection() };
                 route_summary(AUTO, &format!("auto/auto/{dns}"))

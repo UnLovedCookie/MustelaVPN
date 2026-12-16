@@ -30,6 +30,16 @@ const ATTEMPT_H2: Duration = Duration::from_millis(2000);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProtocolKind { H3, H2, Doq }
 
+impl ProtocolKind {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::H3 => "h3",
+            Self::H2 => "h2",
+            Self::Doq => "doq",
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Resolver {
     pub(crate) id: &'static str,
@@ -167,6 +177,14 @@ impl Upstream {
             connection_id: AtomicU64::new(0),
             primary_pool: Mutex::new(None),
             fallback_pool: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn active_protocol(&self) -> ProtocolKind {
+        if self.prefer_h2.as_ref().is_some_and(|preferred| preferred.load(Ordering::Relaxed)) {
+            ProtocolKind::H2
+        } else {
+            self.primary
         }
     }
 

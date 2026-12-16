@@ -106,17 +106,23 @@ fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
     Ok(owned)
 }
 
-fn publish_status(choice: &Selection, winner: Option<&str>) -> Result<(), String> {
+fn publish_status(choice: &Selection, upstream: dns::UpstreamStatus) -> Result<(), String> {
     let mut status = format!("{}\n{}\n", choice.uuid, choice.mode);
-    if let Some(winner) = winner {
+    if let Some(winner) = upstream.resolver {
         status.push_str(winner);
         status.push('\n');
     }
-    fs::write(crate::sys::path(STATUS), status).map_err(|error| error.to_string())
+    status.push_str(&format!("protocol={}\n", upstream.protocol));
+
+    // A desktop poll must see either the old status or the complete new one.
+    let path = crate::sys::path(STATUS);
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, status).and_then(|()| fs::rename(temporary, path))
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(unix)]
-fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
+fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dns::UpstreamStatus, String> {
     catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)?;
     let result=(|| {
         let upstream = resolver.select(choice.device, &choice.mode)?;
@@ -141,7 +147,8 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
         for _ in 0..50 {
             let current=checked(r,"resolvectl",&["dns"],5)?;
             if current.lines().any(|line|line.strip_prefix("Global:").is_some_and(|v|v.trim()==dns::ADDRESS)) {
-                return publish_status(choice, upstream);
+                publish_status(choice, upstream)?;
+                return Ok(upstream);
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -172,7 +179,7 @@ pub fn cleanup() -> Result<(),String> {
 }
 
 #[cfg(windows)]
-fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
+fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dns::UpstreamStatus, String> {
     let result=(|| {
         let upstream = resolver.select(choice.device, &choice.mode)?;
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
@@ -180,7 +187,8 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
             return Err("The VPN changed during DNS setup.".into());
         }
         crate::sys::dns::route_all(&[forwarder_ip()])?;
-        publish_status(choice, upstream)
+        publish_status(choice, upstream)?;
+        Ok(upstream)
     })();
     if result.is_err() {
         let _=cleanup();
@@ -266,6 +274,7 @@ pub fn serve() -> Result<(),String> {
     fs::write(crate::sys::path(VERSION),env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
     let result=(|| {
         let mut active: Option<Selection>=None;
+        let mut published = None;
         let mut previous_error=String::new();
         let mut reported_queries=0;
         let mut last_report=Instant::now();
@@ -283,13 +292,15 @@ pub fn serve() -> Result<(),String> {
                 }
                 if let Some(resolver) = &resolver { resolver.clear(); }
                 active=None;
+                published = None;
                 if let Some(choice)=requested {
                     let setup = (|| {
                         if resolver.is_none() { resolver=Some(dns::Forwarder::start()?); }
                         activate(&r,&choice,resolver.as_ref().unwrap())
                     })();
                     match setup {
-                        Ok(()) => {
+                        Ok(upstream) => {
+                            published = Some(upstream);
                             eprintln!("Mustela VPN DNS applied on {} ({})",choice.device,choice.mode);
                             let _ = fs::remove_file(crate::sys::path(DNS_ERROR));
                             previous_error.clear();
@@ -308,6 +319,11 @@ pub fn serve() -> Result<(),String> {
                             thread::sleep(Duration::from_secs(2));
                         }
                     }
+                }
+            }
+            if let (Some(choice), Some(upstream)) = (active.as_ref(), resolver.as_ref().and_then(dns::Forwarder::status)) {
+                if published != Some(upstream) && publish_status(choice, upstream).is_ok() {
+                    published = Some(upstream);
                 }
             }
             if last_report.elapsed() >= Duration::from_secs(30) {

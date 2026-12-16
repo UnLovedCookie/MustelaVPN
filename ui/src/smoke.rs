@@ -50,7 +50,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.frames(2);
     check(h.app.dns_selection() == "auto-auto", "Automatic DNS and protocol are selected by default")?;
     check(h.app.selected_provider == "auto" && h.app.provider().is_empty(), "Automatic is the default provider")?;
-    check(h.app.view().endpoint == "Automatic - Automatic DNS", &format!("Automatic summary: {}", h.app.view().endpoint))?;
+    check(h.app.view().endpoint == "Automatic", &format!("Automatic summary: {}", h.app.view().endpoint))?;
     // Include the Proton setup panel and the missing-profile state.
     h.app.latest.insert("proton".into(), serde_json::json!({"state": "needs_setup"}));
     h.app.initialized = true;
@@ -88,10 +88,20 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     let view = h.app.view();
     check(view.endpoint == "Proton WireGuard - AdGuard" && view.endpoint_tip == "Active resolver: AdGuard DNS", "AdGuard route summary")?;
     h.app.dns_state = serde_json::json!({
-        "running": true, "selected": true, "mode": "auto_ads-auto", "resolver": "controld_ads"
+        "running": true, "selected": true, "mode": "auto_ads-auto", "resolver": "controld_ads", "protocol": "h2"
     }).as_object().unwrap().clone();
+    h.app.vpn_state = "connected".into();
+    h.app.active_provider = "proton".into();
+    h.app.active_options = "endpoint/wireguard/auto_ads-auto".into();
     h.app.dns_provider = "auto".into();
-    check(h.app.view().endpoint_tip == "Active resolver: Control D (Ads & Tracking)", "Automatic DNS displays its winning provider and configuration")?;
+    let view = h.app.view();
+    check(view.endpoint == "Proton WireGuard - Control D DoH2", &format!("Active DNS summary: {}", view.endpoint))?;
+    check(view.endpoint_tip == "Active resolver: Control D (Ads & Tracking)", "Automatic DNS displays its winning provider and configuration")?;
+    h.app.dns_state.insert("protocol".into(), "h3".into());
+    check(h.app.view().endpoint == "Proton WireGuard - Control D DoH3", "DNS summary follows protocol changes")?;
+    h.app.vpn_state = "needs_setup".into();
+    h.app.active_provider.clear();
+    h.app.active_options.clear();
     h.app.dns_mode_index = 2;
     h.app.dns_provider = "cloudflare".into();
     check(h.app.dns_selection() == "cloudflare-auto", "Cloudflare uses Automatic protocol with DoQ saved")?;
@@ -216,10 +226,21 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(crate::app::route_summary("proton", "endpoint/stealth/default") == "Proton Stealth - VPN Default", "Proton Stealth summary")?;
     check(crate::app::route_summary("vpngate", "jp/auto/quad9-h3") == "VPN Gate - Quad9 DoH3", "VPN Gate route summary")?;
 
-    // The DNS dropdown opens its menu and selects another protocol.
+    // VPN and DNS start their provider lists and settings at the same offsets.
     h.app.select_provider("proton");
+    h.app.tab = 1;
+    h.frames(2);
+    let vpn_cards = h.placed("card");
+    let vpn_first_setting = h.placed("combo").first().ok_or("VPN settings missing")?.min.y;
     h.app.tab = 2;
     h.frames(2);
+    let dns_cards = h.placed("card");
+    let dns_first_setting = h.placed("combo").first().ok_or("DNS settings missing")?.min.y;
+    check(vpn_cards[0].min.y == dns_cards[0].min.y, "VPN and DNS lists start at the same height")?;
+    check(vpn_first_setting - vpn_cards.last().unwrap().max.y == dns_first_setting - dns_cards.last().unwrap().max.y,
+        "VPN and DNS leave the same gap before their settings")?;
+
+    // The DNS dropdown opens its menu and selects another protocol.
     let combo = *h.placed("combo").first().ok_or("DNS dropdown missing")?;
     h.click(combo.center());
     let row = popup_option(h, 1.0);

@@ -3,6 +3,9 @@
 #![allow(clippy::too_many_arguments)]
 use super::*;
 
+const PROVIDER_LIST_TOP: f32 = 12.0;
+const PROVIDER_SETTINGS_GAP: f32 = 8.0;
+
 impl App {
 
     pub(super) fn place(&mut self, rect: Rect, name: &'static str) -> Rect { self.placed.push((self.tab, name, rect)); rect }
@@ -147,7 +150,9 @@ impl App {
             let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
                 "riseup" => Some(&self.images.riseup), "warp" => Some(&self.images.warp), "proton" => Some(&self.images.proton),
-                "quad9" => Some(&self.images.quad9), "adguard" => Some(&self.images.adguard), _ => None,
+                "quad9" => Some(&self.images.quad9), "adguard" => Some(&self.images.adguard),
+                "controld" => Some(&self.images.controld), "cloudflare" => Some(&self.images.cloudflare),
+                _ => None,
             };
             let response = widgets::card(ui, rect, Card { id, title, tags, policy: privacy_policy(id), image,
                 selected: selected == *id, enabled, dimmed }, &palette);
@@ -210,7 +215,7 @@ impl App {
     }
 
     pub(super) fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let mut y = page.min.y + 12.0;
+        let mut y = page.min.y + PROVIDER_LIST_TOP;
         let selected = self.selected_provider.clone();
         let cards: [(&'static str, &'static str, &[&'static str], &str); 5] = [
             ("auto", "Automatic", &["Fastest Provider"], "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol."),
@@ -222,7 +227,7 @@ impl App {
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
             if view.providers_enabled { self.select_provider(id); }
         }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + 8.0), pos2(page.max.x - 12.0, page.max.y));
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + PROVIDER_SETTINGS_GAP), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         // Every provider shows the same rows in the same order: VPN region
         // (where the provider has regions), VPN protocol, Route through.
@@ -286,14 +291,14 @@ impl App {
     }
 
     pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let mut y = page.min.y + 4.0;
+        let mut y = page.min.y + PROVIDER_LIST_TOP;
         let selected = self.dns_provider.clone();
         let providers: [(&str, &[&str], &str); 6] = [
             (DEFAULT_DNS_PROVIDER, &["Fastest Response"], "Choose the fastest compatible encrypted DNS configuration when connecting."),
             ("quad9", &["No Logs"], "Use Quad9’s encrypted resolver on the Mustela VPN connection."),
             ("adguard", &["Minimal Logs"], "Use AdGuard’s encrypted resolver on the Mustela VPN connection."),
-            ("controld", &[], "Use one of Control D’s free encrypted DNS configurations."),
-            ("cloudflare", &[], "Use the standard or Families configuration of Cloudflare’s encrypted resolver."),
+            ("controld", &["No Logs"], "Use one of Control D’s free encrypted DNS configurations."),
+            ("cloudflare", &["Minimal Logs"], "Use the standard or Families configuration of Cloudflare’s encrypted resolver."),
             ("default", &[], "Use DNS from the VPN profile."),
         ];
         let cards = providers.map(|(id, tags, tip)| (id, super::dns_title(id), tags, tip));
@@ -301,7 +306,7 @@ impl App {
             self.select_dns(id);
         }
         if !self.custom_dns() { return; }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y), pos2(page.max.x - 12.0, page.max.y));
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + PROVIDER_SETTINGS_GAP), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         let modes = DNS_PROTOCOLS.map(|(_, label)| label.to_owned());
         let unavailable: &[usize] = if self.dns_provider == "cloudflare" { &[2] } else { &[] };
@@ -320,7 +325,7 @@ impl App {
             } else {
                 "Choose the provider’s filtering policy. Quad9’s ECS presets can share part of the client subnet with authoritative DNS servers."
             };
-            if let Some(index) = self.combo_row(ui, panel, &mut y, "Configuration", &labels, current, view.dns_editable, tip) {
+            if let Some(index) = self.combo_row(ui, panel, &mut y, "DNS filtering", &labels, current, view.dns_editable, tip) {
                 self.set_dns_configuration(configurations[index].0);
             }
         }

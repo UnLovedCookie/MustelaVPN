@@ -215,7 +215,24 @@ const QUEUE: usize = 256;
 /// A query that waited longer is dropped: the client has given up or retried.
 const MAX_WAIT: Duration = Duration::from_secs(2);
 #[derive(Clone)]
-struct Selection { upstream: Arc<Upstream>, device: &'static str, generation: u64 }
+struct Selection {
+    upstream: Arc<Upstream>,
+    device: &'static str,
+    generation: u64,
+    automatic_resolver: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct UpstreamStatus {
+    pub resolver: Option<&'static str>,
+    pub protocol: &'static str,
+}
+
+impl Selection {
+    fn status(&self) -> UpstreamStatus {
+        UpstreamStatus { resolver: self.automatic_resolver, protocol: self.upstream.active_protocol().id() }
+    }
+}
 pub struct Forwarder {
     selection: Arc<RwLock<Option<Selection>>>,
     generation: AtomicU64,
@@ -232,7 +249,7 @@ impl Forwarder {
     }
     /// Probes each eligible resolver through the tunnel, then installs the
     /// winner with its warmed connection pool.
-    pub fn select(&self, device: &'static str, mode: &str) -> Result<Option<&'static str>, String> {
+    pub(crate) fn select(&self, device: &'static str, mode: &str) -> Result<UpstreamStatus, String> {
         let transport = transport(mode).ok_or("Invalid DNS mode.")?;
         // Through Proton Stealth, HTTP/2 avoids a stalled QUIC handshake over TCP.
         let (protocol, fallback) = if transport.fallback && matches!(transport.protocol, ProtocolKind::H3) && crate::gota::over_stealth() {
@@ -264,8 +281,19 @@ impl Forwarder {
             Err(format!("Encrypted DNS probe on {device} failed: {}", errors.join("; ")))
         })?;
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        *self.selection.write().unwrap() = Some(Selection { upstream: Arc::new(upstream), device, generation });
-        Ok(matches!(transport.resolver, ResolverChoice::Automatic(_)).then_some(resolver))
+        let selected = Selection {
+            upstream: Arc::new(upstream),
+            device,
+            generation,
+            automatic_resolver: matches!(transport.resolver, ResolverChoice::Automatic(_)).then_some(resolver),
+        };
+        let status = selected.status();
+        *self.selection.write().unwrap() = Some(selected);
+        Ok(status)
+    }
+
+    pub(crate) fn status(&self) -> Option<UpstreamStatus> {
+        self.selection.read().unwrap().as_ref().map(Selection::status)
     }
     pub fn clear(&self) { *self.selection.write().unwrap()=None; }
     pub fn start() -> Result<Self,String> {
