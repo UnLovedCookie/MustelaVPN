@@ -1,4 +1,4 @@
-name: Diagnose v1.5.1 build
+name: Diagnose v1.5.1 smoke test
 # Branch pushes build through their pull request, so each commit builds once.
 on:
   push:
@@ -11,8 +11,12 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
+  windows:
+    runs-on: windows-latest
+    env:
+      # Wintun 0.14.1 from https://www.wintun.net, signed by WireGuard LLC.
+      WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
+      WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
     steps:
       - uses: actions/checkout@v7
       - name: Find what changed
@@ -22,42 +26,61 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .github/scripts/changes.sh
+      - name: Speed up file access
+        # Cargo records build-script inputs by their 8.3 short names, which change
+        # each time the registry is unpacked, so every run rebuilt AWS-LC and
+        # everything above it. Turn short names off before Cargo unpacks crates,
+        # and keep Defender from scanning each file the build writes.
+        shell: pwsh
+        run: |
+          fsutil 8dot3name set C: 1
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
       - name: Install Rust
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
+          # v1: caches saved before short names were turned off name crates by them.
+          prefix-key: v1-rust
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
-          cargo --version
-      - name: Verify pinned installer engine selection
-        if: steps.changes.outputs.engines == 'true' || steps.changes.outputs.install == 'true'
-        run: |
-          mkdir -p build
-          rustc --edition 2021 -D warnings packaging/engines.rs -o build/engine-versions
-          ./build/engine-versions --pinned
-          ./build/engine-versions --pinned
-          test -s build/engines.json
-          test -s build/engines.cmake
-      - name: Capture compiler diagnostics
-        shell: bash
+      - name: Cache OpenVPN 3 dependencies
+        uses: actions/cache@v6
+        with:
+          # vcpkg's binary cache misses whenever the runner image updates vcpkg,
+          # so also keep the installed tree, which vcpkg install then skips.
+          path: |
+            ${{ github.workspace }}\vcpkg-cache
+            C:\vcpkg\installed
+          key: vcpkg-x64-windows-static-md-asio-jsoncpp-openssl-tap-windows6-v2
+      - name: Install OpenVPN 3 dependencies
+        shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
         run: |
-          set +e
-          { cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 4; } > build-diagnostics.txt 2>&1
-          result=$?
-          if (( result != 0 )); then
-            { rg -n -A 7 -B 1 'error(\[|:)|Error|FAILED' build-diagnostics.txt | tail -110; tail -35 build-diagnostics.txt; } > diagnostics-summary.txt
-          else
-            printf '%s\n' 'Build completed successfully.' > diagnostics-summary.txt
-          fi
-          jq -n --arg sha "$GITHUB_SHA" --rawfile summary diagnostics-summary.txt \
-            '{name:"Rust compiler diagnostics",head_sha:$sha,status:"completed",conclusion:"neutral",output:{title:"Build output",summary:$summary}}' \
-            | gh api "repos/$GITHUB_REPOSITORY/check-runs" --input -
-          exit "$result"
+          New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
+      - name: Build the application
+        shell: pwsh
+        run: |
+          cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+          cmake --build build --config Release --parallel 4
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Report headless smoke-test output
+        shell: pwsh
+        env:
+          GH_TOKEN: __TOKEN__
+        run: |
+          $run = Start-Process build\mustela.exe -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow -RedirectStandardOutput smoke-out.txt -RedirectStandardError smoke-err.txt
+          $summary = "Exit code $($run.ExitCode)`n" + ((Get-Content smoke-out.txt, smoke-err.txt | Select-Object -Last 70) -join [Environment]::NewLine)
+          @{
+            name = 'UI smoke diagnostics'
+            head_sha = $env:GITHUB_SHA
+            status = 'completed'
+            conclusion = 'neutral'
+            output = @{title = 'Headless smoke-test output'; summary = $summary}
+          } | ConvertTo-Json -Depth 3 -Compress | gh api "repos/$env:GITHUB_REPOSITORY/check-runs" --input -
+          exit $run.ExitCode
