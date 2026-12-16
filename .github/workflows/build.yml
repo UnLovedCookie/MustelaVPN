@@ -37,10 +37,10 @@ jobs:
           sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Verify pinned installer engine selection
-        if: steps.changes.outputs.transport == 'true' || steps.changes.outputs.install == 'true'
+        if: steps.changes.outputs.engines == 'true' || steps.changes.outputs.install == 'true'
         run: |
           mkdir -p build
-          rustc --edition 2021 -D warnings transport/engines.rs -o build/engine-versions
+          rustc --edition 2021 -D warnings packaging/engines.rs -o build/engine-versions
           ./build/engine-versions --pinned
           ./build/engine-versions --pinned
           test -s build/engines.json
