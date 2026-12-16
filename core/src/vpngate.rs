@@ -229,6 +229,12 @@ pub(crate) fn regions() -> Result<String, String> {
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
+/// Most of VPN Gate's list is servers that are full, gone, or forward
+/// nothing: on the laptop three servers in a row failed in half the connects.
+/// So a connect tries up to this many, fastest first, until `BUDGET` is spent.
+const MAX_TRIES: usize = 8;
+const BUDGET: Duration = Duration::from_secs(40);
+
 /// Servers that failed recently: encrypted DNS did not work through them
 /// (some block the encrypted resolvers), or they did not connect or forward
 /// traffic. Later connects, and Automatic, skip them for a while, so a retry
@@ -269,7 +275,7 @@ fn recently_failed(ip: Ipv4Addr) -> bool {
 /// and the list's own score breaks ties.
 fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> Vec<Server> {
     let servers = working(list, region, protocol);
-    crate::fastest::order(&timing_choices(&servers), probe).into_iter().take(3).map(|(index, _)| servers[index].clone()).collect()
+    crate::fastest::order(&timing_choices(&servers), probe).into_iter().take(MAX_TRIES).map(|(index, _)| servers[index].clone()).collect()
 }
 
 /// The servers matching a region and protocol, leaving out servers where
@@ -324,8 +330,10 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
     let exits: Vec<SocketAddr> = list.iter().map(Server::endpoint).collect();
     crate::layer::open(entry, "vpngate", &exits, guard)?;
     let mut last = String::new();
+    let started = std::time::Instant::now();
     for server in list {
         if let Err(error) = crate::attempt::check() { crate::layer::close(); return Err(error); }
+        if started.elapsed() >= BUDGET { break; }
         let attempt = crate::layer::firewall(entry, "vpngate", server.protocol(), &[server.endpoint()], guard)
             .and_then(|()| crate::kill_switch::request(&format!("openvpn-vpngate {mode} {}", server.ip)));
         match attempt {

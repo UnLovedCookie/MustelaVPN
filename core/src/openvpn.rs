@@ -271,7 +271,10 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
         while Instant::now() < deadline {
             crate::attempt::check()?;
             if let Some(exit) = process.as_mut().unwrap().try_wait().map_err(|e| e.to_string())? {
-                return Err(format!("OpenVPN exited with {exit}. See the Mustela VPN service journal."));
+                // A clean exit before the tunnel came up is the server ending
+                // the session, as VPN Gate's do with AUTH_FAILED when full.
+                return Err(if exit.success() { "The server ended the session before the tunnel came up (it may be full).".into() }
+                    else { format!("OpenVPN exited with {exit}. See the Mustela VPN service journal.") });
             }
             if let Ok(servers) = fs::read_to_string(crate::sys::path(READY)) {
                 if crate::tunnel_has_ipv4_route(&System, DEVICE) {
