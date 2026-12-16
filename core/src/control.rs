@@ -191,8 +191,19 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
     })))
 }
 
+/// Ends the request thread. A request still running (a connect, a Tor
+/// sign-up) is not waited for beyond a few seconds: systemd kills a service
+/// that takes 30 s to stop, before it can remove its tunnel and firewall.
 pub(crate) fn stop(handle: thread::JoinHandle<()>) {
     ipc::wake();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln!("Mustela VPN: stopping without waiting for the request in progress");
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     let _ = handle.join();
 }
 

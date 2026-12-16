@@ -91,6 +91,15 @@ pub(super) fn refresh_list_later(guest: &Guest) {
 /// certificate is young, otherwise signing up (key, credentialless session,
 /// then the certificate and server list together) and caching the result.
 pub(super) fn cached_guest() -> Result<Guest, String> {
+    // One sign-up at a time: the region list, a connect and Automatic's
+    // background warm-up can all ask at once, and each would otherwise sign
+    // up its own guest over Tor. A caller that waited finds the new one cached.
+    static SIGNUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _signup = SIGNUP.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cached_guest_now()
+}
+
+fn cached_guest_now() -> Result<Guest, String> {
     // Take the in-memory copy in its own statement: the guard must be gone
     // before the closure locks the cache again.
     let in_memory = cache().clone();

@@ -180,13 +180,25 @@ impl Upstream {
                 (doq_reply(frame, [query[0], query[1]])?, 4)
             }
         };
-        if reply.len() < 12 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 {
-            return Err("Invalid encrypted DNS reply.".into());
-        }
-        let rcode = reply[3] & 15;
-        if matches!(rcode, 2 | 5) { return Err(format!("Encrypted resolver returned DNS rcode {rcode}.")); }
+        check_reply(&reply, query)?;
         Ok((reply, version))
     }
+}
+
+/// Checks a resolver's reply to `query`. A SERVFAIL is the resolver's answer
+/// for that one name (Quad9 gives it for names whose DNSSEC fails), so it goes
+/// back to the client like any other answer. Treating it as a failed
+/// connection dropped the shared connection and reconnected to every address
+/// over both protocols for each such name, which stalled the other lookups
+/// in flight. A REFUSED says the resolver will not serve this tunnel's
+/// address at all, so the next address is tried, and setup fails when none
+/// answers.
+fn check_reply(reply: &[u8], query: &[u8]) -> Result<(), String> {
+    if reply.len() < 12 || query.len() < 2 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 {
+        return Err("Invalid encrypted DNS reply.".into());
+    }
+    if reply[3] & 15 == 5 { return Err("Encrypted resolver returned DNS rcode 5.".into()); }
+    Ok(())
 }
 
 fn doq_query(query: &[u8]) -> Vec<u8> {
@@ -219,6 +231,19 @@ fn check_doh(status: StatusCode, headers: &http::HeaderMap) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passes_servfail_through_but_not_refused() {
+        let query = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let reply = |rcode: u8| { let mut reply = query; reply[2] = 0x81; reply[3] = 0x80 | rcode; reply };
+        assert!(check_reply(&reply(0), &query).is_ok());
+        assert!(check_reply(&reply(2), &query).is_ok());
+        assert!(check_reply(&reply(3), &query).is_ok());
+        assert!(check_reply(&reply(5), &query).unwrap_err().contains("rcode 5"));
+        assert!(check_reply(&query, &query).is_err());
+        let mut other = reply(0); other[1] = 0;
+        assert!(check_reply(&other, &query).is_err());
+    }
 
     #[test]
     fn doq_enforces_wire_id_and_length() {

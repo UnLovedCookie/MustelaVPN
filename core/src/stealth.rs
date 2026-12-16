@@ -17,7 +17,7 @@
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::udp::socket::UdpSocket;
 use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, sync::{atomic::Ordering, Arc}, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -34,6 +34,14 @@ const MAX_PAYLOAD: usize = 0x3fff;
 /// Packets waiting for the TLS connection, each way.
 const QUEUE: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the connection may go without a byte from the server while
+/// packets wait for an answer. A TCP connection whose path died (a sleep, a
+/// network change, a NAT that forgot it) does not fail on its own until the
+/// kernel gives up retransmitting, 15 minutes or more, and the tunnel stays
+/// silent all that time. WireGuard answers within about 10 s of any packet
+/// (a reply, a keepalive, or a handshake response), and resends its handshake
+/// every 5 s while it waits, so 20 s with no answer means the path is gone.
+const SILENCE: Duration = Duration::from_secs(20);
 
 /// Stealth's default port when the server list names none.
 pub(crate) const DEFAULT_PORT: u16 = 443;
@@ -243,12 +251,18 @@ async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: mpsc::Recei
         };
         eprintln!("Mustela VPN Stealth: connected to {server}");
         let (mut reader, mut writer) = tokio::io::split(stream);
+        // When the oldest packet still waiting for an answer was sent, in ms
+        // after `opened` plus one, or 0 when nothing waits.
+        let opened = tokio::time::Instant::now();
+        let waiting = std::sync::atomic::AtomicU64::new(0);
+        let now = || opened.elapsed().as_millis() as u64 + 1;
         let receive = async {
             let mut decoder = Decoder::default();
             let mut payload = vec![0u8; MAX_PAYLOAD];
             loop {
                 let mut head = [0u8; HEADER];
                 if let Err(error) = reader.read_exact(&mut head).await { return Ended::Failed(error); }
+                waiting.store(0, Ordering::Relaxed);
                 let (kind, size) = header(head);
                 if let Err(error) = reader.read_exact(&mut payload[..size]).await { return Ended::Failed(error); }
                 let packet = match decoder.decode(kind, &payload[..size]) { Ok(packet) => packet, Err(error) => return Ended::Failed(error) };
@@ -262,10 +276,21 @@ async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: mpsc::Recei
                 buffer.clear();
                 if let Err(error) = encoder.encode(&packet, &mut buffer) { eprintln!("Mustela VPN Stealth: {error}"); continue; }
                 if let Err(error) = writer.write_all(&buffer).await { return Ended::Failed(error); }
+                let _ = waiting.compare_exchange(0, now(), Ordering::Relaxed, Ordering::Relaxed);
             }
             Ended::Closed
         };
-        let ended = tokio::select! { ended = receive => ended, ended = send => ended };
+        let watchdog = async {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let since = waiting.load(Ordering::Relaxed);
+                if since != 0 && now().saturating_sub(since) >= SILENCE.as_millis() as u64 {
+                    return Ended::Failed(io::Error::new(io::ErrorKind::TimedOut,
+                        format!("no answer for {} s", SILENCE.as_secs())));
+                }
+            }
+        };
+        let ended = tokio::select! { ended = receive => ended, ended = send => ended, ended = watchdog => ended };
         match ended {
             Ended::Closed => return,
             Ended::Failed(error) => eprintln!("Mustela VPN Stealth: connection to {server} lost: {error}; reconnecting"),
