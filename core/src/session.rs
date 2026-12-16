@@ -39,7 +39,7 @@ fn service_mode() -> Option<(String,String)> {
 }
 /// The service's latest DNS setup error for this connection, if any.
 fn setup_error(uuid: &str, mode: &str) -> Option<String> {
-    let detail=fs::read_to_string(crate::sys::path("/run/mustela-dns-error")).ok()?;
+    let detail=fs::read_to_string(crate::sys::path(routing_service::DNS_ERROR)).ok()?;
     let mut lines=detail.lines();
     (lines.next()==Some(uuid) && lines.next()==Some(mode)).then(|| lines.next().map(str::to_owned)).flatten()
 }

@@ -464,6 +464,22 @@ fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_download(message: &str) -> bool {
+    message.starts_with("https ") || message == crate::proton::REGIONS || message == crate::vpngate::RESOURCE
+}
+
+/// The reply to a download request (see `is_download`).
+fn download(message: &str) -> Result<String, String> {
+    if message == crate::proton::REGIONS {
+        return crate::proton::regions().map(|regions| format!("data\n{regions}"));
+    }
+    if message == crate::vpngate::RESOURCE {
+        return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));
+    }
+    let resource = message.strip_prefix("https ").ok_or("Unknown download.")?;
+    control_get(resource).map(|body| format!("data\n{body}"))
+}
+
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
     let Some(uid) = owner() else { return Ok(None); };
     let listener = ipc::Listener::bind()?;
@@ -490,6 +506,19 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         let args = args.to_owned();
                         thread::spawn(move || {
                             let reply = crate::proton::service_fastest(&args).map(|data| format!("data\n{data}"))
+                                .unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
+                    // Downloads (provider lists, setup files) can take seconds
+                    // over Tor. They change no tunnel state, so they run beside
+                    // other requests: a background refresh used to hold up the
+                    // next connect until it finished (5 to 10 s for Riseup).
+                    if let Some(message) = request.as_deref().filter(|message| is_download(message)) {
+                        let message = message.to_owned();
+                        thread::spawn(move || {
+                            let reply = crate::attempt::scoped(stream.source(), || download(&message))
                                 .unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
@@ -536,15 +565,6 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if let Some(payload)=message.strip_prefix("riseup-migrate ") {
                                 let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
                                 return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
-                            }
-                            if message == crate::proton::REGIONS {
-                                return crate::proton::regions().map(|regions| format!("data\n{regions}"));
-                            }
-                            if message == crate::vpngate::RESOURCE {
-                                return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));
-                            }
-                            if let Some(resource) = message.strip_prefix("https ") {
-                                return control_get(resource).map(|body| format!("data\n{body}"));
                             }
                             apply(&System, &message).map(|()| String::from("ok"))
                         });

@@ -10,6 +10,8 @@ const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-service.conf";
 #[cfg(unix)]
 const CONFIG: &str = "# Mustela VPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/mustela-dns-version";
+/// The last DNS setup failure: connection id, mode, message.
+pub const DNS_ERROR: &str = "/run/mustela-dns-error";
 static RESOLVER_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when a request may have started or stopped a tunnel, so the service
 /// loop applies DNS at once instead of on its next poll.
@@ -283,6 +285,7 @@ pub fn serve() -> Result<(),String> {
                     match setup {
                         Ok(()) => {
                             eprintln!("Mustela VPN DNS applied on {} ({})",choice.device,choice.mode);
+                            let _ = fs::remove_file(crate::sys::path(DNS_ERROR));
                             previous_error.clear();
                             active=Some(choice);
                         }
@@ -292,7 +295,7 @@ pub fn serve() -> Result<(),String> {
                         // error and pausing 2 s.
                         Err(_) if selected(&r) != Some(choice.clone()) => continue,
                         Err(error) => {
-                            fs::write(crate::sys::path("/run/mustela-dns-error"),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
+                            fs::write(crate::sys::path(DNS_ERROR),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
                             // The next pass cleans up again before retrying.
                             if let Err(error) = cleanup() { if cfg!(unix) { return Err(error); } }
                             if error!=previous_error {eprintln!("Mustela VPN DNS setup failed: {error}"); previous_error=error;}
