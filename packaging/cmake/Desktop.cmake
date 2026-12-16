@@ -3,11 +3,6 @@
 set(DESKTOP_EXECUTABLE "${RUST_TARGET_DIR}/release/mustela${CMAKE_EXECUTABLE_SUFFIX}")
 set(DESKTOP_OUTPUT "${CMAKE_BINARY_DIR}/mustela${CMAKE_EXECUTABLE_SUFFIX}")
 file(GLOB_RECURSE DESKTOP_SOURCES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/ui/src/*.rs" "${CMAKE_SOURCE_DIR}/ui/assets/*")
-set(DESKTOP_ENV)
-if(WIN32)
-    # The core checks Riseup credentials with OpenSSL's static libcrypto; ui/build.rs links it.
-    list(APPEND DESKTOP_ENV "MUSTELA_CRYPTO_LIBRARY=$<TARGET_FILE:OpenSSL::Crypto>")
-endif()
 add_custom_command(
     OUTPUT "${DESKTOP_OUTPUT}"
     BYPRODUCTS "${DESKTOP_EXECUTABLE}"
@@ -18,7 +13,6 @@ add_custom_command(
             AWS_LC_SYS_USE_SYSTEM=0
             AWS_LC_SYS_STATIC=1
             AWS_LC_SYS_NO_PREFIX=0
-            ${DESKTOP_ENV}
             "${CARGO_EXECUTABLE}" build --release -p mustela-ui --bin mustela
             --manifest-path "${RUST_MANIFEST_ROOT}/Cargo.toml"
             --target-dir "${RUST_TARGET_DIR}"

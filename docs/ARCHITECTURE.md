@@ -30,7 +30,7 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | `core/src/routing_service.rs` | The service loop: accepts requests and owns DNS and tunnel state |
 | `core/src/kill_switch.rs` | Request protocol between desktop and service, and the firewall rules |
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
-| `core/src/riseup.rs`, `openvpn.rs` | Riseup gateway discovery, certificates and the OpenVPN lifecycle |
+| `core/src/riseup.rs`, `riseup_pem.rs`, `openvpn.rs` | Riseup gateway discovery, credential checks (pure Rust, no OpenSSL) and the OpenVPN lifecycle |
 | `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
 | `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE or Proton Stealth entry layer on its own adapter that carries only the exit VPN's connection |
 | `core/src/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |

@@ -63,7 +63,6 @@ string(REGEX MATCH "[0-9]+\\.[0-9]+(\\.[0-9]+)?" OPENVPN3_VERSION "${OPENVPN3_VE
 # The desktop app (ui/), built by Cargo. It embeds packaging/windows/mustela.rc.
 include(packaging/cmake/Desktop.cmake)
 # System libraries used by the Rust standard library, windows-sys and AWS-LC.
-# The Rust core checks Riseup credentials with the same OpenSSL libcrypto.
 set(MUSTELA_WINDOWS_LIBRARIES ws2_32 userenv bcrypt ntdll advapi32 iphlpapi fwpuclnt ole32 oleaut32
     shell32 crypt32 secur32 ncrypt rpcrt4 synchronization)
 

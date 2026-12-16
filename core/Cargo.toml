@@ -37,6 +37,7 @@ tun = { version = "0.8.17", default-features = false, features = ["async"] }
 tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"] }
 webpki-roots = "1"
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "pem"] }
+x509-cert = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [

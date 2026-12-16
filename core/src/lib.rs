@@ -24,16 +24,7 @@ mod layer;
 mod fastest;
 mod auto;
 mod vpngate;
-// Riseup credentials are checked with the libcrypto that OpenVPN 3 uses. On
-// Windows that is the static OpenSSL linked into the application, which unit
-// tests do not link.
-#[cfg(any(unix, not(test)))]
 mod riseup_pem;
-#[cfg(all(windows, test))]
-mod riseup_pem {
-    pub(crate) fn validate_ca(_: &[u8]) -> Result<(), String> { Err("No libcrypto in unit tests".into()) }
-    pub(crate) fn validate_client(_: &[u8]) -> Result<(), String> { Err("No libcrypto in unit tests".into()) }
-}
 mod sys;
 pub mod riseup;
 use std::ffi::{c_char, CStr, CString};
