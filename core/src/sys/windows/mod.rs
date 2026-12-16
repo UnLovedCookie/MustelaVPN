@@ -181,6 +181,14 @@ pub(crate) fn mark_socket(_: socket2::SockRef<'_>, _: u32) -> io::Result<()> { O
 /// (`netsh int tcp set supplemental`), not per socket, so sockets keep it.
 pub(crate) fn use_bbr(_: socket2::SockRef<'_>) {}
 
+/// Gives a tunnel's UDP socket room for bursts. Windows starts UDP sockets
+/// with 64 KiB, which overflows at a few dozen Mbit/s of tunnel traffic.
+/// Failure leaves the default.
+pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
+    let _ = socket.set_recv_buffer_size(super::UDP_BUFFER);
+    let _ = socket.set_send_buffer_size(super::UDP_BUFFER);
+}
+
 /// Sends a socket's traffic out of the named adapter.
 pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, ipv6: bool) -> io::Result<()> {
     use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, SOCKET};

@@ -404,6 +404,16 @@ impl Drop for Tunnel {
 pub(crate) enum Sent { Ok, TooLarge, Closed(String) }
 
 impl Tunnel {
+    /// Bytes of datagram prefix before each IP packet.
+    #[cfg(unix)]
+    pub(crate) fn prefix_len(&self) -> usize { self.prefix.len() }
+
+    /// The largest IP packet one datagram carries now, never below 1280.
+    pub(crate) fn largest_packet(&self) -> u16 {
+        let room = self.connection.max_datagram_size().unwrap_or(0).saturating_sub(self.prefix.len());
+        room.clamp(usize::from(MTU), usize::from(u16::MAX)) as u16
+    }
+
     /// Sends one IP packet. The packet's TTL or hop limit is decremented,
     /// as a router would; packets that cannot be forwarded are dropped.
     pub(crate) fn send(&self, packet: &mut [u8]) -> Sent {

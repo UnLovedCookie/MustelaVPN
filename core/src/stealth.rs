@@ -328,6 +328,8 @@ impl UdpTransportFactory for Factory {
         match self {
             Self::Udp(udp) => {
                 let (send, receive) = udp.bind(params).await?;
+                // Both halves are the same socket.
+                crate::sys::grow_udp_buffers(socket2::SockRef::from(&send));
                 Ok((Send::Udp(send), Recv::Udp(receive)))
             }
             Self::Stealth(server) => {

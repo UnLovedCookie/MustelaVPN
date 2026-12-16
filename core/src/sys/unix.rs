@@ -64,6 +64,59 @@ pub(crate) fn mark_socket(socket: socket2::SockRef<'_>, mark: u32) -> io::Result
 /// module or use an algorithm outside net.ipv4.tcp_allowed_congestion_control),
 /// the socket keeps the default.
 pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) { let _ = socket.set_tcp_congestion(b"bbr"); }
+/// Gives a tunnel's UDP socket room for bursts. The default (about 208 KiB)
+/// fills within milliseconds at a few hundred Mbit/s, and every datagram
+/// dropped there is a lost tunnel packet. The service runs as root, so the
+/// FORCE options pass net.core.rmem_max; without root the plain options
+/// apply, capped by the kernel. Failure leaves the default.
+pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
+    extern "C" { fn setsockopt(fd: i32, level: i32, name: i32, value: *const std::ffi::c_void, length: u32) -> i32; }
+    const SOL_SOCKET: i32 = 1;
+    const SO_SNDBUFFORCE: i32 = 32;
+    const SO_RCVBUFFORCE: i32 = 33;
+    let size = super::UDP_BUFFER as i32;
+    for (force, plain) in [(SO_RCVBUFFORCE, true), (SO_SNDBUFFORCE, false)] {
+        let forced = unsafe { setsockopt(socket.as_raw_fd(), SOL_SOCKET, force, (&size as *const i32).cast(), 4) } == 0;
+        if !forced {
+            let _ = if plain { socket.set_recv_buffer_size(super::UDP_BUFFER) } else { socket.set_send_buffer_size(super::UDP_BUFFER) };
+        }
+    }
+}
+/// Sends an ICMP echo `request` out of `device` with DF set, at its size even
+/// above the route's MTU (IP_PMTUDISC_PROBE), and waits up to `wait` for a
+/// reply that `accept` takes. A request larger than the device is a no.
+pub(crate) fn echo_unfragmented(device: &str, target: std::net::Ipv4Addr, request: &[u8], wait: Duration,
+    accept: impl Fn(&[u8]) -> bool) -> io::Result<bool> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    extern "C" { fn setsockopt(fd: i32, level: i32, name: i32, value: *const std::ffi::c_void, length: u32) -> i32; }
+    const IPPROTO_IP: i32 = 0;
+    const IP_MTU_DISCOVER: i32 = 10;
+    const IP_PMTUDISC_PROBE: i32 = 3;
+    const EMSGSIZE: i32 = 90;
+    let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))?;
+    socket.bind_device(Some(device.as_bytes()))?;
+    if unsafe { setsockopt(socket.as_raw_fd(), IPPROTO_IP, IP_MTU_DISCOVER, (&IP_PMTUDISC_PROBE as *const i32).cast(), 4) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // A raw socket reads and writes like a datagram socket.
+    let socket = std::net::UdpSocket::from(socket);
+    match socket.send_to(request, (target, 0)) {
+        Err(error) if error.raw_os_error() == Some(EMSGSIZE) => return Ok(false),
+        result => { result?; }
+    }
+    let deadline = std::time::Instant::now() + wait;
+    let mut buffer = [0u8; 4096];
+    loop {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() { return Ok(false); }
+        socket.set_read_timeout(Some(left))?;
+        match socket.recv(&mut buffer) {
+            Ok(read) => if accept(&buffer[..read]) { return Ok(true); },
+            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => return Ok(false),
+            Err(error) => return Err(error),
+        }
+    }
+}
 pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _ipv6: bool) -> io::Result<()> {
     socket.bind_device(Some(device.as_bytes()))
 }
