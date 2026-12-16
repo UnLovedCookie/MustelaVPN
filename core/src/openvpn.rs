@@ -137,7 +137,13 @@ struct Plan {
     endpoints: Vec<SocketAddrV4>,
     /// Provider-specific directives and inline credentials.
     body: String,
+    /// How long the server gets to bring the tunnel up.
+    wait: Duration,
 }
+
+/// A comment line that tells the OpenVPN 3 client (openvpn3_client.rs) not to
+/// use the kernel offload (DCO) for this profile.
+const NO_OFFLOAD: &str = "# mustela: no-dco";
 
 fn valid_mode(mode: &str) -> bool { mode == "default" || dns::valid_mode(mode) }
 
@@ -163,7 +169,7 @@ pub fn start(request: &str) -> Result<(), String> {
     let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
     let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
     let body = format!("remote-cert-tls server\ntls-version-min 1.2\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
-    launch(mode, Plan { provider: "riseup", protocol, endpoints, body })
+    launch(mode, Plan { provider: "riseup", protocol, endpoints, body, wait: Duration::from_secs(30) })
 }
 
 /// `openvpn-vpngate <mode> <address>`: a session with one VPN Gate server
@@ -175,11 +181,31 @@ pub fn start_vpngate(request: &str) -> Result<(), String> {
     if !valid_mode(mode) { return Err("Invalid VPN Gate request.".into()); }
     let address = address.parse().map_err(|_| "Invalid VPN Gate server address.")?;
     let (endpoint, tcp, body) = crate::vpngate::service_profile(address)?;
-    launch(mode, Plan { provider: "vpngate", protocol: if tcp { "tcp" } else { "udp" }, endpoints: vec![endpoint], body })
+    // VPN Gate runs SoftEther, which never pushes the peer-id that the
+    // kernel's OpenVPN offload needs: with it the client restarted every
+    // 3 s ("No peer-id pushed by server") until the 30 s limit, on every server.
+    let body = format!("{NO_OFFLOAD}\n{body}");
+    // One server, often a home line: one that has not answered within 12 s
+    // (UDP polls it for 5 s at a time) is usually gone, and the desktop has
+    // other servers to try. A working one connected in 0.6 to 10.6 s.
+    launch(mode, Plan { provider: "vpngate", protocol: if tcp { "tcp" } else { "udp" }, endpoints: vec![endpoint], body,
+        wait: Duration::from_secs(12) })?;
+    // A volunteer server can finish the OpenVPN handshake and then forward
+    // nothing (one did on the laptop, and Automatic kept choosing it), so
+    // check that sites answer before the desktop calls it connected. On
+    // failure the desktop moves on to the next server.
+    let start = std::time::Instant::now();
+    let checked = crate::wireguard::probe_reachable(DEVICE, "VPN Gate");
+    crate::timing("VPN Gate egress check", start);
+    if let Err(error) = &checked {
+        eprintln!("Mustela VPN: VPN Gate server {} {error}", endpoint.ip());
+        stop()?;
+    }
+    checked
 }
 
 fn launch(mode: &str, plan: Plan) -> Result<(), String> {
-    let Plan { provider, protocol, endpoints, body } = plan;
+    let Plan { provider, protocol, endpoints, body, wait } = plan;
     let mut process = PROCESS.lock().map_err(|_| "OpenVPN process lock failed")?;
     // No client runs, so an adapter left by an earlier session is unused.
     #[cfg(windows)]
@@ -230,11 +256,14 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
         let input = process.as_mut().and_then(|child| child.stdin.as_mut()).ok_or("OpenVPN 3 profile pipe unavailable.")?;
         input.write_all(format!("{config}{PROFILE_END}\n").as_bytes()).and_then(|_| input.flush())
             .map_err(|error| error.to_string())?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
             crate::attempt::check()?;
             if let Some(exit) = process.as_mut().unwrap().try_wait().map_err(|e| e.to_string())? {
-                return Err(format!("OpenVPN exited with {exit}. See the Mustela VPN service journal."));
+                // A clean exit before the tunnel came up is the server ending
+                // the session, as VPN Gate's do with AUTH_FAILED when full.
+                return Err(if exit.success() { "The server ended the session before the tunnel came up (it may be full).".into() }
+                    else { format!("OpenVPN exited with {exit}. See the Mustela VPN service journal.") });
             }
             if let Ok(servers) = fs::read_to_string(crate::sys::path(READY)) {
                 if crate::tunnel_has_ipv4_route(&System, DEVICE) {
@@ -254,9 +283,9 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
                     return Ok(());
                 }
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(25));
         }
-        Err("OpenVPN did not establish a tunnel route within 30 seconds. See the Mustela VPN service journal.".into())
+        Err(format!("OpenVPN did not establish a tunnel route within {} seconds. See the Mustela VPN service journal.", wait.as_secs()))
     })();
     if result.is_err() {
         stop_process(&mut process)?;

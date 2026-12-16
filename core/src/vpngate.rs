@@ -18,6 +18,10 @@ pub(crate) const LIST_LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const RESOURCE: &str = "vpngate-servers";
 /// The directory answers with the same list for about ten minutes.
 const FRESH: Duration = Duration::from_secs(15 * 60);
+/// An older copy is still used at once while a new one downloads in the
+/// background: the download took about 9 s over Tor, before any server was
+/// tried. A server that has left since then just fails over to the next.
+const USABLE: Duration = Duration::from_secs(6 * 60 * 60);
 const MAX_SERVERS: usize = 200;
 const MAX_PROFILE: usize = 16_384;
 
@@ -148,23 +152,36 @@ pub(crate) fn parse(text: &str) -> Result<Vec<(Server, String)>, String> {
     Ok(servers)
 }
 
-/// The service's copy of the list, downloaded again when it is stale.
+/// The service's copy of the list. A stale copy is refreshed in the
+/// background while it is still usable; only with none does a caller wait.
 fn service_list() -> Result<Vec<(Server, String)>, String> {
     let file = cache_file();
-    let fresh = fs::metadata(&file).and_then(|meta| meta.modified()).ok()
-        .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < FRESH);
-    if !fresh {
-        match crate::control_http::control_get(RESOURCE).and_then(|text| parse(&text).map(|_| text)) {
-            Ok(text) => user::write_private(&file, text.as_bytes())?,
-            Err(error) => {
-                crate::attempt::check()?;
-                eprintln!("Mustela VPN: could not refresh the VPN Gate list: {error}");
-                if !file.is_file() { return Err(format!("Could not download the VPN Gate server list: {error}")); }
-            }
+    let age = fs::metadata(&file).and_then(|meta| meta.modified()).ok()
+        .and_then(|modified| modified.elapsed().ok()).unwrap_or(Duration::MAX);
+    if age >= USABLE || fs::read_to_string(&file).map_err(|error| error.to_string()).and_then(|text| parse(&text)).is_err() {
+        if let Err(error) = refresh_list() {
+            crate::attempt::check()?;
+            if !file.is_file() { return Err(format!("Could not download the VPN Gate server list: {error}")); }
+        }
+    } else if age >= FRESH {
+        static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !REFRESHING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::thread::spawn(|| {
+                let _ = refresh_list();
+                REFRESHING.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
         }
     }
     let text = fs::read_to_string(&file).map_err(|error| error.to_string())?;
     parse(&text)
+}
+
+/// Downloads the list and saves it if it parses.
+fn refresh_list() -> Result<(), String> {
+    let result = crate::control_http::control_get(RESOURCE).and_then(|text| parse(&text).map(|_| text))
+        .and_then(|text| user::write_private(&cache_file(), text.as_bytes()));
+    if let Err(error) = &result { eprintln!("Mustela VPN: could not refresh the VPN Gate list: {error}"); }
+    result
 }
 
 /// The service's answer to `vpngate-servers`: one tab-separated line per server.
@@ -229,26 +246,41 @@ pub(crate) fn regions() -> Result<String, String> {
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
-/// Servers where encrypted DNS setup failed. Some VPN Gate servers block the
-/// encrypted resolvers, so later connects skip them for a while.
-static DNS_FAILED: std::sync::Mutex<Vec<(Ipv4Addr, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
-const DNS_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+/// Most of VPN Gate's list is servers that are full, gone, or forward
+/// nothing: on the laptop three servers in a row failed in half the connects.
+/// So a connect tries up to this many, fastest first, until `BUDGET` is spent.
+const MAX_TRIES: usize = 8;
+const BUDGET: Duration = Duration::from_secs(40);
+
+/// Servers that failed recently: encrypted DNS did not work through them
+/// (some block the encrypted resolvers), or they did not connect or forward
+/// traffic. Later connects, and Automatic, skip them for a while, so a retry
+/// does not spend another 10 s or more on the same dead server.
+static FAILED: std::sync::Mutex<Vec<(Ipv4Addr, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
+const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// Remembers that `ip` failed. Returns true when it was not already known to
+/// fail, so another server is worth trying.
+fn remember_failure(ip: Ipv4Addr) -> bool {
+    let Ok(mut failed) = FAILED.lock() else { return false; };
+    failed.retain(|(_, when)| when.elapsed() < RETRY_AFTER);
+    if failed.iter().any(|(known, _)| *known == ip) { return false; }
+    failed.push((ip, std::time::Instant::now()));
+    true
+}
 
 /// Records that encrypted DNS failed on the server of session `uuid`.
 /// Returns true when that server was not already known to fail, so another
 /// server is worth trying.
 pub(crate) fn record_dns_failure(uuid: &str) -> bool {
     let Some(ip) = crate::openvpn::connected_gateway(uuid) else { return false; };
-    let Ok(mut failed) = DNS_FAILED.lock() else { return false; };
-    failed.retain(|(_, when)| when.elapsed() < DNS_RETRY_AFTER);
-    if failed.iter().any(|(known, _)| *known == ip) { return false; }
-    crate::diagnostic("WARN", &format!("Encrypted DNS failed on VPN Gate server {ip}; skipping it for 30 minutes."));
-    failed.push((ip, std::time::Instant::now()));
-    true
+    let first = remember_failure(ip);
+    if first { crate::diagnostic("WARN", &format!("Encrypted DNS failed on VPN Gate server {ip}; skipping it for 30 minutes.")); }
+    first
 }
 
-fn dns_failed(ip: Ipv4Addr) -> bool {
-    DNS_FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, when)| *known == ip && when.elapsed() < DNS_RETRY_AFTER))
+fn recently_failed(ip: Ipv4Addr) -> bool {
+    FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, when)| *known == ip && when.elapsed() < RETRY_AFTER))
 }
 
 /// Servers to try for a region and protocol (udp, tcp or auto), fastest
@@ -260,7 +292,7 @@ fn dns_failed(ip: Ipv4Addr) -> bool {
 /// and the list's own score breaks ties.
 fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> Vec<Server> {
     let servers = working(list, region, protocol);
-    crate::fastest::order(&timing_choices(&servers), probe).into_iter().take(3).map(|(index, _)| servers[index].clone()).collect()
+    crate::fastest::order(&timing_choices(&servers), probe).into_iter().take(MAX_TRIES).map(|(index, _)| servers[index].clone()).collect()
 }
 
 /// The servers matching a region and protocol, leaving out servers where
@@ -268,7 +300,7 @@ fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> V
 fn working(list: Vec<Server>, region: &str, protocol: &str) -> Vec<Server> {
     let matching: Vec<Server> = list.into_iter().filter(|server| (region == "auto" || server.country == region)
         && (protocol == "auto" || server.protocol() == protocol)).collect();
-    let working: Vec<Server> = matching.iter().filter(|server| !dns_failed(server.ip)).cloned().collect();
+    let working: Vec<Server> = matching.iter().filter(|server| !recently_failed(server.ip)).cloned().collect();
     if working.is_empty() { matching } else { working }
 }
 
@@ -315,8 +347,10 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
     let exits: Vec<SocketAddr> = list.iter().map(Server::endpoint).collect();
     crate::layer::open(entry, "vpngate", &exits, guard)?;
     let mut last = String::new();
+    let started = std::time::Instant::now();
     for server in list {
         if let Err(error) = crate::attempt::check() { crate::layer::close(); return Err(error); }
+        if started.elapsed() >= BUDGET { break; }
         let attempt = crate::layer::firewall(entry, "vpngate", server.protocol(), &[server.endpoint()], guard)
             .and_then(|()| crate::control::request(&format!("openvpn-vpngate {mode} {}", server.ip)));
         match attempt {
@@ -331,6 +365,7 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
                 if cancelled || entry.is_none() { crate::kill_switch::after_disconnect()?; }
                 if cancelled { crate::layer::close(); return Err(error); }
                 crate::diagnostic("WARN", &format!("VPN Gate server {} failed: {error}", server.ip));
+                remember_failure(server.ip);
                 last = error;
             }
         }

@@ -51,6 +51,20 @@ impl App {
     }
 
     pub fn window_wanted(&self) -> bool { self.window_visible }
+    /// Nothing is in flight that restarting the app would cut short.
+    pub fn idle(&self) -> bool {
+        self.jobs_running.load(std::sync::atomic::Ordering::Relaxed) == 0 && !self.operation_busy
+            && self.intent == Intent::None && !self.active_transition() && !self.picking && !self.enrolling_warp
+            && !self.restart_after_disconnect && self.modals.is_empty() && self.reconnect_at.is_none()
+            && self.auto_connect_retry_at.is_none()
+    }
+
+    /// Continues after a restart in the tray: it is not a new login, so no auto-connect, and the
+    /// window's copy warmed the Automatic comparison moments ago.
+    pub fn resume(&mut self) {
+        self.cancel_auto_connect();
+        self.auto_warmed = Some(Instant::now());
+    }
     pub fn quitting(&self) -> bool { self.quitting }
     /// Whether the last window closed to go to the tray rather than to quit.
     pub fn closed_to_tray(&self) -> bool { self.closing_window && !self.quitting }
@@ -63,11 +77,12 @@ impl App {
         self.closing_window = false;
     }
 
-    /// Runs the app in the tray with no window until one is wanted or the app quits.
-    pub fn run_windowless(&mut self) {
+    /// Runs the app in the tray with no window until one is wanted or the app quits,
+    /// or with `until_idle`, until nothing is in flight.
+    pub fn run_windowless(&mut self, until_idle: bool) {
         self.windowless = true;
         self.waker.set_context(None);
-        while !self.window_visible && !self.quitting {
+        while !self.window_visible && !self.quitting && !(until_idle && self.idle()) {
             self.tick();
             self.waker.wait(self.next_tick);
         }
@@ -151,8 +166,8 @@ impl App {
         }
         let mut next = [self.poll_at, self.reconnect_at, self.update_tick_at, self.startup_at, self.auto_connect_retry_at].into_iter().flatten()
             .min().map_or(Duration::from_secs(60), |t| t.saturating_duration_since(now));
-        // The connected-for clock ticks every second.
-        if view.show_duration { next = next.min(Duration::from_millis(250)); }
+        // The connected-for clock ticks every second, but only the window shows it.
+        if view.show_duration && self.window_visible { next = next.min(Duration::from_millis(250)); }
         self.next_tick = next.max(Duration::from_millis(20));
         if !self.windowless { self.ctx.request_repaint_after(self.next_tick); }
     }

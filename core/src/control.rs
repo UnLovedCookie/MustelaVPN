@@ -86,6 +86,22 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     }
 }
 
+fn is_download(message: &str) -> bool {
+    message.starts_with("https ") || message == crate::proton::REGIONS || message == crate::vpngate::RESOURCE
+}
+
+/// The reply to a download request (see `is_download`).
+fn download(message: &str) -> Result<String, String> {
+    if message == crate::proton::REGIONS {
+        return crate::proton::regions().map(|regions| format!("data\n{regions}"));
+    }
+    if message == crate::vpngate::RESOURCE {
+        return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));
+    }
+    let resource = message.strip_prefix("https ").ok_or("Unknown download.")?;
+    crate::control_http::control_get(resource).map(|body| format!("data\n{body}"))
+}
+
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
     let Some(uid) = owner() else { return Ok(None); };
     let listener = ipc::Listener::bind()?;
@@ -112,6 +128,19 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         let args = args.to_owned();
                         thread::spawn(move || {
                             let reply = crate::proton::service_fastest(&args).map(|data| format!("data\n{data}"))
+                                .unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
+                    // Downloads (provider lists, setup files) can take seconds
+                    // over Tor. They change no tunnel state, so they run beside
+                    // other requests: a background refresh used to hold up the
+                    // next connect until it finished (5 to 10 s for Riseup).
+                    if let Some(message) = request.as_deref().filter(|message| is_download(message)) {
+                        let message = message.to_owned();
+                        thread::spawn(move || {
+                            let reply = crate::attempt::scoped(stream.source(), || download(&message))
                                 .unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
@@ -153,15 +182,6 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if message=="riseup-prepare" {
                                 return crate::riseup::service_credentials().map(|()| String::from("ok"));
                             }
-                            if message == crate::proton::REGIONS {
-                                return crate::proton::regions().map(|regions| format!("data\n{regions}"));
-                            }
-                            if message == crate::vpngate::RESOURCE {
-                                return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));
-                            }
-                            if let Some(resource) = message.strip_prefix("https ") {
-                                return crate::control_http::control_get(resource).map(|body| format!("data\n{body}"));
-                            }
                             tunnel_request(&message).unwrap_or_else(|| crate::kill_switch::apply(&System, &message)).map(|()| String::from("ok"))
                         });
                         let result = result.and_then(|reply| {
@@ -191,8 +211,19 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
     })))
 }
 
+/// Ends the request thread. A request still running (a connect, a Tor
+/// sign-up) is not waited for beyond a few seconds: systemd kills a service
+/// that takes 30 s to stop, before it can remove its tunnel and firewall.
 pub(crate) fn stop(handle: thread::JoinHandle<()>) {
     ipc::wake();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln!("Mustela VPN: stopping without waiting for the request in progress");
+            return;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     let _ = handle.join();
 }
 
@@ -214,7 +245,14 @@ fn tunnel_request(message: &str) -> Option<Result<(), String>> {
             crate::masque::endpoint().and_then(|endpoint| crate::kill_switch::apply(&System, &format!("live arm {args} udp {endpoint}"))),
         "live-masque" => Err("No active MASQUE tunnel".into()),
         // Stopping a tunnel stops the entry layer it ran inside too.
-        "wireguard-stop" if args.is_empty() => crate::gota::stop().and_then(|()| after_tunnel_stopped(Ok(()))),
+        "wireguard-stop" if args.is_empty() => {
+            let started = Instant::now();
+            let stopped = crate::gota::stop();
+            crate::timing("WireGuard stop", started);
+            let result = stopped.and_then(|()| after_tunnel_stopped(Ok(())));
+            crate::timing("WireGuard disconnect in the service", started);
+            result
+        }
         "openvpn-stop" if args.is_empty() => crate::openvpn::stop().and_then(|()| after_tunnel_stopped(Ok(()))),
         // A MASQUE exit resets the firewall and DNS even when it fails to stop.
         "masque-stop" if args.is_empty() => after_tunnel_stopped(crate::masque::stop()),
