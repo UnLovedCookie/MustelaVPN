@@ -87,6 +87,18 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.dns_provider = "adguard".into();
     let view = h.app.view();
     check(view.endpoint == "Proton WireGuard - AdGuard DoH3" && view.endpoint_tip == "Active resolver: AdGuard DNS", "AdGuard route summary")?;
+    h.app.dns_state = serde_json::json!({"running": true, "selected": true, "mode": "auto-h3-fallback",
+        "resolver": "controld"}).as_object().unwrap().clone();
+    h.app.dns_provider = "auto".into();
+    let view = h.app.view();
+    check(view.endpoint == "Proton WireGuard - Automatic DNS DoH3" &&
+        view.endpoint_tip == "Active resolver: Control D", "Automatic DNS identifies the winning resolver")?;
+    h.app.dns_mode_index = 1;
+    h.app.dns_provider = "cloudflare".into();
+    check(h.app.dns_selection() == "cloudflare-h3-fallback", "Cloudflare uses DoH3 with a saved DoQ preference")?;
+    h.app.dns_provider = "adguard".into();
+    check(h.app.dns_selection() == "adguard-doq-fallback", "returning to AdGuard restores the saved DoQ preference")?;
+    h.app.dns_mode_index = 0;
     h.app.dns_state.clear();
     h.app.intent = Intent::Connect;
     let view = h.app.view();

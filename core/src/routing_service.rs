@@ -106,12 +106,20 @@ fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
     Ok(owned)
 }
 
+fn publish_status(choice: &Selection, upstream: &str) -> Result<(), String> {
+    let mut status = format!("{}\n{}\n", choice.uuid, choice.mode);
+    if choice.mode.starts_with("auto-") {
+        status.push_str(upstream);
+        status.push('\n');
+    }
+    fs::write(crate::sys::path(STATUS), status).map_err(|error| error.to_string())
+}
+
 #[cfg(unix)]
 fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
     catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)?;
-    resolver.select(choice.device,&choice.mode)?;
     let result=(|| {
-        resolver.probe()?;
+        let upstream = resolver.select(choice.device, &choice.mode)?;
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
         if selected(r).as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
@@ -133,7 +141,7 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
         for _ in 0..50 {
             let current=checked(r,"resolvectl",&["dns"],5)?;
             if current.lines().any(|line|line.strip_prefix("Global:").is_some_and(|v|v.trim()==dns::ADDRESS)) {
-                fs::write(crate::sys::path(STATUS),format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())?;
+                publish_status(choice, upstream)?;
                 return Ok(());
             }
             thread::sleep(Duration::from_millis(20));
@@ -166,15 +174,14 @@ pub fn cleanup() -> Result<(),String> {
 
 #[cfg(windows)]
 fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
-    resolver.select(choice.device,&choice.mode)?;
     let result=(|| {
-        resolver.probe()?;
+        let upstream = resolver.select(choice.device, &choice.mode)?;
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
         if selected(r).as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
         }
         crate::sys::dns::route_all(&[forwarder_ip()])?;
-        fs::write(crate::sys::path(STATUS),format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())
+        publish_status(choice, upstream)
     })();
     if result.is_err() {
         let _=cleanup();

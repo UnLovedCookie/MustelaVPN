@@ -286,24 +286,31 @@ impl App {
     }
 
     pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let mut y = page.min.y + 12.0;
+        let mut y = page.min.y + 8.0;
         let selected = self.dns_provider.clone();
-        let cards: [(&'static str, &'static str, &[&'static str], &str); 3] = [
+        let cards: [(&'static str, &'static str, &[&'static str], &str); 6] = [
+            ("auto", "Automatic", &["Fastest Response"], "Test the encrypted resolvers on each VPN connection. The fastest may use a different filtering policy."),
             ("quad9", "Quad9", &["Malware Filtering", "No Logs"], "Use Quad9’s encrypted resolver on the Mustela VPN connection."),
             ("adguard", "AdGuard DNS", &["Ad Blocking", "Minimal Logs"], "Use AdGuard’s encrypted resolver on the Mustela VPN connection."),
+            ("controld", "Control D", &["Unfiltered"], "Use Control D’s free encrypted resolver without content filtering."),
+            ("cloudflare", "Cloudflare 1.1.1.1", &["Unfiltered"], "Use Cloudflare’s standard encrypted DNS resolver without content filtering."),
             ("default", "VPN Default", &[], "Use DNS from the VPN profile."),
         ];
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.dns_editable, !view.changing && !view.dns_editable) {
             self.select_dns(id);
         }
-        if !view.custom_dns { return; }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + 8.0), pos2(page.max.x - 12.0, page.max.y));
+        if !self.custom_dns() { return; }
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + 4.0), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         let modes = ["DoH3".to_owned(), "DoQ".to_owned()];
-        if let Some(index) = self.combo_row(ui, panel, &mut y, "DNS protocol", &modes, self.dns_mode_index, view.dns_editable,
-            "DoH3 uses HTTP/3 over QUIC. DoQ sends DNS directly over QUIC.") { self.set_dns_mode(index); }
+        let unavailable: &[usize] = if self.dns_provider == "cloudflare" { &[1] } else { &[] };
+        let current = usize::from(self.dns_mode() == "doq");
+        if let Some(index) = self.combo_row_with(ui, panel, &mut y, "DNS protocol", &modes, current, view.dns_editable,
+            "DoH3 uses HTTP/3 over QUIC. DoQ sends DNS directly over QUIC and is unavailable for Cloudflare.", unavailable) {
+            self.set_dns_mode(index);
+        }
         if self.switch_row(ui, panel, &mut y, "Enable Fallbacks", self.dns_fallback, view.dns_editable,
-            "Try encrypted DNS over HTTP/2 with the same provider if the preferred protocol fails.") {
+            "Try encrypted DNS over HTTP/2 if the preferred protocol fails. After setup, fallbacks stay with the active provider.") {
             let enabled = !self.dns_fallback;
             self.set_dns_fallback(enabled);
         }
