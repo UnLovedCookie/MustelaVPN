@@ -314,7 +314,7 @@ impl App {
         let modes = DNS_PROTOCOLS.map(|(_, label)| label.to_owned());
         let unavailable: &[usize] = if self.dns_provider == "cloudflare" { &[2] } else { &[] };
         if let Some(index) = self.combo_row_with(ui, panel, &mut y, "DNS protocol", &modes, self.dns_protocol_index(), view.dns_editable,
-            "Automatic uses DoH3 with encrypted DoH2 fallback. DoQ is unavailable for Cloudflare.", unavailable) {
+            "Automatic uses DoH3, switches to encrypted DoH2 when UDP is blocked or slow, and uses DoH2 over Proton Stealth. DoQ is unavailable for Cloudflare.", unavailable) {
             self.set_dns_mode(index);
         }
 
@@ -323,10 +323,10 @@ impl App {
             let labels: Vec<_> = configurations.iter().map(|(_, label)| (*label).to_owned()).collect();
             let selected = self.dns_configuration();
             let current = configurations.iter().position(|(id, _)| *id == selected).unwrap_or(0);
-            let tip = if self.dns_provider == DEFAULT_DNS_PROVIDER {
-                "Choose a filtering policy or let Automatic use the fastest of the three policies."
-            } else {
-                "Choose the provider’s filtering policy. Quad9’s ECS presets can share part of the client subnet with authoritative DNS servers."
+            let tip = match self.dns_provider.as_str() {
+                DEFAULT_DNS_PROVIDER => "Choose a filtering policy, or let Automatic use the fastest resolver of any of the three policies.",
+                "quad9" => "Choose Quad9’s filtering policy. The ECS presets share part of your VPN exit’s subnet with authoritative DNS servers for closer CDN answers.",
+                _ => "Choose the provider’s filtering policy.",
             };
             if let Some(index) = self.combo_row(ui, panel, &mut y, "DNS filtering", &labels, current, view.dns_editable, tip) {
                 self.set_dns_configuration(configurations[index].0);

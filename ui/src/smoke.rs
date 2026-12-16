@@ -107,6 +107,10 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(h.app.dns_selection() == "cloudflare-auto", "Cloudflare uses Automatic protocol with DoQ saved")?;
     h.app.dns_provider = "adguard".into();
     check(h.app.dns_selection() == "adguard-doq", "DoQ preference survives a switch to Cloudflare")?;
+    h.app.dns_provider = "cloudflare".into();
+    h.app.set_dns_mode(0);
+    h.app.dns_provider = "adguard".into();
+    check(h.app.dns_selection() == "adguard-auto", "Picking Automatic on Cloudflare replaces a saved DoQ")?;
     h.app.dns_mode_index = 0;
     h.app.dns_state.clear();
     h.app.intent = Intent::Connect;

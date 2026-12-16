@@ -3,7 +3,7 @@ use crate::dns_transport::{ProtocolKind, Resolver, Upstream, RESOLVERS};
 use futures::{stream::FuturesUnordered, StreamExt};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex, RwLock};
+use std::sync::{atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -214,12 +214,37 @@ const WORKERS: usize = 16;
 const QUEUE: usize = 256;
 /// A query that waited longer is dropped: the client has given up or retried.
 const MAX_WAIT: Duration = Duration::from_secs(2);
+/// Failed upstream queries in a row (timeouts, refused, no connection) before
+/// Automatic DNS compares resolvers again. An answer, SERVFAIL included,
+/// resets the count, so one broken domain never triggers it.
+const STALL_FAILURES: u32 = 4;
+/// And how long the selection must have gone without any answer.
+const STALL_TIME: Duration = Duration::from_secs(5);
+/// Time between comparisons while no resolver answers.
+pub(crate) const RESELECT_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Whether the selected resolver still answers.
+struct Health { failures: AtomicU32, last_answer: Mutex<Instant> }
+
+impl Health {
+    fn new() -> Self { Self { failures: AtomicU32::new(0), last_answer: Mutex::new(Instant::now()) } }
+    fn answered(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        *self.last_answer.lock().unwrap() = Instant::now();
+    }
+    fn failed(&self) { self.failures.fetch_add(1, Ordering::Relaxed); }
+    fn stalled(&self) -> bool {
+        self.failures.load(Ordering::Relaxed) >= STALL_FAILURES && self.last_answer.lock().unwrap().elapsed() >= STALL_TIME
+    }
+}
+
 #[derive(Clone)]
 struct Selection {
     upstream: Arc<Upstream>,
     device: &'static str,
     generation: u64,
     automatic_resolver: Option<&'static str>,
+    health: Arc<Health>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -286,10 +311,20 @@ impl Forwarder {
             device,
             generation,
             automatic_resolver: matches!(transport.resolver, ResolverChoice::Automatic(_)).then_some(resolver),
+            health: Arc::new(Health::new()),
         };
         let status = selected.status();
         *self.selection.write().unwrap() = Some(selected);
         Ok(status)
+    }
+
+    /// True when Automatic DNS should compare resolvers again: the one it
+    /// picked has stopped answering (an outage, or it started refusing this
+    /// VPN exit). A fixed resolver already retries its other addresses and
+    /// protocol on every query, so a new comparison would not help it.
+    pub(crate) fn stalled(&self) -> bool {
+        self.selection.read().unwrap().as_ref()
+            .is_some_and(|selected| selected.automatic_resolver.is_some() && selected.health.stalled())
     }
 
     pub(crate) fn status(&self) -> Option<UpstreamStatus> {
@@ -328,6 +363,7 @@ impl Forwarder {
                             ProtocolKind::Doq => &stats.doq,
                         };
                         count.fetch_add(1, Ordering::Relaxed);
+                        chosen.health.answered();
                         reply
                     }
                     Err(error) => {
@@ -337,6 +373,7 @@ impl Forwarder {
                             *last=Some(Instant::now());
                         }
                         stats.errors.fetch_add(1, Ordering::Relaxed);
+                        chosen.health.failed();
                         error_reply(&job.query, false)
                     }
                 };
@@ -458,6 +495,19 @@ mod tests {
         assert!(!valid_status_resolver("auto-auto", Some("quad9_ecs")));
         assert!(valid_status_resolver("controld_ads-auto", None));
         assert!(valid_status_resolver("quad9-h3", None));
+    }
+
+    #[test] fn only_repeated_failures_without_answers_count_as_stalled() {
+        let health = Health::new();
+        for _ in 0..STALL_FAILURES { health.failed(); }
+        assert!(!health.stalled(), "a fresh selection gets time to answer");
+        *health.last_answer.lock().unwrap() -= STALL_TIME;
+        assert!(health.stalled());
+        health.answered();
+        assert!(!health.stalled());
+        *health.last_answer.lock().unwrap() -= STALL_TIME;
+        for _ in 1..STALL_FAILURES { health.failed(); }
+        assert!(!health.stalled(), "fewer failures than the limit");
     }
 
     #[test] fn edns_udp_budget_is_bounded() {

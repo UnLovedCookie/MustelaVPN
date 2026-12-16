@@ -259,6 +259,19 @@ const DEFAULT_DNS_PROVIDER: &str = "auto";
 const DNS_PROVIDERS: [&str; 6] = [DEFAULT_DNS_PROVIDER, "quad9", "adguard", "controld", "cloudflare", "default"];
 const DNS_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("h3", "DoH3"), ("doq", "DoQ")];
 
+/// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
+/// (on unless turned off). DoH3 with fallbacks is what the Automatic protocol
+/// does now; without this, those installs lost their HTTP/2 fallback (and
+/// stalled on QUIC over Proton Stealth) after the update.
+fn migrate_dns_protocol(settings: &mut Settings) {
+    if settings.string("dnsSettings") == Some("2") { return; }
+    if settings.string("dnsMode") == Some("h3") && settings.flag("dnsFallback", true) {
+        settings.set("dnsMode", "auto");
+    }
+    settings.remove("dnsFallback");
+    settings.set("dnsSettings", "2");
+}
+
 fn dns_title(id: &str) -> &'static str {
     match id {
         "auto" => "Automatic DNS",
@@ -379,6 +392,8 @@ impl App {
         let waker = Waker::default();
         waker.set_context(Some(ctx.clone()));
         if let Some(tray) = &tray { tray.set_waker(waker.clone()); }
+        let mut settings = settings;
+        migrate_dns_protocol(&mut settings);
         let mut dns_provider = settings.text("dnsProfile", DEFAULT_DNS_PROVIDER);
         if !DNS_PROVIDERS.contains(&dns_provider.as_str()) { dns_provider = DEFAULT_DNS_PROVIDER.into(); }
         let mut app = Self {
@@ -554,5 +569,33 @@ impl App {
         if self.provider() == self.active_provider && self.connection_options() == self.active_options { return; }
         self.restart_after_disconnect = true;
         self.request_vpn(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_doh3_with_fallbacks_becomes_the_automatic_protocol_once() {
+        let dir = std::env::temp_dir().join(format!("mustela-dns-migrate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let open = |text: &str| {
+            let path = dir.join("settings.ini");
+            std::fs::write(&path, text).unwrap();
+            let mut settings = Settings::open(path);
+            migrate_dns_protocol(&mut settings);
+            settings
+        };
+        // Fallbacks were on unless switched off, saved or not.
+        assert_eq!(open("[General]\ndnsMode=h3\n").string("dnsMode"), Some("auto"));
+        assert_eq!(open("[General]\ndnsMode=h3\ndnsFallback=true\n").string("dnsMode"), Some("auto"));
+        let strict = open("[General]\ndnsMode=h3\ndnsFallback=false\n");
+        assert_eq!(strict.string("dnsMode"), Some("h3"));
+        assert_eq!(strict.string("dnsFallback"), None);
+        assert_eq!(open("[General]\ndnsMode=doq\n").string("dnsMode"), Some("doq"));
+        // A DoH3 choice made after the migration stays DoH3.
+        assert_eq!(open("[General]\ndnsMode=h3\ndnsSettings=2\n").string("dnsMode"), Some("h3"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -133,19 +133,45 @@ struct Query<'a> {
     validate: fn(&[u8], &[u8]) -> Result<(), String>,
 }
 
+/// While DNS is being set up, how long DoH3 gets before HTTP/2 joins the
+/// race. A QUIC handshake and one query take two round trips, so an answer
+/// later than this means UDP is blocked or throttled on this path. Waiting for
+/// the whole `FALLBACK_BUDGET` instead held every connect for 2.3 s there.
+const PROBE_HEDGE: Duration = Duration::from_millis(900);
+
 /// Reuse the transport that worked on this tunnel. If it stops working,
 /// try the other transport for the same resolver and promote it on success.
+/// With `hedge`, the other transport also starts once the first has taken
+/// that long, and whichever answers first is kept.
 async fn query_with_fallback<T, F>(
     primary: ProtocolKind,
     prefer_h2: &AtomicBool,
-    mut attempt: impl FnMut(ProtocolKind) -> F,
+    hedge: Option<Duration>,
+    attempt: impl Fn(ProtocolKind) -> F,
 ) -> Result<T, String>
 where
     F: Future<Output = Result<T, String>>,
 {
     let using_h2 = prefer_h2.load(Ordering::Relaxed);
     let (first, second) = if using_h2 { (ProtocolKind::H2, primary) } else { (primary, ProtocolKind::H2) };
-    match attempt(first).await {
+    let first_attempt = attempt(first);
+    tokio::pin!(first_attempt);
+    let first_result = match hedge {
+        Some(delay) => match tokio::time::timeout(delay, &mut first_attempt).await {
+            Ok(result) => result,
+            Err(_) => {
+                let racing = [
+                    Either::Left(Box::pin(async { (&mut first_attempt).await.map(|reply| (reply, false)) })),
+                    Either::Right(Box::pin(async { attempt(second).await.map(|reply| (reply, true)) })),
+                ];
+                let ((reply, switched), _) = future::select_ok(racing).await?;
+                if switched { prefer_h2.store(!using_h2, Ordering::Relaxed); }
+                return Ok(reply);
+            }
+        },
+        None => first_attempt.await,
+    };
+    match first_result {
         Ok(reply) => Ok(reply),
         Err(_) => {
             let reply = attempt(second).await?;
@@ -189,16 +215,17 @@ impl Upstream {
     }
 
     pub(crate) fn query(&self, query: &[u8]) -> Result<(Vec<u8>, ProtocolKind), String> {
-        crate::control_http::runtime()?.block_on(self.resolve(Query { wire: query, validate: check_reply }))
+        crate::control_http::runtime()?.block_on(self.resolve(Query { wire: query, validate: check_reply }, None))
     }
 
     pub(crate) async fn probe(&self, query: &[u8]) -> Result<(), String> {
-        self.resolve(Query { wire: query, validate: crate::dns::check_probe }).await.map(|_| ())
+        let query = Query { wire: query, validate: crate::dns::check_probe };
+        self.resolve(query, Some(PROBE_HEDGE)).await.map(|_| ())
     }
 
-    async fn resolve(&self, query: Query<'_>) -> Result<(Vec<u8>, ProtocolKind), String> {
+    async fn resolve(&self, query: Query<'_>, hedge: Option<Duration>) -> Result<(Vec<u8>, ProtocolKind), String> {
         if let Some(prefer_h2) = &self.prefer_h2 {
-            query_with_fallback(self.primary, prefer_h2, |protocol| self.query_protocol(query, protocol, FALLBACK_BUDGET)).await
+            query_with_fallback(self.primary, prefer_h2, hedge, |protocol| self.query_protocol(query, protocol, FALLBACK_BUDGET)).await
         } else {
             self.query_protocol(query, self.primary, QUERY_BUDGET).await
         }
@@ -409,14 +436,49 @@ mod tests {
             (primary, vec![alternate, primary]),
             (primary, vec![primary]),
         ] {
-            let mut attempts = Vec::new();
-            let reply = runtime.block_on(query_with_fallback(primary, &prefer_h2, |protocol| {
-                attempts.push(protocol);
+            let attempts = std::sync::Mutex::new(Vec::new());
+            let reply = runtime.block_on(query_with_fallback(primary, &prefer_h2, None, |protocol| {
+                attempts.lock().unwrap().push(protocol);
                 std::future::ready(if protocol == working { Ok(protocol) } else { Err("Unavailable".into()) })
             }));
             assert_eq!(reply.unwrap(), working);
-            assert_eq!(attempts, expected);
+            assert_eq!(attempts.into_inner().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn a_hedged_probe_keeps_whichever_protocol_answers_first() {
+        let runtime = crate::control_http::runtime().unwrap();
+        let hedge = Some(Duration::from_millis(20));
+        // DoH3 stalls (UDP blocked): HTTP/2 answers well before DoH3's budget runs out.
+        let prefer_h2 = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |protocol| async move {
+            if protocol == ProtocolKind::H3 { tokio::time::sleep(Duration::from_secs(5)).await; }
+            Ok::<_, String>(protocol)
+        }));
+        assert_eq!(reply.unwrap(), ProtocolKind::H2);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(prefer_h2.load(Ordering::Relaxed));
+
+        // DoH3 is slow but still first: it stays the working protocol.
+        let prefer_h2 = AtomicBool::new(false);
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |protocol| async move {
+            let delay = if protocol == ProtocolKind::H3 { 40 } else { 400 };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok::<_, String>(protocol)
+        }));
+        assert_eq!(reply.unwrap(), ProtocolKind::H3);
+        assert!(!prefer_h2.load(Ordering::Relaxed));
+
+        // Both fail: the error comes back.
+        let prefer_h2 = AtomicBool::new(false);
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |_| async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Err::<ProtocolKind, _>("Unavailable".to_owned())
+        }));
+        assert!(reply.is_err());
+        assert!(!prefer_h2.load(Ordering::Relaxed));
     }
 
     #[test]
