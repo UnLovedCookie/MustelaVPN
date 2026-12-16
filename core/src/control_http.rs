@@ -285,3 +285,58 @@ pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Res
         })
     })
 }
+
+/// The fixed provider and release resources the service fetches for the desktop
+/// (`https <resource>` requests).
+pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
+    Some(match resource {
+        "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
+        "riseup-cert" => "https://api.black.riseup.net/3/cert",
+        "riseup-ca" => "https://black.riseup.net/ca.crt",
+        // Fetched over plain HTTP: see control_get.
+        "vpngate-servers" => "http://www.vpngate.net/api/iphone/",
+        "release-mustela" => {
+            static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
+                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"))).as_str()
+        }
+        _ => return None,
+    })
+}
+
+pub(crate) fn control_get(resource: &str) -> Result<String, String> {
+    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")))
+        .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
+    let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
+    // VPN Gate's HTTPS server offers only ciphers rustls refuses, so its
+    // list comes over plain HTTP (through Tor when the Tor setting is on).
+    let reply = if resource == crate::vpngate::RESOURCE {
+        crate::control_http::plain_get(host, &format!("/{path}"), limit)?
+    } else {
+        crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
+            &[("user-agent", "Mustela VPN")], "", limit)?
+    };
+    if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
+    Ok(reply.body)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn github_requests_never_use_tor() {
+        for host in ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"] {
+            assert!(super::github_host(host), "{host}");
+        }
+        for host in ["api.black.riseup.net", "www.vpngate.net", "notgithub.com", "github.com.example"] {
+            assert!(!super::github_host(host), "{host}");
+        }
+    }
+    #[test]
+    fn control_requests_use_only_fixed_provider_resources() {
+        assert!(super::control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
+        assert!(super::control_url("vpngate-servers").unwrap().starts_with("http://www.vpngate.net/"));
+        for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
+            assert!(super::control_url(target).is_none());
+        }
+    }
+}

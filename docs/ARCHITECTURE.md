@@ -4,7 +4,7 @@ Mustela VPN is a desktop app and a privileged service, both Rust. Nearly all log
 
 ```
 mustela (egui desktop, user)  ──mustela_core::invoke()──>  core (Rust, in-process)
-                                                       │ kill_switch::request(...)
+                                                       │ control::request(...)
                                                        ▼
 mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe (Windows)
    │ routing_service::serve: firewall, routes, DNS forwarder, tunnels
@@ -30,7 +30,8 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 |---|---|
 | `core/src/lib.rs` | `invoke` (the desktop's one entry point), `run_service` (the service's modes) and the desktop actions: connect, disconnect, status, updates |
 | `core/src/routing_service.rs` | The service loop: accepts requests and owns DNS and tunnel state |
-| `core/src/kill_switch.rs` | Request protocol between desktop and service, and the firewall rules |
+| `core/src/control.rs` | The request channel between desktop and service: sending requests, the service's listener, and which module handles each request |
+| `core/src/kill_switch.rs` | The firewall rules (nftables, or WFP on Windows) and the kill switch states |
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
 | `core/src/riseup.rs`, `riseup_pem.rs`, `openvpn.rs` | Riseup gateway discovery, credential checks (pure Rust, no OpenSSL) and the OpenVPN lifecycle |
 | `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
@@ -51,7 +52,7 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 
 - Put new logic in Rust in `core/`, not in `ui/`. The interface only shows state and calls actions.
 - Platform differences belong in `core/src/sys/`. Shared modules call `crate::sys::...` and stay free of `#[cfg]` where possible.
-- The service trusts nothing from the desktop: every request is parsed and validated in `routing_service.rs`, `kill_switch.rs` or `openvpn.rs`.
+- The service trusts nothing from the desktop: every request is parsed and validated in `control.rs`, `kill_switch.rs` or the module it is handed to.
 - CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
 - Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together.
 

@@ -72,7 +72,7 @@ fn exit_device(provider: &str) -> &'static str {
 fn entry_endpoints(entry: Entry) -> Result<Vec<SocketAddr>, String> {
     match entry {
         Entry::Masque => {
-            let endpoint = crate::kill_switch::read_service_data(crate::masque::ENDPOINT_REQUEST)?;
+            let endpoint = crate::control::read_service_data(crate::masque::ENDPOINT_REQUEST)?;
             Ok(vec![endpoint.trim().parse().map_err(|_| "Invalid MASQUE endpoint returned by the service.")?])
         }
         Entry::Stealth => crate::wireguard::service_endpoints(Provider::Proton),
@@ -91,8 +91,8 @@ pub(crate) fn firewall(entry: Option<Entry>, provider: &str, protocol: &str, end
 /// Makes sure the entry layer can start, as before arming the kill switch.
 pub(crate) fn prime(entry: Entry) -> Result<(), String> {
     match entry {
-        Entry::Masque => crate::kill_switch::request("masque-prepare"),
-        Entry::Stealth => crate::kill_switch::request(STEALTH_ENROLL),
+        Entry::Masque => crate::control::request("masque-prepare"),
+        Entry::Stealth => crate::control::request(STEALTH_ENROLL),
     }
 }
 
@@ -109,14 +109,14 @@ pub(crate) fn open(entry: Option<Entry>, provider: &str, exits: &[SocketAddr], g
     if addresses.is_empty() { return Err("The exit VPN has no IPv4 server to reach through the entry layer.".into()); }
     // Proton Stealth signs up a guest first; the kill switch then admits its server.
     if entry == Entry::Stealth {
-        crate::kill_switch::request(STEALTH_ENROLL).map_err(|error| format!("Could not connect to Proton Stealth: {error}"))?;
+        crate::control::request(STEALTH_ENROLL).map_err(|error| format!("Could not connect to Proton Stealth: {error}"))?;
     }
     firewall(Some(entry), provider, "", &[], guard)?;
     let request = match entry {
         Entry::Masque => format!("masque-layer {}", addresses.join(",")),
         Entry::Stealth => format!("wireguard-layer {} {}", Provider::Proton.id(), addresses.join(",")),
     };
-    if let Err(error) = crate::kill_switch::request(&request) {
+    if let Err(error) = crate::control::request(&request) {
         crate::kill_switch::after_disconnect()?;
         return Err(format!("Could not start the {} entry layer: {error}", entry.title()));
     }
@@ -133,7 +133,7 @@ pub(crate) fn close() {
         if crate::gota::active().is_some() { return; }
         "masque-stop"
     } else if crate::gota::layered() { "wireguard-stop" } else { return };
-    if let Err(error) = crate::kill_switch::request(request) {
+    if let Err(error) = crate::control::request(request) {
         crate::diagnostic("WARN", &format!("Could not stop the entry layer: {error}"));
     }
 }

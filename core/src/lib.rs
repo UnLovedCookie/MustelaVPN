@@ -9,6 +9,7 @@ mod session;
 mod dns_setup;
 mod routing_service;
 mod ipv6;
+mod control;
 mod kill_switch;
 mod masque;
 mod connect_ip;
@@ -386,22 +387,22 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         if custom && !service_ready {
             return Err("Encrypted DNS requires the Mustela VPN service. Run install.sh.".into());
         }
-        if guard && !kill_switch::available() { return Err("Set up the Mustela VPN kill switch before connecting.".into()); }
+        if guard && !crate::control::available() { return Err("Set up the Mustela VPN kill switch before connecting.".into()); }
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
 
         if masque::active().is_some(){return Err("Disconnect the active MASQUE session first.".into());}
         let (message, uuid) = match provider {
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
-                if !kill_switch::available(){return Err("MASQUE requires the Mustela VPN system service. Run install.sh.".into());}
+                if !crate::control::available(){return Err("MASQUE requires the Mustela VPN system service. Run install.sh.".into());}
                 // Through Proton Stealth, the layer first carries the WARP
                 // server's address; MASQUE then connects through it.
                 if entry.is_some() {
-                    let endpoint=kill_switch::read_service_data(masque::ENDPOINT_REQUEST)?;
+                    let endpoint=crate::control::read_service_data(masque::ENDPOINT_REQUEST)?;
                     let endpoint: std::net::SocketAddr=endpoint.trim().parse().map_err(|_| "Invalid MASQUE endpoint returned by the service.")?;
                     layer::open(entry, provider, &[endpoint], guard)?;
                 }
-                if let Err(error) = kill_switch::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"})) {
+                if let Err(error) = crate::control::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"})) {
                     layer::close();
                     kill_switch::after_disconnect()?;
                     return Err(error);
@@ -500,7 +501,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         let wireguard = wireguard::Provider::from_id(provider);
         if !matches!(provider, "riseup" | "vpngate") && wireguard.is_none() { return Err("Unknown provider".into()); }
         let message = if provider=="warp" && masque::active().is_some() {
-            kill_switch::request("masque-stop")?; "MASQUE disconnected.".into()
+            crate::control::request("masque-stop")?; "MASQUE disconnected.".into()
         } else if let Some(provider) = wireguard {
             wireguard::disconnect(provider)?
         } else {
@@ -536,11 +537,11 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
     let device = TUNNEL;
     if tunnel_has_ipv4_route(r,device) {
         // Inside an entry layer, the recorded rule admits the layer's server instead.
-        if masque::active().is_some() && !layer::layered() {kill_switch::request(&format!("live-masque {device}"))?;}
+        if masque::active().is_some() && !layer::layered() {crate::control::request(&format!("live-masque {device}"))?;}
         else {
             let rule=std::fs::read_to_string(user::data_dir()?.join(format!("{device}.firewall")))
                 .map_err(|_|"Reconnect once with this version to record the tunnel endpoints.")?;
-            kill_switch::request(&format!("live {rule}"))?;
+            crate::control::request(&format!("live {rule}"))?;
         }
     } else {
         if kill_switch::locked() && kill_switch::armed() {
@@ -552,8 +553,8 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
         }
         let prepared = match provider {
             "riseup" => riseup::prime(r, region, protocol),
-            "vpngate" => kill_switch::read_service_data(vpngate::RESOURCE).map(drop),
-            "warp" if protocol == "masque" => kill_switch::request("masque-prepare"),
+            "vpngate" => crate::control::read_service_data(vpngate::RESOURCE).map(drop),
+            "warp" if protocol == "masque" => crate::control::request("masque-prepare"),
             _ => wireguard::prime(r, wireguard::Provider::from_id(provider).ok_or("Invalid WireGuard provider")?),
         };
         prepared.map_err(|error| format!("Could not prepare {provider} before enabling the kill switch: {error}"))?;
@@ -563,9 +564,9 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
 }
 fn check_updates<R: Runner>(r: &R) -> String {
     let resource = "release-mustela";
-    let url = kill_switch::control_url(resource).expect("known update resource");
-    let response = if kill_switch::available() {
-        kill_switch::fetch_https(resource)
+    let url = control_http::control_url(resource).expect("known update resource");
+    let response = if crate::control::available() {
+        crate::control::fetch_https(resource)
     } else {
         checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
             "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
@@ -584,8 +585,8 @@ fn check_updates<R: Runner>(r: &R) -> String {
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
         "lock_on" => enable_lock(runner,arg1,arg2),
-        "tor_setup_on" => kill_switch::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
-        "tor_setup_off" => kill_switch::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
+        "tor_setup_on" => crate::control::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
+        "tor_setup_off" => crate::control::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "check_updates" => return check_updates(runner),
@@ -603,7 +604,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
         "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner, arg1, arg2).map(|s|success(&s))),
         // The service holds the Tor state, so it fetches the list.
-        "proton_regions" => kill_switch::read_service_data(proton::REGIONS),
+        "proton_regions" => crate::control::read_service_data(proton::REGIONS),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
         "connect" => {
@@ -646,7 +647,7 @@ pub fn run_service() -> i32 {
                 sys::service::dispatch(routing_service::serve, routing_service::request_stop).map(|_|String::new()),
             #[cfg(windows)]
             Some("--install-service") if args.len()==2 && admin =>
-                sys::service::install(&args[1], &sys::path(kill_switch::OWNER_FILE)).map(|_|"Mustela VPN service installed.".into()),
+                sys::service::install(&args[1], &sys::path(crate::control::OWNER_FILE)).map(|_|"Mustela VPN service installed.".into()),
             #[cfg(windows)]
             Some("--uninstall-service") if args.len()==1 && admin => sys::service::uninstall().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),

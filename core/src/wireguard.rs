@@ -62,7 +62,7 @@ fn read_profile(path: &std::path::Path) -> Result<String,String> {
 }
 
 fn profile_ready(provider: Provider) -> bool {
-    crate::kill_switch::available() && fs::read_to_string(crate::sys::path(PROFILES))
+    crate::control::available() && fs::read_to_string(crate::sys::path(PROFILES))
         .is_ok_and(|status| status.lines().any(|id| id==provider.id()))
 }
 
@@ -72,7 +72,7 @@ pub(crate) fn import(provider: Provider, path: &str) -> Result<String, String> {
         return Err("Select a regular WireGuard configuration file.".into());
     }
     let config=read_profile(std::path::Path::new(path))?;
-    crate::kill_switch::request(&format!("wireguard-import {} {config}",provider.id()))?;
+    crate::control::request(&format!("wireguard-import {} {config}",provider.id()))?;
     Ok("WireGuard profile saved in the system service.".into())
 }
 
@@ -82,7 +82,7 @@ pub(crate) fn enroll_warp<R: Runner>(r: &R) -> Result<String, String> {
     if profile_ready(Provider::Warp) { return Ok("Saved WARP profile is ready.".into()); }
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::kill_switch::request("warp-enroll")?;
+    crate::control::request("warp-enroll")?;
     Ok("Cloudflare WARP profile generated and saved in the system service.".into())
 }
 
@@ -119,7 +119,7 @@ pub(crate) fn enroll_proton<R: Runner>(r: &R, region: &str, transport: &str) -> 
     let _lock=user::lock()?;
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::kill_switch::request(&format!("proton-enroll {region} {transport}{}", if another { " another" } else { "" }))?;
+    crate::control::request(&format!("proton-enroll {region} {transport}{}", if another { " another" } else { "" }))?;
     Ok("Connected to Proton as a guest.".into())
 }
 
@@ -434,7 +434,7 @@ pub(crate) fn service_endpoints(provider: Provider) -> Result<Vec<std::net::Sock
 }
 /// The server addresses, and whether the profile uses Proton Stealth (TCP).
 fn service_peer(provider: Provider) -> Result<(Vec<std::net::SocketAddr>, bool),String> {
-    let reply=crate::kill_switch::read_service_data(&format!("wireguard-endpoint {}",provider.id()))?;
+    let reply=crate::control::read_service_data(&format!("wireguard-endpoint {}",provider.id()))?;
     let mut lines=reply.lines();
     let endpoint=lines.next().unwrap_or("").trim().parse().map_err(|_| "Invalid WireGuard endpoint returned by the service.")?;
     let stealth=lines.next().is_some_and(|line| line.trim()=="stealth");
@@ -449,7 +449,7 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
     entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     let _lock = user::lock()?;
     crate::ensure_nm_clear(r)?;
-    if !crate::kill_switch::available() {
+    if !crate::control::available() {
         return Err("WireGuard requires the Mustela VPN system service. Run install.sh.".into());
     }
     match entry {
@@ -457,7 +457,7 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
         Some(entry) => crate::layer::open(Some(entry), provider.id(), &service_endpoints(provider)?, guard)?,
     }
     let mode = mode.unwrap_or("default");
-    if let Err(error) = crate::kill_switch::request(&format!("wireguard {} {mode}", provider.id())) {
+    if let Err(error) = crate::control::request(&format!("wireguard {} {mode}", provider.id())) {
         crate::layer::close();
         crate::kill_switch::after_disconnect()?;
         return Err(error);
@@ -475,7 +475,7 @@ pub(crate) fn disconnect(provider: Provider) -> Result<String, String> {
     if !crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
         return Err("No active WireGuard connection for this provider.".into());
     }
-    crate::kill_switch::request("wireguard-stop")?;
+    crate::control::request("wireguard-stop")?;
     Ok("WireGuard disconnected.".into())
 }
 

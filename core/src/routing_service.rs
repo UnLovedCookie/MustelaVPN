@@ -253,7 +253,7 @@ pub fn serve() -> Result<(),String> {
     recover_network()?;
     let mut resolver: Option<dns::Forwarder> = None;
     crate::wireguard::refresh_profile_status()?;
-    let firewall=kill_switch::start(&STOP)?;
+    let firewall=crate::control::start(&STOP)?;
     fs::write(crate::sys::path(VERSION),env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
     let result=(|| {
         let mut active: Option<Selection>=None;
@@ -305,7 +305,7 @@ pub fn serve() -> Result<(),String> {
         Ok::<(),String>(())
     })();
     let stopping=STOP.swap(true,Ordering::Relaxed);
-    if let Some(handle)=firewall { kill_switch::stop(handle); }
+    if let Some(handle)=firewall { crate::control::stop(handle); }
     let restored = cleanup();
     if let Some(resolver) = &resolver { resolver.clear(); }
     let _ = fs::remove_file(crate::sys::path(VERSION));

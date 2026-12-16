@@ -213,7 +213,7 @@ fn offer(provider: &'static str, region: &str, protocol: &str, probe: bool) -> R
 
 /// Proton's offer, from the service, which holds the guest session.
 fn proton(region: &str, probe: bool) -> Result<Option<Offer>, String> {
-    let reply = crate::kill_switch::read_service_data(&format!("{}{region} {}", crate::proton::FASTEST, u8::from(probe)))?;
+    let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::proton::FASTEST, u8::from(probe)))?;
     let reply = crate::json::parse(&reply)?;
     if reply.get("none").is_some() { return Ok(None); }
     let cost = match reply.get("cost") { Some(crate::json::Json::Number(cost)) if cost.is_finite() && *cost >= 0.0 => Some(*cost), _ => None };
@@ -279,7 +279,7 @@ pub(crate) fn regions() -> Result<String, String> {
 
 /// Proton's free countries, from the service's region list.
 fn proton_countries() -> Vec<String> {
-    let Ok(reply) = crate::kill_switch::read_service_data(crate::proton::REGIONS) else { return Vec::new() };
+    let Ok(reply) = crate::control::read_service_data(crate::proton::REGIONS) else { return Vec::new() };
     let Ok(reply) = crate::json::parse(&reply) else { return Vec::new() };
     reply.get("regions").and_then(crate::json::Json::array).into_iter().flatten()
         .filter_map(|region| region.get("id").and_then(crate::json::Json::text).map(str::to_owned)).collect()
