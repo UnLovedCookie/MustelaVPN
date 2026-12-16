@@ -45,9 +45,13 @@ for _ in $(seq 1 60); do
   if screen_text | grep -q 'text="Connected to '; then connected=1; break; fi
 done
 shot connect-result
+screen_text > "$out/connected-ui.xml"
+grep -o 'text="[^"]*"' "$out/connected-ui.xml" | grep -v 'text=""' || true
+grep -E "OVPN|Mustela|mustela" "$out/logcat.txt" | tail -40 || true
 [ -n "$connected" ] || fail "The app did not connect within 3 minutes."
 # Saved whole: a pipe into head would end dumpsys early, and pipefail
 # would count that as a failure.
 adb shell dumpsys connectivity > "$out/connectivity.txt"
-grep -q "Transports: VPN" "$out/connectivity.txt" || fail "Android shows no VPN network."
+grep -E "ni\{VPN|Transports: VPN" "$out/connectivity.txt" | cut -c1-400 || true
+grep -qE "ni\{VPN|Transports: VPN" "$out/connectivity.txt" || fail "Android shows no VPN network."
 echo "Connected to Riseup through the app."
