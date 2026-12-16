@@ -415,8 +415,23 @@ mod native {
     }
 
     async fn open_tcp(identity: &Identity, uplink: Option<String>) -> Result<connect_ip::Tunnel, String> {
+        tokio::time::timeout(HANDSHAKE, async {
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                match open_tcp_once(identity, uplink.as_deref()).await {
+                    Err(error) if crate::connect_ip_h2::other_server(&error) && attempt < crate::connect_ip_h2::ATTEMPTS => {
+                        eprintln!("Mustela VPN MASQUE: HTTP/2 attempt {attempt} reached a server without MASQUE ({error}), trying another");
+                    }
+                    result => return result,
+                }
+            }
+        }).await.map_err(|_| "Timed out opening CONNECT-IP over HTTP/2".to_owned())?
+    }
+
+    async fn open_tcp_once(identity: &Identity, uplink: Option<&str>) -> Result<connect_ip::Tunnel, String> {
         let socket = tokio::net::TcpSocket::new_v4().map_err(|error| error.to_string())?;
-        if let Some(uplink) = &uplink {
+        if let Some(uplink) = uplink {
             #[cfg(unix)]
             crate::sys::mark_socket(socket2::SockRef::from(&socket), crate::gota::MARK.parse().expect("numeric mark"))
                 .map_err(|error| error.to_string())?;
@@ -426,8 +441,7 @@ mod native {
         let peer = identity.tcp_peer();
         let tcp = tokio::time::timeout(TCP_CONNECT, socket.connect(peer)).await
             .map_err(|_| format!("TCP connect to {peer} timed out"))?.map_err(|error| format!("TCP connect to {peer}: {error}"))?;
-        tokio::time::timeout(HANDSHAKE, crate::connect_ip_h2::connect(identity, tcp)).await
-            .map_err(|_| "Timed out opening CONNECT-IP over HTTP/2".to_owned())?
+        crate::connect_ip_h2::connect(identity, tcp).await
     }
 
     /// Follows the computer onto another network without reconnecting. When
@@ -453,9 +467,9 @@ mod native {
             if matches!(tunnel, connect_ip::Tunnel::Http2(_)) {
                 return format!("the network changed to {device} ({source})");
             }
-            match quic_socket(Some(device)).and_then(|socket| tunnel.rebind(socket)) {
-                Ok(()) => {
-                    eprintln!("Mustela VPN MASQUE: moved the tunnel to {device} ({source}) without reconnecting");
+            match tunnel.migrate(|| quic_socket(Some(device))).await {
+                Ok(attempt) => {
+                    eprintln!("Mustela VPN MASQUE: moved the tunnel to {device} ({source}) without reconnecting (attempt {attempt})");
                     // The new path may carry less; measure it again.
                     if widens {
                         let round = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;

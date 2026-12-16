@@ -29,6 +29,16 @@ const BATCH: usize = 64 * 1024;
 const PING_EVERY: Duration = Duration::from_secs(5);
 const PONG_WAIT: Duration = Duration::from_secs(5);
 const CLOSED: &str = "WARP closed the HTTP/2 tunnel";
+const TLS_FAILED: &str = "WARP HTTP/2 TLS handshake failed";
+/// TCP connections to try. Not every server behind WARP's TCP address does
+/// MASQUE: about one connection in five reaches an ordinary Cloudflare
+/// server, which presents the public cloudflareclient.com certificate (or
+/// refuses the handshake). Each new connection is balanced afresh.
+pub(crate) const ATTEMPTS: usize = 4;
+
+/// Whether `error` from [`connect`] came from a server that does not do
+/// MASQUE, so a new TCP connection may reach one that does.
+pub(crate) fn other_server(error: &str) -> bool { error.starts_with(TLS_FAILED) }
 
 /// CONNECT-IP over HTTP/2. Its tasks end when it is dropped.
 pub(crate) struct Http2Tunnel {
@@ -101,7 +111,7 @@ pub(crate) async fn connect(identity: &Identity, tcp: tokio::net::TcpStream) -> 
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let name = rustls::pki_types::ServerName::try_from(SNI).map_err(|error| error.to_string())?;
     let stream = tokio_rustls::TlsConnector::from(Arc::new(tls)).connect(name, tcp).await
-        .map_err(|error| format!("WARP HTTP/2 TLS handshake failed: {error}"))?;
+        .map_err(|error| format!("{TLS_FAILED}: {error}"))?;
     // Cloudflare's endpoint takes HTTP/2 without always confirming it by
     // ALPN, so only another protocol is refused.
     if stream.get_ref().1.alpn_protocol().is_some_and(|protocol| protocol != b"h2") {
@@ -274,8 +284,15 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let started = std::time::Instant::now();
-            let tcp = tokio::net::TcpStream::connect(identity.tcp_peer()).await.expect("TCP to WARP's HTTP/2 endpoint");
-            let tunnel = connect(&identity, tcp).await.expect("CONNECT-IP over HTTP/2");
+            let mut attempt = 0;
+            let tunnel = loop {
+                attempt += 1;
+                let tcp = tokio::net::TcpStream::connect(identity.tcp_peer()).await.expect("TCP to WARP's HTTP/2 endpoint");
+                match connect(&identity, tcp).await {
+                    Err(error) if other_server(&error) && attempt < ATTEMPTS => eprintln!("HTTP/2 attempt {attempt}: {error}"),
+                    result => break result.expect("CONNECT-IP over HTTP/2"),
+                }
+            };
             eprintln!("HTTP/2 tunnel to {} in {:?}", identity.tcp_peer(), started.elapsed());
             assert!(answers(&tunnel, identity.ipv4, 0x1111).await, "DNS over the HTTP/2 tunnel");
             drop(tunnel);
@@ -290,7 +307,9 @@ mod tests {
             eprintln!("HTTP/3 tunnel to {} in {:?}", identity.peer(), started.elapsed());
             assert!(answers(&tunnel, identity.ipv4, 0x2222).await, "DNS over the HTTP/3 tunnel");
             // As on another network: a new socket, same connection.
-            tunnel.rebind(socket()).expect("rebind");
+            let started = std::time::Instant::now();
+            let attempt = tunnel.migrate(|| Ok(socket())).await.expect("move the QUIC connection");
+            eprintln!("HTTP/3 tunnel moved to a new socket in {:?} (attempt {attempt})", started.elapsed());
             assert!(answers(&tunnel, identity.ipv4, 0x3333).await, "DNS after moving the QUIC connection");
             eprintln!("HTTP/3 tunnel kept working after moving to a new socket");
         });

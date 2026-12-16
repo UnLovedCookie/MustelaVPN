@@ -38,6 +38,10 @@ const STREAM_PACKET: usize = 1420;
 /// change) held the tunnel for half a minute before it reconnected.
 const KEEP_ALIVE: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(15);
+/// Sockets tried when moving a QUIC tunnel, and how long each waits for
+/// WARP to validate the path (it does within about 100 ms when it can).
+const MIGRATE_ATTEMPTS: usize = 2;
+const MIGRATE_WAIT: Duration = Duration::from_millis(1000);
 
 pub(crate) struct Identity {
     /// SEC1 DER of the enrolled P-256 key.
@@ -206,7 +210,13 @@ impl ServerCertVerifier for Pinned {
 }
 
 pub(crate) fn tls(identity: &Identity) -> Result<rustls::ClientConfig, String> {
-    let provider = Arc::new(aws_lc_rs::default_provider());
+    // Key exchange on P-256 only, as Cloudflare's client does: WARP's
+    // MASQUE servers refuse an X25519-only handshake, so offering X25519
+    // first (rustls' default) costs a HelloRetryRequest at best.
+    let provider = Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![aws_lc_rs::kx_group::SECP256R1],
+        ..aws_lc_rs::default_provider()
+    });
     let certificate = client_certificate(identity, &provider)?;
     let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13]).map_err(|error| error.to_string())?
@@ -472,6 +482,30 @@ impl Tunnel {
             Self::Quic(quic) => quic.endpoint.rebind(socket).map_err(|error| error.to_string()),
             Self::Http2(_) => Err("an HTTP/2 tunnel cannot move to another network".into()),
         }
+    }
+
+    /// Moves a QUIC tunnel onto a new socket from `socket` and waits until
+    /// WARP validates the new path. A migrated path reaches a server that
+    /// knows the connection only about half the time (Cloudflare balances
+    /// the new address afresh); the others never answer, so after
+    /// [`MIGRATE_WAIT`] the next socket is tried, then the caller reconnects.
+    /// Returns the attempt that worked.
+    pub(crate) async fn migrate(&self, mut socket: impl FnMut() -> Result<std::net::UdpSocket, String>) -> Result<usize, String> {
+        let Self::Quic(quic) = self else { return Err("an HTTP/2 tunnel cannot move to another network".into()) };
+        let challenges = || quic.connection.stats().frame_rx.path_challenge;
+        for attempt in 1..=MIGRATE_ATTEMPTS {
+            let before = challenges();
+            self.rebind(socket()?)?;
+            let deadline = tokio::time::Instant::now() + MIGRATE_WAIT;
+            while tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if let Some(reason) = quic.connection.close_reason() { return Err(reason.to_string()); }
+                // WARP checks the new address with PATH_CHALLENGE, and only
+                // the server holding the connection can.
+                if challenges() > before { return Ok(attempt); }
+            }
+        }
+        Err("WARP did not answer on the new network".into())
     }
 
     /// Sends one IP packet. The packet's TTL or hop limit is decremented,
