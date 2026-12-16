@@ -39,7 +39,7 @@ if(WIN32)
         "${OPENVPN3_OVERLAY_DIR}" "${ASIO_INCLUDE_DIR}" "${TAP_WINDOWS_INCLUDE_DIR}" "${openvpn3_SOURCE_DIR}")
     # Definitions from OpenVPN 3's own Windows build (cmake/findcoredeps.cmake).
     target_compile_definitions(mustela_openvpn3 PRIVATE _WIN32_WINNT=0x0600 TAP_WIN_COMPONENT_ID=tap0901
-        _CRT_SECURE_NO_WARNINGS ASIO_DISABLE_LOCAL_SOCKETS NOMINMAX UNICODE _UNICODE)
+        _CRT_SECURE_NO_WARNINGS ASIO_DISABLE_LOCAL_SOCKETS NOMINMAX)
     target_compile_options(mustela_openvpn3 PRIVATE /bigobj /utf-8 /W3 /wd4200 /wd4146)
     target_link_libraries(mustela_openvpn3 PRIVATE OpenSSL::SSL OpenSSL::Crypto JsonCpp::JsonCpp)
     # JsonCpp::JsonCpp is an interface target over the real library.

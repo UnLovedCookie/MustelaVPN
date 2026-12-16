@@ -57,7 +57,7 @@ public:
     }
 #endif
 
-    void event(const Event &event) override {
+    void event(const openvpn::ClientAPI::Event &event) override {
         constexpr std::string_view capture = "TUN_BUILDER_CAPTURE:";
         if (event.name == "INFO_JSON" && event.info.rfind(capture, 0) == 0) {
             // The pushed resolvers. The Windows profile filters them out.
