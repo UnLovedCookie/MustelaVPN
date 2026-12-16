@@ -72,6 +72,28 @@ type Runtime = CompoundRuntime<PreferredRuntime, PreferredRuntime, PreferredRunt
 struct CachedClient {
     client: Arc<TorClient<Runtime>>,
     used: Instant,
+    /// The source addresses relay sockets got when the client was made.
+    path: RelayPath,
+}
+
+/// The source addresses the system picks for a relay socket, per family.
+type RelayPath = [Option<std::net::IpAddr>; 2];
+
+/// Where a new relay socket would leave from now. Arti keeps its relay
+/// connections and circuits, and a VPN tunnel going up or down moves relay
+/// traffic onto a path where the old connections' source address is no longer
+/// valid: their packets are dropped, and a request waits for an exit that
+/// never answers. Connecting a UDP socket sends nothing; it only routes.
+fn relay_path() -> RelayPath {
+    let source = |target: SocketAddr| -> Option<std::net::IpAddr> {
+        let domain = if target.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
+        let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None).ok()?;
+        crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK).ok()?;
+        socket.connect(&target.into()).ok()?;
+        socket.local_addr().ok()?.as_socket().map(|address| address.ip())
+    };
+    [source(SocketAddr::from(([1, 1, 1, 1], 443))),
+        source(SocketAddr::from(([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111], 443)))]
 }
 static CLIENT: Mutex<Option<CachedClient>> = Mutex::const_new(None);
 
@@ -86,9 +108,15 @@ pub(crate) fn release_idle() {
 
 async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
     let mut cached = CLIENT.lock().await;
+    let path = relay_path();
     if let Some(state) = cached.as_mut() {
-        state.used = Instant::now();
-        return Ok(Arc::clone(&state.client));
+        if state.path == path {
+            state.used = Instant::now();
+            return Ok(Arc::clone(&state.client));
+        }
+        // A tunnel went up or down since the client was made: start afresh
+        // rather than send the request over relay connections that are dead.
+        crate::diagnostic("INFO", "The network path changed; Tor setup starts a new client.");
     }
     let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
     let config = TorClientConfigBuilder::from_directories(
@@ -96,7 +124,7 @@ async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
     ).build().map_err(|error| error.to_string())?;
     let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
         .config(config).create_unbootstrapped().map_err(|error| error.to_string())?;
-    *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now()});
+    *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now(), path});
     Ok(client)
 }
 
@@ -113,4 +141,12 @@ pub(crate) async fn connect_port(host: &str, port: u16) -> Result<impl tokio::io
     prefs.isolate_every_stream();
     client.connect_with_prefs((host, port), &prefs).await.map(FuturesAsyncReadCompatExt::compat)
         .map_err(|error| format!("Tor connection to {host} failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn relay_path_is_stable_while_routes_stay_put() {
+        assert_eq!(super::relay_path(), super::relay_path());
+    }
 }
