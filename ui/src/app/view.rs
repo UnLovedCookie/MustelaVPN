@@ -10,12 +10,15 @@ impl App {
     pub(crate) fn provider(&self) -> &str {
         if self.auto() { self.auto_pick.as_ref().map_or("", |pick| pick.provider.as_str()) } else { &self.selected_provider }
     }
-    /// A provider's "VPN protocol" setting. Under Automatic it is what the
-    /// comparison chose, which is Automatic unless one protocol was asked for.
+    /// A provider's "VPN protocol" setting. Under Automatic it is the protocol
+    /// the comparison measured fastest ("auto" before it has compared).
     pub(super) fn protocol_setting(&self, provider: &str) -> &'static str {
         if self.auto() {
             let chosen = self.auto_pick.as_ref().filter(|pick| pick.provider == provider).map(|pick| pick.protocol.as_str());
-            return AUTO_PROTOCOLS.iter().find(|p| Some(p.0) == chosen).map_or("auto", |p| p.0);
+            return match chosen {
+                Some("wireguard") => "wireguard", Some("stealth") => "stealth", Some("masque") => "masque",
+                Some("udp") => "udp", Some("tcp") => "tcp", _ => "auto",
+            };
         }
         match provider {
             "riseup" => RISEUP_PROTOCOLS[self.protocol_index].0,

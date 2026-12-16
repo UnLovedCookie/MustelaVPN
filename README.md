@@ -18,6 +18,7 @@ Every provider has the same options: **VPN region**, **VPN protocol** and **Rout
 
 - **Automatic region** picks the fastest server. Mustela VPN times a TCP handshake to a shortlist of servers spread over several countries, weighs it by each provider's load or speed figures, and connects to the best one. When it can't measure (for example while another VPN is in the way), it picks by distance from your time zone.
 - **Automatic protocol** starts with the fastest transport and falls back when a network blocks it: Riseup UDP to TCP, WARP WireGuard to MASQUE, and Proton WireGuard to Stealth.
+- The **Automatic provider** measures every provider's protocols on your network and connects with the fastest provider, region and protocol. UDP protocols are timed with a packet their servers answer (QUIC for MASQUE, an OpenVPN reset for OpenVPN UDP), so a protocol only wins when it gets through. After connecting with a protocol it hasn't measured on this network for a week, Mustela VPN downloads 10 MB from speed.cloudflare.com through the tunnel and remembers the speed, so a protocol that runs slower here (for example because the network throttles UDP) stops winning. If a protocol fails, the next fastest takes over. Its **Stealth / MASQUE** protocol choice covers both Proton Stealth and Warp MASQUE.
 
 ### Layered VPN
 

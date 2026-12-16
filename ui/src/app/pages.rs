@@ -242,7 +242,7 @@ impl App {
                     self.set_auto_region(index);
                 }
                 if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &AUTO_PROTOCOLS, self.auto_protocol_index,
-                    "Automatic uses the chosen provider's fastest protocol (WireGuard, or OpenVPN over UDP) and falls back when this network blocks it. Choosing a protocol compares only the providers that offer it.") {
+                    "Automatic times every provider's protocols on this network and connects with the fastest, then moves to the next fastest if it fails. Stealth / MASQUE (Proton Stealth or Warp MASQUE) gets through networks that block VPNs. Choosing a protocol compares only the providers that offer it.") {
                     self.set_auto_protocol(index);
                 }
             }
