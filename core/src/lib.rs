@@ -16,6 +16,7 @@ mod masque;
 #[cfg(unix)]
 mod mtu;
 mod connect_ip;
+mod connect_ip_h2;
 mod openvpn;
 pub mod openvpn3_client;
 mod user;

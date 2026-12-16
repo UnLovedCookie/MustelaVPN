@@ -51,7 +51,7 @@ impl NetStreamProvider for RelaySockets {
 
     async fn connect(&self, addr: &SocketAddr, options: &Self::ConnectOptions) -> io::Result<Self::Stream> {
         let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-        crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK)?;
+        if !cfg!(test) { crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK)?; }
         crate::sys::use_bbr(socket2::SockRef::from(&socket));
         if let Some(size) = *options.common().send_buffer_size() {
             socket.set_send_buffer_size(size.min(u32::MAX as usize) as u32)?;
@@ -119,9 +119,13 @@ async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
         crate::diagnostic("INFO", "The network path changed; Tor setup starts a new client.");
     }
     let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
-    let config = TorClientConfigBuilder::from_directories(
-        crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"),
-    ).build().map_err(|error| error.to_string())?;
+    // Unit tests run unprivileged, so they keep Tor's state in a temp dir.
+    let (state_dir, cache_dir) = if cfg!(test) {
+        (std::env::temp_dir().join("mustela-test-arti-state"), std::env::temp_dir().join("mustela-test-arti-cache"))
+    } else {
+        (crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"))
+    };
+    let config = TorClientConfigBuilder::from_directories(state_dir, cache_dir).build().map_err(|error| error.to_string())?;
     let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
         .config(config).create_unbootstrapped().map_err(|error| error.to_string())?;
     *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now(), path});

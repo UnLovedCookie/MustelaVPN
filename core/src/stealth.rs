@@ -290,7 +290,32 @@ async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: mpsc::Recei
                 }
             }
         };
-        let ended = tokio::select! { ended = receive => ended, ended = send => ended, ended = watchdog => ended };
+        // On another network (other Wi-Fi, Ethernet plugged in) the TCP
+        // connection's path is gone, so reconnect at once rather than after
+        // the watchdog's silence. WireGuard inside keeps its session.
+        let moved = async {
+            #[cfg(not(target_os = "linux"))]
+            return std::future::pending().await;
+            #[cfg(target_os = "linux")]
+            let SocketAddr::V4(v4) = server else { return std::future::pending().await };
+            #[cfg(target_os = "linux")]
+            {
+            let peer = *v4.ip();
+            let path = || async move { tokio::task::spawn_blocking(move || crate::sys::transport::path(peer)).await.ok().flatten() };
+            let mut first = path().await;
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(next) = path().await else { continue };
+                match &first {
+                    Some(old) if *old != next =>
+                        return Ended::Failed(io::Error::other(format!("the network changed to {} ({})", next.0, next.1))),
+                    Some(_) => {}
+                    None => first = Some(next),
+                }
+            }
+            }
+        };
+        let ended = tokio::select! { ended = receive => ended, ended = send => ended, ended = watchdog => ended, ended = moved => ended };
         match ended {
             Ended::Closed => return,
             Ended::Failed(error) => eprintln!("Mustela VPN Stealth: connection to {server} lost: {error}; reconnecting"),
