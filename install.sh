@@ -70,7 +70,7 @@ install_release() {
     while [ "$#" -gt 0 ]; do
         case $1 in
             --release) ;;
-            --version) [ "$#" -ge 2 ] || die 'Specify a version, for example --version v1.3.0.'; tag=$2; shift ;;
+            --version) [ "$#" -ge 2 ] || die 'Specify a version, for example --version v1.4.0.'; tag=$2; shift ;;
             --version=*) tag=${1#--version=} ;;
             *) usage >&2; exit 1 ;;
         esac
