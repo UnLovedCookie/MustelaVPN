@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MustelaVPN VERSION 1.5.0 LANGUAGES CXX)
+project(MustelaVPN VERSION 1.5.1 LANGUAGES CXX)
 # Builds the desktop (mustela) and the service (mustela-service) for Linux or
 # Windows. Both are Rust (Cargo); CMake adds OpenVPN 3 Core, the one C++ part.
 set(CMAKE_CXX_STANDARD 17)
