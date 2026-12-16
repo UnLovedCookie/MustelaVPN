@@ -12,7 +12,28 @@ const PREFERENCES: &str = "/run/mustela-preferences";
 const ARMED: &str = "/run/mustela-killswitch-armed";
 const TABLE: &str = "mustela_killswitch";
 const COMMENT: &str = "Mustela VPN kill switch";
-static FIREWALL_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes firewall changes. It is held only while rules are written,
+/// never for a whole download: a setup request (a provider list over Tor can
+/// take many seconds) used to hold it throughout, so a connect or disconnect
+/// that arrived meanwhile failed with "The firewall is busy". The counts are
+/// the setup requests in flight that need the offline block opened for them.
+static FIREWALL_UPDATE: std::sync::Mutex<Openings> = std::sync::Mutex::new(Openings { tor: 0, direct: 0 });
+
+/// Setup requests in flight while the kill switch blocks offline traffic.
+#[derive(Clone, Copy, Default)]
+struct Openings { tor: usize, direct: usize }
+
+impl Openings {
+    fn route(&mut self, route: SetupRoute) -> Option<&mut usize> {
+        match route { SetupRoute::Normal => None, SetupRoute::Tor => Some(&mut self.tor), SetupRoute::Direct => Some(&mut self.direct) }
+    }
+}
+
+/// The firewall lock. Its data is only counts, so a panic elsewhere while it
+/// was held must not leave every later request failing.
+fn firewall_update() -> std::sync::MutexGuard<'static, Openings> {
+    FIREWALL_UPDATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub(crate) fn armed() -> bool { crate::sys::path(ARMED).exists() }
 pub(crate) fn offline_armed() -> bool { fs::read_to_string(crate::sys::path(ARMED)).as_deref().ok() == Some("offline") }
@@ -60,14 +81,14 @@ pub(crate) fn restore() -> Result<(), String> {
 pub(crate) enum SetupRoute { Normal, Tor, Direct }
 
 #[cfg_attr(windows, allow(dead_code))]
-fn idle_rules(route: SetupRoute) -> String {
-    let enrollment = match route {
-        SetupRoute::Normal => String::new(),
-        SetupRoute::Tor => format!(
-            "meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK),
-        SetupRoute::Direct => format!(
-            "meta skuid 0 meta mark {} tcp dport {{ 80, 443 }} accept;", crate::control_http::SETUP_MARK),
-    };
+fn idle_rules(open: Openings) -> String {
+    let mut enrollment = String::new();
+    if open.tor > 0 {
+        enrollment.push_str(&format!("meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK));
+    }
+    if open.direct > 0 {
+        enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} tcp dport {{ 80, 443 }} accept;", crate::control_http::SETUP_MARK));
+    }
     format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
@@ -80,24 +101,24 @@ fn idle_rules(route: SetupRoute) -> String {
 }
 
 #[cfg(unix)]
-fn idle<R: Runner>(r: &R, route: SetupRoute) -> Result<(), String> {
-    let mut script = idle_rules(route);
+fn idle<R: Runner>(r: &R, open: Openings) -> Result<(), String> {
+    let mut script = idle_rules(open);
     if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
     checked(r, "nft", &[&script], 6)?;
     fs::write(crate::sys::path(ARMED), "offline").map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
-fn idle<R: Runner>(_: &R, route: SetupRoute) -> Result<(), String> {
-    windows::idle(route)?;
+fn idle<R: Runner>(_: &R, open: Openings) -> Result<(), String> {
+    windows::idle(open)?;
     fs::write(sys::path(ARMED), "offline").map_err(|e| e.to_string())
 }
 
 /// The Windows Filtering Platform form of the nftables rules above.
 #[cfg(windows)]
 mod windows {
-    use super::SetupRoute;
-    use crate::sys::wfp::{self, Endpoint, Setup};
+    use super::Openings;
+    use crate::sys::wfp::{self, Endpoint};
     use std::net::SocketAddr;
     use std::sync::Mutex;
 
@@ -109,11 +130,9 @@ mod windows {
         if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
         wfp::clear()
     }
-    pub(super) fn idle(route: SetupRoute) -> Result<(), String> {
+    pub(super) fn idle(open: Openings) -> Result<(), String> {
         if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
-        wfp::block_offline(match route {
-            SetupRoute::Normal => Setup::None, SetupRoute::Tor => Setup::Tor, SetupRoute::Direct => Setup::Direct,
-        })
+        wfp::block_offline(open.tor > 0, open.direct > 0)
     }
     fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
         // WireGuard's transport belongs to the service, as the socket mark does on Linux.
@@ -144,19 +163,35 @@ pub(crate) use windows::refresh_tunnel;
 
 pub(crate) fn with_control_https<T>(host: &str, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     if !offline_armed() { return request(SetupRoute::Normal); }
-    let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
-    if !locked() || !offline_armed() {
-        return Err("Offline VPN setup requests require the kill switch to be idle.".into());
-    }
-    crate::attempt::check()?;
     // With the Tor setting on, every request uses Tor except GitHub's (update
     // checks and downloads), which GitHub blocks over Tor. The rest use the
     // scoped direct HTTPS exception.
     let route = if tor_setup_enabled() && !crate::control_http::github_host(host) { SetupRoute::Tor } else { SetupRoute::Direct };
-    crate::attempt::scoped(-1, || idle(&System, route))?;
+    {
+        let mut open = firewall_update();
+        if !locked() || !offline_armed() {
+            return Err("Offline VPN setup requests require the kill switch to be idle.".into());
+        }
+        crate::attempt::check()?;
+        let mut wanted = *open;
+        if let Some(count) = wanted.route(route) { *count += 1; }
+        // Requests beside this one may have opened the same route already.
+        if open.route(route).is_some_and(|count| *count == 0) {
+            crate::attempt::scoped(-1, || idle(&System, wanted))?;
+        }
+        *open = wanted;
+    }
+    // The lock is released while the request runs, so a connect, disconnect
+    // or other setup request is not held up by a slow download.
     let result = request(route);
-    // Restore the original block even when the desktop cancels the request.
-    crate::attempt::scoped(-1, || idle(&System, SetupRoute::Normal))?;
+    // Close this request's opening even when the desktop cancels it. A
+    // connect that armed the tunnel rules meanwhile already removed it.
+    let mut open = firewall_update();
+    if let Some(count) = open.route(route) { *count = count.saturating_sub(1); }
+    let closes = open.route(route).is_some_and(|count| *count == 0);
+    if closes && locked() && offline_armed() {
+        crate::attempt::scoped(-1, || idle(&System, *open))?;
+    }
     result
 }
 
@@ -225,7 +260,9 @@ pub(crate) fn after_disconnect_service() -> Result<(), String> {
 /// `unlock`, `idle`, `release`, `tor-setup-on` or `tor-setup-off`.
 pub(crate) fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message == "sync" { return Ok(()); }
-    let _update = FIREWALL_UPDATE.try_lock().map_err(|_| "The firewall is busy with an app request. Try again when it finishes.")?;
+    // Waits only for another rule change: setup downloads do not hold the
+    // lock while they run.
+    let open = firewall_update();
     if let Some(rule) = message.strip_prefix("live ") {
         let device = rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
         if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r, device) {
@@ -236,8 +273,9 @@ pub(crate) fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     match message {
         "tor-setup-on" => remove_marker(crate::sys::path(TOR_OFF)),
         "tor-setup-off" => fs::write(crate::sys::path(TOR_OFF), "off").map_err(|error| error.to_string()),
-        "lock" => enable(r, || idle(r, SetupRoute::Normal)),
-        "idle" if locked() => idle(r, SetupRoute::Normal),
+        // Setup requests still running keep their openings.
+        "lock" => enable(r, || idle(r, *open)),
+        "idle" if locked() => idle(r, *open),
         "release" if locked() => Err("Turn off the kill switch first.".into()),
         "idle" | "release" => clear(r),
         "unlock" => {
@@ -314,9 +352,12 @@ mod tests {
     use super::*;
     #[test]
     fn setup_exceptions_are_separate_and_limited_to_marked_service_sockets() {
-        let offline = idle_rules(SetupRoute::Normal);
-        let tor = idle_rules(SetupRoute::Tor);
-        let direct = idle_rules(SetupRoute::Direct);
+        let offline = idle_rules(Openings::default());
+        let tor = idle_rules(Openings { tor: 1, direct: 0 });
+        let direct = idle_rules(Openings { tor: 0, direct: 2 });
+        let both = idle_rules(Openings { tor: 1, direct: 1 });
+        assert!(both.contains("meta mark 42428 meta l4proto tcp accept") && both.contains("meta mark 42429 tcp dport { 80, 443 } accept"));
+        assert_eq!(both.matches("policy drop").count(), 2);
         assert!(!offline.contains("meta mark"));
         assert!(tor.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
         assert!(!tor.contains("42429"));
