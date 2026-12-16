@@ -3,10 +3,11 @@
 #![allow(clippy::too_many_arguments)]
 use super::*;
 
-const PROVIDER_LIST_TOP: f32 = 12.0;
-const PROVIDER_SETTINGS_GAP: f32 = 8.0;
-
 impl App {
+    fn provider_spacing(&self) -> (f32, f32) {
+        // Keep both settings pages within the fixed window when a notice is visible.
+        if self.notice.is_some() { (8.0, 4.0) } else { (12.0, 8.0) }
+    }
 
     pub(super) fn place(&mut self, rect: Rect, name: &'static str) -> Rect { self.placed.push((self.tab, name, rect)); rect }
 
@@ -215,7 +216,8 @@ impl App {
     }
 
     pub(super) fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let mut y = page.min.y + PROVIDER_LIST_TOP;
+        let (list_top, settings_gap) = self.provider_spacing();
+        let mut y = page.min.y + list_top;
         let selected = self.selected_provider.clone();
         let cards: [(&'static str, &'static str, &[&'static str], &str); 5] = [
             ("auto", "Automatic", &["Fastest Provider"], "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol."),
@@ -227,7 +229,7 @@ impl App {
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
             if view.providers_enabled { self.select_provider(id); }
         }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + PROVIDER_SETTINGS_GAP), pos2(page.max.x - 12.0, page.max.y));
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         // Every provider shows the same rows in the same order: VPN region
         // (where the provider has regions), VPN protocol, Route through.
@@ -291,7 +293,8 @@ impl App {
     }
 
     pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let mut y = page.min.y + PROVIDER_LIST_TOP;
+        let (list_top, settings_gap) = self.provider_spacing();
+        let mut y = page.min.y + list_top;
         let selected = self.dns_provider.clone();
         let providers: [(&str, &[&str], &str); 6] = [
             (DEFAULT_DNS_PROVIDER, &["Fastest Response"], "Choose the fastest compatible encrypted DNS configuration when connecting."),
@@ -306,7 +309,7 @@ impl App {
             self.select_dns(id);
         }
         if !self.custom_dns() { return; }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + PROVIDER_SETTINGS_GAP), pos2(page.max.x - 12.0, page.max.y));
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         let modes = DNS_PROTOCOLS.map(|(_, label)| label.to_owned());
         let unavailable: &[usize] = if self.dns_provider == "cloudflare" { &[2] } else { &[] };
