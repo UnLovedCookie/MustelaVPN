@@ -102,9 +102,9 @@ fn example_query() -> Vec<u8> {
     vec![0x54,0x51,1,0,0,1,0,0,0,0,0,0,7,b'e',b'x',b'a',b'm',b'p',b'l',b'e',
          3,b'c',b'o',b'm',0,0,1,0,1]
 }
-fn check_probe(reply: &[u8], query: &[u8]) -> Result<(), String> {
+pub(crate) fn check_probe(reply: &[u8], query: &[u8]) -> Result<(), String> {
     let end = query.len();
-    if reply.len() < end || reply[..2] != query[..2] || reply[2] & 0xfa != 0x80
+    if end < 12 || reply.len() < end || reply[..2] != query[..2] || reply[2] & 0xfa != 0x80
         || reply[4..6] != [0, 1] || reply[12..end] != query[12..]
     {
         return Err("Invalid or truncated DNS probe response.".into());
@@ -249,8 +249,7 @@ impl Forwarder {
                     let query = &query;
                     async move {
                         let upstream = Upstream::new(device, resolver, ipv6, protocol, fallback);
-                        let result = upstream.query_async(query).await
-                            .and_then(|(reply, _)| check_probe(&reply, query));
+                        let result = upstream.probe(query).await;
                         (resolver.id, upstream, result)
                     }
                 }).collect();
@@ -294,10 +293,13 @@ impl Forwarder {
                 }
                 let Some(chosen)=selection.read().unwrap().clone() else {job.reject(); continue;};
                 let reply = match chosen.upstream.query(&job.query) {
-                    Ok((reply, version)) => {
-                        if version == 4 { stats.doq.fetch_add(1, Ordering::Relaxed); }
-                        else if version == 3 { stats.h3.fetch_add(1, Ordering::Relaxed); }
-                        else { stats.h2.fetch_add(1, Ordering::Relaxed); }
+                    Ok((reply, protocol)) => {
+                        let count = match protocol {
+                            ProtocolKind::H3 => &stats.h3,
+                            ProtocolKind::H2 => &stats.h2,
+                            ProtocolKind::Doq => &stats.doq,
+                        };
+                        count.fetch_add(1, Ordering::Relaxed);
                         reply
                     }
                     Err(error) => {
