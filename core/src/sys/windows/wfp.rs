@@ -32,10 +32,6 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 const ICMPV6: u8 = 58;
 
-/// Connections the offline block still allows for provider setup.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Setup { None, Tor, Direct }
-
 /// A VPN endpoint allowed outside the tunnel.
 pub(crate) struct Endpoint { pub(crate) address: SocketAddr, pub(crate) tcp: bool, pub(crate) service_only: bool }
 
@@ -223,16 +219,17 @@ fn base_rules() -> Vec<Rule> {
 /// True while Mustela VPN filters are installed.
 pub(crate) fn installed() -> Result<bool, String> { Ok(!owned(&Engine::open()?)?.is_empty()) }
 
-/// Blocks everything except loopback, DHCP and the chosen setup route.
-pub(crate) fn block_offline(setup: Setup) -> Result<(), String> {
+/// Blocks everything except loopback, DHCP and the open setup routes: the
+/// service's Tor relay connections and its direct HTTPS (or HTTP) requests.
+pub(crate) fn block_offline(tor: bool, direct: bool) -> Result<(), String> {
     let mut rules = base_rules();
-    match setup {
-        Setup::None => {}
-        Setup::Tor => rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP)])),
-        // Port 80 is for VPN Gate's list, which its HTTPS server cannot serve to rustls.
-        Setup::Direct => for port in [443, 80] {
+    if tor { rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP)])); }
+    // Port 80 is for VPN Gate's list, which its HTTPS server cannot serve to rustls.
+    // Tor's rule already admits every TCP port of the service.
+    if direct && !tor {
+        for port in [443, 80] {
             rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP), Condition::RemotePort(port)]));
-        },
+        }
     }
     replace(&rules)
 }
