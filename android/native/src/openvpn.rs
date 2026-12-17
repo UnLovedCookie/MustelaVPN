@@ -131,16 +131,19 @@ pub(crate) fn start(profile: &str, mode: &str, guard: bool) -> Result<Session, S
 /// blocking interface takes its place first (see tun::Interface).
 pub(crate) fn stop() {
     state().stopping = true;
+    // The resolver first, while the tunnel still carries its connections'
+    // last packets.
+    if let Ok(mut current) = RESOLVER.write() { *current = None; }
+    let resolver = state().resolver.take();
+    if let Some(resolver) = resolver { resolver.stop(); }
     // Not under the lock: the core's thread may be in a callback that takes it.
     unsafe { native::mustela_ovpn_stop() };
-    if let Ok(mut current) = RESOLVER.write() { *current = None; }
-    let (interface, resolver) = {
+    let interface = {
         let mut shared = state();
         shared.phase = Phase::Idle;
         shared.sink = None;
-        (shared.interface.take(), shared.resolver.take())
+        shared.interface.take()
     };
-    if let Some(resolver) = resolver { resolver.stop(); }
     drop(interface);
     CHANGED.notify_all();
 }

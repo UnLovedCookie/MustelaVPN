@@ -276,9 +276,11 @@ impl Session {
     pub(crate) fn network_changed(&self) { self.network.notify_one(); }
 
     pub(crate) fn stop(mut self) {
+        // The resolver first, while the tunnel still carries its
+        // connections' last packets.
+        if let Some(resolver) = self.resolver.take() { resolver.stop(); }
         if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
         let _ = self.done.recv_timeout(Duration::from_secs(5));
         if let Some(runtime) = self.runtime.take() { runtime.shutdown_timeout(Duration::from_secs(1)); }
-        if let Some(resolver) = self.resolver.take() { resolver.stop(); }
     }
 }

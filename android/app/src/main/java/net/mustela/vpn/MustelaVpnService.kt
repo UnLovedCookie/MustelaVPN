@@ -56,6 +56,10 @@ class MustelaVpnService : VpnService() {
         /** How long a socket waits for Android to list a new tunnel's network. */
         private const val TUNNEL_NETWORK_WAIT_MS = 5000L
 
+        /** True while the service exists in this process. */
+        @Volatile var running = false
+            private set
+
         fun start(context: Context, action: String) {
             val intent = Intent(context, MustelaVpnService::class.java).setAction(action)
             context.startForegroundService(intent)
@@ -73,6 +77,7 @@ class MustelaVpnService : VpnService() {
     /** The current tunnel's first address, and its network once Android lists it. */
     @Volatile private var tunnelAddress: String? = null
     @Volatile private var tunnelNetwork: Network? = null
+    @Volatile private var staleNetworks: Set<Network> = emptySet()
     private var retries = 0
     /** A tunnel came up since the user last asked to connect. */
     @Volatile private var connectedOnce = false
@@ -82,6 +87,7 @@ class MustelaVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
         settings = Settings(this)
         Native.ready(this)
         Native.attach(this)
@@ -131,6 +137,7 @@ class MustelaVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        running = false
         callback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         networkSettled?.let { main.removeCallbacks(it) }
         cancelRetry()
@@ -167,6 +174,9 @@ class MustelaVpnService : VpnService() {
                 // kill switch's, without a gap.
                 tunnelNetwork = null
                 tunnelAddress = null
+                // A new tunnel may get the same address as the last one, so
+                // remember the networks that are not the new tunnel's.
+                staleNetworks = ownVpnNetworks()
                 val interfaceFd = builder.establish() ?: return -1
                 blocking?.close()
                 blocking = null
@@ -226,10 +236,12 @@ class MustelaVpnService : VpnService() {
     }
 
     /**
-     * This app's VPN network that carries the current tunnel's address.
-     * Android lists a new interface's network a moment after establish(),
-     * so wait for it briefly; the old tunnel's or the kill switch's network
-     * never matches, as its address differs.
+     * This app's new VPN network that carries the current tunnel's address,
+     * once Android routes through it. Android lists a new interface's network
+     * a moment after establish(), and may refuse to bind to it, or bind
+     * without routing yet, a moment longer: so wait until a socket bound to
+     * it takes the tunnel's address as its own. The old tunnel's and the
+     * kill switch's networks never qualify.
      */
     private fun findTunnelNetwork(): Network? {
         tunnelNetwork?.let { return it }
@@ -237,13 +249,12 @@ class MustelaVpnService : VpnService() {
         val deadline = SystemClock.elapsedRealtime() + TUNNEL_NETWORK_WAIT_MS
         while (true) {
             val address = tunnelAddress ?: return null
-            @Suppress("DEPRECATION")
-            val found = manager.allNetworks.firstOrNull { network ->
-                val capabilities = manager.getNetworkCapabilities(network) ?: return@firstOrNull false
-                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
-                    capabilities.ownerUid == Process.myUid() &&
+            val stale = staleNetworks
+            val found = ownVpnNetworks(manager).firstOrNull { network ->
+                network !in stale &&
                     manager.getLinkProperties(network)?.linkAddresses
-                        ?.any { it.address.hostAddress == address } == true
+                        ?.any { it.address.hostAddress == address } == true &&
+                    routesThrough(network, address)
             }
             if (found != null) {
                 // Keep it only while it is still the current tunnel's.
@@ -253,6 +264,29 @@ class MustelaVpnService : VpnService() {
             if (SystemClock.elapsedRealtime() >= deadline) return null
             SystemClock.sleep(50)
         }
+    }
+
+    private fun ownVpnNetworks(manager: ConnectivityManager = getSystemService(ConnectivityManager::class.java)): Set<Network> {
+        @Suppress("DEPRECATION")
+        return manager.allNetworks.filterTo(HashSet()) { network ->
+            val capabilities = manager.getNetworkCapabilities(network) ?: return@filterTo false
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) && capabilities.ownerUid == Process.myUid()
+        }
+    }
+
+    /**
+     * True when a UDP socket bound to [network] gets [address] as its own on
+     * connecting. A UDP connect sends nothing; it only picks the route.
+     */
+    private fun routesThrough(network: Network, address: String): Boolean = try {
+        java.net.DatagramSocket().use { socket ->
+            network.bindSocket(socket)
+            val target = if (address.contains(':')) "2620:fe::fe" else "9.9.9.9"
+            socket.connect(java.net.InetAddress.getByName(target), 53)
+            socket.localAddress?.hostAddress == address
+        }
+    } catch (_: Exception) {
+        false
     }
 
     private fun firstAddress(config: JSONObject): String? {

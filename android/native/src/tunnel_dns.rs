@@ -27,6 +27,8 @@ const WORKERS: usize = 16;
 const QUEUE: usize = 256;
 /// The name upstream sockets report; Android needs no device to bind them to.
 const DEVICE: &str = crate::sys::TUNNEL_DEVICE;
+/// Time for closed resolver connections to send their last packets.
+const CLOSE_GRACE: Duration = Duration::from_millis(250);
 
 struct Job { query: Vec<u8>, client: SocketAddrV4, tcp: bool, created: Instant }
 
@@ -163,13 +165,17 @@ impl Resolver {
         for packet in packet::udp_reply(job.client, reply, self.mtu, id) { self.sink.send(&packet); }
     }
 
-    /// Stops answering. Queued queries are dropped; the workers exit.
+    /// Stops answering. Queued queries are dropped; the workers exit. The
+    /// engines call this while the tunnel is still up, so the resolver
+    /// connections it closes send their last packets through the tunnel:
+    /// it waits a moment for them.
     pub(crate) fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
+        if self.stopped.swap(true, Ordering::AcqRel) { return; }
         if let Ok(mut sender) = self.sender.lock() { *sender = None; }
         self.forwarder.clear();
         self.tcp.clear();
         self.sink.close();
+        std::thread::sleep(CLOSE_GRACE);
     }
 }
 

@@ -132,7 +132,23 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        resumeWanted()
         main.post(poll)
+    }
+
+    /**
+     * The VPN was on when the phone restarted or the app was stopped, and
+     * nothing brought it back (Android's always-on VPN would have): connect
+     * again now, rather than show Reconnecting with no attempt running.
+     * Without the VPN permission any more, it simply shows Disconnected.
+     */
+    private fun resumeWanted() {
+        if (!settings.wanted || MustelaVpnService.running) return
+        if (VpnService.prepare(this) == null) {
+            MustelaVpnService.start(this, MustelaVpnService.ACTION_CONNECT)
+        } else {
+            settings.wanted = false
+        }
     }
 
     override fun onPause() {
