@@ -1,7 +1,6 @@
 import org.gradle.api.DefaultTask
 import org.gradle.api.file.DirectoryProperty
-import org.gradle.api.file.RegularFileProperty
-import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputDirectory
 import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.TaskAction
 
@@ -69,24 +68,31 @@ android {
 
 kotlin { jvmToolchain(17) }
 
-/** Uses the desktop app's icon (ui/assets/mustela.png) as the launcher icon. */
-abstract class LauncherIcon : DefaultTask() {
-    @get:InputFile abstract val source: RegularFileProperty
+/**
+ * The desktop app's images (ui/assets): its icon as the launcher icon and
+ * the provider logos as drawables, so both apps show the same artwork.
+ */
+abstract class DesktopAssets : DefaultTask() {
+    @get:InputDirectory abstract val source: DirectoryProperty
     @get:OutputDirectory abstract val output: DirectoryProperty
 
     @TaskAction
     fun copy() {
-        val directory = output.get().dir("mipmap-xxxhdpi").asFile
-        directory.mkdirs()
-        source.get().asFile.copyTo(directory.resolve("ic_launcher.png"), overwrite = true)
+        val assets = source.get().asFile
+        val mipmap = output.get().dir("mipmap-xxxhdpi").asFile.apply { mkdirs() }
+        val drawable = output.get().dir("drawable-nodpi").asFile.apply { mkdirs() }
+        assets.resolve("mustela.png").copyTo(mipmap.resolve("ic_launcher.png"), overwrite = true)
+        assets.listFiles { file -> file.extension == "png" }!!.forEach { image ->
+            image.copyTo(drawable.resolve("logo_${image.nameWithoutExtension}.png"), overwrite = true)
+        }
     }
 }
 
-val launcherIcon = tasks.register<LauncherIcon>("launcherIcon") {
-    source.set(rootProject.file("../ui/assets/mustela.png"))
-    output.set(layout.buildDirectory.dir("generated/launcher-icon"))
+val desktopAssets = tasks.register<DesktopAssets>("desktopAssets") {
+    source.set(rootProject.file("../ui/assets"))
+    output.set(layout.buildDirectory.dir("generated/desktop-assets"))
 }
 
 androidComponents {
-    onVariants { variant -> variant.sources.res?.addGeneratedSourceDirectory(launcherIcon, LauncherIcon::output) }
+    onVariants { variant -> variant.sources.res?.addGeneratedSourceDirectory(desktopAssets, DesktopAssets::output) }
 }

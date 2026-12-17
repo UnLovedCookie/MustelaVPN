@@ -61,6 +61,21 @@ class Settings(context: Context) {
     var warpMasqueFallback: Boolean
         get() = prefs.getBoolean("warpMasqueFallback", true)
         set(value) = prefs.edit().putBoolean("warpMasqueFallback", value).apply()
+    /** The desktop's "VPN protocol" choice for Riseup: "auto" is UDP that
+     *  retries over TCP when UDP is blocked. */
+    var riseupChoice: String
+        get() = if (riseupProtocol == "udp" && riseupTcpFallback) "auto" else riseupProtocol
+        set(value) {
+            riseupProtocol = if (value == "tcp") "tcp" else "udp"
+            riseupTcpFallback = value == "auto"
+        }
+    /** The same for WARP: "auto" is WireGuard that retries over MASQUE. */
+    var warpChoice: String
+        get() = if (warpMasque) "masque" else if (warpMasqueFallback) "auto" else "wireguard"
+        set(value) {
+            warpMasque = value == "masque"
+            warpMasqueFallback = value == "auto"
+        }
     var warpTermsAccepted: Boolean
         get() = prefs.getBoolean("warpTerms", false)
         set(value) = prefs.edit().putBoolean("warpTerms", value).apply()

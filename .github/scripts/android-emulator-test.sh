@@ -30,19 +30,40 @@ sleep 5
 adb shell pidof "$package" >/dev/null || fail "The app is not running after launch."
 shot launched
 
-# Tap Connect, with the default settings (Riseup, encrypted DNS).
-ui=$(screen_text)
-bounds=$(grep -o 'text="Connect"[^>]*bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' <<<"$ui" \
-  | grep -o '\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]' | head -1)
-[ -n "$bounds" ] || fail "No Connect button on screen."
-read -r x1 y1 x2 y2 < <(tr '[],' '   ' <<<"$bounds")
-adb shell input tap $(( (x1 + x2) / 2 )) $(( (y1 + y2) / 2 ))
+# Finds an element by its text or content description; prints its centre.
+center() {
+  local bounds
+  bounds=$(screen_text | grep -o "\(text\|content-desc\)=\"$1\"[^>]*bounds=\"\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]\"" \
+    | grep -o '\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]' | head -1)
+  [ -n "$bounds" ] || return 1
+  read -r x1 y1 x2 y2 < <(tr '[],' '   ' <<<"$bounds")
+  echo "$(( (x1 + x2) / 2 )) $(( (y1 + y2) / 2 ))"
+}
+# Taps one of the four tabs of the navigation pill, which share its width.
+tab() {
+  local bounds
+  bounds=$(screen_text | grep -o 'content-desc="Connection, VPN, DNS, Settings"[^>]*bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' \
+    | grep -o '\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]' | head -1)
+  [ -n "$bounds" ] || fail "No navigation pill on screen."
+  read -r x1 y1 x2 y2 < <(tr '[],' '   ' <<<"$bounds")
+  adb shell input tap $(( x1 + (x2 - x1) * (2 * $1 + 1) / 8 )) $(( (y1 + y2) / 2 ))
+  sleep 1
+}
+# Screenshots of every page, for reviewing the interface.
+pages() {
+  for page in 1 2 3 0; do tab $page; shot "$1-page-$page"; done
+}
+pages light-disconnected
+
+# Tap the power button, with the default settings (Riseup, Automatic DNS).
+point=$(center "Connect VPN") || fail "No power button on screen."
+adb shell input tap $point
 
 connected=
 for _ in $(seq 1 60); do
   sleep 3
   [ -z "$(crashed)" ] || { crashed; fail "The app crashed while connecting."; }
-  if screen_text | grep -q 'text="Connected to '; then connected=1; break; fi
+  if screen_text | grep -q 'text="Connected"'; then connected=1; break; fi
 done
 shot connect-result
 screen_text > "$out/connected-ui.xml"
@@ -55,3 +76,10 @@ adb shell dumpsys connectivity > "$out/connectivity.txt"
 grep -E "ni\{VPN|Transports: VPN" "$out/connectivity.txt" | cut -c1-400 || true
 grep -qE "ni\{VPN|Transports: VPN" "$out/connectivity.txt" || fail "Android shows no VPN network."
 echo "Connected to Riseup through the app."
+pages light-connected
+# The dark palette, as the desktop follows the system theme.
+adb shell cmd uimode night yes
+sleep 3
+[ -z "$(crashed)" ] || { crashed; fail "The app crashed when the theme changed."; }
+pages dark-connected
+adb shell cmd uimode night no
