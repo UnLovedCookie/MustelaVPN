@@ -77,7 +77,6 @@ class MustelaVpnService : VpnService() {
     /** The current tunnel's first address, and its network once Android lists it. */
     @Volatile private var tunnelAddress: String? = null
     @Volatile private var tunnelNetwork: Network? = null
-    @Volatile private var staleNetworks: Set<Network> = emptySet()
     private var retries = 0
     /** A tunnel came up since the user last asked to connect. */
     @Volatile private var connectedOnce = false
@@ -174,9 +173,6 @@ class MustelaVpnService : VpnService() {
                 // kill switch's, without a gap.
                 tunnelNetwork = null
                 tunnelAddress = null
-                // A new tunnel may get the same address as the last one, so
-                // remember the networks that are not the new tunnel's.
-                staleNetworks = ownVpnNetworks()
                 val interfaceFd = builder.establish() ?: return -1
                 blocking?.close()
                 blocking = null
@@ -230,6 +226,13 @@ class MustelaVpnService : VpnService() {
             ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
             true
         } catch (error: Exception) {
+            // The network went away: look again once, without the cached one.
+            if (tunnelNetwork == network) tunnelNetwork = null
+            val again = findTunnelNetwork()
+            if (again != null && again != network) try {
+                ParcelFileDescriptor.fromFd(fd).use { again.bindSocket(it.fileDescriptor) }
+                return true
+            } catch (_: Exception) {}
             Log.w(TAG, "Could not bind a socket to the tunnel", error)
             false
         }
@@ -240,8 +243,9 @@ class MustelaVpnService : VpnService() {
      * once Android routes through it. Android lists a new interface's network
      * a moment after establish(), and may refuse to bind to it, or bind
      * without routing yet, a moment longer: so wait until a socket bound to
-     * it takes the tunnel's address as its own. The old tunnel's and the
-     * kill switch's networks never qualify.
+     * it takes the tunnel's address as its own. With the kill switch on,
+     * Android keeps the same network and swaps the interface behind it, so
+     * a network seen before qualifies too once it routes to the new address.
      */
     private fun findTunnelNetwork(): Network? {
         tunnelNetwork?.let { return it }
@@ -249,10 +253,8 @@ class MustelaVpnService : VpnService() {
         val deadline = SystemClock.elapsedRealtime() + TUNNEL_NETWORK_WAIT_MS
         while (true) {
             val address = tunnelAddress ?: return null
-            val stale = staleNetworks
             val found = ownVpnNetworks(manager).firstOrNull { network ->
-                network !in stale &&
-                    manager.getLinkProperties(network)?.linkAddresses
+                manager.getLinkProperties(network)?.linkAddresses
                         ?.any { it.address.hostAddress == address } == true &&
                     routesThrough(network, address)
             }

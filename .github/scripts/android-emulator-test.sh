@@ -86,3 +86,22 @@ sleep 3
 [ -z "$(crashed)" ] || { crashed; fail "The app crashed when the theme changed."; }
 pages dark-connected
 adb shell cmd uimode night no
+
+# The kill switch: turning it on reconnects behind the blocking interface,
+# where Android keeps the VPN network and swaps the interface behind it.
+activated() { grep -c "VPN activated" "$out/logcat.txt" || true; }
+before=$(activated)
+tab 3
+point=$(center "Kill switch, off") || fail "No kill switch on the Settings page."
+adb shell input tap $point
+reconnected=
+for _ in $(seq 1 60); do
+  sleep 3
+  [ -z "$(crashed)" ] || { crashed; fail "The app crashed while reconnecting with the kill switch."; }
+  if [ "$(activated)" -gt "$before" ]; then reconnected=1; break; fi
+done
+grep -E "MustelaVPN" "$out/logcat.txt" | tail -20 || true
+shot kill-switch-result
+[ -n "$reconnected" ] || fail "The app did not reconnect with the kill switch on within 3 minutes."
+if grep -q "tunnel's network is not ready" "$out/logcat.txt"; then fail "Encrypted DNS could not use the tunnel."; fi
+echo "Reconnected with the kill switch on."
