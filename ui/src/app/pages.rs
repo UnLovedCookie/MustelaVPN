@@ -339,13 +339,8 @@ impl App {
         let panel = Rect::from_min_max(pos2(page.min.x, page.min.y + 12.0), page.max);
         let mut y = panel.min.y;
         if self.switch_row(ui, panel, &mut y, "Kill switch", self.offline_lock, view.offline_lock_enabled,
-            "Block internet access even after disconnecting and at startup. Set up provider credentials first.") {
-            // Automatic before it has compared primes Riseup's setup, as a
-            // Riseup connect would.
-            let (provider, options) = if self.provider().is_empty() {
-                ("riseup".to_owned(), format!("auto/udp/{}", if self.default_dns() { "default".to_owned() } else { self.dns_selection() }))
-            } else { (self.provider().to_owned(), self.connection_options()) };
-            self.run(if self.offline_lock { "lock_off" } else { "lock_on" }, &provider, &options);
+            "Block internet access even after disconnecting and at startup.") {
+            self.run(if self.offline_lock { "lock_off" } else { "lock_on" }, "", "");
         }
         if self.switch_row(ui, panel, &mut y, "Use Tor in app", self.tor_setup, view.tor_enabled,
             "Send everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Update checks and downloads go directly to GitHub, which blocks Tor. Your VPN traffic does not use Tor.") {

@@ -88,14 +88,6 @@ pub(crate) fn firewall(entry: Option<Entry>, provider: &str, protocol: &str, end
     }
 }
 
-/// Makes sure the entry layer can start, as before arming the kill switch.
-pub(crate) fn prime(entry: Entry) -> Result<(), String> {
-    match entry {
-        Entry::Masque => crate::control::request("masque-prepare"),
-        Entry::Stealth => crate::control::request(STEALTH_ENROLL),
-    }
-}
-
 /// Starts the entry layer for the exit servers at `exits`. Does nothing
 /// for a direct connection.
 pub(crate) fn open(entry: Option<Entry>, provider: &str, exits: &[SocketAddr], guard: bool) -> Result<(), String> {

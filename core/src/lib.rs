@@ -535,11 +535,13 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
             ("dns",dns.join().unwrap_or_else(|_|failure("DNS status unavailable")))])
     })
 }
-fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,String>{
-    let (entry, options) = layer::split(options)?;
-    let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
-    let protocol=tail.split('/').next().unwrap_or("");
-    if !matches!(provider, "warp" | "proton" | "riseup" | "vpngate") { return Err("Unknown VPN provider".into()); }
+/// Turns the kill switch on. Connected, it keeps the tunnel's rules and makes
+/// them stay after a disconnect. Disconnected, it blocks traffic at once: it no
+/// longer prepares a provider first, which made the switch take seconds (8.3 s
+/// on the laptop, mostly Riseup setup fetched over Tor). Nothing needs that
+/// preparation, because a later connect fetches what it lacks through the
+/// kill switch's scoped setup exceptions.
+fn enable_lock<R:Runner>(r:&R)->Result<String,String>{
     let device = TUNNEL;
     if tunnel_has_ipv4_route(r,device) {
         // Inside an entry layer, the recorded rule admits the layer's server instead.
@@ -554,16 +556,6 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
             return Ok(success("Kill switch is already enabled."));
         }
         ensure_nm_clear(r)?;
-        if let Some(entry) = entry {
-            layer::prime(entry).map_err(|error| format!("Could not prepare the entry layer before enabling the kill switch: {error}"))?;
-        }
-        let prepared = match provider {
-            "riseup" => riseup::prime(r, region, protocol),
-            "vpngate" => crate::control::read_service_data(vpngate::RESOURCE).map(drop),
-            "warp" if protocol == "masque" => crate::control::request("masque-prepare"),
-            _ => wireguard::prime(r, wireguard::Provider::from_id(provider).ok_or("Invalid WireGuard provider")?),
-        };
-        prepared.map_err(|error| format!("Could not prepare {provider} before enabling the kill switch: {error}"))?;
         kill_switch::set_lock(true)?;
     }
     Ok(success("Kill switch enabled."))
@@ -590,7 +582,7 @@ fn check_updates<R: Runner>(r: &R) -> String {
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
-        "lock_on" => enable_lock(runner,arg1,arg2),
+        "lock_on" => enable_lock(runner),
         "tor_setup_on" => crate::control::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
         "tor_setup_off" => crate::control::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
