@@ -281,17 +281,6 @@ jobs:
           name: android-emulator-test
           path: emulator-test
           if-no-files-found: ignore
-      # TEMPORARY, for reviewing the new interface from an agent that cannot
-      # download artifacts: the page screenshots, as base64.
-      - name: Print page screenshots
-        if: always()
-        run: |
-          for image in emulator-test/*-page-*.png; do
-            [ -f "$image" ] || continue
-            echo "=== SCREENSHOT $(basename "$image" .png)"
-            base64 -w 0 "$image"
-            echo
-          done
   windows:
     runs-on: windows-latest
     env:

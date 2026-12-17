@@ -114,6 +114,7 @@ class MainActivity : Activity() {
         tab = savedInstanceState?.getInt("tab") ?: 0
         // Draw edge to edge on every version, as Android 15 does anyway, and
         // pad for the system bars ourselves.
+        @Suppress("DEPRECATION")
         window.setDecorFitsSystemWindows(false)
         setContentView(build())
         styleSystemBars()
