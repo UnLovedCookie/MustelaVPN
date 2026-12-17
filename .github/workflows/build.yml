@@ -236,8 +236,30 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.11.1'
+      # Without a release key, builds are signed with a debug key. Keep that
+      # key between runs, so one test build installs over the last one.
+      - name: Restore the debug signing key
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
       - name: Build and check the APKs
+        env:
+          # A release key, if the repository has one: the keystore as base64
+          # in MUSTELA_KEYSTORE_BASE64, and its passwords and alias.
+          KEYSTORE_BASE64: ${{ secrets.MUSTELA_KEYSTORE_BASE64 }}
+          MUSTELA_KEYSTORE_PASSWORD: ${{ secrets.MUSTELA_KEYSTORE_PASSWORD }}
+          MUSTELA_KEY_ALIAS: ${{ secrets.MUSTELA_KEY_ALIAS }}
+          MUSTELA_KEY_PASSWORD: ${{ secrets.MUSTELA_KEY_PASSWORD }}
         run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export MUSTELA_KEYSTORE="$RUNNER_TEMP/release.keystore"
+            base64 -d <<<"$KEYSTORE_BASE64" > "$MUSTELA_KEYSTORE"
+          elif [ ! -f ~/.android/debug.keystore ]; then
+            mkdir -p ~/.android
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
           set -euo pipefail
           tools="$ANDROID_HOME/build-tools/35.0.0"
           ndk="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"

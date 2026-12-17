@@ -88,7 +88,7 @@ systemd links to the service unit. Sockets, status and the active DNS configurat
 
 Android 10 or later. The Android app supports **Riseup** (OpenVPN UDP or TCP), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN** (import a WireGuard profile from your Proton account), with encrypted DNS (Quad9 or AdGuard over DoH3 or DoQ, with HTTP/2 fallback), the kill switch and Tor for setup requests. It uses the same Rust, Go and OpenVPN 3 code as the desktop, inside Android's VPN service.
 
-Install the APK from the `android` build job (`android-apk` artifact): `MustelaVPN-android-arm64.apk` for phones, `MustelaVPN-android-x86_64.apk` for x86_64 emulators. CI signs it with a throwaway debug key so it installs for testing. Set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` to sign a release with your own key.
+Install the APK from the `android` build job (`android-apk` artifact): `MustelaVPN-android-arm64.apk` for phones, `MustelaVPN-android-x86_64.apk` for x86_64 emulators. Without a release key, CI signs it with a debug key that it keeps between runs, so test builds install over each other. To sign with your own key, set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` for a local build, or add the keystore as base64 in the `MUSTELA_KEYSTORE_BASE64` repository secret, with the other three as secrets, for CI. Keep that key: Android only installs updates signed with the same key.
 
 How the Android app maps the desktop design:
 
