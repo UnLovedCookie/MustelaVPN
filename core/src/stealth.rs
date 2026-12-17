@@ -7,10 +7,9 @@
 //! framed the way TunSafe frames WireGuard over TCP: a 2-byte header carrying
 //! a type and a length, where a data packet that continues the previous one
 //! drops its 16-byte WireGuard header and the receiver rebuilds it. To a
-//! network filter the connection looks like Chrome opening HTTPS to a
-//! well-known site: the SNI is a decoy name, the handshake is Chrome's (see
-//! `chrome_tls`), and the certificate is not checked because WireGuard
-//! authenticates the server and encrypts the traffic on its own.
+//! network filter the connection looks like ordinary HTTPS to a well-known
+//! site: the SNI is a decoy name, and the certificate is not checked because
+//! WireGuard authenticates the server and encrypts the traffic on its own.
 //!
 //! Here it is a transport for GotaTun, the WireGuard engine, chosen in place
 //! of the UDP socket. A broken TLS connection is reopened in the background,
@@ -18,7 +17,7 @@
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::udp::socket::UdpSocket;
 use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
-use std::{io, net::SocketAddr, sync::atomic::Ordering, time::Duration};
+use std::{io, net::SocketAddr, sync::{atomic::Ordering, Arc}, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -130,8 +129,48 @@ fn decoy() -> &'static str {
     DECOYS[index]
 }
 
-/// The TLS connection, with Chrome's handshake (see `chrome_tls`).
-type Stream = crate::chrome_tls::ChromeTls;
+/// Accepts the server's certificate without checking who issued it, as
+/// Proton's apps do: the WireGuard handshake inside authenticates the server.
+/// The TLS handshake signature is still checked.
+#[derive(Debug)]
+struct AnyCertificate { algorithms: rustls::crypto::WebPkiSupportedAlgorithms }
+
+impl rustls::client::danger::ServerCertVerifier for AnyCertificate {
+    fn verify_server_cert(
+        &self, _end_entity: &rustls::pki_types::CertificateDer<'_>, _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>, _ocsp: &[u8], _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algorithms)
+    }
+    fn verify_tls13_signature(
+        &self, message: &[u8], cert: &rustls::pki_types::CertificateDer<'_>, dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algorithms)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> { self.algorithms.supported_schemes() }
+}
+
+fn tls() -> Arc<rustls::ClientConfig> {
+    static TLS: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    TLS.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = Arc::new(AnyCertificate { algorithms: provider.signature_verification_algorithms });
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions().expect("AWS-LC supports TLS 1.2 and 1.3")
+            .dangerous().with_custom_certificate_verifier(verifier).with_no_client_auth();
+        // Offer what a browser offers, and never resume: a ticket would link connections.
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        config.resumption = rustls::client::Resumption::disabled();
+        Arc::new(config)
+    }).clone()
+}
+
+type Stream = tokio_rustls::client::TlsStream<tokio::net::TcpStream>;
 
 /// Open the TCP connection, outside the tunnel, and the TLS session on it.
 async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> {
@@ -156,7 +195,8 @@ async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> 
     tcp.set_nodelay(true)?;
     crate::timing("Stealth TCP connect", start);
     let step = std::time::Instant::now();
-    let tls = tokio::time::timeout(CONNECT_TIMEOUT, crate::chrome_tls::connect(tcp, decoy())).await
+    let name = rustls::pki_types::ServerName::try_from(decoy()).expect("decoy names are valid");
+    let tls = tokio::time::timeout(CONNECT_TIMEOUT, tokio_rustls::TlsConnector::from(tls()).connect(name, tcp)).await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Stealth TLS handshake timed out"))??;
     crate::timing("Stealth TLS handshake", step);
     // Proton's apps wait briefly before the first WireGuard handshake; the

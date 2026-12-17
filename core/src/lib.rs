@@ -25,7 +25,6 @@ mod update;
 mod warp;
 mod proton;
 mod stealth;
-mod chrome_tls;
 mod gota;
 mod layer;
 mod fastest;
