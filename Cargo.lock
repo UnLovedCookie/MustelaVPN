@@ -3624,6 +3624,7 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "curve25519-dalek",
+ "flate2",
  "futures",
  "gotatun",
  "h2",
