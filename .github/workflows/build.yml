@@ -282,14 +282,14 @@ jobs:
           path: emulator-test
           if-no-files-found: ignore
       # TEMPORARY, for reviewing the new interface from an agent that cannot
-      # download artifacts: small JPEGs of the page screenshots, as base64.
+      # download artifacts: the page screenshots, as base64.
       - name: Print page screenshots
         if: always()
         run: |
           for image in emulator-test/*-page-*.png; do
             [ -f "$image" ] || continue
             echo "=== SCREENSHOT $(basename "$image" .png)"
-            convert "$image" -resize 400x -quality 72 jpg:- | base64 -w 0
+            base64 -w 0 "$image"
             echo
           done
   windows:
