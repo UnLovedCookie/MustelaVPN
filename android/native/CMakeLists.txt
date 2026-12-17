@@ -64,22 +64,38 @@ if(POLICY CMP0135)
 endif()
 
 # OpenSSL 3.5 LTS, the libcrypto and libssl OpenVPN 3 uses, built static.
-set(OPENSSL_PREFIX "${CMAKE_BINARY_DIR}/openssl")
+# With MUSTELA_OPENSSL_CACHE set (CI does), each build is kept there under a
+# name made from its source, ABI and options, and reused while those match.
+set(OPENSSL_URL "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz")
+set(OPENSSL_SHA256 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03)
+set(OPENSSL_OPTIONS ${OPENSSL_TARGET} -D__ANDROID_API__=${API_LEVEL} -fPIC -O3
+    no-shared no-module no-dso no-engine no-legacy no-tests no-apps no-docs no-ui-console)
+if(DEFINED ENV{MUSTELA_OPENSSL_CACHE} AND NOT "$ENV{MUSTELA_OPENSSL_CACHE}" STREQUAL "")
+    string(SHA256 OPENSSL_BUILD_ID "${OPENSSL_SHA256};${OPENSSL_OPTIONS};${NDK_CC}")
+    string(SUBSTRING "${OPENSSL_BUILD_ID}" 0 16 OPENSSL_BUILD_ID)
+    set(OPENSSL_PREFIX "$ENV{MUSTELA_OPENSSL_CACHE}/${ANDROID_ABI}-${OPENSSL_BUILD_ID}")
+else()
+    set(OPENSSL_PREFIX "${CMAKE_BINARY_DIR}/openssl")
+endif()
 set(OPENSSL_ENV ${CMAKE_COMMAND} -E env "ANDROID_NDK_ROOT=${NDK_ROOT}" "ANDROID_NDK_HOME=${NDK_ROOT}"
     "PATH=${NDK_BIN}:$ENV{PATH}")
-find_program(PERL_EXECUTABLE perl REQUIRED)
-find_program(MAKE_EXECUTABLE NAMES make gmake REQUIRED)
-ExternalProject_Add(openssl_build
-    URL "https://github.com/openssl/openssl/releases/download/openssl-3.5.10/openssl-3.5.10.tar.gz"
-    URL_HASH SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
-    BUILD_IN_SOURCE TRUE
-    CONFIGURE_COMMAND ${OPENSSL_ENV} "${PERL_EXECUTABLE}" ./Configure ${OPENSSL_TARGET}
-        -D__ANDROID_API__=${API_LEVEL} -fPIC -O3
-        no-shared no-module no-dso no-engine no-legacy no-tests no-apps no-docs no-ui-console
-        "--prefix=${OPENSSL_PREFIX}" --libdir=lib
-    BUILD_COMMAND ${OPENSSL_ENV} "${MAKE_EXECUTABLE}" -j${JOBS} build_libs
-    INSTALL_COMMAND ${OPENSSL_ENV} "${MAKE_EXECUTABLE}" install_dev
-    BUILD_BYPRODUCTS "${OPENSSL_PREFIX}/lib/libssl.a" "${OPENSSL_PREFIX}/lib/libcrypto.a")
+if(EXISTS "${OPENSSL_PREFIX}/lib/libssl.a" AND EXISTS "${OPENSSL_PREFIX}/lib/libcrypto.a"
+        AND EXISTS "${OPENSSL_PREFIX}/include/openssl/ssl.h")
+    message(STATUS "Using the OpenSSL already built in ${OPENSSL_PREFIX}")
+    add_custom_target(openssl_build)
+else()
+    find_program(PERL_EXECUTABLE perl REQUIRED)
+    find_program(MAKE_EXECUTABLE NAMES make gmake REQUIRED)
+    ExternalProject_Add(openssl_build
+        URL "${OPENSSL_URL}"
+        URL_HASH SHA256=${OPENSSL_SHA256}
+        BUILD_IN_SOURCE TRUE
+        CONFIGURE_COMMAND ${OPENSSL_ENV} "${PERL_EXECUTABLE}" ./Configure ${OPENSSL_OPTIONS}
+            "--prefix=${OPENSSL_PREFIX}" --libdir=lib
+        BUILD_COMMAND ${OPENSSL_ENV} "${MAKE_EXECUTABLE}" -j${JOBS} build_libs
+        INSTALL_COMMAND ${OPENSSL_ENV} "${MAKE_EXECUTABLE}" install_dev
+        BUILD_BYPRODUCTS "${OPENSSL_PREFIX}/lib/libssl.a" "${OPENSSL_PREFIX}/lib/libcrypto.a")
+endif()
 file(MAKE_DIRECTORY "${OPENSSL_PREFIX}/include")
 
 # OpenVPN 3 Core: the revision the desktop pins (packaging/cmake/OpenVPN.cmake).
@@ -125,7 +141,13 @@ file(CONFIGURE OUTPUT "${OVERLAY}/${builder_header}" CONTENT "${contents}" @ONLY
 
 # The Rust library, as a static archive for this ABI.
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
-set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
+# MUSTELA_CARGO_TARGET_DIR, when set (CI does), keeps compiled crates
+# between builds; Cargo rebuilds whatever changed.
+if(DEFINED ENV{MUSTELA_CARGO_TARGET_DIR} AND NOT "$ENV{MUSTELA_CARGO_TARGET_DIR}" STREQUAL "")
+    set(RUST_TARGET_DIR "$ENV{MUSTELA_CARGO_TARGET_DIR}")
+else()
+    set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
+endif()
 set(RUST_LIBRARY "${RUST_TARGET_DIR}/${RUST_TARGET}/release/libmustela_android.a")
 string(TOUPPER "${RUST_TARGET}" RUST_TARGET_UPPER)
 string(REPLACE "-" "_" RUST_TARGET_UPPER "${RUST_TARGET_UPPER}")
