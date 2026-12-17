@@ -116,7 +116,9 @@ impl App {
     /// background every 100 s. Round trips stay cached for 120 s (see
     /// `core/src/fastest.rs`), so a connect then picks without timing anything.
     pub(super) fn warm_automatic(&mut self) {
+        // Not while an auto-connect is about to compare anyway.
         if !self.auto() || self.smoke || self.operation_busy || self.intent != Intent::None || active(&self.vpn_state)
+            || self.auto_connect_pending || self.picking
             || self.auto_warmed.is_some_and(|at| at.elapsed() < Duration::from_secs(100)) { return; }
         self.auto_warmed = Some(Instant::now());
         let (region, protocol) = (self.auto_region(), AUTO_PROTOCOLS[self.auto_protocol_index].0);
