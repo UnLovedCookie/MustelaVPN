@@ -31,7 +31,7 @@ const AGENT_SILENT: &str = "Proton's local agent did not answer through this tun
 /// `budget`. `device` is the tunnel interface, so the connection routes
 /// through Proton rather than the normal uplink.
 pub(crate) fn agent_signin(device: &str, budget: Duration) -> Result<(), String> {
-    let guest = cache().clone().ok_or("No Proton guest session to authenticate.")?;
+    let guest = tunnel().clone().ok_or("No Proton guest session to authenticate.")?;
     if guest.cert.is_empty() { return Err("Proton enrollment returned no certificate.".into()); }
     let config = agent_tls(&guest)?;
     let device = device.to_owned();
@@ -102,7 +102,7 @@ pub(crate) fn start_refresh(device: &str) {
 }
 
 pub(super) fn refresh_loop(generation: u64, device: &str) {
-    let mut wait = REFRESH_AFTER;
+    let mut wait = until_renewal();
     loop {
         let mut slept = Duration::ZERO;
         while slept < wait {
@@ -115,7 +115,7 @@ pub(super) fn refresh_loop(generation: u64, device: &str) {
         wait = match refresh_certificate().and_then(|()| agent_signin(device, AGENT_RENEW)) {
             Ok(()) => {
                 crate::diagnostic("INFO", "Renewed the Proton guest certificate and local-agent sign-in.");
-                REFRESH_AFTER
+                until_renewal()
             }
             Err(error) => {
                 crate::diagnostic("WARN", &format!("Proton certificate renewal failed, will retry: {error}"));
@@ -125,41 +125,57 @@ pub(super) fn refresh_loop(generation: u64, device: &str) {
     }
 }
 
+/// How long until the tunnel's certificate is due for renewal, as Proton
+/// asked when it signed it (see `renew_time`).
+fn until_renewal() -> Duration {
+    let renew = tunnel().as_ref().map(|guest| guest.renew);
+    renew.and_then(|renew| renew.duration_since(SystemTime::now()).ok()).unwrap_or(REFRESH_RETRY).max(REFRESH_STEP)
+}
+
 /// Whether the active tunnel is Proton's (so a refresh task should keep going).
 pub(super) fn proton_tunnel_active() -> bool {
     crate::gota::active().is_some_and(|(provider, _, _)| provider == crate::wireguard::Provider::Proton)
 }
 
-/// Renew the certificate for the existing key, refreshing the session token
-/// first if Proton has expired it. Updates the cached guest in place.
+/// Renew the certificate for the tunnel's key, refreshing the session token
+/// first if Proton has expired it. Updates the tunnel's identity in place, and
+/// the cached copy when it is the same one.
 pub(super) fn refresh_certificate() -> Result<(), String> {
-    let guest = cache().clone().ok_or("No Proton guest session to renew.")?;
-    let (uid, access, refresh, cert) = match register_key(&guest.uid, &guest.access, &guest.public_pem) {
-        Ok(cert) => (guest.uid, guest.access, guest.refresh, cert),
+    let guest = tunnel().clone().ok_or("No Proton guest session to renew.")?;
+    let device = guest.device;
+    let (uid, access, refresh, signed) = match register_key(&device, &guest.uid, &guest.access, &guest.public_pem) {
+        Ok(signed) => (guest.uid.clone(), guest.access.clone(), guest.refresh.clone(), signed),
         Err(_) if !guest.refresh.is_empty() => {
-            let (uid, access, refresh) = refresh_session(&guest.uid, &guest.refresh)?;
-            let cert = register_key(&uid, &access, &guest.public_pem)?;
-            (uid, access, refresh, cert)
+            let (uid, access, refresh) = refresh_session(&device, &guest.uid, &guest.refresh)?;
+            let signed = register_key(&device, &uid, &access, &guest.public_pem)?;
+            (uid, access, refresh, signed)
         }
         Err(error) => return Err(error),
     };
-    if let Some(current) = cache().as_mut() {
-        current.uid = uid;
-        current.access = access;
-        current.refresh = refresh;
-        current.cert = cert;
+    let renew = |current: &mut Guest| {
+        current.uid = uid.clone();
+        current.access = access.clone();
+        current.refresh = refresh.clone();
+        current.cert = signed.cert.clone();
+        current.renew = signed.renew;
         current.at = SystemTime::now();
+    };
+    if let Some(current) = tunnel().as_mut().filter(|current| current.uid == guest.uid) { renew(current); }
+    if let Some(current) = cache().as_mut().filter(|current| current.uid == guest.uid) {
+        renew(current);
         save_guest(current, false);
     }
     Ok(())
 }
 
-/// Exchange a refresh token for a new access token on the same session.
-pub(super) fn refresh_session(uid: &str, refresh: &str) -> Result<(String, String, String), String> {
-    let payload = format!(
-        r#"{{"GrantType":"refresh_token","ResponseType":"token","RefreshToken":{},"RedirectURI":"https://protonvpn.com"}}"#,
-        quote(refresh));
-    let session = request("/auth/v4/refresh", http::Method::POST, uid, "", &payload)?;
+/// Exchange a refresh token for a new access token on the same session, with
+/// the Android app's request body (`RefreshSessionRequest`).
+pub(super) fn refresh_session(device: &Device, uid: &str, refresh: &str) -> Result<(String, String, String), String> {
+    let payload = crate::object(&[
+        ("UID", quote(uid)), ("RefreshToken", quote(refresh)), ("ResponseType", quote("token")),
+        ("GrantType", quote("refresh_token")), ("RedirectURI", quote("http://protonmail.ch")),
+    ]);
+    let session = request(device, "/auth/v4/refresh", http::Method::POST, uid, "", &payload)?;
     let new_uid = text(&session, "UID").unwrap_or(uid).to_owned();
     let access = text(&session, "AccessToken")?.to_owned();
     let new_refresh = session.get("RefreshToken").and_then(Json::text).unwrap_or(refresh).to_owned();
