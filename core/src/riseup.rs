@@ -353,11 +353,6 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)-
     Ok(ranked)
 }
 
-pub(crate) fn prime<R:Runner+Sync>(r:&R,region:&str,protocol:&str)->Result<(),String>{
-    crate::control::request("riseup-prepare")?;
-    prepare_gateways(r,region,protocol,false).map(drop)
-}
-
 fn gateway_hint(dir: &std::path::Path, region: &str, mode: &str) -> std::path::PathBuf {
     dir.join(format!("last-udp-{region}-{mode}"))
 }
