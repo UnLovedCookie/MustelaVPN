@@ -41,6 +41,9 @@ class MustelaVpnService : VpnService() {
         private const val FAILURE = 2
         private const val TAG = "MustelaVPN"
         private const val NETWORK_SETTLE_MS = 1000L
+        /** After no network at all: Wi-Fi often returns a few seconds after
+         *  mobile data (airplane mode off), and one reconnect beats two. */
+        private const val NETWORK_RETURN_SETTLE_MS = 3000L
         // Kill switch interface: private addresses and the tunnel resolver's
         // address, with every route, so nothing leaves while it is up.
         private const val BLOCK_IPV4 = "10.111.0.1"
@@ -340,11 +343,13 @@ class MustelaVpnService : VpnService() {
         if (best == null) {
             // No network at all: show Reconnecting now rather than Connected.
             networkSettled = null
+            offline = true
             Native.request("network_lost", "", "")
             return
         }
         val settled = Runnable {
             networkSettled = null
+            offline = false
             // A paused OpenVPN session resumes, MASQUE restarts, gateway
             // rankings are measured again; a pending retry runs now.
             Thread({ Native.networkChanged() }, "mustela-network").start()
@@ -354,9 +359,11 @@ class MustelaVpnService : VpnService() {
             }
         }
         networkSettled = settled
-        main.postDelayed(settled, NETWORK_SETTLE_MS)
+        main.postDelayed(settled, if (offline) NETWORK_RETURN_SETTLE_MS else NETWORK_SETTLE_MS)
     }
     private var networkSettled: Runnable? = null
+    /** Android had no network at all, and no settled network since. */
+    private var offline = false
 
     // Notification -----------------------------------------------------------
 
