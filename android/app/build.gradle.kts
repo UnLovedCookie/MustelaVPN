@@ -30,6 +30,17 @@ android {
     }
 
     signingConfigs {
+        // CI keeps one debug key between runs (MUSTELA_DEBUG_KEYSTORE), so
+        // each test build installs over the last. Without this Gradle looks
+        // for its own debug key elsewhere and makes a new one every run.
+        System.getenv("MUSTELA_DEBUG_KEYSTORE")?.let { path ->
+            getByName("debug") {
+                storeFile = file(path)
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
         // A release key from the environment, when one is supplied.
         val keystore = System.getenv("MUSTELA_KEYSTORE")
         if (keystore != null) create("release") {
