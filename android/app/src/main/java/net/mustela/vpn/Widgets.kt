@@ -10,7 +10,6 @@ import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
@@ -139,70 +138,72 @@ class PowerButton(context: Context, private var palette: Palette) : View(context
     }
 }
 
-/** The navigation pill: an accent capsule slides to the selected tab. Tabs share the width. */
+/**
+ * The navigation pill: an accent capsule slides to the selected tab. Each
+ * tab is its own view, so screen readers announce it and whether it is
+ * selected; tabs take their label's width plus an equal share of the rest,
+ * as the desktop sizes them.
+ */
 class PillTabs(context: Context, private var palette: Palette, private val labels: List<String>,
-               private val changed: (Int) -> Unit) : View(context) {
+               private val changed: (Int) -> Unit) : LinearLayout(context) {
     var selected = 0
         private set
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; typeface = Brand.MEDIUM }
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val left = Tween(this, 0f, 160)
+    private val tabs: List<TextView>
 
-    init { isClickable = true; contentDescription = labels.joinToString() }
+    init {
+        orientation = HORIZONTAL
+        setWillNotDraw(false)
+        val inset = dpi(3f)
+        setPadding(inset, inset, inset, inset)
+        tabs = labels.mapIndexed { index, label ->
+            TextView(context).apply {
+                text = label
+                textSize = 14f
+                typeface = Brand.MEDIUM
+                gravity = Gravity.CENTER
+                maxLines = 1
+                minHeight = dpi(38f)
+                isClickable = true
+                isFocusable = true
+                contentDescription = context.getString(R.string.tab_position, label, index + 1, labels.size)
+                setOnClickListener { if (index != selected) { select(index); changed(index) } }
+            }.also { addView(it, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT, 1f)) }
+        }
+        restyle()
+    }
 
-    fun setPalette(value: Palette) { palette = value; invalidate() }
+    fun setPalette(value: Palette) { palette = value; restyle(); invalidate() }
 
     fun select(index: Int, animate: Boolean = true) {
         selected = index
         if (width == 0 || !animate) left.snap(index.toFloat()) else left.to(index.toFloat())
+        restyle()
     }
 
-    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), resolveSize(dpi(44f), heightMeasureSpec))
-    }
-
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.action == MotionEvent.ACTION_UP) {
-            val slots = slots()
-            val index = slots.indexOfFirst { event.x < it.second }.let { if (it < 0) labels.size - 1 else it }
-            if (index != selected) { select(index); changed(index); performClick() }
+    private fun restyle() {
+        tabs.forEachIndexed { index, tab ->
+            tab.isSelected = index == selected
+            tab.setTextColor(if (index == selected) Brand.ACCENT_INK else palette.muted)
         }
-        return true
     }
-
-    override fun performClick(): Boolean = super.performClick()
 
     override fun onDraw(canvas: Canvas) {
         val h = height.toFloat()
-        paint.style = Paint.Style.FILL
         paint.color = palette.alternate
         canvas.drawRoundRect(RectF(0f, 0f, width.toFloat(), h), h / 2, h / 2, paint)
-        val inset = dp(3f)
-        val slots = slots()
+        if (tabs.isEmpty() || tabs[0].width == 0) return
         // Between two tabs while the capsule slides.
-        val from = left.value.toInt().coerceIn(0, labels.size - 1)
-        val to = (from + 1).coerceAtMost(labels.size - 1)
+        val from = left.value.toInt().coerceIn(0, tabs.size - 1)
+        val to = (from + 1).coerceAtMost(tabs.size - 1)
         val t = left.value - from
-        val x0 = slots[from].first + (slots[to].first - slots[from].first) * t
-        val x1 = slots[from].second + (slots[to].second - slots[from].second) * t
-        paint.color = Brand.ACCENT
+        val x0 = tabs[from].left + (tabs[to].left - tabs[from].left) * t
+        val x1 = tabs[from].right + (tabs[to].right - tabs[from].right) * t
+        val inset = paddingTop.toFloat()
         val r = (h - 2 * inset) / 2
+        paint.color = Brand.ACCENT
         canvas.drawRoundRect(RectF(x0, inset, x1, h - inset), r, r, paint)
-        val baseline = h / 2 - (paint.descent() + paint.ascent()) / 2
-        labels.forEachIndexed { index, label ->
-            val center = (slots[index].first + slots[index].second) / 2
-            paint.color = if (kotlin.math.abs(left.value - index) < 0.5f) Brand.ACCENT_INK else palette.muted
-            canvas.drawText(label, center, baseline, paint)
-        }
-    }
-
-    /** Each tab's left and right edge: its label's width plus an equal share of the rest, as the desktop sizes them. */
-    private fun slots(): List<Pair<Float, Float>> {
-        paint.textSize = dp(14f)
-        val inset = dp(3f)
-        val widths = labels.map { paint.measureText(it) }
-        val extra = ((width - 2 * inset) - widths.sum()) / labels.size
-        var x = inset
-        return widths.map { w -> val start = x; x += w + extra; start to x }
     }
 }
 
@@ -327,6 +328,15 @@ class ProviderCard(context: Context, private var palette: Palette, val id: Strin
 
     override fun setEnabled(enabled: Boolean) { super.setEnabled(enabled); alpha = if (enabled) 1f else 0.55f }
     override fun setPressed(pressed: Boolean) { super.setPressed(pressed); restyle() }
+
+    // Read as one choice of several, with whether it is the chosen one.
+    override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+        super.onInitializeAccessibilityNodeInfo(info)
+        info.className = android.widget.RadioButton::class.java.name
+        info.isCheckable = true
+        @Suppress("DEPRECATION")
+        info.isChecked = chosen
+    }
 
     private fun restyle() {
         val outline = if (chosen) Brand.ACCENT else palette.cardBorder

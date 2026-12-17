@@ -232,6 +232,9 @@ class MainActivity : Activity() {
             setPadding(px(14f), px(10f), px(10f), px(10f))
             background = rounded(palette.alternate, Brand.NOTICE_BORDER, px(12f).toFloat(), px(1f))
             visibility = View.GONE
+            // Tap to dismiss; the next failure shows again.
+            isClickable = true
+            setOnClickListener { hideNotice() }
         }
         noticeText = Text.muted(this, palette, "").apply { maxLines = 4 }
         notice.addView(noticeText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -321,7 +324,7 @@ class MainActivity : Activity() {
         )
         providerCards.forEach { card ->
             card.setOnClickListener {
-                if (settings.provider != card.id) { settings.provider = card.id; showProvider(); changed() }
+                if (settings.provider != card.id) { settings.provider = card.id; hideNotice(); showProvider(); changed() }
             }
         }
         cards(column, providerCards)
@@ -487,7 +490,7 @@ class MainActivity : Activity() {
     /** A connection setting changed: reconnect if a tunnel is up. */
     private fun changed() {
         if (settings.wanted && state in ACTIVE_STATES) {
-            MustelaVpnService.start(this, MustelaVpnService.ACTION_CONNECT)
+            prepare { MustelaVpnService.start(this, MustelaVpnService.ACTION_CONNECT) }
         }
     }
 
@@ -499,11 +502,25 @@ class MainActivity : Activity() {
             refresh()
             return
         }
+        prepare {
+            hideNotice()
+            requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_CONNECT) }
+        }
+    }
+
+    /**
+     * What a connect with the chosen provider needs first, for the power
+     * button and for a reconnect after a change alike: Cloudflare's terms
+     * and a registered device for WARP, a saved profile for Proton.
+     * Runs [then] once those are in place.
+     */
+    private fun prepare(then: () -> Unit) {
+        if (busy != null) return
         if (settings.provider == "warp" && !settings.warpTermsAccepted) {
             AlertDialog.Builder(this)
                 .setTitle(R.string.warp_terms_title)
                 .setMessage(R.string.warp_terms)
-                .setPositiveButton(R.string.accept) { _, _ -> settings.warpTermsAccepted = true; onPower() }
+                .setPositiveButton(R.string.accept) { _, _ -> settings.warpTermsAccepted = true; prepare(then) }
                 .setNegativeButton(android.R.string.cancel, null)
                 .show()
             return
@@ -514,7 +531,7 @@ class MainActivity : Activity() {
                 val reply = JSONObject(Native.request("warp_enroll", "", ""))
                 main.post {
                     busy = null
-                    if (reply.optBoolean("ok")) onPower() else showNotice(reply.optString("message"))
+                    if (reply.optBoolean("ok")) prepare(then) else showNotice(reply.optString("message"))
                     refresh()
                 }
             }
@@ -525,8 +542,7 @@ class MainActivity : Activity() {
             showNotice(getString(R.string.proton_missing))
             return
         }
-        hideNotice()
-        requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_CONNECT) }
+        then()
     }
 
     private var afterPermission: (() -> Unit)? = null

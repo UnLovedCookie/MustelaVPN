@@ -39,14 +39,11 @@ center() {
   read -r x1 y1 x2 y2 < <(tr '[],' '   ' <<<"$bounds")
   echo "$(( (x1 + x2) / 2 )) $(( (y1 + y2) / 2 ))"
 }
-# Taps one of the four tabs of the navigation pill, which share its width.
+# Taps one of the four tabs of the navigation pill, by its spoken name.
 tab() {
-  local bounds
-  bounds=$(screen_text | grep -o 'content-desc="Connection, VPN, DNS, Settings"[^>]*bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' \
-    | grep -o '\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]' | head -1)
-  [ -n "$bounds" ] || fail "No navigation pill on screen."
-  read -r x1 y1 x2 y2 < <(tr '[],' '   ' <<<"$bounds")
-  adb shell input tap $(( x1 + (x2 - x1) * (2 * $1 + 1) / 8 )) $(( (y1 + y2) / 2 ))
+  local names=(Connection VPN DNS Settings) point
+  point=$(center "${names[$1]}, tab $(( $1 + 1 )) of 4") || fail "No ${names[$1]} tab on screen."
+  adb shell input tap $point
   sleep 1
 }
 # Screenshots of every page, for reviewing the interface.

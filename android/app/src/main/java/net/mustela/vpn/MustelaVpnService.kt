@@ -44,6 +44,8 @@ class MustelaVpnService : VpnService() {
         /** After no network at all: Wi-Fi often returns a few seconds after
          *  mobile data (airplane mode off), and one reconnect beats two. */
         private const val NETWORK_RETURN_SETTLE_MS = 3000L
+        /** The longest extra wait for a network Android is still validating. */
+        private const val NETWORK_VALIDATION_WAIT_MS = 5000L
         // Kill switch interface: private addresses and the tunnel resolver's
         // address, with every route, so nothing leaves while it is up.
         private const val BLOCK_IPV4 = "10.111.0.1"
@@ -213,6 +215,14 @@ class MustelaVpnService : VpnService() {
     /** Runs on [worker]. */
     private fun connect(fallback: Boolean, provider: String = settings.provider, options: String = settings.options()) {
         if (!settings.wanted) return
+        // WARP registers a device with Cloudflare: never without the terms
+        // accepted in the app, whatever started this connect (always-on too).
+        if (provider == "warp" && !settings.warpTermsAccepted) {
+            settings.wanted = false
+            main.post { notifyFailure(getString(R.string.warp_terms_needed)) }
+            stopTunnel()
+            return
+        }
         applySettings()
         // With the kill switch on, nothing leaves while the tunnel is set up;
         // setup requests use protected sockets (or Tor).
@@ -347,7 +357,17 @@ class MustelaVpnService : VpnService() {
             Native.request("network_lost", "", "")
             return
         }
-        val settled = Runnable {
+        val returned = android.os.SystemClock.elapsedRealtime()
+        val settled = object : Runnable {
+            override fun run() {
+            // Wi-Fi often joins a few seconds after mobile data and is not
+            // validated at first: wait for it (a few seconds at most) rather
+            // than reconnect once now and again when it takes over.
+            val waiting = offline && networks.values.any { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }
+            if (waiting && android.os.SystemClock.elapsedRealtime() - returned < NETWORK_RETURN_SETTLE_MS + NETWORK_VALIDATION_WAIT_MS) {
+                main.postDelayed(this, 500)
+                return
+            }
             networkSettled = null
             offline = false
             // A paused OpenVPN session resumes, MASQUE restarts, gateway
@@ -356,6 +376,7 @@ class MustelaVpnService : VpnService() {
             if (retryPending != null) {
                 cancelRetry()
                 background { connect(fallback = true) }
+            }
             }
         }
         networkSettled = settled

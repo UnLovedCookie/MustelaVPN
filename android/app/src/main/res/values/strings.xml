@@ -113,4 +113,6 @@
     <string name="open">Open</string>
     <string name="diagnostic_log">Diagnostic log</string>
     <string name="version">Mustela VPN %1$s</string>
+    <string name="warp_terms_needed">Open Mustela VPN and accept Cloudflare\'s WARP terms to use WARP.</string>
+    <string name="tab_position">%1$s, tab %2$d of %3$d</string>
 </resources>
