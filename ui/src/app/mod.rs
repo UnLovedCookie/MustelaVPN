@@ -276,7 +276,7 @@ fn migrate_dns_protocol(settings: &mut Settings) {
 
 fn dns_title(id: &str) -> &'static str {
     match id {
-        "auto" => "Automatic DNS",
+        "auto" => "Automatic",
         "quad9" => "Quad9",
         "adguard" => "AdGuard DNS",
         "controld" => "Control D",
