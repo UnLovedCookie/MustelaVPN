@@ -266,7 +266,7 @@ class MainActivity : Activity() {
     private fun note(text: Int) = Text.muted(this, palette, getString(text), 13f).apply { setPadding(px(4f), px(4f), px(4f), px(8f)) }
 
     /** A label on the left and a control on the right, as the desktop's rows. */
-    private fun row(label: Int, control: View, controlWidth: Int = px(190f)): View =
+    private fun row(label: Int, control: View, controlWidth: Int = px(176f)): View =
         LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL

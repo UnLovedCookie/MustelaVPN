@@ -162,8 +162,8 @@ class PillTabs(context: Context, private var palette: Palette, private val label
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.action == MotionEvent.ACTION_UP) {
-            val inset = dp(3f)
-            val index = ((event.x - inset) / ((width - 2 * inset) / labels.size)).toInt().coerceIn(0, labels.size - 1)
+            val slots = slots()
+            val index = slots.indexOfFirst { event.x < it.second }.let { if (it < 0) labels.size - 1 else it }
             if (index != selected) { select(index); changed(index); performClick() }
         }
         return true
@@ -177,18 +177,32 @@ class PillTabs(context: Context, private var palette: Palette, private val label
         paint.color = palette.alternate
         canvas.drawRoundRect(RectF(0f, 0f, width.toFloat(), h), h / 2, h / 2, paint)
         val inset = dp(3f)
-        val slot = (width - 2 * inset) / labels.size
-        val x = inset + slot * left.value
+        val slots = slots()
+        // Between two tabs while the capsule slides.
+        val from = left.value.toInt().coerceIn(0, labels.size - 1)
+        val to = (from + 1).coerceAtMost(labels.size - 1)
+        val t = left.value - from
+        val x0 = slots[from].first + (slots[to].first - slots[from].first) * t
+        val x1 = slots[from].second + (slots[to].second - slots[from].second) * t
         paint.color = Brand.ACCENT
         val r = (h - 2 * inset) / 2
-        canvas.drawRoundRect(RectF(x, inset, x + slot, h - inset), r, r, paint)
-        paint.textSize = dp(14f)
+        canvas.drawRoundRect(RectF(x0, inset, x1, h - inset), r, r, paint)
         val baseline = h / 2 - (paint.descent() + paint.ascent()) / 2
         labels.forEachIndexed { index, label ->
-            val center = inset + slot * index + slot / 2
+            val center = (slots[index].first + slots[index].second) / 2
             paint.color = if (kotlin.math.abs(left.value - index) < 0.5f) Brand.ACCENT_INK else palette.muted
             canvas.drawText(label, center, baseline, paint)
         }
+    }
+
+    /** Each tab's left and right edge: its label's width plus an equal share of the rest, as the desktop sizes them. */
+    private fun slots(): List<Pair<Float, Float>> {
+        paint.textSize = dp(14f)
+        val inset = dp(3f)
+        val widths = labels.map { paint.measureText(it) }
+        val extra = ((width - 2 * inset) - widths.sum()) / labels.size
+        var x = inset
+        return widths.map { w -> val start = x; x += w + extra; start to x }
     }
 }
 
@@ -277,7 +291,7 @@ class ProviderCard(context: Context, private var palette: Palette, val id: Strin
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = dpi(64f)
-        setPadding(dpi(14f), dpi(10f), dpi(14f), dpi(10f))
+        setPadding(dpi(12f), dpi(10f), dpi(10f), dpi(10f))
         isClickable = true
         isFocusable = true
         if (logo != null) {
@@ -290,19 +304,19 @@ class ProviderCard(context: Context, private var palette: Palette, val id: Strin
         }
         val texts = LinearLayout(context).apply { orientation = VERTICAL }
         this.title = TextView(context).apply {
-            text = title; textSize = 16f; typeface = Brand.SEMIBOLD; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+            text = title; textSize = 16f; typeface = Brand.SEMIBOLD; maxLines = 2
         }
-        this.tags = TextView(context).apply { text = tags; textSize = 12f; typeface = Brand.REGULAR; maxLines = 1 }
+        this.tags = TextView(context).apply { text = tags; textSize = 12f; typeface = Brand.REGULAR; maxLines = 2 }
         texts.addView(this.title)
         if (tags.isNotEmpty()) texts.addView(this.tags)
-        addView(texts, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dpi(14f) })
+        addView(texts, LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dpi(12f) })
         link = if (policy) TextView(context).apply {
             text = context.getString(R.string.privacy_policy)
             textSize = 12f
             paintFlags = paintFlags or Paint.UNDERLINE_TEXT_FLAG
             minHeight = dpi(40f)
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dpi(10f), 0, 0, 0)
+            setPadding(dpi(8f), 0, dpi(2f), 0)
             setOnClickListener { onPolicy() }
         } else null
         link?.let { addView(it) }
