@@ -327,8 +327,8 @@ pub fn serve() -> Result<(),String> {
             if let (Some(choice), Some(forwarder)) = (active.as_ref(), resolver.as_ref()) {
                 if forwarder.stalled() && reselected.is_none_or(|time| time.elapsed() >= dns::RESELECT_INTERVAL) {
                     reselected = Some(Instant::now());
-                    match forwarder.select(choice.device, &choice.mode) {
-                        Ok(upstream) => eprintln!("Mustela VPN DNS: resolver stopped answering, now using {} over {}",
+                    match forwarder.reselect(choice.device, &choice.mode) {
+                        Ok(upstream) => eprintln!("Mustela VPN DNS: resolver stopped answering or kept refusing, now using {} over {}",
                             upstream.resolver.unwrap_or("the same resolver"), upstream.protocol),
                         Err(error) => eprintln!("Mustela VPN DNS: resolver stopped answering and no other answered: {error}"),
                     }

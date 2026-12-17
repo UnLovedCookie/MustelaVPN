@@ -210,6 +210,7 @@ fn bind_udp(address: &str) -> std::io::Result<UdpSocket> {
     crate::sys::udp::ignore_icmp_errors(&socket)?;
     Ok(socket)
 }
+const NO_CANDIDATES: &str = "No eligible encrypted DNS resolver.";
 const WORKERS: usize = 16;
 const QUEUE: usize = 256;
 /// A query that waited longer is dropped: the client has given up or retried.
@@ -220,14 +221,30 @@ const MAX_WAIT: Duration = Duration::from_secs(2);
 const STALL_FAILURES: u32 = 4;
 /// And how long the selection must have gone without any answer.
 const STALL_TIME: Duration = Duration::from_secs(5);
+/// Refused queries (HTTP 403/429, DNS REFUSED) within `REFUSAL_WINDOW` that
+/// make Automatic DNS drop the resolver for the rest of the connection: it is
+/// rate-limiting or blocking this VPN exit, as happens on shared exits.
+const REFUSAL_LIMIT: u32 = 5;
+const REFUSAL_WINDOW: Duration = Duration::from_secs(10);
 /// Time between comparisons while no resolver answers.
 pub(crate) const RESELECT_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Whether the selected resolver still answers.
-struct Health { failures: AtomicU32, last_answer: Mutex<Instant> }
+struct Health { failures: AtomicU32, last_answer: Mutex<Instant>, refusals: Mutex<(Instant, u32)> }
 
 impl Health {
-    fn new() -> Self { Self { failures: AtomicU32::new(0), last_answer: Mutex::new(Instant::now()) } }
+    fn new() -> Self {
+        Self { failures: AtomicU32::new(0), last_answer: Mutex::new(Instant::now()), refusals: Mutex::new((Instant::now(), 0)) }
+    }
+    fn refused(&self) {
+        let mut refusals = self.refusals.lock().unwrap();
+        if refusals.0.elapsed() >= REFUSAL_WINDOW { *refusals = (Instant::now(), 0); }
+        refusals.1 += 1;
+    }
+    fn refusing(&self) -> bool {
+        let refusals = self.refusals.lock().unwrap();
+        refusals.1 >= REFUSAL_LIMIT && refusals.0.elapsed() < REFUSAL_WINDOW
+    }
     fn answered(&self) {
         self.failures.store(0, Ordering::Relaxed);
         *self.last_answer.lock().unwrap() = Instant::now();
@@ -260,6 +277,9 @@ impl Selection {
 }
 pub struct Forwarder {
     selection: Arc<RwLock<Option<Selection>>>,
+    /// Resolvers Automatic DNS stopped using on this connection because
+    /// they refused its queries.
+    excluded: Mutex<Vec<&'static str>>,
     generation: AtomicU64,
     stats: Arc<Stats>,
 }
@@ -275,6 +295,29 @@ impl Forwarder {
     /// Probes each eligible resolver through the tunnel, then installs the
     /// winner with its warmed connection pool.
     pub(crate) fn select(&self, device: &'static str, mode: &str) -> Result<UpstreamStatus, String> {
+        self.excluded.lock().unwrap().clear();
+        self.select_from(device, mode, &[])
+    }
+
+    /// Compares resolvers again for a stalled Automatic DNS selection. A
+    /// resolver that kept refusing is left out for the rest of the connection,
+    /// unless no other one is eligible.
+    pub(crate) fn reselect(&self, device: &'static str, mode: &str) -> Result<UpstreamStatus, String> {
+        let refusing = self.selection.read().unwrap().as_ref()
+            .filter(|selected| selected.health.refusing()).and_then(|selected| selected.automatic_resolver);
+        let mut excluded = self.excluded.lock().unwrap().clone();
+        if let Some(resolver) = refusing {
+            if !excluded.contains(&resolver) { excluded.push(resolver); }
+        }
+        let result = match self.select_from(device, mode, &excluded) {
+            Err(error) if error == NO_CANDIDATES => { excluded.clear(); self.select_from(device, mode, &[]) }
+            result => result,
+        };
+        *self.excluded.lock().unwrap() = excluded;
+        result
+    }
+
+    fn select_from(&self, device: &'static str, mode: &str, excluded: &[&str]) -> Result<UpstreamStatus, String> {
         let transport = transport(mode).ok_or("Invalid DNS mode.")?;
         // Through Proton Stealth, HTTP/2 avoids a stalled QUIC handshake over TCP.
         let (protocol, fallback) = if transport.fallback && matches!(transport.protocol, ProtocolKind::H3) && crate::gota::over_stealth() {
@@ -284,9 +327,11 @@ impl Forwarder {
         };
         let ipv6 = crate::openvpn::active().is_none();
         let query = example_query();
+        let candidates: Vec<_> = RESOLVERS.iter().copied()
+            .filter(|resolver| transport.compatible(resolver) && !excluded.contains(&resolver.id)).collect();
+        if candidates.is_empty() { return Err(NO_CANDIDATES.into()); }
         let (resolver, upstream) = crate::control_http::runtime()?.block_on(async {
-            let mut pending: FuturesUnordered<_> = RESOLVERS.iter().copied()
-                .filter(|resolver| transport.compatible(resolver))
+            let mut pending: FuturesUnordered<_> = candidates.into_iter()
                 .map(|resolver| {
                     let query = &query;
                     async move {
@@ -319,18 +364,22 @@ impl Forwarder {
     }
 
     /// True when Automatic DNS should compare resolvers again: the one it
-    /// picked has stopped answering (an outage, or it started refusing this
-    /// VPN exit). A fixed resolver already retries its other addresses and
+    /// picked has stopped answering (an outage) or keeps refusing this VPN
+    /// exit (rate limiting). A fixed resolver already retries its other addresses and
     /// protocol on every query, so a new comparison would not help it.
     pub(crate) fn stalled(&self) -> bool {
         self.selection.read().unwrap().as_ref()
-            .is_some_and(|selected| selected.automatic_resolver.is_some() && selected.health.stalled())
+            .is_some_and(|selected| selected.automatic_resolver.is_some()
+                && (selected.health.stalled() || selected.health.refusing()))
     }
 
     pub(crate) fn status(&self) -> Option<UpstreamStatus> {
         self.selection.read().unwrap().as_ref().map(Selection::status)
     }
-    pub fn clear(&self) { *self.selection.write().unwrap()=None; }
+    pub fn clear(&self) {
+        *self.selection.write().unwrap() = None;
+        self.excluded.lock().unwrap().clear();
+    }
     pub fn start() -> Result<Self,String> {
         let selection=Arc::new(RwLock::new(None::<Selection>));
         let socket = Arc::new(bind_udp(ADDRESS).map_err(|e| format!("Could not bind DNS UDP: {e}"))?);
@@ -373,7 +422,7 @@ impl Forwarder {
                             *last=Some(Instant::now());
                         }
                         stats.errors.fetch_add(1, Ordering::Relaxed);
-                        chosen.health.failed();
+                        if crate::dns_transport::is_refusal(&error) { chosen.health.refused(); } else { chosen.health.failed(); }
                         error_reply(&job.query, false)
                     }
                 };
@@ -409,7 +458,7 @@ impl Forwarder {
                 Err(_) => break,
             }
         });
-        Ok(Self {selection,generation:AtomicU64::new(0),stats})
+        Ok(Self {selection,excluded:Mutex::new(Vec::new()),generation:AtomicU64::new(0),stats})
     }
 }
 
@@ -508,6 +557,18 @@ mod tests {
         *health.last_answer.lock().unwrap() -= STALL_TIME;
         for _ in 1..STALL_FAILURES { health.failed(); }
         assert!(!health.stalled(), "fewer failures than the limit");
+    }
+
+    #[test] fn a_burst_of_refusals_marks_the_resolver_as_refusing() {
+        let health = Health::new();
+        for _ in 1..REFUSAL_LIMIT { health.refused(); }
+        assert!(!health.refusing());
+        health.refused();
+        assert!(health.refusing());
+        health.refusals.lock().unwrap().0 -= REFUSAL_WINDOW;
+        assert!(!health.refusing(), "old refusals expire");
+        health.refused();
+        assert!(!health.refusing());
     }
 
     #[test] fn edns_udp_budget_is_bounded() {
