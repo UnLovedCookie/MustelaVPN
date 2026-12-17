@@ -21,7 +21,8 @@ fn main() {
     let prefix = key.trim_start_matches("DEP_").trim_end_matches("_INCLUDE").to_ascii_lowercase();
     println!("cargo:rustc-env=MUSTELA_AWS_LC_PREFIX={prefix}_");
     let include = PathBuf::from(include);
-    let source = aws_lc_source();
+    let version = prefix.trim_start_matches("aws_lc_").replace('_', ".");
+    let source = aws_lc_source(&version);
     let ssl = source.join("ssl");
     println!("cargo:rerun-if-changed={}", ssl.display());
 
@@ -77,16 +78,26 @@ fn main() {
     }
 }
 
-/// AWS-LC's source tree inside the aws-lc-sys package, found with `cargo metadata`.
-fn aws_lc_source() -> PathBuf {
+/// AWS-LC's source tree inside the aws-lc-sys package: in Cargo's registry
+/// when it is there, otherwise wherever `cargo metadata` says the package is.
+fn aws_lc_source(version: &str) -> PathBuf {
+    let home = env::var_os("CARGO_HOME").map(PathBuf::from)
+        .or_else(|| env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|home| PathBuf::from(home).join(".cargo")));
+    let registry = home.map(|home| home.join("registry").join("src"));
+    let found = registry.and_then(|registry| fs::read_dir(registry).ok()).into_iter().flatten().flatten()
+        .map(|index| index.path().join(format!("aws-lc-sys-{version}")).join("aws-lc"))
+        .find(|source| source.join("ssl").is_dir());
+    if let Some(source) = found { return source; }
+    // `--offline` would need every dev-dependency downloaded, which a plain
+    // build doesn't do; this path is only for vendored or git sources.
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("Cargo.toml");
-    let output = Command::new(cargo).args(["metadata", "--format-version", "1", "--offline", "--manifest-path"])
+    let output = Command::new(cargo).args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(&manifest).output().expect("could not run cargo metadata");
     assert!(output.status.success(), "cargo metadata failed: {}", String::from_utf8_lossy(&output.stderr));
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).expect("invalid cargo metadata");
     let package = metadata["packages"].as_array().unwrap().iter()
-        .find(|package| package["name"] == "aws-lc-sys").expect("aws-lc-sys is not a dependency");
+        .find(|package| package["name"] == "aws-lc-sys" && package["version"] == version).expect("aws-lc-sys is not a dependency");
     let source = Path::new(package["manifest_path"].as_str().unwrap()).parent().unwrap().join("aws-lc");
     assert!(source.join("ssl").is_dir(), "no AWS-LC sources at {}", source.display());
     source
