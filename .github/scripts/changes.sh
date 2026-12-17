@@ -18,8 +18,7 @@ area() { # name, path regex
   echo "$1=$hit" | tee -a "$GITHUB_OUTPUT"
 }
 area rust      '^(core/|Cargo\.)'
-area ui        '^(ui/|CMakeLists\.txt)'
-area transport '^(transport/|CMakeLists\.txt|packaging/cmake/)'
-area tunnel    '^(core/|transport/|ui/openvpn3|ui/service_main|packaging/cmake/|tests/|CMakeLists\.txt|Cargo\.)'
-area diagnostics '^(ui/diagnostics|tests/|CMakeLists\.txt)'
+area ui        '^(ui/|core/|Cargo\.|CMakeLists\.txt|packaging/cmake/Rust)'
+area engines   '^(packaging/engines\.rs|core/src/json\.rs|CMakeLists\.txt|packaging/cmake/)'
+area tunnel    '^(core/|service/|packaging/cmake/|tests/|CMakeLists\.txt|Cargo\.)'
 area install   '^(packaging/|CMakeLists\.txt|install\.sh|uninstall\.sh)'

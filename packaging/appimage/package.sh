@@ -19,8 +19,7 @@ download_tool AppImage/type2-runtime 657374641 runtime-x86_64 \
 
 appdir=$tools/AppDir
 share=$appdir/usr/share/mustela
-plugins=$appdir/usr/plugins
-install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib" "$plugins/platforms"
+install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib"
 install -m 0755 uninstall.sh "$share/"
 install -m 0755 packaging/dns-routing-install.sh "$share/packaging/"
 install -m 0644 packaging/mustela.service "$share/packaging/"
@@ -32,17 +31,8 @@ install -m 0755 packaging/appimage/AppRun "$appdir/"
 ln -s usr/share/mustela/mustela.desktop "$appdir/mustela.desktop"
 ln -s mustela.png "$appdir/.DirIcon"
 
-qt_plugins=$(qmake6 -query QT_INSTALL_PLUGINS)
-install -m 0644 "$qt_plugins/platforms/libqoffscreen.so" "$qt_plugins/platforms/libqxcb.so" "$plugins/platforms/"
-for plugin in "$qt_plugins/platforms"/libqwayland*.so; do
-    install -m 0644 "$plugin" "$plugins/platforms/"
-done
-for group in wayland-decoration-client wayland-graphics-integration-client wayland-shell-integration; do
-    if [ -d "$qt_plugins/$group" ]; then cp -R "$qt_plugins/$group" "$plugins/"; fi
-done
-
+# The egui desktop loads the host's OpenGL, X11 and Wayland libraries at run time.
 ldd "$appdir/usr/bin/mustela" > "$tools/libraries"
-find "$plugins" -type f -name '*.so' -exec ldd '{}' ';' >> "$tools/libraries"
 copy_dependencies() {
     libraries=$1 destination=$2
     if grep '=> not found' "$libraries"; then
@@ -61,19 +51,17 @@ copy_dependencies "$tools/libraries" "$appdir/usr/lib"
 
 service_layout=$tools/service
 install -d "$service_layout/lib"
-install -m 0755 build/mustela-service "$service_layout/"
+install -m 0755 build/mustela-service packaging/dns-routing-install.sh "$service_layout/"
+mv -- "$service_layout/dns-routing-install.sh" "$service_layout/install-service"
+install -m 0644 packaging/mustela.service "$service_layout/"
 ldd "$service_layout/mustela-service" > "$tools/service-libraries"
-if grep -q 'libQt' "$tools/service-libraries"; then
-    echo 'The headless service unexpectedly links Qt.' >&2
-    exit 1
-fi
 copy_dependencies "$tools/service-libraries" "$service_layout/lib"
 test "$("$service_layout/mustela-service" --version)" = "$version"
 
 mkdir -p dist
 image=MustelaVPN-v$version-x86_64.AppImage
 service=MustelaService-v$version-x86_64.tar.gz
-tar -C "$service_layout" -czf "dist/$service" mustela-service lib
+tar -C "$service_layout" -czf "dist/$service" mustela-service install-service mustela.service lib
 install -m 0644 "dist/$service" "$share/service.tar.gz"
 # Embed zsync update information so AppImageUpdate and similar tools can fetch only changed blocks
 # from the latest GitHub release. appimagetool writes the .zsync file when zsyncmake is available.
@@ -90,7 +78,7 @@ if [ -n "${CI-}" ] && [ ! -s "dist/$image.zsync" ]; then
     exit 1
 fi
 (cd dist && sha256sum "$image" > "$image.sha256" && sha256sum "$service" > "$service.sha256")
-QT_QPA_PLATFORM=offscreen "dist/$image" --smoke-test
+"dist/$image" --smoke-test
 "dist/$image" --uninstall --audit
 # Exercise the installed service execution mode without changing the runner's network.
 sudo unshare --mount --net --propagation private sh -eu -c '
@@ -102,4 +90,4 @@ sudo unshare --mount --net --propagation private sh -eu -c '
 fixture="$tools/desktop launcher"
 mkdir "$fixture"
 ln -s -- "$(realpath "dist/$image")" "$fixture/mustela"
-QT_QPA_PLATFORM=offscreen "$fixture/mustela" --smoke-test
+"$fixture/mustela" --smoke-test

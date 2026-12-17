@@ -172,7 +172,24 @@ pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
 
 /// Windows has no socket marks. The kill switch identifies service sockets
 /// by the service executable instead, so marking is not needed.
+/// Windows names its time zones differently and ships no zone table, so
+/// Automatic server choice falls back to timing and provider hints there.
+pub(crate) fn time_zone() -> Option<String> { None }
+/// Windows keeps one set of learned protocol results for every network.
+pub(crate) fn network_id() -> Option<String> { None }
 pub(crate) fn mark_socket(_: socket2::SockRef<'_>, _: u32) -> io::Result<()> { Ok(()) }
+
+/// Windows chooses congestion control per TCP template for the whole system
+/// (`netsh int tcp set supplemental`), not per socket, so sockets keep it.
+pub(crate) fn use_bbr(_: socket2::SockRef<'_>) {}
+
+/// Gives a tunnel's UDP socket room for bursts. Windows starts UDP sockets
+/// with 64 KiB, which overflows at a few dozen Mbit/s of tunnel traffic.
+/// Failure leaves the default.
+pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
+    let _ = socket.set_recv_buffer_size(super::UDP_BUFFER);
+    let _ = socket.set_send_buffer_size(super::UDP_BUFFER);
+}
 
 /// Sends a socket's traffic out of the named adapter.
 pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, ipv6: bool) -> io::Result<()> {
@@ -186,3 +203,8 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, ipv6: bool
 
 /// The Windows service control handler ends the loop instead of a signal.
 pub(crate) fn install_stop_handler(_: extern "C" fn(i32)) -> Result<(), String> { Ok(()) }
+
+/// The Windows installer updates the service together with the desktop.
+pub(crate) fn start_service_update(_: &Path, _: &str) -> Result<(), String> {
+    Err("The Windows installer updates the Mustela VPN service.".into())
+}

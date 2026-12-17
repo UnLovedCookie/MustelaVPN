@@ -65,6 +65,17 @@ fn best_route(destination: IpAddr) -> Option<MIB_IPFORWARD_ROW2> {
     (code == NO_ERROR).then_some(route)
 }
 
+/// The alias of the interface Windows would use for a destination now.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn route_alias(destination: IpAddr) -> Option<String> {
+    let route = best_route(destination)?;
+    let mut alias = [0u16; 257];
+    (unsafe { ConvertInterfaceLuidToAlias(&route.InterfaceLuid, alias.as_mut_ptr(), alias.len()) } == NO_ERROR).then(|| {
+        let length = alias.iter().position(|c| *c == 0).unwrap_or(alias.len());
+        String::from_utf16_lossy(&alias[..length])
+    })
+}
+
 /// True when the system route to `destination` leaves through `alias`.
 pub(crate) fn routes_via(alias: &str, destination: IpAddr) -> bool {
     let (Some(tunnel), Some(route)) = (luid(alias), best_route(destination)) else { return false; };
@@ -141,7 +152,7 @@ pub(crate) fn configure(alias: &str, mtu: u16, addresses: &[IpNetwork]) -> Resul
         row.InterfaceLuid = tunnel;
         check(unsafe { GetIpInterfaceEntry(&mut row) }, "Reading the tunnel interface")?;
         row.NlMtu = mtu.into();
-        row.UseAutomaticMetric = false;
+        row.UseAutomaticMetric = 0;
         row.Metric = 0;
         // Windows rejects SetIpInterfaceEntry for IPv4 with a site prefix.
         if family == AF_INET { row.SitePrefixLength = 0; }
@@ -201,11 +212,25 @@ impl Routes {
             if unsafe { route.InterfaceLuid.Value == tunnel.Value } {
                 return Err("The VPN endpoint already routes through the tunnel.".into());
             }
+            // Inside an entry layer the endpoint already routes through the
+            // layer's adapter, which must keep carrying it.
+            if luid(crate::LAYER_TUNNEL).is_some_and(|layer| unsafe { route.InterfaceLuid.Value == layer.Value }) { continue; }
             let host = if endpoint.is_ipv4() { 32 } else { 128 };
             self.add(route_row(route.InterfaceLuid, *endpoint, host, Some(route.NextHop)))?;
         }
         for (network, prefix) in [("0.0.0.0", 1), ("128.0.0.0", 1), ("::", 1), ("8000::", 1)] {
             self.add(route_row(tunnel, network.parse().unwrap(), prefix, None))?;
+        }
+        Ok(())
+    }
+
+    /// Sends only `addresses` through the tunnel, for an entry layer that
+    /// carries another VPN. With metric 0 on a metric-0 adapter these host
+    /// routes win over the ones the next VPN adds through the physical network.
+    pub(crate) fn tunnel_only(&mut self, alias: &str, addresses: &[Ipv4Addr]) -> Result<(), String> {
+        let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
+        for address in addresses {
+            self.add(route_row(tunnel, IpAddr::V4(*address), 32, None))?;
         }
         Ok(())
     }

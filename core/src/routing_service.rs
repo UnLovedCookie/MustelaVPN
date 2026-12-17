@@ -10,6 +10,8 @@ const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-service.conf";
 #[cfg(unix)]
 const CONFIG: &str = "# Mustela VPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/mustela-dns-version";
+/// The last DNS setup failure: connection id, mode, message.
+pub const DNS_ERROR: &str = "/run/mustela-dns-error";
 static RESOLVER_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Set when a request may have started or stopped a tunnel, so the service
 /// loop applies DNS at once instead of on its next poll.
@@ -27,7 +29,8 @@ fn wait_for_change(limit: Duration) {
 struct Selection { uuid: String, device: &'static str, mode: String }
 
 fn selected(r: &System) -> Option<Selection> {
-    let wireguard = crate::gota::active().map(|(provider, uuid, mode)| {
+    // An entry layer carries only the next VPN, whose session owns DNS.
+    let wireguard = crate::gota::active().filter(|_| !crate::gota::layered()).map(|(provider, uuid, mode)| {
         Selection { uuid, mode, device: provider.interface() }
     });
     wireguard.or_else(|| crate::masque::active().map(|(uuid, mode)| {
@@ -74,13 +77,14 @@ pub fn cleanup() -> Result<(),String> {
         if restored().unwrap_or(true) { return Ok(()); }
     }
     if reload(&System).is_ok() {
-        for _ in 0..12 {
+        // resolved applies a HUP within tens of milliseconds, so check often.
+        for _ in 0..36 {
             match restored() {
                 Ok(true) => return Ok(()),
                 Ok(false) => {},
                 Err(_) => break,
             }
-            thread::sleep(Duration::from_millis(60));
+            thread::sleep(Duration::from_millis(20));
         }
     }
     checked(&System, "systemctl", &["restart", "systemd-resolved"], 20)?;
@@ -102,12 +106,26 @@ fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
     Ok(owned)
 }
 
+fn publish_status(choice: &Selection, upstream: dns::UpstreamStatus) -> Result<(), String> {
+    let mut status = format!("{}\n{}\n", choice.uuid, choice.mode);
+    if let Some(winner) = upstream.resolver {
+        status.push_str(winner);
+        status.push('\n');
+    }
+    status.push_str(&format!("protocol={}\n", upstream.protocol));
+
+    // A desktop poll must see either the old status or the complete new one.
+    let path = crate::sys::path(STATUS);
+    let temporary = path.with_extension("tmp");
+    fs::write(&temporary, status).and_then(|()| fs::rename(temporary, path))
+        .map_err(|error| error.to_string())
+}
+
 #[cfg(unix)]
-fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
+fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dns::UpstreamStatus, String> {
     catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)?;
-    resolver.select(choice.device,&choice.mode)?;
     let result=(|| {
-        resolver.probe()?;
+        let upstream = resolver.select(choice.device, &choice.mode)?;
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
         if selected(r).as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
@@ -126,13 +144,13 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<()
         }
         fs::write(OVERRIDE,CONFIG).map_err(|e|e.to_string())?;
         reload(r)?;
-        for _ in 0..10 {
+        for _ in 0..50 {
             let current=checked(r,"resolvectl",&["dns"],5)?;
             if current.lines().any(|line|line.strip_prefix("Global:").is_some_and(|v|v.trim()==dns::ADDRESS)) {
-                fs::write(crate::sys::path(STATUS),format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())?;
-                return Ok(());
+                publish_status(choice, upstream)?;
+                return Ok(upstream);
             }
-            thread::sleep(Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(20));
         }
         Err("systemd-resolved did not apply the service DNS listener.".into())
     })();
@@ -161,16 +179,16 @@ pub fn cleanup() -> Result<(),String> {
 }
 
 #[cfg(windows)]
-fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<(),String> {
-    resolver.select(choice.device,&choice.mode)?;
+fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dns::UpstreamStatus, String> {
     let result=(|| {
-        resolver.probe()?;
+        let upstream = resolver.select(choice.device, &choice.mode)?;
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
         if selected(r).as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
         }
         crate::sys::dns::route_all(&[forwarder_ip()])?;
-        fs::write(crate::sys::path(STATUS),format!("{}\n{}\n",choice.uuid,choice.mode)).map_err(|e|e.to_string())
+        publish_status(choice, upstream)?;
+        Ok(upstream)
     })();
     if result.is_err() {
         let _=cleanup();
@@ -208,9 +226,10 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
 
 pub fn recover_network() -> Result<(), String> {
     crate::gota::recover();
+    crate::masque::recover();
     #[cfg(windows)]
     if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
-    let links = remove_orphan_link(crate::TUNNEL);
+    let links = remove_orphan_link(crate::TUNNEL).and(remove_orphan_link(crate::LAYER_TUNNEL));
     let tunnels = stop_tunnels();
     let dns = cleanup();
     let firewall = kill_switch::restore();
@@ -237,8 +256,8 @@ pub fn serve() -> Result<(),String> {
         // connect would find the name taken. No tunnel runs yet, so any
         // Wintun adapter with the tunnel's name is stale.
         // Wintun renames a stale adapter aside when a tunnel needs its name.
-        let names = std::iter::once(crate::TUNNEL.to_owned())
-            .chain((1..=3).map(|n| format!("{} {n}", crate::TUNNEL)));
+        let names = [crate::TUNNEL, crate::LAYER_TUNNEL].into_iter().flat_map(|tunnel|
+            std::iter::once(tunnel.to_owned()).chain((1..=3).map(move |n| format!("{tunnel} {n}"))));
         for name in names {
             match crate::sys::remove_stale_tunnel(&name) {
                 Ok(true) => eprintln!("Mustela VPN: removed stale adapter {name} at startup"),
@@ -251,10 +270,12 @@ pub fn serve() -> Result<(),String> {
     recover_network()?;
     let mut resolver: Option<dns::Forwarder> = None;
     crate::wireguard::refresh_profile_status()?;
-    let firewall=kill_switch::start(&STOP)?;
+    let firewall=crate::control::start(&STOP)?;
     fs::write(crate::sys::path(VERSION),env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
     let result=(|| {
         let mut active: Option<Selection>=None;
+        let mut published = None;
+        let mut reselected: Option<Instant> = None;
         let mut previous_error=String::new();
         let mut reported_queries=0;
         let mut last_report=Instant::now();
@@ -272,25 +293,50 @@ pub fn serve() -> Result<(),String> {
                 }
                 if let Some(resolver) = &resolver { resolver.clear(); }
                 active=None;
+                published = None;
                 if let Some(choice)=requested {
                     let setup = (|| {
                         if resolver.is_none() { resolver=Some(dns::Forwarder::start()?); }
                         activate(&r,&choice,resolver.as_ref().unwrap())
                     })();
                     match setup {
-                        Ok(()) => {
+                        Ok(upstream) => {
+                            published = Some(upstream);
                             eprintln!("Mustela VPN DNS applied on {} ({})",choice.device,choice.mode);
+                            let _ = fs::remove_file(crate::sys::path(DNS_ERROR));
                             previous_error.clear();
                             active=Some(choice);
                         }
+                        // The tunnel changed while DNS was set up, as when a
+                        // connect follows a disconnect at once: set up for the
+                        // new one on the next pass instead of reporting an
+                        // error and pausing 2 s.
+                        Err(_) if selected(&r) != Some(choice.clone()) => continue,
                         Err(error) => {
-                            fs::write(crate::sys::path("/run/mustela-dns-error"),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
+                            fs::write(crate::sys::path(DNS_ERROR),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
                             // The next pass cleans up again before retrying.
                             if let Err(error) = cleanup() { if cfg!(unix) { return Err(error); } }
                             if error!=previous_error {eprintln!("Mustela VPN DNS setup failed: {error}"); previous_error=error;}
                             thread::sleep(Duration::from_secs(2));
                         }
                     }
+                }
+            }
+            // Automatic DNS compares resolvers again when its pick stops
+            // answering, instead of failing every lookup until a reconnect.
+            if let (Some(choice), Some(forwarder)) = (active.as_ref(), resolver.as_ref()) {
+                if forwarder.stalled() && reselected.is_none_or(|time| time.elapsed() >= dns::RESELECT_INTERVAL) {
+                    reselected = Some(Instant::now());
+                    match forwarder.select(choice.device, &choice.mode) {
+                        Ok(upstream) => eprintln!("Mustela VPN DNS: resolver stopped answering, now using {} over {}",
+                            upstream.resolver.unwrap_or("the same resolver"), upstream.protocol),
+                        Err(error) => eprintln!("Mustela VPN DNS: resolver stopped answering and no other answered: {error}"),
+                    }
+                }
+            }
+            if let (Some(choice), Some(upstream)) = (active.as_ref(), resolver.as_ref().and_then(dns::Forwarder::status)) {
+                if published != Some(upstream) && publish_status(choice, upstream).is_ok() {
+                    published = Some(upstream);
                 }
             }
             if last_report.elapsed() >= Duration::from_secs(30) {
@@ -303,7 +349,7 @@ pub fn serve() -> Result<(),String> {
         Ok::<(),String>(())
     })();
     let stopping=STOP.swap(true,Ordering::Relaxed);
-    if let Some(handle)=firewall { kill_switch::stop(handle); }
+    if let Some(handle)=firewall { crate::control::stop(handle); }
     let restored = cleanup();
     if let Some(resolver) = &resolver { resolver.clear(); }
     let _ = fs::remove_file(crate::sys::path(VERSION));

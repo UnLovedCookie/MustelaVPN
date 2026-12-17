@@ -3,26 +3,29 @@
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
 use base64::Engine as _;
-#[cfg(unix)]
-use gotatun::device::DefaultDeviceTransports;
 use gotatun::{device::{Device, Peer}, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
 use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
 
 pub(crate) const STATUS: &str = "/run/mustela-wireguard-status";
+/// Present while the WireGuard tunnel is the entry layer of another VPN.
+const LAYER: &str = "/run/mustela-wireguard-layer";
+/// An entry layer's MTU, the same as the MASQUE layer's, so an exit VPN fits inside it.
+const LAYER_MTU: u16 = 1280;
+/// Cloudflare addresses the egress probe uses. An entry layer routes them
+/// too, so the probe can confirm the layer works.
+const PROBE: [std::net::Ipv4Addr; 2] = [std::net::Ipv4Addr::new(104, 16, 123, 96), std::net::Ipv4Addr::new(104, 16, 124, 96)];
 #[cfg(unix)] const TABLE: &str = "42427";
-#[cfg(unix)] const MARK: &str = "42427";
+#[cfg(unix)] pub(crate) const MARK: &str = "42427";
 #[cfg(unix)] const PRIORITY: &str = "11027";
 #[cfg(unix)] const PROTOCOL: &str = "187";
 // Windows has no policy routing; the tunnel gets half-default routes instead.
 #[cfg(windows)] use crate::sys::net::Routes;
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
-#[cfg(unix)]
-type Transports = DefaultDeviceTransports;
-#[cfg(windows)]
-type Transports = (crate::sys::udp::Factory, TunDevice, TunDevice);
+/// The outer transport is plain UDP, or Proton Stealth (WireGuard over TLS).
+type Transports = (crate::stealth::Factory, TunDevice, TunDevice);
 
 struct Session {
     runtime: tokio::runtime::Runtime,
@@ -34,7 +37,9 @@ struct Session {
     adapter: std::sync::Arc<wintun_bindings::Adapter>,
 }
 
-pub fn active() -> Option<(Provider, String, String)> {
+pub fn active() -> Option<(Provider, String, String)> { active_status() }
+
+fn active_status() -> Option<(Provider, String, String)> {
     let status = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
     let mut fields = status.split_ascii_whitespace();
     let provider = Provider::from_id(fields.next()?)?;
@@ -46,53 +51,137 @@ pub fn active() -> Option<(Provider, String, String)> {
     Some((provider, uuid.into(), mode.into()))
 }
 
+/// True while the WireGuard tunnel carries only another VPN's connection.
+pub fn layered() -> bool {
+    active().is_some() && crate::sys::path(LAYER).is_file()
+}
+
+/// True while that entry layer is Proton Stealth.
+pub fn layered_stealth() -> bool {
+    layered() && fs::read_to_string(crate::sys::path(LAYER)).is_ok_and(|text| text.lines().any(|line| line == "stealth"))
+}
+
+/// True while a tunnel runs over Proton Stealth, as the VPN or as its entry
+/// layer: every packet then crosses a TCP connection.
+pub fn over_stealth() -> bool {
+    active().is_some_and(|(provider, _, _)| crate::wireguard::stealth(provider))
+}
+
+/// Policy routes for a tunnel: a routing table that sends everything to the
+/// tunnel, and the rules that select it. The WireGuard tunnel and the MASQUE
+/// entry layer each use their own table and priority, so both can run at once.
 #[cfg(unix)]
-#[derive(Default)]
-struct Routes { families: Vec<&'static str> }
+pub(crate) struct Routes { rules: Vec<Vec<String>>, table: &'static str, priority: &'static str }
+
+#[cfg(unix)]
+impl Default for Routes {
+    fn default() -> Self { Self::with(TABLE, PRIORITY) }
+}
 
 #[cfg(unix)]
 impl Routes {
-    fn add(&mut self, family: &'static str, interface: &str) -> Result<(), String> {
+    pub(crate) fn with(table: &'static str, priority: &'static str) -> Self { Self { rules: Vec::new(), table, priority } }
+
+    fn claim(&self, family: &'static str, interface: &str, options: &[&str]) -> Result<(), String> {
+        let (table, priority) = (self.table, self.priority);
         let rules = checked(&System, "ip", &[family, "rule", "show"], 4)?;
-        if rules.lines().any(|line| line.split(':').next() == Some(PRIORITY)) {
-            return Err(format!("WireGuard routing priority {PRIORITY} is in use ({family})."));
+        if rules.lines().any(|line| line.split(':').next() == Some(priority)) {
+            return Err(format!("Tunnel routing priority {priority} is in use ({family})."));
         }
         let existing = checked(&System, "ip", &[family, "route", "show", "table", "all"], 4)?;
         if existing.lines().any(|line| line.split_whitespace().zip(line.split_whitespace().skip(1))
-            .any(|pair| pair == ("table", TABLE))) {
-            return Err(format!("WireGuard routing table {TABLE} is in use ({family})."));
+            .any(|pair| pair == ("table", table))) {
+            return Err(format!("Tunnel routing table {table} is in use ({family})."));
         }
-        // Only unmarked traffic enters the tunnel. GotaTun marks its UDP
-        // socket, so its own transport always follows the physical network.
-        checked(&System, "ip", &[family, "route", "add", "default", "dev", interface, "table", TABLE], 4)?;
-        checked(&System, "ip", &[family, "rule", "add", "priority", PRIORITY, "not", "fwmark",
-            MARK, "lookup", TABLE, "protocol", PROTOCOL], 4)?;
-        self.families.push(family);
+        let mut args = vec![family, "route", "add", "default", "dev", interface, "table", table];
+        args.extend_from_slice(options);
+        checked(&System, "ip", &args, 4).map(drop)
+    }
+
+    fn rule(&mut self, family: &'static str, selector: &[&str]) -> Result<(), String> {
+        let mut args: Vec<String> = [family, "rule", "add", "priority", self.priority].iter().map(|v| v.to_string()).collect();
+        args.extend(selector.iter().map(|v| v.to_string()));
+        args.extend(["lookup", self.table, "protocol", PROTOCOL].iter().map(|v| v.to_string()));
+        checked(&System, "ip", &args.iter().map(String::as_str).collect::<Vec<_>>(), 4)?;
+        args[2] = "del".into();
+        self.rules.push(args);
         Ok(())
     }
+
+    fn add(&mut self, family: &'static str, interface: &str, options: &[&str]) -> Result<(), String> {
+        self.claim(family, interface, options)?;
+        // Only unmarked traffic enters the tunnel. GotaTun marks its UDP
+        // socket, so its own transport always follows the physical network.
+        self.rule(family, &["not", "fwmark", MARK])
+    }
+
+    /// An entry layer carries only the listed addresses: the next VPN's
+    /// servers and the egress probe. Its rules come before the main table,
+    /// so they also win over the host routes the next VPN adds for its servers.
+    pub(crate) fn add_layer(&mut self, interface: &str, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
+        self.claim("-4", interface, &[])?;
+        for address in addresses {
+            // `not` would invert the whole rule, so these match by address
+            // alone. The layer's own server is never in the list.
+            self.rule("-4", &["to", &format!("{address}/32")])?;
+        }
+        Ok(())
+    }
+
+    /// Stops routing `addresses` into the entry layer.
+    pub(crate) fn remove_layer(&mut self, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
+        let targets: Vec<String> = addresses.iter().map(|address| format!("{address}/32")).collect();
+        let mut kept = Vec::new();
+        for args in std::mem::take(&mut self.rules) {
+            if args.windows(2).any(|pair| pair[0] == "to" && targets.contains(&pair[1])) {
+                checked(&System, "ip", &args.iter().map(String::as_str).collect::<Vec<_>>(), 4)?;
+            } else { kept.push(args); }
+        }
+        self.rules = kept;
+        Ok(())
+    }
+}
+
+/// Addresses an entry layer carries only until its own check passes: the
+/// egress probe's and Proton's connectivity check's. Left in place they would
+/// send the exit VPN's encrypted DNS (Quad9, Google) into the entry, where
+/// Proton refuses it (rcode 5) and which would see the lookups.
+#[cfg(unix)]
+fn probe_only() -> Vec<std::net::Ipv4Addr> {
+    PROBE.into_iter().chain(crate::wireguard::PROTON_LAYER_ROUTES)
+        .filter(|address| *address != std::net::Ipv4Addr::new(10, 2, 0, 1)).collect()
 }
 
 #[cfg(unix)]
 impl Drop for Routes {
     fn drop(&mut self) {
-        for family in self.families.drain(..) { remove_rule(family); }
+        for args in self.rules.drain(..) {
+            if let Err(error) = checked(&System, "ip", &args.iter().map(String::as_str).collect::<Vec<_>>(), 4) {
+                if !error.contains("No such file") {
+                    eprintln!("Mustela VPN WireGuard route cleanup: {error}");
+                }
+            }
+        }
     }
 }
 
+/// Removes every rule at a tunnel's priority, as left by a service that stopped.
 #[cfg(unix)]
-fn remove_rule(family: &str) {
-    if let Err(error) = checked(&System, "ip", &[family, "rule", "del", "priority", PRIORITY,
-        "not", "fwmark", MARK, "lookup", TABLE, "protocol", PROTOCOL], 4) {
-        if !error.contains("No such file") {
-            eprintln!("Mustela VPN WireGuard route cleanup ({family}): {error}");
-        }
+pub(crate) fn remove_rules(family: &str, priority: &str) {
+    for _ in 0..256 {
+        if checked(&System, "ip", &[family, "rule", "del", "priority", priority], 4).is_err() { break; }
     }
 }
 
 pub fn recover() {
     #[cfg(unix)]
-    for family in ["-4", "-6"] { remove_rule(family); }
+    for family in ["-4", "-6"] { remove_rules(family, PRIORITY); }
+    // The tunnel's own routes went with its device; only the IPv6
+    // unreachable route that `refuse_dead_ipv6` may add has none.
+    #[cfg(unix)]
+    let _ = checked(&System, "ip", &["-6", "route", "flush", "table", TABLE], 4);
     let _ = fs::remove_file(crate::sys::path(STATUS));
+    let _ = fs::remove_file(crate::sys::path(LAYER));
 }
 
 fn key(encoded: &str) -> Result<[u8; 32], String> {
@@ -105,12 +194,42 @@ fn profile_value<'a>(profile: &'a str, field: &str) -> Option<&'a str> {
         .find_map(|(name, value)| (name.trim() == field).then(|| value.trim()))
 }
 
+/// `wireguard <provider> <mode>`: a WireGuard tunnel for all traffic.
 pub fn start(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
     let provider = fields.next().and_then(Provider::from_id).ok_or("Invalid WireGuard provider")?;
     let mode = fields.next().ok_or("Missing WireGuard DNS mode")?;
     if mode != "default" && !dns::valid_mode(mode) { return Err("Invalid WireGuard DNS mode".into()); }
     if fields.next().is_some() { return Err("Invalid WireGuard request.".into()); }
+    launch(provider, mode, None)
+}
+
+/// `wireguard-layer proton <address,...>`: a Proton Stealth entry layer that
+/// carries only the connection to the next VPN's servers at those addresses.
+pub fn start_layer(request: &str) -> Result<(), String> {
+    let mut fields = request.split_ascii_whitespace();
+    let provider = fields.next().and_then(Provider::from_id).filter(|p| *p == Provider::Proton)
+        .ok_or("Only Proton Stealth runs as a WireGuard entry layer.")?;
+    let (Some(list), None) = (fields.next(), fields.next()) else { return Err("Invalid layer request.".into()); };
+    launch(provider, "default", Some(layer_addresses(list)?))
+}
+
+/// The exit servers an entry layer carries, from a request's comma-separated
+/// list, plus the egress probe's addresses.
+pub(crate) fn layer_addresses(list: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
+    let mut addresses = Vec::new();
+    for value in list.split(',') {
+        let address: std::net::Ipv4Addr = value.parse().map_err(|_| "Invalid layer address.")?;
+        if !crate::riseup::public_ipv4(address) { return Err("Invalid layer address.".into()); }
+        if !addresses.contains(&address) { addresses.push(address); }
+    }
+    if addresses.is_empty() || addresses.len() > 96 { return Err("Invalid layer request.".into()); }
+    for address in PROBE { if !addresses.contains(&address) { addresses.push(address); } }
+    Ok(addresses)
+}
+
+fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>) -> Result<(), String> {
+    let started = std::time::Instant::now();
     let (profile, _) = crate::wireguard::pinned_profile(provider, true)?;
     let get = |field| profile_value(&profile, field);
     let private_key = StaticSecret::from(key(get("PrivateKey").ok_or("Missing private key")?)?);
@@ -121,7 +240,7 @@ pub fn start(request: &str) -> Result<(), String> {
         endpoint.ip().is_multicast() || matches!(endpoint, SocketAddr::V6(addr) if addr.scope_id() != 0) {
         return Err("Invalid WireGuard endpoint.".into());
     }
-    let mut peer = Peer::new(public_key.clone()).with_endpoint(endpoint)
+    let mut peer = Peer::new(public_key).with_endpoint(endpoint)
         .with_allowed_ips(["0.0.0.0/0".parse::<IpNetwork>().unwrap(), "::/0".parse().unwrap()]);
     if let Some(psk) = get("PresharedKey") { peer = peer.with_preshared_key(key(psk)?); }
     if let Some(seconds) = get("PersistentKeepalive") {
@@ -135,7 +254,39 @@ pub fn start(request: &str) -> Result<(), String> {
     }
     let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
     if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
-    let iface = provider.interface();
+    // As an entry layer, use the MASQUE layer's 1280. The exit VPN's own
+    // packets then stay small: through Proton Stealth, OpenVPN over TCP kept
+    // 1420-byte segments that never arrived, while UDP (mssfix 1200) worked.
+    // A MASQUE exit (WARP inside Proton Stealth) is the exception: its QUIC
+    // packets are up to 1378 bytes (1350 of UDP payload), which a 1280 layer
+    // dropped, so the connect timed out at WARP's egress check. Over Stealth
+    // the layer's packets cross a TCP stream, so the profile's MTU is safe.
+    let masque_exit = layer.as_ref().is_some_and(|addresses| crate::masque::known_endpoint()
+        .is_some_and(|endpoint| matches!(endpoint.ip(), IpAddr::V4(ip) if addresses.contains(&ip))));
+    let mtu = if layer.is_some() && !masque_exit { mtu.min(LAYER_MTU) } else { mtu };
+    // A full WARP tunnel straight over the network tries a larger size: its
+    // device starts there while the routes hold traffic at the profile's
+    // 1280 until a probe shows the path carries it (see `mtu`). Linux only.
+    #[cfg(unix)]
+    let widen = (provider == Provider::Warp && layer.is_none() && !crate::masque::layered()
+        && mtu < crate::mtu::MAX).then_some(crate::mtu::MAX);
+    let stealth = crate::wireguard::stealth(provider);
+    if stealth { eprintln!("Mustela VPN WireGuard: using Proton Stealth (TLS) to {endpoint}"); }
+    // Proton's local agent and connectivity check must answer through an
+    // entry layer too, so route their addresses into it.
+    let layer = layer.map(|mut addresses| {
+        if provider == Provider::Proton {
+            for address in crate::wireguard::PROTON_LAYER_ROUTES {
+                if !addresses.contains(&address) { addresses.push(address); }
+            }
+        }
+        addresses
+    });
+    let iface = if layer.is_some() { crate::LAYER_TUNNEL } else { provider.interface() };
+    if layer.as_ref().is_some_and(|addresses| addresses.contains(&match endpoint.ip() {
+        IpAddr::V4(ip) => ip, IpAddr::V6(_) => std::net::Ipv4Addr::UNSPECIFIED })) {
+        return Err("The entry layer cannot reach its own server through itself.".into());
+    }
     let mut active = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?;
     let busy = if active.is_some() { Some("a WireGuard tunnel is running") }
         else if crate::openvpn::active().is_some() { Some("an OpenVPN tunnel is running") }
@@ -164,10 +315,9 @@ pub fn start(request: &str) -> Result<(), String> {
         if tun.name().map_err(|error| error.to_string())? != iface {
             return Err("GotaTun returned an unexpected interface name".into());
         }
-        #[cfg(unix)]
-        let builder = gotatun::device::build().with_default_udp();
-        #[cfg(windows)]
-        let builder = gotatun::device::build().with_udp(crate::sys::udp::Factory::default());
+        let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) }
+            else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };
+        let builder = gotatun::device::build().with_udp(outer);
         let builder = builder.with_ip(tun).with_private_key(private_key)
             .with_peer(peer.clone());
         #[cfg(unix)]
@@ -181,8 +331,11 @@ pub fn start(request: &str) -> Result<(), String> {
             crate::sys::net::configure(iface, mtu, &addresses)?;
             // An armed kill switch can now admit the adapter.
             crate::kill_switch::refresh_tunnel()?;
-            routes.tunnel_all(iface, &[endpoint.ip()])?;
-            if mode == "default" {
+            match &layer {
+                Some(addresses) => routes.tunnel_only(iface, addresses)?,
+                None => routes.tunnel_all(iface, &[endpoint.ip()])?,
+            }
+            if mode == "default" && layer.is_none() {
                 if let Some(servers) = get("DNS") {
                     let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
                         .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
@@ -192,7 +345,8 @@ pub fn start(request: &str) -> Result<(), String> {
         }
         #[cfg(unix)]
         {
-        checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &mtu.to_string(), "up"], 4)?;
+        let device_mtu = widen.unwrap_or(mtu).to_string();
+        checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &device_mtu, "up"], 4)?;
         for addr in addresses {
             let ipv6 = addr.is_ipv6();
             let text = addr.to_string();
@@ -201,9 +355,24 @@ pub fn start(request: &str) -> Result<(), String> {
             checked(&System, "ip", &args, 4)?;
         }
         checked(&System, "ip", &["link", "set", "dev", iface, "alias", "Mustela VPN WireGuard (GotaTun)"], 4)?;
-        routes.add("-4", iface)?;
-        routes.add("-6", iface)?;
-        if mode == "default" {
+        match &layer {
+            Some(addresses) => routes.add_layer(iface, addresses)?,
+            None => {
+                // Inside a MASQUE entry layer (MTU 1280), a full-size WireGuard
+                // packet does not fit, and large replies from the server stall
+                // (TLS took 6 s or timed out through Proton). Advertise a TCP
+                // segment size that keeps each WireGuard packet within 1280:
+                // 1280 - 60 (outer IPv4, UDP, WireGuard) - 40 or 60 (inner headers).
+                let limit = mtu.to_string();
+                let held = ["mtu", limit.as_str()];
+                let (v4, v6): (&[&str], &[&str]) = if crate::masque::layered() {
+                    (&["advmss", "1180"], &["advmss", "1160"])
+                } else if widen.is_some() { (&held, &held) } else { (&[], &[]) };
+                routes.add("-4", iface, v4)?;
+                routes.add("-6", iface, v6)?;
+            }
+        }
+        if mode == "default" && layer.is_none() {
             if let Some(servers) = get("DNS") {
                 let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
                     .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
@@ -215,14 +384,16 @@ pub fn start(request: &str) -> Result<(), String> {
             }
         }
         }
+        crate::timing("WireGuard device and routes", started);
         let endpoints = crate::wireguard::endpoints(provider, endpoint);
-        let timeout = Duration::from_millis(if endpoints.len() == 1 { 9000 } else { 2500 });
-        let mut connected = false;
         let count = endpoints.len();
-        for (index, candidate) in endpoints.into_iter().enumerate() {
+        let attempts = handshake_attempts(&endpoints);
+        let tries = attempts.len();
+        let mut connected = false;
+        for (index, (candidate, timeout)) in attempts.into_iter().enumerate() {
             let result = runtime.block_on(async {
                 if index != 0 {
-                    // Reset the peer so force_handshake sends immediately to the new port.
+                    // Reset the peer so force_handshake sends a new initiation at once, to the next port or again.
                     device.remove_peer(&public_key).await.map_err(|error| error.to_string())?;
                     device.add_peer(peer.clone().with_endpoint(candidate)).await.map_err(|error| error.to_string())?;
                 }
@@ -242,18 +413,25 @@ pub fn start(request: &str) -> Result<(), String> {
             match result {
                 Ok(()) => {
                     eprintln!("Mustela VPN WireGuard: handshake complete with {candidate}");
+                    crate::timing("WireGuard handshake (from start)", started);
                     connected = true;
                     break;
                 }
-                Err(error) if crate::attempt::cancelled() || count == 1 => return Err(error),
-                Err(error) => eprintln!("Mustela VPN WireGuard: {error} (endpoint {}/{count})", index + 1),
+                Err(error) if crate::attempt::cancelled() || index + 1 == tries => {
+                    if count == 1 { return Err(error); }
+                    eprintln!("Mustela VPN WireGuard: {error} (attempt {}/{tries})", index + 1);
+                }
+                Err(error) => eprintln!("Mustela VPN WireGuard: {error} (attempt {}/{tries})", index + 1),
             }
         }
         if !connected { return Err(format!("WARP WireGuard could not handshake with {} on any of {count} UDP ports. See the Mustela VPN service journal.", endpoint.ip())); }
-        crate::wireguard::verify(&System, provider).or_else(|error| {
+        let verifying = std::time::Instant::now();
+        let verify = || if layer.is_some() { crate::wireguard::probe(&System, provider, iface) }
+            else { crate::wireguard::verify(&System, provider) };
+        verify().or_else(|error| {
             if !crate::is_timeout(&error) { return Err(error); }
             eprintln!("Mustela VPN WireGuard {iface}: first egress probe timed out, retrying");
-            crate::wireguard::verify(&System, provider)
+            verify()
         }).inspect_err(|error| {
             eprintln!("Mustela VPN WireGuard {iface}: egress probe failed: {error}");
             #[cfg(windows)]
@@ -264,8 +442,16 @@ pub fn start(request: &str) -> Result<(), String> {
                 }
             }
         })?;
+        crate::timing("WireGuard egress verification", verifying);
         crate::attempt::check()?;
+        #[cfg(unix)]
+        if layer.is_some() { routes.remove_layer(&probe_only())?; }
         let uuid = crate::sys::random_uuid()?;
+        // A Stealth layer says so, for the status line.
+        if layer.is_some() {
+            let marker = if stealth { format!("{iface}\nstealth") } else { iface.to_owned() };
+            fs::write(crate::sys::path(LAYER), marker).map_err(|error| error.to_string())?;
+        }
         fs::write(crate::sys::path(STATUS), format!("{} {} {mode}", provider.id(), uuid)).map_err(|error| error.to_string())
     })();
     if let Err(error) = setup {
@@ -276,12 +462,22 @@ pub fn start(request: &str) -> Result<(), String> {
         return Err(error);
     }
     *active = Some(Session {runtime, device, routes, #[cfg(windows)] adapter});
-    eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun");
+    #[cfg(unix)]
+    if provider == Provider::Proton && layer.is_none() {
+        if let Some((_, uuid, _)) = active_status() { refuse_dead_ipv6(uuid, iface); }
+    }
+    #[cfg(unix)]
+    if let (Some(size), Some((_, uuid, _))) = (widen, active_status()) { widen_mtu(uuid, iface, mtu, size); }
+    eprintln!("Mustela VPN WireGuard tunnel {iface} verified via GotaTun{}", if layer.is_some() { " as an entry layer" } else { "" });
+    crate::timing("WireGuard connect in the service", started);
     Ok(())
 }
 
 pub fn stop() -> Result<(), String> {
     let _ = fs::remove_file(crate::sys::path(STATUS));
+    let layered = fs::remove_file(crate::sys::path(LAYER)).is_ok();
+    #[cfg(unix)]
+    let _ = layered;
     if let Some(session) = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?.take() {
         drop(session.routes);
         #[cfg(windows)]
@@ -295,9 +491,89 @@ pub fn stop() -> Result<(), String> {
         // Wait for Windows to delete the adapter, so a service that stops
         // next, as during an upgrade, does not leave it behind.
         #[cfg(windows)]
-        if !crate::wait_for_release(crate::TUNNEL, Duration::from_secs(3)) {
-            eprintln!("Mustela VPN WireGuard: adapter {} still present after stop", crate::TUNNEL);
+        {
+            let iface = if layered { crate::LAYER_TUNNEL } else { crate::TUNNEL };
+            if !crate::wait_for_release(iface, Duration::from_secs(3)) {
+                eprintln!("Mustela VPN WireGuard: adapter {iface} still present after stop");
+            }
         }
     }
     Ok(())
+}
+
+/// Proton carries IPv6 only on some servers (its list marks them), and every
+/// guest profile gets the same IPv6 address, so on the others IPv6 went into
+/// the tunnel and vanished: apps waited for it to time out before trying
+/// IPv4. Once the tunnel is up, check IPv6 through it in the background, and
+/// where nothing answers make IPv6 unreachable in the tunnel's table, so apps
+/// fall back to IPv4 at once. Nothing leaves outside the tunnel either way.
+#[cfg(unix)]
+fn refuse_dead_ipv6(uuid: String, iface: &'static str) {
+    std::thread::spawn(move || {
+        // Both at once, so the answer comes within 2.5 s (it took 6 s one
+        // after the other); a round trip over the tunnel is well under that.
+        let answers = std::thread::scope(|scope| {
+            let checks: Vec<_> = ["[2606:4700:4700::1111]:443", "[2620:fe::fe]:443"].iter().map(|target| scope.spawn(move || {
+                let target: SocketAddr = target.parse().expect("fixed IPv6 address");
+                let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+                    else { return false };
+                crate::sys::bind_device(socket2::SockRef::from(&socket), iface, true).is_ok()
+                    && socket.connect_timeout(&target.into(), Duration::from_millis(2500)).is_ok()
+            })).collect();
+            checks.into_iter().any(|check| check.join().unwrap_or(false))
+        });
+        if answers { return; }
+        let Ok(mut active) = ACTIVE.lock() else { return };
+        // Only the tunnel that was checked, if it still runs.
+        let Some(session) = active.as_mut().filter(|_| active_status().is_some_and(|(_, current, _)| current == uuid))
+            else { return };
+        match checked(&System, "ip", &["-6", "route", "replace", "unreachable", "default", "table", TABLE], 4) {
+            Ok(_) => {
+                session.routes.rules.push(["-6", "route", "del", "unreachable", "default", "table", TABLE]
+                    .iter().map(|word| word.to_string()).collect());
+                eprintln!("Mustela VPN WireGuard: this Proton server carries no IPv6, so IPv6 is refused in the tunnel");
+            }
+            Err(error) => eprintln!("Mustela VPN WireGuard: could not refuse IPv6 on a server without it: {error}"),
+        }
+    });
+}
+
+/// Lets a tunnel whose device is at `size` but whose routes hold `base` use
+/// `size` when a probe of that size crosses it, or puts the device back at
+/// `base`. Runs beside the tunnel, so the connect does not wait for it.
+#[cfg(unix)]
+fn widen_mtu(uuid: String, iface: &'static str, base: u16, size: u16) {
+    std::thread::spawn(move || {
+        let fits = crate::mtu::fits(iface, size);
+        let Ok(_active) = ACTIVE.lock() else { return };
+        // Only the tunnel that was probed, if it still runs.
+        if !active_status().is_some_and(|(_, current, _)| current == uuid) { return; }
+        let result = if fits {
+            ["-4", "-6"].iter().try_for_each(|family| checked(&System, "ip",
+                &[family, "route", "replace", "default", "dev", iface, "table", TABLE], 4).map(drop))
+        } else {
+            checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &base.to_string()], 4).map(drop)
+        };
+        match result {
+            Ok(()) if fits => eprintln!("Mustela VPN WireGuard: the path carries {size}-byte packets, so {iface} uses them"),
+            Ok(()) => eprintln!("Mustela VPN WireGuard: {size}-byte packets did not cross the tunnel, so {iface} stays at {base}"),
+            Err(error) => eprintln!("Mustela VPN WireGuard: could not set the tunnel MTU: {error}"),
+        }
+    });
+}
+
+/// Where and how long to wait for each handshake initiation. WireGuard sends
+/// one initiation and resends it only after 5 s, so a single lost packet used
+/// to cost the whole wait (2.5 s per WARP port, 9 s for one endpoint). A
+/// handshake normally completes in 60 to 150 ms (500 ms at worst on the
+/// laptop), so first try each endpoint briefly, resending to the next one (or
+/// again to the only one), then wait longer for a slow network. Right after a
+/// disconnect WARP sometimes ignores the first two ports' initiations while
+/// the third answers at once, so its ports get 500 ms each.
+fn handshake_attempts(endpoints: &[std::net::SocketAddr]) -> Vec<(std::net::SocketAddr, Duration)> {
+    if let [only] = endpoints {
+        return vec![(*only, Duration::from_millis(800)), (*only, Duration::from_millis(1500)), (*only, Duration::from_secs(6))];
+    }
+    endpoints.iter().map(|e| (*e, Duration::from_millis(500)))
+        .chain(endpoints.iter().map(|e| (*e, Duration::from_millis(2500)))).collect()
 }

@@ -1,116 +1,301 @@
 //! Encrypted DNS connections belong to a single tunnel session.
 use bytes::{Buf, Bytes};
-use futures::{stream, StreamExt};
-use http::{header, Request, StatusCode};
+use futures::{future::{self, Either}, stream, StreamExt};
+use http::{header, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::{crypto::rustls::QuicClientConfig, Endpoint};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
-use std::{net::{IpAddr, SocketAddr, UdpSocket}, sync::Arc, time::Duration};
+use std::{future::Future, net::{IpAddr, SocketAddr, UdpSocket}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc}, time::Duration};
 use tokio::{net::TcpSocket, sync::Mutex};
 use tokio_rustls::TlsConnector;
 
 const LIMIT: usize = u16::MAX as usize;
 const DNS_TYPE: &str = "application/dns-message";
-/// Each protocol's time budget; one address gets just under half of it,
-/// so two rounds of attempts (four addresses, two at a time) fit. Without the
-/// HTTP/2 fallback the primary protocol gets both budgets, which gives a
-/// slow path (a far resolver, a tunnel inside another) time to finish a
-/// QUIC handshake.
-const BUDGET: Duration = Duration::from_millis(2300);
-fn per_address(budget: Duration) -> Duration { budget / 2 - Duration::from_millis(50) }
+const QUERY_BUDGET: Duration = Duration::from_millis(4600);
+const FALLBACK_BUDGET: Duration = Duration::from_millis(2300);
+const ATTEMPT: Duration = Duration::from_millis(1100);
+/// How long a query waits on the pooled connection before it also tries a new
+/// one. Most answers come back within 150 ms; a slower one is an uncached
+/// lookup at the resolver or a connection that died silently. Racing a new
+/// connection covers the second without giving up on the first, which used to
+/// cost a full `ATTEMPT` (about 1.2 s in bursts of lookups).
+const HEDGE: Duration = Duration::from_millis(600);
+/// A new DNS-over-HTTPS (TCP) connection needs three round trips (TCP, TLS,
+/// the query). Through a layered VPN (Proton Stealth, then OpenVPN over TCP)
+/// one round trip can reach 300 ms, so HTTPS/2 gets most of its budget.
+const ATTEMPT_H2: Duration = Duration::from_millis(2000);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProtocolKind { H3, H2, Doq }
+
+impl ProtocolKind {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Self::H3 => "h3",
+            Self::H2 => "h2",
+            Self::Doq => "doq",
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
-pub(crate) enum ProtocolKind { H3, H2, Doq }
+pub(crate) struct Resolver {
+    pub(crate) id: &'static str,
+    pub(crate) label: &'static str,
+    https_host: &'static str,
+    https_path: &'static str,
+    quic_host: Option<&'static str>,
+    addresses: [&'static str; 4],
+}
+
+impl Resolver {
+    const fn doh(
+        id: &'static str, label: &'static str, host: &'static str,
+        doq: bool, addresses: [&'static str; 4],
+    ) -> Self {
+        Self {
+            id, label, https_host: host, https_path: "/dns-query",
+            quic_host: if doq { Some(host) } else { None }, addresses,
+        }
+    }
+
+    const fn control_d(id: &'static str, label: &'static str, path: &'static str, quic_host: &'static str) -> Self {
+        Self {
+            id, label, https_host: "freedns.controld.com", https_path: path, quic_host: Some(quic_host),
+            addresses: ["2606:1a40::11", "76.76.2.11", "2606:1a40:1::11", "76.76.10.11"],
+        }
+    }
+
+    pub(crate) fn provider(&self) -> &'static str {
+        self.id.split_once('_').map_or(self.id, |(provider, _)| provider)
+    }
+
+    pub(crate) fn supports(&self, protocol: ProtocolKind) -> bool {
+        !matches!(protocol, ProtocolKind::Doq) || self.quic_host.is_some()
+    }
+}
+
+// Each provider's first configuration is its default when selected manually.
+pub(crate) const RESOLVERS: &[Resolver] = &[
+    Resolver::doh("quad9", "Malware Blocking", "dns.quad9.net", true,
+        ["2620:fe::fe", "9.9.9.9", "2620:fe::9", "149.112.112.112"]),
+    Resolver::doh("quad9_unfiltered", "Unfiltered", "dns10.quad9.net", true,
+        ["2620:fe::10", "9.9.9.10", "2620:fe::fe:10", "149.112.112.10"]),
+    Resolver::doh("quad9_ecs", "Malware + ECS", "dns11.quad9.net", true,
+        ["2620:fe::11", "9.9.9.11", "2620:fe::fe:11", "149.112.112.11"]),
+    Resolver::doh("quad9_unfiltered_ecs", "Unfiltered + ECS", "dns12.quad9.net", true,
+        ["2620:fe::12", "9.9.9.12", "2620:fe::fe:12", "149.112.112.12"]),
+    Resolver::doh("adguard", "Ads & Tracking", "dns.adguard-dns.com", true,
+        ["2a10:50c0::ad1:ff", "94.140.14.14", "2a10:50c0::ad2:ff", "94.140.15.15"]),
+    Resolver::doh("adguard_unfiltered", "Unfiltered", "unfiltered.adguard-dns.com", true,
+        ["2a10:50c0::1:ff", "94.140.14.140", "2a10:50c0::2:ff", "94.140.14.141"]),
+    Resolver::doh("adguard_family", "Family Protection", "family.adguard-dns.com", true,
+        ["2a10:50c0::bad1:ff", "94.140.14.15", "2a10:50c0::bad2:ff", "94.140.15.16"]),
+    Resolver::control_d("controld", "Unfiltered", "/p0", "p0.freedns.controld.com"),
+    Resolver::control_d("controld_malware", "Malware Blocking", "/p1", "p1.freedns.controld.com"),
+    Resolver::control_d("controld_ads", "Ads & Tracking", "/p2", "p2.freedns.controld.com"),
+    Resolver::control_d("controld_social", "Social Blocking", "/p3", "p3.freedns.controld.com"),
+    Resolver::control_d("controld_family", "Family Friendly", "/family", "family.freedns.controld.com"),
+    Resolver::control_d("controld_uncensored", "Uncensored", "/uncensored", "uncensored.freedns.controld.com"),
+    Resolver::doh("cloudflare", "Unfiltered", "cloudflare-dns.com", false,
+        ["2606:4700:4700::1111", "1.1.1.1", "2606:4700:4700::1001", "1.0.0.1"]),
+    Resolver::doh("cloudflare_malware", "Malware Blocking", "security.cloudflare-dns.com", false,
+        ["2606:4700:4700::1112", "1.1.1.2", "2606:4700:4700::1002", "1.0.0.2"]),
+    Resolver::doh("cloudflare_family", "Malware & Adult Sites", "family.cloudflare-dns.com", false,
+        ["2606:4700:4700::1113", "1.1.1.3", "2606:4700:4700::1003", "1.0.0.3"]),
+];
 
 #[derive(Clone)]
 enum Connection {
-    H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, Arc<Endpoint>),
+    H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, quinn::Connection, Arc<Endpoint>),
     H2(http2::SendRequest<Full<Bytes>>),
     Doq(quinn::Connection, Arc<Endpoint>),
 }
 
+impl Connection {
+    /// False once the connection is known to be closed (idle timeout, GOAWAY,
+    /// reset), so a query goes straight to a new one.
+    fn alive(&self) -> bool {
+        match self {
+            Connection::H3(_, quic, _) | Connection::Doq(quic, _) => quic.close_reason().is_none(),
+            Connection::H2(sender) => !sender.is_closed(),
+        }
+    }
+}
+
+type Pool = Mutex<Option<(u64, Connection)>>;
+
+#[derive(Clone, Copy)]
+struct Query<'a> {
+    wire: &'a [u8],
+    validate: fn(&[u8], &[u8]) -> Result<(), String>,
+}
+
+/// While DNS is being set up, how long DoH3 gets before HTTP/2 joins the
+/// race. A QUIC handshake and one query take two round trips, so an answer
+/// later than this means UDP is blocked or throttled on this path. Waiting for
+/// the whole `FALLBACK_BUDGET` instead held every connect for 2.3 s there.
+const PROBE_HEDGE: Duration = Duration::from_millis(900);
+
+/// Reuse the transport that worked on this tunnel. If it stops working,
+/// try the other transport for the same resolver and promote it on success.
+/// With `hedge`, the other transport also starts once the first has taken
+/// that long, and whichever answers first is kept.
+async fn query_with_fallback<T, F>(
+    primary: ProtocolKind,
+    prefer_h2: &AtomicBool,
+    hedge: Option<Duration>,
+    attempt: impl Fn(ProtocolKind) -> F,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, String>>,
+{
+    let using_h2 = prefer_h2.load(Ordering::Relaxed);
+    let (first, second) = if using_h2 { (ProtocolKind::H2, primary) } else { (primary, ProtocolKind::H2) };
+    let first_attempt = attempt(first);
+    tokio::pin!(first_attempt);
+    let first_result = match hedge {
+        Some(delay) => match tokio::time::timeout(delay, &mut first_attempt).await {
+            Ok(result) => result,
+            Err(_) => {
+                let racing = [
+                    Either::Left(Box::pin(async { (&mut first_attempt).await.map(|reply| (reply, false)) })),
+                    Either::Right(Box::pin(async { attempt(second).await.map(|reply| (reply, true)) })),
+                ];
+                let ((reply, switched), _) = future::select_ok(racing).await?;
+                if switched { prefer_h2.store(!using_h2, Ordering::Relaxed); }
+                return Ok(reply);
+            }
+        },
+        None => first_attempt.await,
+    };
+    match first_result {
+        Ok(reply) => Ok(reply),
+        Err(_) => {
+            let reply = attempt(second).await?;
+            prefer_h2.store(!using_h2, Ordering::Relaxed);
+            Ok(reply)
+        }
+    }
+}
+
 pub(crate) struct Upstream {
     device: &'static str,
-    host: &'static str,
-    addresses: &'static [&'static str],
+    resolver: Resolver,
+    doh_uri: Uri,
+    ipv6: bool,
     primary: ProtocolKind,
-    fallback: bool,
-    preferred: Mutex<Option<(usize, Connection)>>,
-    alternate: Mutex<Option<(usize, Connection)>>,
+    prefer_h2: Option<AtomicBool>,
+    connection_id: AtomicU64,
+    primary_pool: Pool,
+    fallback_pool: Pool,
 }
 
 impl Upstream {
-    pub(crate) fn new(device: &'static str, adguard: bool, ipv6: bool, primary: ProtocolKind, fallback: bool) -> Self {
-        let (host, addresses): (_, &[_]) = if adguard {
-            ("dns.adguard-dns.com", &["2a10:50c0::ad1:ff", "94.140.14.14", "2a10:50c0::ad2:ff", "94.140.15.15"])
-        } else {
-            ("dns.quad9.net", &["2620:fe::fe", "9.9.9.9", "2620:fe::9", "149.112.112.112"])
-        };
-        let addresses = if ipv6 { addresses } else if adguard { &["94.140.14.14", "94.140.15.15"] }
-            else { &["9.9.9.9", "149.112.112.112"] };
-        Self { device, host, addresses, primary, fallback, preferred: Mutex::new(None), alternate: Mutex::new(None) }
-    }
-
-    pub(crate) fn query(&self, query: &[u8]) -> Result<(Vec<u8>, i32), String> {
-        let runtime = crate::control_http::runtime()?;
-        runtime.block_on(async {
-            let primary_budget = if self.fallback { BUDGET } else { BUDGET * 2 };
-            let primary = tokio::time::timeout(primary_budget,
-                self.try_protocol(self.primary, &self.preferred, query, per_address(primary_budget))).await
-                .unwrap_or_else(|_| Err("Encrypted DNS query timed out.".into()));
-            if primary.is_err() && self.fallback {
-                tokio::time::timeout(BUDGET,
-                    self.try_protocol(ProtocolKind::H2, &self.alternate, query, per_address(BUDGET))).await
-                    .unwrap_or_else(|_| Err("Encrypted DNS fallback timed out.".into()))
-            } else {
-                primary
-            }
-        })
-    }
-
-    async fn try_protocol(&self, protocol: ProtocolKind, pool: &Mutex<Option<(usize, Connection)>>,
-                          query: &[u8], attempt: Duration) -> Result<(Vec<u8>, i32), String> {
-        let cached = pool.lock().await.clone();
-        let mut last = String::from("No reachable encrypted DNS address.");
-        let name = match protocol { ProtocolKind::H3 => "DoH3", ProtocolKind::H2 => "DoH", ProtocolKind::Doq => "DoQ" };
-        let timed_out = |index: usize| format!("{name} to {} timed out after {} ms.",
-            self.addresses[index], attempt.as_millis());
-        if let Some((index, conn)) = &cached {
-            match tokio::time::timeout(attempt, self.exchange(conn.clone(), query)).await {
-                Ok(Ok(reply)) => return Ok(reply),
-                Ok(Err(error)) => last = format!("{name} to {}: {error}", self.addresses[*index]),
-                Err(_) => last = timed_out(*index),
-            }
-            // A different worker might already have published a new connection.
-            let mut pool = pool.lock().await;
-            if pool.as_ref().is_some_and(|(current, _)| current == index) { *pool = None; }
+    pub(crate) fn new(device: &'static str, resolver: Resolver, ipv6: bool, primary: ProtocolKind, fallback: bool) -> Self {
+        let doh_uri = format!("https://{}{}", resolver.https_host, resolver.https_path)
+            .parse().expect("fixed DoH endpoint");
+        Self {
+            device, resolver, doh_uri, ipv6, primary,
+            prefer_h2: fallback.then(|| AtomicBool::new(false)),
+            connection_id: AtomicU64::new(0),
+            primary_pool: Mutex::new(None),
+            fallback_pool: Mutex::new(None),
         }
-        let attempts = self.addresses.iter().enumerate().map(|(index, ip)| async move {
-            let result = tokio::time::timeout(attempt, async {
+    }
+
+    pub(crate) fn active_protocol(&self) -> ProtocolKind {
+        if self.prefer_h2.as_ref().is_some_and(|preferred| preferred.load(Ordering::Relaxed)) {
+            ProtocolKind::H2
+        } else {
+            self.primary
+        }
+    }
+
+    pub(crate) fn query(&self, query: &[u8]) -> Result<(Vec<u8>, ProtocolKind), String> {
+        crate::control_http::runtime()?.block_on(self.resolve(Query { wire: query, validate: check_reply }, None))
+    }
+
+    pub(crate) async fn probe(&self, query: &[u8]) -> Result<(), String> {
+        let query = Query { wire: query, validate: crate::dns::check_probe };
+        self.resolve(query, Some(PROBE_HEDGE)).await.map(|_| ())
+    }
+
+    async fn resolve(&self, query: Query<'_>, hedge: Option<Duration>) -> Result<(Vec<u8>, ProtocolKind), String> {
+        if let Some(prefer_h2) = &self.prefer_h2 {
+            query_with_fallback(self.primary, prefer_h2, hedge, |protocol| self.query_protocol(query, protocol, FALLBACK_BUDGET)).await
+        } else {
+            self.query_protocol(query, self.primary, QUERY_BUDGET).await
+        }
+    }
+
+    async fn query_protocol(&self, query: Query<'_>, protocol: ProtocolKind, budget: Duration) -> Result<(Vec<u8>, ProtocolKind), String> {
+        let pool = if protocol == self.primary { &self.primary_pool } else { &self.fallback_pool };
+        tokio::time::timeout(budget, self.try_protocol(protocol, pool, query)).await
+            .unwrap_or_else(|_| Err(format!("Encrypted DNS query over {protocol:?} timed out.")))
+            .map(|reply| (reply, protocol))
+    }
+
+    async fn try_protocol(&self, protocol: ProtocolKind, pool: &Pool, query: Query<'_>) -> Result<Vec<u8>, String> {
+        let cached = pool.lock().await.as_ref().filter(|(_, connection)| connection.alive()).cloned();
+        let Some((id, connection)) = cached else { return self.fresh(protocol, pool, query).await };
+        let reused = tokio::time::timeout(ATTEMPT, self.exchange(connection, query));
+        tokio::pin!(reused);
+        match tokio::time::timeout(HEDGE, &mut reused).await {
+            Ok(Ok(Ok(reply))) => return Ok(reply),
+            Ok(_) => {
+                // A different worker might already have replaced this connection.
+                let mut pooled = pool.lock().await;
+                if pooled.as_ref().is_some_and(|(current, _)| *current == id) {
+                    *pooled = None;
+                }
+                drop(pooled);
+                return self.fresh(protocol, pool, query).await;
+            }
+            Err(_) => {}
+        }
+        let reused = async { reused.await.unwrap_or_else(|_| Err("Encrypted DNS query timed out.".into())) };
+        let fresh = self.fresh(protocol, pool, query);
+        future::select_ok([Either::Left(Box::pin(reused)), Either::Right(Box::pin(fresh))]).await.map(|(reply, _)| reply)
+    }
+
+    /// Opens a new connection (two addresses at a time, IPv6 first), asks it,
+    /// and pools it for the next query once the reply passes validation.
+    async fn fresh(&self, protocol: ProtocolKind, pool: &Pool, query: Query<'_>) -> Result<Vec<u8>, String> {
+        let mut last = String::from("No reachable encrypted DNS address.");
+        let addresses = self.resolver.addresses.into_iter().map(|address| {
+            address.parse::<IpAddr>().expect("fixed resolver IP")
+        });
+        let attempts = addresses.filter(|ip| self.ipv6 || ip.is_ipv4()).map(|ip| async move {
+            let limit = if matches!(protocol, ProtocolKind::H2) { ATTEMPT_H2 } else { ATTEMPT };
+            tokio::time::timeout(limit, async {
                 // Give IPv6 a chance without making a broken IPv6 path delay IPv4.
-                if self.addresses.len() == 4 && index % 2 == 1 { tokio::time::sleep(Duration::from_millis(30)).await; }
-                let conn = self.connect(ip.parse().expect("fixed resolver IP"), protocol).await?;
-                let reply = self.exchange(conn.clone(), query).await?;
-                *pool.lock().await = Some((index, conn));
-                Ok::<_, String>(reply)
-            }).await;
-            (index, result)
+                if self.ipv6 && ip.is_ipv4() { tokio::time::sleep(Duration::from_millis(30)).await; }
+                let connection = self.connect(ip, protocol).await?;
+                let reply = self.exchange(connection.clone(), query).await?;
+                let id = self.connection_id.fetch_add(1, Ordering::Relaxed);
+                *pool.lock().await = Some((id, connection));
+                Ok(reply)
+            }).await
         });
         let mut attempts = Box::pin(stream::iter(attempts).buffer_unordered(2));
-        while let Some((index, result)) = attempts.next().await {
+        while let Some(result) = attempts.next().await {
             match result {
                 Ok(Ok(reply)) => return Ok(reply),
-                Ok(Err(error)) => last = format!("{name} to {}: {error}", self.addresses[index]),
-                Err(_) => last = timed_out(index),
+                Ok(Err(error)) => last = error,
+                Err(_) => {}
             }
         }
         Err(last)
     }
 
     async fn connect(&self, ip: IpAddr, protocol: ProtocolKind) -> Result<Connection, String> {
-        let port = if matches!(protocol, ProtocolKind::Doq) { 853 } else { 443 };
+        let (host, port) = match protocol {
+            ProtocolKind::Doq => (self.resolver.quic_host.ok_or("Resolver does not support DoQ.")?, 853),
+            _ => (self.resolver.https_host, 443),
+        };
         let peer = SocketAddr::new(ip, port);
         let mut tls = (*crate::control_http::tls()).clone();
         if matches!(protocol, ProtocolKind::H2) {
@@ -119,7 +304,7 @@ impl Upstream {
             crate::sys::bind_device(SockRef::from(&socket), self.device, ip.is_ipv6()).map_err(|e| e.to_string())?;
             let stream = socket.connect(peer).await.map_err(|e| e.to_string())?;
             tls.alpn_protocols = vec![b"h2".to_vec()];
-            let host = rustls::pki_types::ServerName::try_from(self.host).map_err(|e| e.to_string())?;
+            let host = rustls::pki_types::ServerName::try_from(host).map_err(|e| e.to_string())?;
             let stream = TlsConnector::from(Arc::new(tls)).connect(host, stream).await.map_err(|e| e.to_string())?;
             if stream.get_ref().1.alpn_protocol() != Some(&b"h2"[..]) { return Err("Resolver did not negotiate HTTP/2.".into()); }
             let (sender, driver) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
@@ -138,34 +323,36 @@ impl Upstream {
         tls.alpn_protocols = vec![if port == 853 { b"doq".to_vec() } else { b"h3".to_vec() }];
         endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
             QuicClientConfig::try_from(tls).map_err(|e| e.to_string())?)));
-        let conn = endpoint.connect(peer, self.host).map_err(|e| e.to_string())?
+        let conn = endpoint.connect(peer, host).map_err(|e| e.to_string())?
             .await.map_err(|e| e.to_string())?;
         if port == 853 {
             return Ok(Connection::Doq(conn, Arc::new(endpoint)));
         }
+        let quic = conn.clone();
         let (mut driver, sender) = h3::client::new(h3_quinn::Connection::new(conn)).await.map_err(|e| e.to_string())?;
         tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await; });
-        Ok(Connection::H3(sender, Arc::new(endpoint)))
+        Ok(Connection::H3(sender, quic, Arc::new(endpoint)))
     }
 
     fn doh<T>(&self, body: T) -> Result<Request<T>, String> {
-        Request::post(format!("https://{}/dns-query", self.host))
+        Request::post(self.doh_uri.clone())
             .header(header::CONTENT_TYPE, DNS_TYPE).header(header::ACCEPT, DNS_TYPE)
             .body(body).map_err(|e| e.to_string())
     }
 
-    async fn exchange(&self, connection: Connection, query: &[u8]) -> Result<(Vec<u8>, i32), String> {
-        let (reply, version) = match connection {
+    async fn exchange(&self, connection: Connection, query: Query<'_>) -> Result<Vec<u8>, String> {
+        let wire = query.wire;
+        let reply = match connection {
             Connection::H2(mut sender) => {
-                let reply = sender.send_request(self.doh(Full::new(Bytes::copy_from_slice(query)))?)
+                let reply = sender.send_request(self.doh(Full::new(Bytes::copy_from_slice(wire)))?)
                     .await.map_err(|e| e.to_string())?;
                 check_doh(reply.status(), reply.headers())?;
                 let body = Limited::new(reply.into_body(), LIMIT).collect().await.map_err(|e| e.to_string())?;
-                (body.to_bytes().to_vec(), 2)
+                body.to_bytes().to_vec()
             }
-            Connection::H3(mut sender, _endpoint) => {
+            Connection::H3(mut sender, _, _endpoint) => {
                 let mut stream = sender.send_request(self.doh(())?).await.map_err(|e| e.to_string())?;
-                stream.send_data(Bytes::copy_from_slice(query)).await.map_err(|e| e.to_string())?;
+                stream.send_data(Bytes::copy_from_slice(wire)).await.map_err(|e| e.to_string())?;
                 stream.finish().await.map_err(|e| e.to_string())?;
                 let reply = stream.recv_response().await.map_err(|e| e.to_string())?;
                 check_doh(reply.status(), reply.headers())?;
@@ -175,23 +362,35 @@ impl Upstream {
                     let length = chunk.remaining();
                     body.extend_from_slice(&chunk.copy_to_bytes(length));
                 }
-                (body, 3)
+                body
             }
             Connection::Doq(connection, _endpoint) => {
                 let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
-                send.write_all(&doq_query(query)).await.map_err(|e| e.to_string())?;
+                send.write_all(&doq_query(wire)).await.map_err(|e| e.to_string())?;
                 send.finish().map_err(|e| e.to_string())?;
                 let frame = recv.read_to_end(LIMIT + 2).await.map_err(|e| e.to_string())?;
-                (doq_reply(frame, [query[0], query[1]])?, 4)
+                doq_reply(frame, [wire[0], wire[1]])?
             }
         };
-        if reply.len() < 12 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 {
-            return Err("Invalid encrypted DNS reply.".into());
-        }
-        let rcode = reply[3] & 15;
-        if matches!(rcode, 2 | 5) { return Err(format!("Encrypted resolver returned DNS rcode {rcode}.")); }
-        Ok((reply, version))
+        (query.validate)(&reply, wire)?;
+        Ok(reply)
     }
+}
+
+/// Checks a resolver's reply to `query`. A SERVFAIL is the resolver's answer
+/// for that one name (Quad9 gives it for names whose DNSSEC fails), so it goes
+/// back to the client like any other answer. Treating it as a failed
+/// connection dropped the shared connection and reconnected to every address
+/// over both protocols for each such name, which stalled the other lookups
+/// in flight. A REFUSED says the resolver will not serve this tunnel's
+/// address at all, so the next address is tried, and setup fails when none
+/// answers.
+fn check_reply(reply: &[u8], query: &[u8]) -> Result<(), String> {
+    if reply.len() < 12 || query.len() < 2 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 {
+        return Err("Invalid encrypted DNS reply.".into());
+    }
+    if reply[3] & 15 == 5 { return Err("Encrypted resolver returned DNS rcode 5.".into()); }
+    Ok(())
 }
 
 fn doq_query(query: &[u8]) -> Vec<u8> {
@@ -224,6 +423,76 @@ fn check_doh(status: StatusCode, headers: &http::HeaderMap) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_the_working_protocol_until_it_fails() {
+        let prefer_h2 = AtomicBool::new(false);
+        let primary = ProtocolKind::H3;
+        let alternate = ProtocolKind::H2;
+        let runtime = crate::control_http::runtime().unwrap();
+        for (working, expected) in [
+            (alternate, vec![primary, alternate]),
+            (alternate, vec![alternate]),
+            (primary, vec![alternate, primary]),
+            (primary, vec![primary]),
+        ] {
+            let attempts = std::sync::Mutex::new(Vec::new());
+            let reply = runtime.block_on(query_with_fallback(primary, &prefer_h2, None, |protocol| {
+                attempts.lock().unwrap().push(protocol);
+                std::future::ready(if protocol == working { Ok(protocol) } else { Err("Unavailable".into()) })
+            }));
+            assert_eq!(reply.unwrap(), working);
+            assert_eq!(attempts.into_inner().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn a_hedged_probe_keeps_whichever_protocol_answers_first() {
+        let runtime = crate::control_http::runtime().unwrap();
+        let hedge = Some(Duration::from_millis(20));
+        // DoH3 stalls (UDP blocked): HTTP/2 answers well before DoH3's budget runs out.
+        let prefer_h2 = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |protocol| async move {
+            if protocol == ProtocolKind::H3 { tokio::time::sleep(Duration::from_secs(5)).await; }
+            Ok::<_, String>(protocol)
+        }));
+        assert_eq!(reply.unwrap(), ProtocolKind::H2);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(prefer_h2.load(Ordering::Relaxed));
+
+        // DoH3 is slow but still first: it stays the working protocol.
+        let prefer_h2 = AtomicBool::new(false);
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |protocol| async move {
+            let delay = if protocol == ProtocolKind::H3 { 40 } else { 400 };
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            Ok::<_, String>(protocol)
+        }));
+        assert_eq!(reply.unwrap(), ProtocolKind::H3);
+        assert!(!prefer_h2.load(Ordering::Relaxed));
+
+        // Both fail: the error comes back.
+        let prefer_h2 = AtomicBool::new(false);
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |_| async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Err::<ProtocolKind, _>("Unavailable".to_owned())
+        }));
+        assert!(reply.is_err());
+        assert!(!prefer_h2.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn passes_servfail_through_but_not_refused() {
+        let query = [0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        let reply = |rcode: u8| { let mut reply = query; reply[2] = 0x81; reply[3] = 0x80 | rcode; reply };
+        assert!(check_reply(&reply(0), &query).is_ok());
+        assert!(check_reply(&reply(2), &query).is_ok());
+        assert!(check_reply(&reply(3), &query).is_ok());
+        assert!(check_reply(&reply(5), &query).unwrap_err().contains("rcode 5"));
+        assert!(check_reply(&query, &query).is_err());
+        let mut other = reply(0); other[1] = 0;
+        assert!(check_reply(&other, &query).is_err());
+    }
 
     #[test]
     fn doq_enforces_wire_id_and_length() {

@@ -1,72 +1,84 @@
 # Mustela VPN architecture
 
-Mustela VPN is a desktop app and a privileged service. Most logic is Rust in `core/`, which builds one static library that both executables link.
+Mustela VPN is a desktop app and a privileged service, both Rust. Nearly all logic is in the `core/` crate, which both executables use. The only C++ is the small OpenVPN 3 Core adapter in `service/openvpn3.cpp`.
 
 ```
-mustela (Qt desktop, user)  ──mustela_request()──>  core (Rust, in-process)
-                                                       │ kill_switch::request(...)
+mustela (egui desktop, user)  ──mustela_core::invoke()──>  core (Rust, in-process)
+                                                       │ control::request(...)
                                                        ▼
 mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe (Windows)
    │ routing_service::serve: firewall, routes, DNS forwarder, tunnels
    ├─ GotaTun (WireGuard: WARP, Proton)          core/src/gota.rs
-   ├─ Go transport (WARP MASQUE)                 transport/, core/src/masque.rs
-   └─ OpenVPN 3 client (Riseup UDP/TCP)          ui/openvpn3*.cpp, core/src/openvpn.rs
+   │    └─ over TLS for Proton Stealth           core/src/stealth.rs
+   ├─ CONNECT-IP over QUIC (WARP MASQUE)        core/src/connect_ip.rs, masque.rs
+   └─ OpenVPN 3 client (Riseup, VPN Gate)        core/src/openvpn.rs, openvpn3_client.rs, service/openvpn3.cpp
 ```
 
 ## Executables
 
 | | Linux | Windows |
 |---|---|---|
-| Desktop | `mustela` from `ui/main.cpp` | `mustela.exe`, same source |
-| Service | `mustela-service` from `ui/service_main.cpp`, run by systemd as `--dns-router` | `mustela-service.exe`, same source, run by the SCM as `--dns-router` |
+| Desktop | `mustela` from `ui/` (egui) | `mustela.exe`, same source |
+| Service | `mustela-service` from `service/`, run by systemd as `--dns-router` | `mustela-service.exe`, same source, run by the SCM as `--dns-router` |
 | OpenVPN 3 client | the service re-runs itself with `--openvpn3-client` | same |
-| Go transport | `libmasque.a`, linked statically | `mustela-transport.dll`, loaded by the service |
+
+Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds OpenVPN 3 Core: it fetches the source, applies the per-platform overlays, builds `service/openvpn3.cpp` into a static library, and hands the link line to `service/build.rs`. A plain `cargo build` works too and gives a service without the OpenVPN 3 client.
 
 ## Where things live
 
 | Path | What it does |
 |---|---|
-| `core/src/lib.rs` | C entry points (`mustela_request`, `mustela_headless`) and the desktop actions: connect, disconnect, status, updates |
+| `core/src/lib.rs` | `invoke` (the desktop's one entry point), `run_service` (the service's modes) and the desktop actions: connect, disconnect, status, updates |
 | `core/src/routing_service.rs` | The service loop: accepts requests and owns DNS and tunnel state |
-| `core/src/kill_switch.rs` | Request protocol between desktop and service, and the firewall rules |
+| `core/src/control.rs` | The request channel between desktop and service: sending requests, the service's listener, and which module handles each request |
+| `core/src/kill_switch.rs` | The firewall rules (nftables, or WFP on Windows) and the kill switch states |
 | `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
-| `core/src/riseup.rs`, `openvpn.rs` | Riseup gateway discovery, certificates and the OpenVPN lifecycle |
-| `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP and Proton setup, and the WireGuard and MASQUE tunnels |
-| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for provider setup, optionally over Tor while the kill switch is on |
+| `core/src/riseup.rs`, `riseup_pem.rs`, `openvpn.rs` | Riseup gateway discovery, credential checks (pure Rust, no OpenSSL) and the OpenVPN lifecycle |
+| `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
+| `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE or Proton Stealth entry layer on its own adapter that carries only the exit VPN's connection |
+| `core/src/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |
+| `core/src/auto.rs` | The Automatic provider: compares every provider's protocols on its fastest server and picks the provider, region and protocol |
+| `core/src/udp_probe.rs` | Times UDP protocols with a packet the server answers without credentials: QUIC Version Negotiation (MASQUE), OpenVPN hard reset (OpenVPN UDP) |
+| `core/src/protocol_history.rs` | Per-network download speed and recent failures of each provider's protocols, which weigh Automatic's comparison |
+| `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP setup, WireGuard profiles, and the WireGuard and MASQUE tunnels |
+| `core/src/proton/`, `stealth.rs` | Proton: the API and profiles (`mod.rs`), the cached guest session (`guest.rs`), server choice (`servers.rs`), the local agent sign-in and certificate refresh (`agent.rs`), and Stealth (WireGuard over TLS, TunSafe framing) as GotaTun's outer transport |
+| `core/src/tor_setup.rs`, `control_http.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not, except GitHub update checks and downloads (GitHub blocks Tor) |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
-| `ui/main.cpp` | The whole Qt interface. It holds no VPN logic: everything goes through `invoke()` |
-| `ui/openvpn3*.cpp` | The OpenVPN 3 Core client, one file per platform |
-| `transport/` | Go MASQUE (usque) adapter |
-| `packaging/` | CMake modules, the systemd unit, the AppImage, and the Inno Setup installer |
-| `.github/workflows/build.yml` | Build, tests, live connection tests and releases |
-
-## Android
-
-`android/` is a separate app with the same providers. `android/native` is a Rust crate that includes the core's provider, DNS and HTTPS modules by path (`#[path]` in `android/native/src/lib.rs`) and replaces the service, firewall and system layer with Android's `VpnService`:
-
-```
-MainActivity / MustelaVpnService (Kotlin)  ──JNI──>  libmustela.so (android/native, Rust + OpenVPN 3)
-        ▲ establishTunnel, blockTraffic, protect          ├─ GotaTun (WARP, Proton)     src/wireguard.rs
-        └──────────────────────────────────────────────── ├─ OpenVPN 3 TunBuilder       openvpn/client.cpp, src/openvpn.rs
-                                                          ├─ libmustela_transport.so    transport/masque_android*.go, src/masque.rs
-                                                          └─ tunnel DNS (UDP and TCP)   src/dns.rs, src/tcp_dns.rs, src/packet.rs
-```
-
-| Path | What it does |
-|---|---|
-| `android/native/src/controller.rs` | Connect, disconnect, status and setup requests; the Android form of `change()` in `core/src/lib.rs` |
-| `android/native/src/tun.rs` | The VPN interface. With the kill switch on, closing it puts the blocking interface in its place first |
-| `android/native/src/bridge.rs` | JNI: the natives on `net.mustela.vpn.Native` and the calls back into the service |
-| `android/native/CMakeLists.txt` | Builds OpenSSL, OpenVPN 3, the Go transport and the Rust library for one ABI; Gradle runs it |
-| `android/app/` | The Kotlin service and screen |
-
-Logic that both apps need lives in shared modules without desktop dependencies: `riseup_directory.rs`, `dns_wire.rs`, `wireguard_profile.rs`, `dns_transport.rs`, `control_http.rs`, `tor_setup.rs`, `warp.rs`.
+| `ui/src/` | The egui desktop app. `app/` is the window and holds no VPN logic: everything goes through `invoke()`. `app/mod.rs` has the state, `view.rs` what the settings select, `choices.rs` changing them, `connection.rs` connecting and its fallbacks, `updates.rs` app updates, `window.rs` the window, tray and timers, and `pages.rs` the drawing. `widgets.rs` and `theme.rs` draw the controls, `tray.rs` the tray icon, `wake.rs` wakes the app from background threads, `platform.rs` login items and updates, `smoke.rs` the headless `--smoke-test` |
+| `core/src/openvpn3_client.rs`, `service/openvpn3.cpp` | The `--openvpn3-client` process. Rust reads the profile, handles stopping (standard input closed, or SIGTERM on Linux) and writes the ready file; the C++ file, shared by both platforms, only drives OpenVPN 3 Core and reports the tunnel |
+| `core/src/connect_ip.rs` | WARP MASQUE: HTTP/3 CONNECT-IP (RFC 9484) on quinn, with the client certificate, key pinning and datagram framing |
+| `core/src/mtu.rs` | Linux: lets a full WARP tunnel (WireGuard or MASQUE) use packets above 1280 bytes once a full-size echo crosses it. The device starts large while the routes hold traffic at 1280, so nothing waits on the probe |
+| `packaging/` | CMake modules (`OpenVPN3*.cmake` for the C++ library, `Rust.cmake` for Cargo), the systemd unit, the AppImage, the Inno Setup installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh` |
+| `.github/workflows/build.yml` | Build, tests and releases |
 
 ## Rules of thumb
 
 - Put new logic in Rust in `core/`, not in `ui/`. The interface only shows state and calls actions.
 - Platform differences belong in `core/src/sys/`. Shared modules call `crate::sys::...` and stay free of `#[cfg]` where possible.
-- The service trusts nothing from the desktop: every request is parsed and validated in `routing_service.rs`, `kill_switch.rs` or `openvpn.rs`.
+- The service trusts nothing from the desktop: every request is parsed and validated in `control.rs`, `kill_switch.rs` or the module it is handed to.
 - CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
-- Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together. The `android` job builds the APK as an artifact.
-- A change to a shared core module affects the Android app too: run `cargo test --manifest-path android/native/Cargo.toml` as well.
+- Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together.
+
+## Updates
+
+- The desktop checks the latest release (`check_updates`) and, with Auto update on, offers to install it once per release.
+- On Windows the Inno Setup installer replaces both executables and asks for administrator approval.
+- On Linux the AppImage is replaced in place. The service then updates itself: the desktop sends `service-update vX.Y.Z`, the service downloads `MustelaService-vX.Y.Z-x86_64.tar.gz` from the release, checks GitHub's SHA-256 digest, and starts `/usr/local/mustela/install-service` as a transient systemd unit (`mustela-service-update`). Only newer releases are accepted, and only assets that the release workflow uploaded (`github-actions[bot]`). If any of that fails, the desktop says why and falls back to the Polkit installer.
+- CI tests that path on the runner's systemd: it installs the service, then runs `mustela-service --apply-service-update <package>` inside the unit's sandbox and waits for the service to come back replaced.
+
+## Automatic provider
+
+Automatic is the first provider and the default. Its page has only VPN region (countries any provider serves) and VPN protocol. On every connect the desktop asks `auto_pick <region> <protocol>`: the core times each provider's best server at once (`fastest::best`) and makes one offer per protocol, each timed the way it travels: TCP protocols by the TCP handshake, MASQUE by a QUIC Version Negotiation from Cloudflare, OpenVPN UDP by an OpenVPN hard reset to the server's UDP port (`udp_probe`). WireGuard cannot be probed without a key, so it takes the server's TCP round trip and counts as measured only when some UDP probe answered. Offers are compared by round trip × the provider's own hint (Proton load, VPN Gate line speed) × a provider weight (Riseup 1.25 for OpenVPN, VPN Gate 1.5) × a protocol overhead (1.15 for TCP-based Stealth and OpenVPN TCP) × what this network taught (`protocol_history`: how far the protocol's measured speed falls short of the best measured here, ×3 for a day after it failed here; a protocol never measured here counts 0.97 so it gets a turn). The desktop connects to the winner directly with exactly that protocol, then asks `protocol_speed <provider> <protocol>`, which downloads 10 MB through the tunnel when this network has no speed for it from the last week. A protocol that fails is sent back as `skip=provider:protocol` (a failed setup skips the whole provider) and the rest are compared again, up to four tries per connect. The protocol choice "stealth" (Stealth / MASQUE) covers Proton Stealth and WARP MASQUE. WARP is timed at its anycast entries and left out when a country is chosen. Proton is compared only once a guest session is warm; `auto_regions` starts one in the background.
+
+## Layered VPN
+
+Every provider's page has the same rows: VPN region (where the provider has regions), VPN protocol (Automatic by default) and Route through (Direct by default; VPN Gate defaults to Warp MASQUE). Automatic may fall back to another transport (Riseup UDP to TCP, WARP WireGuard to MASQUE, Proton WireGuard to Stealth), but only on a Direct connection: a routed one keeps to UDP, since TCP inside the entry layer adds nothing but TCP-over-TCP.
+
+Route through runs the exit VPN inside an entry layer. **Warp MASQUE** carries Riseup, VPN Gate or Proton. **Proton Stealth** carries Riseup, VPN Gate or WARP over MASQUE; it runs on the WireGuard engine, which carries one tunnel at a time, so neither WARP WireGuard nor Proton can run inside it (Proton picks Stealth as its protocol instead). The desktop names the entry with a prefix on the connection settings, such as `masque>auto/udp/default` for `connect riseup`, `masque>endpoint/wireguard/default` for `connect proton`, or `stealth>endpoint/masque/default` for `connect warp`.
+
+1. The desktop resolves the exit's servers, then asks the service for `masque-layer <addresses>` (or opens a Proton guest Stealth layer for them).
+2. The service starts the MASQUE transport on a second adapter (`mustela1`, or `MustelaVPN-Entry` on Windows) that routes only those addresses and the Cloudflare egress probe: policy rules at priority 11026 (table 42426) on Linux, host routes on Windows. It verifies the layer with the WARP egress probe. The transport's QUIC socket carries the service's routing mark, 42427.
+3. The exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer. OpenVPN adds `mssfix 1200` to fit the entry's MTU. A WireGuard exit's own rules (priority 11027) come after the layer's, so its packets to its server take the layer too.
+4. With the kill switch on, the firewall admits both adapters and only the entry layer's server directly (`arm <tunnel> layer ...`).
+
+Stopping the exit stops its entry layer too, and DNS follows the exit's session. The service starts a Proton Stealth entry with `wireguard-layer proton <addresses>`.

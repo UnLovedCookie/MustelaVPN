@@ -20,6 +20,18 @@ pub(crate) fn runtime() -> Result<&'static Runtime, String> {
         .as_ref().map_err(Clone::clone)
 }
 
+/// Setup requests are one-shot, so they never resume a TLS session. A
+/// resumption ticket would let the server link two connections, such as two
+/// WARP registrations made over different Tor circuits.
+fn oneshot_tls() -> Arc<rustls::ClientConfig> {
+    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    TLS.get_or_init(|| {
+        let mut config = (*tls()).clone();
+        config.resumption = rustls::client::Resumption::disabled();
+        Arc::new(config)
+    }).clone()
+}
+
 pub(crate) fn tls() -> Arc<rustls::ClientConfig> {
     static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     TLS.get_or_init(|| {
@@ -47,7 +59,7 @@ async fn exchange(
 ) -> Result<(http::Response<hyper::body::Incoming>, Driver), String> {
     let name = rustls::pki_types::ServerName::try_from(host.to_owned())
         .map_err(|_| "Invalid setup host")?;
-    let stream = TlsConnector::from(tls()).connect(name, stream).await
+    let stream = TlsConnector::from(oneshot_tls()).connect(name, stream).await
         .map_err(|error| format!("TLS handshake failed: {error}"))?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
         .map_err(|error| format!("HTTPS setup failed: {error}"))?;
@@ -56,14 +68,15 @@ async fn exchange(
     Ok((response, driver))
 }
 
-pub(crate) async fn send(
+async fn send(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     host: &str,
     request: Request<Full<Bytes>>,
+    limit: usize,
 ) -> Result<Reply, String> {
     let (response, _driver) = exchange(stream, host, request).await?;
     let status = response.status().as_u16();
-    let bytes = Limited::new(response.into_body(), LIMIT).collect().await
+    let bytes = Limited::new(response.into_body(), limit).collect().await
         .map_err(|_| "Invalid or oversized HTTPS response")?.to_bytes();
     let body = String::from_utf8(bytes.to_vec()).map_err(|_| "HTTPS response was not UTF-8")?;
     Ok(Reply { status, body })
@@ -81,25 +94,33 @@ pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, St
     })
 }
 
-async fn connect_ipv4(address: std::net::Ipv4Addr, guarded: bool) -> std::io::Result<TcpStream> {
+async fn connect_ipv4(address: std::net::Ipv4Addr, port: u16, guarded: bool) -> std::io::Result<TcpStream> {
     let socket = tokio::net::TcpSocket::new_v4()?;
     if guarded { crate::sys::mark_socket(socket2::SockRef::from(&socket), SETUP_MARK)?; }
-    socket.connect((address, 443).into()).await
+    crate::sys::use_bbr(socket2::SockRef::from(&socket));
+    socket.connect((address, port).into()).await
 }
 
 async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> {
+    direct_connect_port(host, 443, guarded).await
+}
+
+async fn direct_connect_port(host: &str, port: u16, guarded: bool) -> Result<TcpStream, String> {
     // Use HTTPS bootstrap when system DNS is blocked or WARP is being enrolled.
     if !guarded && host != WARP_HOST {
-        return TcpStream::connect((host, 443)).await.map_err(|error| error.to_string());
+        let stream = TcpStream::connect((host, port)).await.map_err(|error| error.to_string())?;
+        // Linux switches an open connection's congestion control too.
+        crate::sys::use_bbr(socket2::SockRef::from(&stream));
+        return Ok(stream);
     }
     const RESOLVER: &str = "cloudflare-dns.com";
     let query = Request::get(format!("/dns-query?name={host}&type=A"))
         .header(header::HOST, RESOLVER).header(header::CONNECTION, "close")
         .header(header::ACCEPT, "application/dns-json")
         .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-    let stream = connect_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1), guarded).await
+    let stream = connect_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1), 443, guarded).await
         .map_err(|error| format!("Could not reach the setup resolver: {error}"))?;
-    let response = send(stream, RESOLVER, query).await?;
+    let response = send(stream, RESOLVER, query, LIMIT).await?;
     if response.status != 200 {
         return Err(format!("Setup resolver returned HTTP {}.", response.status));
     }
@@ -114,21 +135,40 @@ async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> 
             .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
         if address.is_private() || address.is_loopback() || address.is_link_local() ||
             address.is_unspecified() || address.is_multicast() || address.is_broadcast() { continue; }
-        if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, guarded)).await {
+        if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, port, guarded)).await {
             return Ok(stream);
         }
     }
     Err("Could not connect to any address returned by the setup resolver.".into())
 }
 
+/// GitHub blocks Tor exit relays, so update checks and release downloads
+/// always connect directly, even with the Tor setting on.
+pub(crate) fn github_host(host: &str) -> bool {
+    host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com")
+}
+
+/// With the Tor setting on, everything the app fetches itself (provider
+/// registration, server and region lists) uses Tor, except GitHub update
+/// checks and downloads, whether or not the kill switch blocks traffic.
+fn uses_tor(route: SetupRoute, host: &str) -> bool {
+    if github_host(host) { return false; }
+    match route {
+        SetupRoute::Tor => true,
+        SetupRoute::Normal => crate::kill_switch::tor_setup_enabled(),
+        SetupRoute::Direct => false,
+    }
+}
+
 pub(crate) fn request(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str,
 ) -> Result<Reply, String> {
-    request_via(host, path, method, headers, body, false)
+    request_limited(host, path, method, headers, body, LIMIT)
 }
 
-pub(crate) fn request_via(
-    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, update: bool,
+/// As `request`, for a response of up to `limit` bytes.
+pub(crate) fn request_limited(
+    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || body.len() > LIMIT {
         return Err("Invalid HTTPS setup request.".into());
@@ -140,8 +180,8 @@ pub(crate) fn request_via(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
-    crate::kill_switch::with_control_https(update, |route| {
-        let use_tor = matches!(route, SetupRoute::Tor);
+    crate::kill_switch::with_control_https(host, |route| {
+        let use_tor = uses_tor(route, host);
         let deadline = if use_tor {
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             40
@@ -149,11 +189,11 @@ pub(crate) fn request_via(
         wait(Duration::from_secs(deadline), async {
             if use_tor {
                 let stream = crate::tor_setup::connect(host).await?;
-                send(stream, host, request).await
+                send(stream, host, request, limit).await
             } else {
                 let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await
                     .map_err(|error| format!("Could not reach {host}: {error}"))?;
-                send(stream, host, request).await
+                send(stream, host, request, limit).await
             }
         }).map_err(|error| {
             if use_tor && error != crate::attempt::CANCELLED {
@@ -163,10 +203,52 @@ pub(crate) fn request_via(
     })
 }
 
+async fn plain_send(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    request: Request<Full<Bytes>>,
+    limit: usize,
+) -> Result<Reply, String> {
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
+        .map_err(|error| format!("HTTP setup failed: {error}"))?;
+    let _driver = Driver(tokio::spawn(connection).abort_handle());
+    let response = sender.send_request(request).await.map_err(|_| "HTTP request failed")?;
+    let status = response.status().as_u16();
+    let bytes = Limited::new(response.into_body(), limit).collect().await
+        .map_err(|_| "Invalid or oversized HTTP response")?.to_bytes();
+    let body = String::from_utf8(bytes.to_vec()).map_err(|_| "HTTP response was not UTF-8")?;
+    Ok(Reply { status, body })
+}
+
+/// A plain HTTP GET, for a public list whose HTTPS server offers only
+/// ciphers rustls refuses (VPN Gate). The list is public and every server in
+/// it is untrusted anyway. It uses Tor whenever the Tor setting is on.
+pub(crate) fn plain_get(host: &str, path: &str, limit: usize) -> Result<Reply, String> {
+    if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 {
+        return Err("Invalid HTTP request.".into());
+    }
+    let request = Request::get(path).header(header::HOST, host).header(header::CONNECTION, "close")
+        .header(header::USER_AGENT, "Mustela VPN").body(Full::new(Bytes::new()))
+        .map_err(|_| "Invalid HTTP request headers.")?;
+    crate::kill_switch::with_control_https(host, |route| {
+        let use_tor = uses_tor(route, host);
+        if use_tor { crate::diagnostic("INFO", &format!("Mustela VPN HTTP to {host} via Tor.")); }
+        wait(Duration::from_secs(if use_tor { 60 } else { 20 }), async {
+            if use_tor {
+                plain_send(crate::tor_setup::connect_port(host, 80).await?, request, limit).await
+            } else {
+                let stream = direct_connect_port(host, 80, matches!(route, SetupRoute::Direct)).await
+                    .map_err(|error| format!("Could not reach {host}: {error}"))?;
+                plain_send(stream, request, limit).await
+            }
+        }).map_err(|error| if use_tor && error != crate::attempt::CANCELLED { format!("Tor HTTP for {host}: {error}") } else { error })
+    })
+}
+
 /// Release links can redirect to GitHub's asset servers. Restrict redirects
 /// before opening a socket and stream the body without buffering the installer.
 pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Result<(), String> {
-    crate::kill_switch::with_control_https(true, |route| {
+    // Releases come from GitHub, which blocks Tor, so downloads never use it.
+    crate::kill_switch::with_control_https("github.com", |route| {
         wait(Duration::from_secs(300), async {
             use std::io::Write;
             let mut url = url.to_owned();
@@ -180,8 +262,8 @@ pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Res
                 let request = Request::get(format!("/{path}")).header(header::HOST, host)
                     .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
                     .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-                let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await?;
-                let (response, _driver) = exchange(stream, host, request).await?;
+                let (response, _driver) =
+                    exchange(direct_connect(host, matches!(route, SetupRoute::Direct)).await?, host, request).await?;
                 if response.status().is_redirection() {
                     url = response.headers().get(header::LOCATION)
                         .and_then(|value| value.to_str().ok()).ok_or("Missing release redirect.")?.to_owned();
@@ -202,4 +284,59 @@ pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Res
             Err("Too many release redirects.".into())
         })
     })
+}
+
+/// The fixed provider and release resources the service fetches for the desktop
+/// (`https <resource>` requests).
+pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
+    Some(match resource {
+        "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
+        "riseup-cert" => "https://api.black.riseup.net/3/cert",
+        "riseup-ca" => "https://black.riseup.net/ca.crt",
+        // Fetched over plain HTTP: see control_get.
+        "vpngate-servers" => "http://www.vpngate.net/api/iphone/",
+        "release-mustela" => {
+            static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
+                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"))).as_str()
+        }
+        _ => return None,
+    })
+}
+
+pub(crate) fn control_get(resource: &str) -> Result<String, String> {
+    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")))
+        .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
+    let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
+    // VPN Gate's HTTPS server offers only ciphers rustls refuses, so its
+    // list comes over plain HTTP (through Tor when the Tor setting is on).
+    let reply = if resource == crate::vpngate::RESOURCE {
+        crate::control_http::plain_get(host, &format!("/{path}"), limit)?
+    } else {
+        crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
+            &[("user-agent", "Mustela VPN")], "", limit)?
+    };
+    if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
+    Ok(reply.body)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn github_requests_never_use_tor() {
+        for host in ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"] {
+            assert!(super::github_host(host), "{host}");
+        }
+        for host in ["api.black.riseup.net", "www.vpngate.net", "notgithub.com", "github.com.example"] {
+            assert!(!super::github_host(host), "{host}");
+        }
+    }
+    #[test]
+    fn control_requests_use_only_fixed_provider_resources() {
+        assert!(super::control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
+        assert!(super::control_url("vpngate-servers").unwrap().starts_with("http://www.vpngate.net/"));
+        for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
+            assert!(super::control_url(target).is_none());
+        }
+    }
 }

@@ -1,106 +1,52 @@
-//! A runtime-only firewall controlled by the administrator-authorized desktop user.
+//! The kill switch: a runtime-only firewall (nftables on Linux, WFP on
+//! Windows) that the service applies for the authorized desktop user.
 #[cfg(unix)]
 use crate::checked;
 use crate::{Runner, System};
-use crate::sys::{self, ipc};
-use std::{fs, io, net::{IpAddr, SocketAddr},
-    sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
+use crate::sys;
+use std::{fs, io, net::{IpAddr, SocketAddr}};
 
-pub(crate) const OWNER_FILE: &str = "/usr/local/mustela/owner";
 const TOR_OFF: &str = "/usr/local/mustela/state/tor-setup-off";
 const LOCK: &str = "/usr/local/mustela/state/block-offline";
 const PREFERENCES: &str = "/run/mustela-preferences";
 const ARMED: &str = "/run/mustela-killswitch-armed";
 const TABLE: &str = "mustela_killswitch";
 const COMMENT: &str = "Mustela VPN kill switch";
-static FIREWALL_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const MAX_REQUEST: u64 = 32_768;
+/// Serializes firewall changes. It is held only while rules are written,
+/// never for a whole download: a setup request (a provider list over Tor can
+/// take many seconds) used to hold it throughout, so a connect or disconnect
+/// that arrived meanwhile failed with "The firewall is busy". The counts are
+/// the setup requests in flight that need the offline block opened for them.
+static FIREWALL_UPDATE: std::sync::Mutex<Openings> = std::sync::Mutex::new(Openings { tor: 0, direct: 0 });
 
-/// The desktop user the installer authorized: a UID on Linux, a SID on Windows.
-fn owner() -> Option<String> {
-    let owner = fs::read_to_string(sys::path(OWNER_FILE)).ok()?.trim().to_owned();
-    let valid = if cfg!(windows) { owner.starts_with("S-1-") && owner != "S-1-5-18" }
-        else { owner.parse::<u32>().is_ok_and(|uid| uid != 0) };
-    valid.then_some(owner)
+/// Setup requests in flight while the kill switch blocks offline traffic.
+#[derive(Clone, Copy, Default)]
+struct Openings { tor: usize, direct: usize }
+
+impl Openings {
+    fn route(&mut self, route: SetupRoute) -> Option<&mut usize> {
+        match route { SetupRoute::Normal => None, SetupRoute::Tor => Some(&mut self.tor), SetupRoute::Direct => Some(&mut self.direct) }
+    }
 }
 
-pub(crate) fn available() -> bool {
-    owner() == Some(sys::user_id()) && ipc::available()
+/// The firewall lock. Its data is only counts, so a panic elsewhere while it
+/// was held must not leave every later request failing.
+fn firewall_update() -> std::sync::MutexGuard<'static, Openings> {
+    FIREWALL_UPDATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) fn armed() -> bool { crate::sys::path(ARMED).exists() }
 pub(crate) fn offline_armed() -> bool { fs::read_to_string(crate::sys::path(ARMED)).as_deref().ok() == Some("offline") }
 
-pub(crate) fn request(message: &str) -> Result<(), String> {
-    exchange(message, false).map(drop)
-}
-
-pub(crate) fn read_service_data(request: &str) -> Result<String, String> {
-    exchange(request,true)
-}
-
-pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
-    exchange(&format!("https {resource}"), true)
-}
-
-fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
-    let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint "]
-            .iter().any(|prefix| message.starts_with(prefix));
-    if cancellable && crate::attempt::cancelled() {
-        return Err(crate::attempt::CANCELLED.into());
-    }
-    let mut stream = ipc::Client::connect().map_err(|e| {
-        if cfg!(windows) && e.kind() == std::io::ErrorKind::NotFound {
-            return "The Mustela VPN service is not running. Reinstall Mustela VPN, or start the \"Mustela VPN Service\" in Services. \
-                Details are in C:\\ProgramData\\MustelaVPN\\service.log.".to_string();
-        }
-        format!("Mustela VPN firewall service is unavailable: {e}")
-    })?;
-    let seconds = if message.starts_with("release-download ") { 400 }
-        else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
-        || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
-        { 90 } else { 16 };
-    stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
-    let mut output = Vec::new();
-    let mut buffer = [0; 1024];
-    let deadline = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        if cancellable && crate::attempt::cancelled() {
-            drop(stream);
-            // The service handles requests in order. Wait for the abandoned
-            // request to finish rolling back before another connect is allowed.
-            crate::attempt::scoped(-1, || request("sync"))?;
-            return Err(crate::attempt::CANCELLED.into());
-        }
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(size) if output.len() + size <= (if expect_data { 65_544 } else { 4096 }) =>
-                output.extend_from_slice(&buffer[..size]),
-            Ok(_) => return Err("Mustela VPN service response is too long.".into()),
-            Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
-                && Instant::now() < deadline => {},
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    let reply = String::from_utf8_lossy(&output);
-    match reply.as_ref() {
-        "ok" if !expect_data => Ok(String::new()),
-        data if expect_data && data.starts_with("data\n") => Ok(data[5..].into()),
-        "" => Err("No response from the Mustela VPN firewall service.".into()),
-        _ => Err(reply.into_owned()),
-    }
-}
-
 pub(crate) fn prepare(device: &str, protocol: &str, endpoints: &[SocketAddr], guard: bool) -> Result<(), String> {
     let mut message = format!("arm {device} {protocol}");
     for endpoint in endpoints { message.push_str(&format!(" {endpoint}")); }
     crate::user::write_private(&crate::user::data_dir()?.join(format!("{device}.firewall")),message.as_bytes())?;
-    if guard {request(&message)} else {Ok(())}
+    if guard {crate::control::request(&message)} else {Ok(())}
 }
 
 pub(crate) fn release() -> Result<(), String> {
-    if available() { request("release") } else { Ok(()) }
+    if crate::control::available() { crate::control::request("release") } else { Ok(()) }
 }
 
 fn preference(path: &str, marker: &str) -> bool {
@@ -112,7 +58,7 @@ pub(crate) fn tor_setup_enabled() -> bool { !preference(TOR_OFF,"tor-off") }
 
 pub(crate) fn locked() -> bool { preference(LOCK,"locked") }
 
-fn publish_preferences() -> Result<(),String> {
+pub(crate) fn publish_preferences() -> Result<(),String> {
     let mut preferences=String::new();
     if locked() { preferences.push_str("locked\n"); }
     if !tor_setup_enabled() { preferences.push_str("tor-off\n"); }
@@ -120,11 +66,11 @@ fn publish_preferences() -> Result<(),String> {
 }
 
 pub(crate) fn set_lock(enable: bool) -> Result<(), String> {
-    request(if enable { "lock" } else { "unlock" })
+    crate::control::request(if enable { "lock" } else { "unlock" })
 }
 
 pub(crate) fn after_disconnect() -> Result<(), String> {
-    if locked() { request("idle") } else { release() }
+    if locked() { crate::control::request("idle") } else { release() }
 }
 
 pub(crate) fn restore() -> Result<(), String> {
@@ -135,14 +81,14 @@ pub(crate) fn restore() -> Result<(), String> {
 pub(crate) enum SetupRoute { Normal, Tor, Direct }
 
 #[cfg_attr(windows, allow(dead_code))]
-fn idle_rules(route: SetupRoute) -> String {
-    let enrollment = match route {
-        SetupRoute::Normal => String::new(),
-        SetupRoute::Tor => format!(
-            "meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK),
-        SetupRoute::Direct => format!(
-            "meta skuid 0 meta mark {} tcp dport 443 accept;", crate::control_http::SETUP_MARK),
-    };
+fn idle_rules(open: Openings) -> String {
+    let mut enrollment = String::new();
+    if open.tor > 0 {
+        enrollment.push_str(&format!("meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK));
+    }
+    if open.direct > 0 {
+        enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} tcp dport {{ 80, 443 }} accept;", crate::control_http::SETUP_MARK));
+    }
     format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
@@ -155,24 +101,24 @@ fn idle_rules(route: SetupRoute) -> String {
 }
 
 #[cfg(unix)]
-fn idle<R: Runner>(r: &R, route: SetupRoute) -> Result<(), String> {
-    let mut script = idle_rules(route);
+fn idle<R: Runner>(r: &R, open: Openings) -> Result<(), String> {
+    let mut script = idle_rules(open);
     if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
     checked(r, "nft", &[&script], 6)?;
     fs::write(crate::sys::path(ARMED), "offline").map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
-fn idle<R: Runner>(_: &R, route: SetupRoute) -> Result<(), String> {
-    windows::idle(route)?;
+fn idle<R: Runner>(_: &R, open: Openings) -> Result<(), String> {
+    windows::idle(open)?;
     fs::write(sys::path(ARMED), "offline").map_err(|e| e.to_string())
 }
 
 /// The Windows Filtering Platform form of the nftables rules above.
 #[cfg(windows)]
 mod windows {
-    use super::SetupRoute;
-    use crate::sys::wfp::{self, Endpoint, Setup};
+    use super::Openings;
+    use crate::sys::wfp::{self, Endpoint};
     use std::net::SocketAddr;
     use std::sync::Mutex;
 
@@ -184,17 +130,26 @@ mod windows {
         if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
         wfp::clear()
     }
-    pub(super) fn idle(route: SetupRoute) -> Result<(), String> {
+    pub(super) fn idle(open: Openings) -> Result<(), String> {
         if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
-        wfp::block_offline(match route {
-            SetupRoute::Normal => Setup::None, SetupRoute::Tor => Setup::Tor, SetupRoute::Direct => Setup::Direct,
-        })
+        wfp::block_offline(open.tor > 0, open.direct > 0)
     }
     fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
         // WireGuard's transport belongs to the service, as the socket mark does on Linux.
-        let endpoints: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
-            tcp: protocol == "tcp", service_only: protocol == "wireguard" }).collect();
-        wfp::block_except_tunnel(device, &endpoints)
+        // Proton Stealth carries WireGuard over TCP; an entry layer may use either.
+        let mut rules: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
+            tcp: matches!(protocol, "tcp" | "stealth"), service_only: matches!(protocol, "wireguard" | "stealth" | "layer") }).collect();
+        if protocol == "layer" {
+            rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: true }));
+        }
+        // MASQUE uses UDP (HTTP/3) and falls back to TCP (HTTP/2).
+        if protocol == "masque" {
+            rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: false }));
+        }
+        let endpoints = rules;
+        // A layered VPN uses both adapters; only the entry layer's server is reached directly.
+        let tunnels: &[&str] = if protocol == "layer" { &[device, crate::LAYER_TUNNEL] } else { &[device] };
+        wfp::block_except_tunnel(tunnels, &endpoints)
     }
     pub(super) fn arm(_: &str, device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
         apply(device, protocol, endpoints)?;
@@ -210,44 +165,38 @@ mod windows {
 #[cfg(windows)]
 pub(crate) use windows::refresh_tunnel;
 
-pub(crate) fn with_control_https<T>(update: bool, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_control_https<T>(host: &str, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     if !offline_armed() { return request(SetupRoute::Normal); }
-    let _update = FIREWALL_UPDATE.lock().map_err(|_| "Firewall update lock failed")?;
-    if !locked() || !offline_armed() {
-        return Err("Offline VPN setup requests require the kill switch to be idle.".into());
-    }
-    crate::attempt::check()?;
-    // GitHub updates use the scoped direct HTTPS exception even if provider
-    // setup uses Tor. Connected requests follow the ordinary VPN route.
-    let route = if !update && tor_setup_enabled() { SetupRoute::Tor } else { SetupRoute::Direct };
-    crate::attempt::scoped(-1, || idle(&System, route))?;
-    let result = request(route);
-    // Restore the original block even when the desktop cancels the request.
-    crate::attempt::scoped(-1, || idle(&System, SetupRoute::Normal))?;
-    result
-}
-
-pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
-    Some(match resource {
-        "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
-        "riseup-cert" => "https://api.black.riseup.net/3/cert",
-        "riseup-ca" => "https://black.riseup.net/ca.crt",
-        "release-mustela" => {
-            static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
-                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"))).as_str()
+    // With the Tor setting on, every request uses Tor except GitHub's (update
+    // checks and downloads), which GitHub blocks over Tor. The rest use the
+    // scoped direct HTTPS exception.
+    let route = if tor_setup_enabled() && !crate::control_http::github_host(host) { SetupRoute::Tor } else { SetupRoute::Direct };
+    {
+        let mut open = firewall_update();
+        if !locked() || !offline_armed() {
+            return Err("Offline VPN setup requests require the kill switch to be idle.".into());
         }
-        _ => return None,
-    })
-}
-
-pub(crate) fn control_get(resource: &str) -> Result<String, String> {
-    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
-        .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
-    let reply = crate::control_http::request_via(host, &format!("/{path}"), http::Method::GET,
-        &[("user-agent", "Mustela VPN")], "", resource == "release-mustela")?;
-    if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
-    Ok(reply.body)
+        crate::attempt::check()?;
+        let mut wanted = *open;
+        if let Some(count) = wanted.route(route) { *count += 1; }
+        // Requests beside this one may have opened the same route already.
+        if open.route(route).is_some_and(|count| *count == 0) {
+            crate::attempt::scoped(-1, || idle(&System, wanted))?;
+        }
+        *open = wanted;
+    }
+    // The lock is released while the request runs, so a connect, disconnect
+    // or other setup request is not held up by a slow download.
+    let result = request(route);
+    // Close this request's opening even when the desktop cancels it. A
+    // connect that armed the tunnel rules meanwhile already removed it.
+    let mut open = firewall_update();
+    if let Some(count) = open.route(route) { *count = count.saturating_sub(1); }
+    let closes = open.route(route).is_some_and(|count| *count == 0);
+    if closes && locked() && offline_armed() {
+        crate::attempt::scoped(-1, || idle(&System, *open))?;
+    }
+    result
 }
 
 #[cfg(unix)]
@@ -264,12 +213,14 @@ fn exists<R: Runner>(r: &R) -> Result<bool, String> {
 
 #[cfg_attr(windows, allow(dead_code))]
 fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
+    // A layered VPN uses both adapters; only the entry layer's server is reached directly.
+    let layer = if protocol == "layer" { format!("        oifname \"{}\" accept;\n", crate::LAYER_TUNNEL) } else { String::new() };
     let mut script = format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
         oifname "{device}" accept;
-        meta skuid 0 udp sport 68 udp dport 67 ip daddr {{ 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept;
+{layer}        meta skuid 0 udp sport 68 udp dport 67 ip daddr {{ 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept;
 "#);
     use std::fmt::Write as _;
     if endpoints.iter().any(SocketAddr::is_ipv6) {
@@ -277,8 +228,21 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     }
     for peer in endpoints {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
-        let socket = if protocol == "wireguard" { "meta mark 42427 udp" } else { protocol };
-        let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
+        // An entry layer's socket belongs to the service (root). The MASQUE
+        // layer's QUIC socket gets the service mark only after its handshake,
+        // so the layer rule matches the owner instead.
+        // Proton Stealth (WireGuard over TLS) uses TCP with WireGuard's mark,
+        // and an entry layer may be Stealth too.
+        let sockets: &[&str] = match protocol {
+            "wireguard" => &["meta mark 42427 udp"],
+            "stealth" => &["meta mark 42427 tcp"],
+            "layer" => &["meta skuid 0 udp", "meta skuid 0 tcp"],
+            "masque" => &["udp", "tcp"],
+            other => &[other],
+        };
+        for socket in sockets {
+            let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
+        }
     }
     let _ = write!(script, r#"    }}
     chain transit {{ type filter hook forward priority filter; policy drop;
@@ -289,48 +253,28 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     script
 }
 
-pub(crate) fn service_arm(device:&str,endpoint:SocketAddr) -> Result<(),String> {
-    apply(&System,&format!("arm {device} udp {endpoint}"))
+/// The rule for a MASQUE tunnel: UDP to its HTTP/3 endpoint and TCP to the
+/// HTTP/2 endpoint it falls back to, both on port 443.
+pub(crate) fn masque_rule(device: &str, endpoint: SocketAddr) -> String {
+    let tcp = match endpoint { SocketAddr::V4(v4) => crate::connect_ip::tcp_peer(*v4.ip()), other => other };
+    format!("arm {device} masque {endpoint} {tcp}")
+}
+
+pub(crate) fn service_arm_masque(device:&str,endpoint:SocketAddr) -> Result<(),String> {
+    apply(&System,&masque_rule(device, endpoint))
 }
 
 pub(crate) fn after_disconnect_service() -> Result<(), String> {
     apply(&System, "idle")
 }
 
-fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
+/// Applies a firewall request in the service: `arm ...`, `live ...`, `lock`,
+/// `unlock`, `idle`, `release`, `tor-setup-on` or `tor-setup-off`.
+pub(crate) fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     if message == "sync" { return Ok(()); }
-    if message == "wireguard-stop" {
-        crate::gota::stop()?;
-        let firewall = after_disconnect_service();
-        return firewall.and(crate::routing_service::cleanup());
-    }
-    if let Some(args) = message.strip_prefix("wireguard ") {
-        return crate::gota::start(args);
-    }
-    if message == "openvpn-stop" {
-        crate::openvpn::stop()?;
-        let firewall = after_disconnect_service();
-        return firewall.and(crate::routing_service::cleanup());
-    }
-    if let Some(args) = message.strip_prefix("openvpn ") {
-        return crate::openvpn::start(args);
-    }
-    if message=="masque-prepare"{return crate::masque::endpoint().map(|_|());}
-    if message == "masque-stop" {
-        let tunnel = crate::masque::stop();
-        let firewall = after_disconnect_service();
-        return tunnel.and(firewall).and(crate::routing_service::cleanup());
-    }
-    if let Some(args)=message.strip_prefix("masque ") {
-        let (mode,guard)=args.split_once(' ').ok_or("Invalid MASQUE request")?;
-        if !matches!(guard,"guard"|"open"){return Err("Invalid guard mode".into());}
-        return crate::masque::start(mode,guard=="guard");
-    }
-    if let Some(device)=message.strip_prefix("live-masque ") {
-        if device!=crate::masque::DEVICE || crate::masque::active().is_none(){return Err("No active MASQUE tunnel".into());}
-        return apply(r,&format!("live arm {device} udp {}",crate::masque::endpoint()?));
-    }
-    let _update = FIREWALL_UPDATE.try_lock().map_err(|_| "The firewall is busy with an app request. Try again when it finishes.")?;
+    // Waits only for another rule change: setup downloads do not hold the
+    // lock while they run.
+    let open = firewall_update();
     if let Some(rule) = message.strip_prefix("live ") {
         let device = rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
         if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r, device) {
@@ -341,8 +285,9 @@ fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     match message {
         "tor-setup-on" => remove_marker(crate::sys::path(TOR_OFF)),
         "tor-setup-off" => fs::write(crate::sys::path(TOR_OFF), "off").map_err(|error| error.to_string()),
-        "lock" => enable(r, || idle(r, SetupRoute::Normal)),
-        "idle" if locked() => idle(r, SetupRoute::Normal),
+        // Setup requests still running keep their openings.
+        "lock" => enable(r, || idle(r, *open)),
+        "idle" if locked() => idle(r, *open),
         "release" if locked() => Err("Turn off the kill switch first.".into()),
         "idle" | "release" => clear(r),
         "unlock" => {
@@ -384,7 +329,7 @@ fn clear<R: Runner>(r: &R) -> Result<(), String> {
 
 fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let mut args = message.split_ascii_whitespace();
-    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "wireguard"))) =
+    let (Some("arm"), Some(device), Some(protocol @ ("udp" | "tcp" | "masque" | "wireguard" | "stealth" | "layer"))) =
         (args.next(), args.next(), args.next()) else { return Err("Invalid firewall request.".into()); };
     if device != crate::TUNNEL { return Err("Invalid firewall request.".into()); }
     let endpoints = args.map(str::parse::<SocketAddr>).collect::<Result<Vec<_>,_>>()
@@ -414,110 +359,25 @@ fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
-    let Some(uid) = owner() else { return Ok(None); };
-    let listener = ipc::Listener::bind()?;
-    Ok(Some(thread::spawn(move || {
-        while !stop.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok(mut stream) => {
-                    if stop.load(Ordering::Relaxed) { break; }
-                    let request = stream.read_request(MAX_REQUEST);
-                    if stream.peer().as_deref() != Some(uid.as_str()) { continue; }
-                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix("release-download ")) {
-                        let args = args.to_owned();
-                        thread::spawn(move || {
-                            let reply = crate::attempt::scoped(stream.source(), || crate::update::stage(&args))
-                                .map(|path| format!("data\n{}", path.display()))
-                                .unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    let response = if let Some(message) = request {
-                        let result = crate::attempt::scoped(stream.source(), || {
-                            if message == "warp-enroll" {
-                                return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
-                            }
-                            if let Some(id) = message.strip_prefix("wireguard-endpoint ") {
-                                let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
-                                return crate::wireguard::pinned_profile(provider,false)
-                                    .map(|(_,endpoint)| format!("data\n{endpoint}"));
-                            }
-                            for (prefix,legacy) in [("wireguard-import ",false),("wireguard-migrate ",true)] {
-                                if let Some(payload)=message.strip_prefix(prefix) {
-                                    let (id,profile)=payload.split_once(' ').ok_or("Missing WireGuard profile")?;
-                                    let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
-                                    return crate::wireguard::service_import(provider,profile,legacy).map(|()| String::from("ok"));
-                                }
-                            }
-                            if message=="riseup-prepare" {
-                                return crate::riseup::service_credentials().map(|()| String::from("ok"));
-                            }
-                            if let Some(payload)=message.strip_prefix("riseup-migrate ") {
-                                let (name,pem)=payload.split_once(' ').ok_or("Missing Riseup credential")?;
-                                return crate::riseup::service_import(name,pem).map(|()| String::from("ok"));
-                            }
-                            if let Some(resource) = message.strip_prefix("https ") {
-                                return control_get(resource).map(|body| format!("data\n{body}"));
-                            }
-                            apply(&System, &message).map(|()| String::from("ok"))
-                        });
-                        let result = result.and_then(|reply| {
-                            if matches!(message.as_str(),"lock"|"unlock"|"tor-setup-on"|"tor-setup-off") ||
-                                message.starts_with("live ") || message.starts_with("live-masque ") { publish_preferences()?; }
-                            if message == "unlock" && crate::openvpn::active().is_none()
-                                && crate::gota::active().is_none() && crate::masque::active().is_none() {
-                                crate::routing_service::cleanup()?;
-                            }
-                            Ok(reply)
-                        });
-                        result.unwrap_or_else(|error| error)
-                    } else { "Invalid firewall request.".into() };
-                    stream.reply(response.as_bytes());
-                    crate::routing_service::notify_change();
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                // A Windows pipe client can disconnect before its connection completes.
-                Err(e) if cfg!(windows) && !stop.load(Ordering::Relaxed) => {
-                    eprintln!("Mustela VPN firewall listener: {e}");
-                    thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => { eprintln!("Mustela VPN firewall listener: {e}"); break; }
-            }
-        }
-        drop(listener);
-    })))
-}
-
-pub(crate) fn stop(handle: thread::JoinHandle<()>) {
-    ipc::wake();
-    let _ = handle.join();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn setup_exceptions_are_separate_and_limited_to_marked_service_sockets() {
-        let offline = idle_rules(SetupRoute::Normal);
-        let tor = idle_rules(SetupRoute::Tor);
-        let direct = idle_rules(SetupRoute::Direct);
+        let offline = idle_rules(Openings::default());
+        let tor = idle_rules(Openings { tor: 1, direct: 0 });
+        let direct = idle_rules(Openings { tor: 0, direct: 2 });
+        let both = idle_rules(Openings { tor: 1, direct: 1 });
+        assert!(both.contains("meta mark 42428 meta l4proto tcp accept") && both.contains("meta mark 42429 tcp dport { 80, 443 } accept"));
+        assert_eq!(both.matches("policy drop").count(), 2);
         assert!(!offline.contains("meta mark"));
         assert!(tor.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
         assert!(!tor.contains("42429"));
-        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport 443 accept"));
+        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport { 80, 443 } accept"));
         assert!(!direct.contains("42428"));
         for rules in [offline, tor, direct] {
             assert_eq!(rules.matches("policy drop").count(), 2);
             assert!(!rules.contains("udp dport 53"));
-        }
-    }
-    #[test]
-    fn control_requests_use_only_fixed_provider_resources() {
-        assert!(control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
-        for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
-            assert!(control_url(target).is_none());
         }
     }
     #[test]
@@ -529,6 +389,30 @@ mod tests {
         assert!(script.contains("ip6 daddr 2001:db8::4 udp dport 2408 accept"));
         assert!(script.contains("oifname \"mustela0\" accept"));
         assert!(!script.contains("oifname \"wlan0\" accept"));
+        assert!(!script.contains(crate::LAYER_TUNNEL));
+        // Proton Stealth admits only the service's marked TCP connection to its server.
+        let masque = rules("mustela0", "masque", &["162.159.198.1:443".parse().unwrap(), "162.159.198.2:443".parse().unwrap()]);
+        for host in ["162.159.198.1", "162.159.198.2"] {
+            assert!(masque.contains(&format!("ip daddr {host} udp dport 443 accept;")));
+            assert!(masque.contains(&format!("ip daddr {host} tcp dport 443 accept;")));
+        }
+        assert_eq!(masque_rule("mustela0", "162.159.198.1:443".parse().unwrap()),
+            "arm mustela0 masque 162.159.198.1:443 162.159.198.2:443");
+        let stealth = rules("mustela0", "stealth", &["192.0.2.5:443".parse().unwrap()]);
+        assert!(stealth.contains("ip daddr 192.0.2.5 meta mark 42427 tcp dport 443 accept"));
+        assert!(!stealth.contains("udp dport 443"));
+    }
+
+    #[test]
+    fn layered_rules_admit_both_adapters_and_only_the_entry_server() {
+        let script = rules("mustela0", "layer", &["192.0.2.4:2408".parse().unwrap()]);
+        assert!(script.contains("oifname \"mustela0\" accept"));
+        // The rules name the platform's entry adapter, which differs on Windows.
+        assert!(script.contains(&format!("oifname \"{}\" accept", crate::LAYER_TUNNEL)));
+        assert!(script.contains("ip daddr 192.0.2.4 meta skuid 0 udp dport 2408 accept"));
+        // A Proton Stealth entry layer reaches its server over TCP.
+        assert!(script.contains("ip daddr 192.0.2.4 meta skuid 0 tcp dport 2408 accept"));
+        assert_eq!(script.matches("policy drop").count(), 2);
     }
 
     #[test]

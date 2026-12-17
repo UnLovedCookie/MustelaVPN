@@ -1,12 +1,12 @@
 ; Inno Setup script for Mustela VPN on Windows x64.
 ; Build: iscc /DStage=<install dir> /DVersion=<x.y.z> packaging\windows\mustela.iss
-; The stage holds mustela.exe, mustela-service.exe, wintun.dll and the Qt
-; runtime from windeployqt. Sign the executables before packaging.
+; The stage holds mustela.exe, mustela-service.exe,
+; wintun.dll and the Visual C++ runtime. Sign the executables before packaging.
 #ifndef Version
   #define Version "0.9.3"
 #endif
 #ifndef Stage
-  #error Pass /DStage=<directory produced by cmake --install and windeployqt>
+  #error Pass /DStage=<directory produced by cmake --install>
 #endif
 
 [Setup]
@@ -24,7 +24,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.19041
 PrivilegesRequired=admin
 OutputBaseFilename=MustelaVPN-{#Version}-windows-x64
-Compression=lzma2
+Compression=lzma2/ultra64
 SolidCompression=yes
 CloseApplications=yes
 UninstallDisplayIcon={app}\mustela.exe
@@ -47,6 +47,8 @@ Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait p
 Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait postinstall runasoriginaluser; Check: WizardSilent
 
 [InstallDelete]
+; The Go MASQUE transport of releases before the Rust one.
+Type: files; Name: "{app}\mustela-transport.dll"
 ; Left by builds released under the RustVPN name.
 Type: filesandordirs; Name: "{autopf}\RustVPN"
 Type: files; Name: "{autoprograms}\RustVPN.lnk"

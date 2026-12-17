@@ -5,34 +5,36 @@ mod dns_transport;
 mod tor_setup;
 mod json;
 mod dns;
-mod dns_wire;
-mod riseup_directory;
-mod wireguard_profile;
+pub use dns::dns_configurations;
 mod session;
 mod dns_setup;
 mod routing_service;
 mod ipv6;
+mod control;
 mod kill_switch;
 mod masque;
+#[cfg(unix)]
+mod mtu;
+mod connect_ip;
+mod connect_ip_h2;
 mod openvpn;
+pub mod openvpn3_client;
 mod user;
 mod wireguard;
 mod update;
 mod warp;
+mod proton;
+mod stealth;
 mod gota;
-// Riseup credentials are checked with the libcrypto that OpenVPN 3 uses. On
-// Windows that is the static OpenSSL linked into the application, which unit
-// tests do not link.
-#[cfg(any(unix, not(test)))]
+mod layer;
+mod fastest;
+mod auto;
+mod udp_probe;
+mod protocol_history;
+mod vpngate;
 mod riseup_pem;
-#[cfg(all(windows, test))]
-mod riseup_pem {
-    pub(crate) fn validate_ca(_: &[u8]) -> Result<(), String> { Err("No libcrypto in unit tests".into()) }
-    pub(crate) fn validate_client(_: &[u8]) -> Result<(), String> { Err("No libcrypto in unit tests".into()) }
-}
 mod sys;
 pub mod riseup;
-use std::ffi::{c_char, CStr, CString};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -43,7 +45,15 @@ pub const TUNNEL: &str = "mustela0";
 /// The Wintun adapter's name, shown in Windows network settings.
 #[cfg(windows)]
 pub const TUNNEL: &str = "MustelaVPN";
+/// The entry layer's adapter when one VPN runs inside another.
+#[cfg(unix)]
+pub const LAYER_TUNNEL: &str = "mustela1";
+#[cfg(windows)]
+pub const LAYER_TUNNEL: &str = "MustelaVPN-Entry";
 const SHORT: u64 = 5;
+const DNS_PRIVATE: &str = "Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region.";
+/// The release version, shared by the desktop app and the service.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn wait_for_release(name: &str, limit: Duration) -> bool {
     let deadline = Instant::now() + limit;
@@ -110,7 +120,7 @@ fn drain<R: Read>(mut stream: R) -> String {
 
 impl Runner for System {
     fn run(&self, program: &str, args: &[&str], timeout: u64) -> Result<Reply, String> {
-        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date", "powershell"].contains(&program) {
+        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date", "powershell", "systemd-run"].contains(&program) {
             return Err("Unsupported system program".into());
         }
         let cancellable = matches!(program, "curl" | "ping");
@@ -185,16 +195,22 @@ fn program_path(program: &str) -> Option<String> {
     path.is_file().then(|| path.to_string_lossy().into_owned())
 }
 
+/// Logs how long a connect step took, to the service journal, so a slow
+/// connect shows which step the time went to.
+pub(crate) fn timing(step: &str, since: Instant) {
+    eprintln!("Mustela VPN timing: {step} took {} ms", since.elapsed().as_millis());
+}
+
+static LOGGER: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
+
+/// Sends the core's diagnostics to `logger` (the desktop's app.log) instead of standard error.
+pub fn set_logger(logger: fn(&str, &str)) { let _ = LOGGER.set(logger); }
+
 pub(crate) fn diagnostic(level: &str, message: &str) {
-    #[cfg(not(test))]
-    {
-        extern "C" { fn mustela_log_backend(level: *const c_char, message: *const c_char); }
-        if let (Ok(level),Ok(message))=(CString::new(level),CString::new(message)) {
-            unsafe { mustela_log_backend(level.as_ptr(),message.as_ptr()); }
-        }
+    match LOGGER.get() {
+        Some(logger) => logger(level, message),
+        None => eprintln!("[{level}] {message}"),
     }
-    #[cfg(test)]
-    let _=(level,message);
 }
 
 fn quote(value: &str) -> String {
@@ -287,19 +303,23 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
     let (state, detail) = match provider {
         "warp" if masque::active().is_some() => (State::Connected,"MASQUE · verified WARP egress".into()),
         "riseup" => riseup::status(runner)?,
+        "vpngate" => vpngate::status(),
         id => wireguard::status(runner, wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
     };
     let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
     if state == State::Connected {
-        let marker = if provider == "riseup" { openvpn::STATUS }
+        let openvpn = matches!(provider, "riseup" | "vpngate");
+        let marker = if openvpn { openvpn::STATUS }
             else if provider == "warp" && masque::active().is_some() { masque::STATUS }
             else { gota::STATUS };
         if let Ok(elapsed) = std::fs::metadata(sys::path(marker)).and_then(|meta| meta.modified())
             .map(|since| since.elapsed().unwrap_or_default()) {
             fields.push(("connected_seconds", elapsed.as_secs().to_string()));
         }
-        if provider == "riseup" {
-            if let Some(city) = riseup::location() { fields.push(("city", quote(&city))); }
+        if openvpn {
+            let place = if provider == "riseup" { riseup::location() } else { vpngate::location() };
+            if let Some(city) = place { fields.push(("city", quote(&city))); }
+            if let Some(entry) = layer::active_entry() { fields.push(("via", quote(entry.id()))); }
         } else {
             let device = if masque::active().is_some() { masque::DEVICE }
                 else { wireguard::Provider::from_id(provider).map_or(TUNNEL, |p| p.interface()) };
@@ -307,6 +327,7 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
                 fields.push(("country", quote(&country)));
                 fields.push(("colo", quote(&colo)));
             }
+            if let Some(entry) = layer::active_entry() { fields.push(("via", quote(entry.id()))); }
         }
     }
     Ok(object(&fields))
@@ -345,38 +366,59 @@ fn is_timeout(error: &str) -> bool {
 fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &str) -> Result<String, String> {
     if connect {
         if gota::active().is_some() { return Err("Disconnect WireGuard before connecting another tunnel.".into()); }
-        if openvpn::active().is_some() { return Err("Disconnect Riseup before connecting another tunnel.".into()); }
-        let (region, transport) = value.split_once('/').unwrap_or((value, "udp"));
+        if openvpn::active().is_some() { return Err("Disconnect OpenVPN before connecting another tunnel.".into()); }
+        let (entry, settings) = layer::split(value)?;
+        if entry.is_some_and(|entry| !layer::exit_supported(provider, entry)) {
+            return Err(if provider == "warp" { "Cloudflare WARP cannot run inside Warp MASQUE.".into() }
+                else { "This provider cannot run inside that entry layer.".into() });
+        }
+        let openvpn = matches!(provider, "riseup" | "vpngate");
+        let (region, transport) = settings.split_once('/').unwrap_or((settings, "udp"));
         let (protocol,dns)=transport.split_once('/').unwrap_or((transport,"default"));
         let (mode, guard)=match dns.split_once('/') {
             Some((mode, "guard")) => (mode, true),
             Some(_) => return Err("Invalid firewall setting.".into()),
             None => (dns, false),
         };
+        if provider == "warp" && entry.is_some() && protocol != "masque" {
+            return Err("Cloudflare WARP runs inside Proton Stealth over MASQUE only.".into());
+        }
         let custom=mode!="default";
         if custom && !dns::valid_mode(mode) { return Err("Invalid VPN DNS mode.".into()); }
-        let service_ready = (provider == "riseup" || custom) && dns_setup::ready(runner);
-        if provider == "riseup" && !service_ready {
-            return Err("Install or update the Mustela VPN service to block IPv6 during Riseup connections.".into());
+        let service_ready = (openvpn || custom) && dns_setup::ready(runner);
+        if openvpn && !service_ready {
+            return Err("Install or update the Mustela VPN service to block IPv6 during OpenVPN connections.".into());
         }
-        if provider == "riseup" { ipv6::nft_available(runner)?; }
+        if openvpn { ipv6::nft_available(runner)?; }
         if custom && !service_ready {
             return Err("Encrypted DNS requires the Mustela VPN service. Run install.sh.".into());
         }
-        if guard && !kill_switch::available() { return Err("Set up the Mustela VPN kill switch before connecting.".into()); }
+        if guard && !crate::control::available() { return Err("Set up the Mustela VPN kill switch before connecting.".into()); }
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
 
         if masque::active().is_some(){return Err("Disconnect the active MASQUE session first.".into());}
         let (message, uuid) = match provider {
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
-                if !kill_switch::available(){return Err("MASQUE requires the Mustela VPN system service. Run install.sh.".into());}
-                if let Err(error) = kill_switch::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"})) {
+                if !crate::control::available(){return Err("MASQUE requires the Mustela VPN system service. Run install.sh.".into());}
+                // Through Proton Stealth, the layer first carries the WARP
+                // server's address; MASQUE then connects through it.
+                if entry.is_some() {
+                    let endpoint=crate::control::read_service_data(masque::ENDPOINT_REQUEST)?;
+                    let endpoint: std::net::SocketAddr=endpoint.trim().parse().map_err(|_| "Invalid MASQUE endpoint returned by the service.")?;
+                    layer::open(entry, provider, &[endpoint], guard)?;
+                }
+                if let Err(error) = crate::control::request(&format!("masque {mode} {}",if guard {"guard"} else {"open"})) {
+                    layer::close();
                     kill_switch::after_disconnect()?;
                     return Err(error);
                 }
                 let (uuid,_)=masque::active().ok_or("MASQUE disconnected during activation.")?;
-                ("MASQUE tunnel egress verified.".into(),uuid)
+                let message=match entry {
+                    Some(entry) => format!("MASQUE tunnel egress verified. Cloudflare sees {}'s address, not yours.", entry.title()),
+                    None => "MASQUE tunnel egress verified.".into(),
+                };
+                (message,uuid)
             }
             "riseup" => {
                 if !riseup::valid_region(region) || !matches!(protocol, "udp" | "tcp") {
@@ -384,12 +426,22 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 }
                 ensure_nm_clear(runner)?;
                 ensure_other_vpn_idle()?;
-                riseup::connect(runner, region, protocol, custom.then_some(mode), guard)?
+                riseup::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
             }
-            id if region == "endpoint" && protocol == "wireguard" => {
+            "vpngate" => {
+                if !vpngate::valid_region(region) || !matches!(protocol, "auto" | "udp" | "tcp") {
+                    return Err("Choose a VPN Gate region and protocol.".into());
+                }
+                ensure_nm_clear(runner)?;
+                ensure_other_vpn_idle()?;
+                vpngate::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
+            }
+            // Proton Stealth is Proton's WireGuard profile over TLS: the guest
+            // enrollment chose the transport, so it connects the same way.
+            id if region == "endpoint" && (protocol == "wireguard" || (protocol == "stealth" && id == "proton")) => {
                 let provider = wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
                 ensure_other_vpn_idle()?;
-                wireguard::connect(runner, provider, custom.then_some(mode), guard)?
+                wireguard::connect(runner, provider, custom.then_some(mode), guard, entry)?
             }
             _ => return Err("Unsupported VPN provider or protocol.".into()),
         };
@@ -406,23 +458,45 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 // resolver, outside the tunnel. Disconnect and say why.
                 Err(error) => {
                     static RETRYING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    let other_gateway = provider == "riseup" && riseup::record_dns(&uuid, false);
-                    let _ = change(runner, false, provider, value);
-                    // Try up to three more Riseup gateways, each avoiding the
-                    // gateways and cities that already failed.
+                    // Only a refusal (rcode 5) says the resolver blocks this
+                    // gateway; a timeout says nothing, and through an entry
+                    // layer the failure may be the layer's, so neither is kept.
+                    let refused = error.contains("rcode 5");
+                    let other_gateway = match provider {
+                        "riseup" => refused && entry.is_none() && riseup::record_dns(&uuid, false),
+                        "vpngate" => vpngate::record_dns_failure(&uuid),
+                        _ => false,
+                    };
+                    // Stop the client completely before anything else: one left
+                    // reconnecting keeps the default route on a dead adapter.
+                    if let Err(stop) = change(runner, false, provider, value) {
+                        crate::diagnostic("WARN", &format!("Could not disconnect after the DNS failure: {stop}"));
+                        return Err(format!("{error} Mustela VPN could not disconnect: {stop}"));
+                    }
+                    // Try up to three more Riseup gateways or VPN Gate servers,
+                    // each avoiding the ones where encrypted DNS already failed.
                     if other_gateway && !RETRYING.swap(true, std::sync::atomic::Ordering::SeqCst) {
                         let mut retry = Err(error.clone());
+                        let other = if provider == "riseup" { "Riseup gateway" } else { "VPN Gate server" };
                         for _ in 0..3 {
-                            crate::diagnostic("WARN", &format!("{} Retrying on another Riseup gateway.",
-                                retry.as_ref().err().map_or("", String::as_str)));
+                            // Log only the cause: the attempt's own "disconnected,
+                            // try again" ending reads as if the connect gave up.
+                            crate::diagnostic("WARN", &format!("{} Retrying on another {other}.",
+                                retry.as_ref().err().map_or("", |e| e.trim_end_matches(DNS_PRIVATE).trim_end())));
                             retry = change(runner, true, provider, value);
                             if retry.is_ok() { break; }
-                            if !retry.as_ref().err().is_some_and(|e| e.contains("so your DNS lookups stay private")) { break; }
+                            if !retry.as_ref().err().is_some_and(|e| e.ends_with(DNS_PRIVATE)) { break; }
                         }
                         RETRYING.store(false, std::sync::atomic::Ordering::SeqCst);
+                        if provider == "riseup" { riseup::forget_tried(); }
                         if retry.is_ok() { return retry; }
+                        if provider == "riseup" && retry.as_ref().err().is_some_and(|e| e.contains("rcode 5")) {
+                            return Err(format!("{error} Your encrypted DNS provider refused lookups from every Riseup \
+                                gateway Mustela VPN tried, so it disconnected to keep your DNS lookups private. \
+                                Choose another DNS provider, or another region."));
+                        }
                     }
-                    Err(format!("{error} {}", dns_wire::dns_advice(&error)))
+                    Err(format!("{error} {DNS_PRIVATE}"))
                 }
             }
         } else {
@@ -431,9 +505,9 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
         }
     } else {
         let wireguard = wireguard::Provider::from_id(provider);
-        if provider != "riseup" && wireguard.is_none() { return Err("Unknown provider".into()); }
+        if !matches!(provider, "riseup" | "vpngate") && wireguard.is_none() { return Err("Unknown provider".into()); }
         let message = if provider=="warp" && masque::active().is_some() {
-            kill_switch::request("masque-stop")?; "MASQUE disconnected.".into()
+            crate::control::request("masque-stop")?; "MASQUE disconnected.".into()
         } else if let Some(provider) = wireguard {
             wireguard::disconnect(provider)?
         } else {
@@ -447,11 +521,13 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
     // Read each independent backend concurrently; mutations remain serialized by the UI.
     std::thread::scope(|scope| {
         let riseup=scope.spawn(||status(r,"riseup").unwrap_or_else(|e|failure(&e)));
+        let vpngate=scope.spawn(||status(r,"vpngate").unwrap_or_else(|e|failure(&e)));
         let warp=scope.spawn(||status(r,"warp").unwrap_or_else(|e|failure(&e)));
         let proton=scope.spawn(||status(r,"proton").unwrap_or_else(|e|failure(&e)));
         let dns=scope.spawn(||session::status(r));
         object(&[("ok","true".into()),
             ("riseup",riseup.join().unwrap_or_else(|_|failure("Riseup status unavailable"))),
+            ("vpngate",vpngate.join().unwrap_or_else(|_|failure("VPN Gate status unavailable"))),
             ("warp",warp.join().unwrap_or_else(|_|failure("WARP status unavailable"))),
             ("proton",proton.join().unwrap_or_else(|_|failure("Proton VPN status unavailable"))),
             ("firewall_armed",kill_switch::armed().to_string()), ("offline_lock",kill_switch::locked().to_string()),
@@ -460,25 +536,31 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
     })
 }
 fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,String>{
+    let (entry, options) = layer::split(options)?;
     let (region,tail)=options.split_once('/').ok_or("Missing connection settings")?;
     let protocol=tail.split('/').next().unwrap_or("");
-    if !matches!(provider, "warp" | "proton" | "riseup") { return Err("Unknown VPN provider".into()); }
+    if !matches!(provider, "warp" | "proton" | "riseup" | "vpngate") { return Err("Unknown VPN provider".into()); }
     let device = TUNNEL;
     if tunnel_has_ipv4_route(r,device) {
-        if masque::active().is_some() {kill_switch::request(&format!("live-masque {device}"))?;}
+        // Inside an entry layer, the recorded rule admits the layer's server instead.
+        if masque::active().is_some() && !layer::layered() {crate::control::request(&format!("live-masque {device}"))?;}
         else {
             let rule=std::fs::read_to_string(user::data_dir()?.join(format!("{device}.firewall")))
                 .map_err(|_|"Reconnect once with this version to record the tunnel endpoints.")?;
-            kill_switch::request(&format!("live {rule}"))?;
+            crate::control::request(&format!("live {rule}"))?;
         }
     } else {
         if kill_switch::locked() && kill_switch::armed() {
             return Ok(success("Kill switch is already enabled."));
         }
         ensure_nm_clear(r)?;
+        if let Some(entry) = entry {
+            layer::prime(entry).map_err(|error| format!("Could not prepare the entry layer before enabling the kill switch: {error}"))?;
+        }
         let prepared = match provider {
             "riseup" => riseup::prime(r, region, protocol),
-            "warp" if protocol == "masque" => kill_switch::request("masque-prepare"),
+            "vpngate" => crate::control::read_service_data(vpngate::RESOURCE).map(drop),
+            "warp" if protocol == "masque" => crate::control::request("masque-prepare"),
             _ => wireguard::prime(r, wireguard::Provider::from_id(provider).ok_or("Invalid WireGuard provider")?),
         };
         prepared.map_err(|error| format!("Could not prepare {provider} before enabling the kill switch: {error}"))?;
@@ -488,9 +570,9 @@ fn enable_lock<R:Runner+Sync>(r:&R,provider:&str,options:&str)->Result<String,St
 }
 fn check_updates<R: Runner>(r: &R) -> String {
     let resource = "release-mustela";
-    let url = kill_switch::control_url(resource).expect("known update resource");
-    let response = if kill_switch::available() {
-        kill_switch::fetch_https(resource)
+    let url = control_http::control_url(resource).expect("known update resource");
+    let response = if crate::control::available() {
+        crate::control::fetch_https(resource)
     } else {
         checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
             "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
@@ -508,16 +590,9 @@ fn check_updates<R: Runner>(r: &R) -> String {
 
 pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &str) -> String {
     let result = match action {
-        "startup" => {
-            if kill_switch::available() {
-                wireguard::migrate_legacy();
-                riseup::migrate_legacy();
-            }
-            Ok(success("Mustela VPN ready"))
-        }
         "lock_on" => enable_lock(runner,arg1,arg2),
-        "tor_setup_on" => kill_switch::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
-        "tor_setup_off" => kill_switch::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
+        "tor_setup_on" => crate::control::request("tor-setup-on").map(|_| success("Tor setup enabled.")),
+        "tor_setup_off" => crate::control::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "check_updates" => return check_updates(runner),
@@ -525,18 +600,26 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
             Err(error) => failure(&error),
         },
+        "service_update" => update::update_service_to_desktop().map(|message| success(&message)),
         "riseup_regions" => riseup::regions(runner, arg1),
+        "vpngate_regions" => vpngate::regions(),
+        "auto_regions" => auto::regions(),
+        "auto_pick" => auto::pick(arg1, arg2),
+        "protocol_speed" => protocol_history::measure_speed(runner, arg1, arg2),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
+        "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner, arg1, arg2).map(|s|success(&s))),
+        // The service holds the Tor state, so it fetches the list.
+        "proton_regions" => crate::control::read_service_data(proton::REGIONS),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
         "connect" => {
-            let was_idle = openvpn::active().is_none() && gota::active().is_none() && masque::active().is_none();
+            let was_idle = openvpn::active().is_none() && gota::active().is_none() && masque::active().is_none() && !masque::layered();
             let result = attempt::scoped(attempt::DESKTOP, || change(runner, true, arg1, arg2));
             if was_idle && attempt::scoped(attempt::DESKTOP, attempt::cancelled) {
                 let started = match arg1 {
-                    "riseup" => openvpn::active().is_some(),
+                    "riseup" | "vpngate" => openvpn::active().is_some() || openvpn::provider().is_some() || layer::layered(),
                     "warp" if masque::active().is_some() => true,
                     id => gota::active().is_some_and(|(provider, _, _)| provider.id()==id),
                 };
@@ -551,27 +634,31 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
     result.unwrap_or_else(|e| failure(&e))
 }
 
-/// System-service entry point, which does not require a desktop session.
-#[no_mangle]
-pub extern "C" fn mustela_headless() -> i32 {
+/// The service executable's modes, which need no desktop session.
+pub fn run_service() -> i32 {
     let result = std::panic::catch_unwind(|| {
         let args: Vec<_> = std::env::args().skip(1).collect();
         let admin = sys::is_admin();
-        let result = (|| match args.first().map(String::as_str) {
+        let result = match args.first().map(String::as_str) {
             Some("--recover-network") if args.len()==1 && admin => routing_service::recover_network().map(|_|String::new()),
             Some("--restore-firewall") if args.len()==1 && admin => kill_switch::restore().map(|_|String::new()),
             #[cfg(unix)]
             Some("--dns-router") if args.len()==1 && admin => routing_service::serve().map(|_|String::new()),
+            // CI runs this inside the service's sandbox to test the self-update
+            // path with a package it placed in the update cache.
+            #[cfg(unix)]
+            Some("--apply-service-update") if args.len()==2 && admin =>
+                update::apply_service_update(std::path::Path::new(&args[1])).map(|_|String::new()),
             #[cfg(windows)]
             Some("--dns-router") if args.len()==1 && sys::is_local_system() =>
                 sys::service::dispatch(routing_service::serve, routing_service::request_stop).map(|_|String::new()),
             #[cfg(windows)]
             Some("--install-service") if args.len()==2 && admin =>
-                sys::service::install(&args[1], &sys::path(kill_switch::OWNER_FILE)).map(|_|"Mustela VPN service installed.".into()),
+                sys::service::install(&args[1], &sys::path(crate::control::OWNER_FILE)).map(|_|"Mustela VPN service installed.".into()),
             #[cfg(windows)]
             Some("--uninstall-service") if args.len()==1 && admin => sys::service::uninstall().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),
-        })();
+        };
         match result { Ok(message) => { if !message.is_empty() { println!("{message}"); } 0 },
             Err(message) => {
                 // The Windows build has no console, so keep setup errors where the installer can show them.
@@ -583,22 +670,10 @@ pub extern "C" fn mustela_headless() -> i32 {
     result.unwrap_or(1)
 }
 
-/// Inputs must be valid NUL-terminated C strings or null.
-/// The returned allocation must be released exactly once with mustela_free.
-#[no_mangle]
-pub unsafe extern "C" fn mustela_request(action: *const c_char, arg1: *const c_char, arg2: *const c_char) -> *mut c_char {
-    let result = std::panic::catch_unwind(|| {
-        let read = |p: *const c_char| -> String {
-            if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() }
-        };
-        request(&System, &read(action), &read(arg1), &read(arg2))
-    }).unwrap_or_else(|_| failure("Internal controller error"));
-    CString::new(result).unwrap_or_default().into_raw()
-}
-/// Only pass an allocation returned by mustela_request, exactly once.
-#[no_mangle]
-pub unsafe extern "C" fn mustela_free(value: *mut c_char) {
-    if !value.is_null() { drop(CString::from_raw(value)); }
+/// Runs one desktop request and returns its JSON reply.
+pub fn invoke(action: &str, arg1: &str, arg2: &str) -> String {
+    std::panic::catch_unwind(|| request(&System, action, arg1, arg2))
+        .unwrap_or_else(|_| failure("Internal controller error"))
 }
 
 #[cfg(test)]
@@ -614,13 +689,7 @@ mod tests {
         assert_eq!(quote("a\"\\\n\u{0}é"), "\"a\\\"\\\\\\n\\u0000é\"");
     }
     #[test]
-    fn ffi_round_trip_owns_and_frees_response() {
-        let action = CString::new("unsupported").unwrap();
-        unsafe {
-            let value = mustela_request(action.as_ptr(), std::ptr::null(), std::ptr::null());
-            assert!(!value.is_null());
-            assert!(CStr::from_ptr(value).to_str().unwrap().contains("Unsupported operation"));
-            mustela_free(value);
-        }
+    fn unknown_requests_fail_cleanly() {
+        assert!(invoke("unsupported", "", "").contains("Unsupported operation"));
     }
 }

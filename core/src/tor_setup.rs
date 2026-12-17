@@ -51,7 +51,8 @@ impl NetStreamProvider for RelaySockets {
 
     async fn connect(&self, addr: &SocketAddr, options: &Self::ConnectOptions) -> io::Result<Self::Stream> {
         let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
-        crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK)?;
+        if !cfg!(test) { crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK)?; }
+        crate::sys::use_bbr(socket2::SockRef::from(&socket));
         if let Some(size) = *options.common().send_buffer_size() {
             socket.set_send_buffer_size(size.min(u32::MAX as usize) as u32)?;
         }
@@ -71,6 +72,28 @@ type Runtime = CompoundRuntime<PreferredRuntime, PreferredRuntime, PreferredRunt
 struct CachedClient {
     client: Arc<TorClient<Runtime>>,
     used: Instant,
+    /// The source addresses relay sockets got when the client was made.
+    path: RelayPath,
+}
+
+/// The source addresses the system picks for a relay socket, per family.
+type RelayPath = [Option<std::net::IpAddr>; 2];
+
+/// Where a new relay socket would leave from now. Arti keeps its relay
+/// connections and circuits, and a VPN tunnel going up or down moves relay
+/// traffic onto a path where the old connections' source address is no longer
+/// valid: their packets are dropped, and a request waits for an exit that
+/// never answers. Connecting a UDP socket sends nothing; it only routes.
+fn relay_path() -> RelayPath {
+    let source = |target: SocketAddr| -> Option<std::net::IpAddr> {
+        let domain = if target.is_ipv4() { socket2::Domain::IPV4 } else { socket2::Domain::IPV6 };
+        let socket = socket2::Socket::new(domain, socket2::Type::DGRAM, None).ok()?;
+        crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK).ok()?;
+        socket.connect(&target.into()).ok()?;
+        socket.local_addr().ok()?.as_socket().map(|address| address.ip())
+    };
+    [source(SocketAddr::from(([1, 1, 1, 1], 443))),
+        source(SocketAddr::from(([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111], 443)))]
 }
 static CLIENT: Mutex<Option<CachedClient>> = Mutex::const_new(None);
 
@@ -85,30 +108,49 @@ pub(crate) fn release_idle() {
 
 async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
     let mut cached = CLIENT.lock().await;
+    let path = relay_path();
     if let Some(state) = cached.as_mut() {
-        state.used = Instant::now();
-        return Ok(Arc::clone(&state.client));
+        if state.path == path {
+            state.used = Instant::now();
+            return Ok(Arc::clone(&state.client));
+        }
+        // A tunnel went up or down since the client was made: start afresh
+        // rather than send the request over relay connections that are dead.
+        crate::diagnostic("INFO", "The network path changed; Tor setup starts a new client.");
     }
     let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
-    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
-    let mut builder = TorClientConfigBuilder::from_directories(
-        crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"),
-    );
-    // Android's app sandbox, not Unix permissions on /data, keeps the app's
-    // private storage from other apps; Arti's ownership walk up to / would
-    // otherwise reject the system-owned, group-writable /data.
-    #[cfg(target_os = "android")]
-    builder.storage().permissions().dangerously_trust_everyone();
-    let config = builder.build().map_err(|error| error.to_string())?;
+    // Unit tests run unprivileged, so they keep Tor's state in a temp dir.
+    let (state_dir, cache_dir) = if cfg!(test) {
+        (std::env::temp_dir().join("mustela-test-arti-state"), std::env::temp_dir().join("mustela-test-arti-cache"))
+    } else {
+        (crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"))
+    };
+    let config = TorClientConfigBuilder::from_directories(state_dir, cache_dir).build().map_err(|error| error.to_string())?;
     let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
         .config(config).create_unbootstrapped().map_err(|error| error.to_string())?;
-    *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now()});
+    *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now(), path});
     Ok(client)
 }
 
 pub(crate) async fn connect(host: &str) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, String> {
+    connect_port(host, 443).await
+}
+
+pub(crate) async fn connect_port(host: &str, port: u16) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, String> {
     let client = client().await?;
     client.bootstrap().await.map_err(|error| format!("Tor bootstrap failed: {error}"))?;
-    client.connect((host, 443)).await.map(FuturesAsyncReadCompatExt::compat)
+    // Each setup connection gets its own circuit, so two registrations never
+    // share an exit address, even when they run within minutes of each other.
+    let mut prefs = arti_client::StreamPrefs::new();
+    prefs.isolate_every_stream();
+    client.connect_with_prefs((host, port), &prefs).await.map(FuturesAsyncReadCompatExt::compat)
         .map_err(|error| format!("Tor connection to {host} failed: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn relay_path_is_stable_while_routes_stay_put() {
+        assert_eq!(super::relay_path(), super::relay_path());
+    }
 }

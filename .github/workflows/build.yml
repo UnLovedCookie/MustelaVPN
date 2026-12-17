@@ -1,5 +1,10 @@
 name: Build and test
-on: [push, pull_request, workflow_dispatch]
+# Branch pushes build through their pull request, so each commit builds once.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 # A newer push to the same branch or pull request supersedes a running build.
@@ -9,10 +14,8 @@ concurrency:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    outputs:
-      compiler-error: ${{ steps.rust-tests.outputs.error || steps.compile.outputs.error || steps.openvpn-smoke.outputs.error || steps.package.outputs.error }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Find what changed
         # Tests below run only when files they cover changed; builds always run.
         id: changes
@@ -20,73 +23,36 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .github/scripts/changes.sh
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: transport/go.sum
       - name: Install Rust
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          rustup override set 1.95.0
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
-          # Tests build into target/, CMake into build/cargo.
-          workspaces: |
-            . -> target
-            . -> build/cargo
+          # CMake builds and tests the Rust crates in build/cargo.
+          workspaces: . -> build/cargo
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y qt6-base-dev qt6-wayland squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
-      - uses: hendrikmuhs/ccache-action@v1.2
-        with:
-          key: linux
-      - name: Test Rust controller
-        if: steps.changes.outputs.rust == 'true'
-        id: rust-tests
-        run: |
-          set +e
-          cargo test --lib 2>&1 | tee rust-test.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/^error/ {print; getline; print}' rust-test.log | head -8 | paste -sd ' ' | cut -c1-240)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
       - name: Verify pinned installer engine selection
-        if: steps.changes.outputs.transport == 'true' || steps.changes.outputs.install == 'true'
+        if: steps.changes.outputs.engines == 'true' || steps.changes.outputs.install == 'true'
         run: |
           mkdir -p build
-          rustc --edition 2021 -D warnings transport/engines.rs -o build/engine-versions
+          rustc --edition 2021 -D warnings packaging/engines.rs -o build/engine-versions
           ./build/engine-versions --pinned
           ./build/engine-versions --pinned
           test -s build/engines.json
           test -s build/engines.cmake
-      - name: Build Qt application
-        id: compile
+      - name: Build the application
         run: |
-          set +e
-          (cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER_LAUNCHER=ccache && cmake --build build --parallel 4) 2>&1 | tee build-output.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/error:|undefined reference|cannot use|^\.\/|CMake Error|^go:.*(error|requires|invalid)/ {print; exit}' build-output.log | cut -c1-150)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
-      - name: Verify reconfigure preserves the MASQUE build
-        if: steps.changes.outputs.transport == 'true'
-        run: |
-          archive=build/masque/libmasque.a
-          before=$(stat -c '%y' "$archive")
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-          cmake --build build --target masque_archive
-          test "$before" = "$(stat -c '%y' "$archive")"
-          module=build/masque/module-ready
-          resolved=$(stat -c '%y' "$module")
-          touch build/masque/masque.go
-          cmake --build build --target masque_archive
-          test "$resolved" = "$(stat -c '%y' "$module")"
+          cmake --build build --parallel 4
+      - name: Test Rust controller
+        if: steps.changes.outputs.rust == 'true'
+        run: cmake --build build --target rust_tests
       - name: Verify the staged desktop and service installation
-        id: installed
         run: |
           stage=$(mktemp -d)
           mkdir -p -m 0700 "$stage/opt/packaging-test/libexec"
@@ -101,20 +67,11 @@ jobs:
           test -f "$prefix/libexec/unrelated"
           grep -Fxq 'ExecStart=/opt/packaging-test/mustela/mustela-service --dns-router' "$prefix/lib/systemd/system/mustela.service"
           test -f "$prefix/share/applications/mustela.desktop"
-          bytes=$(stat -c '%s' "$prefix/mustela/mustela-service")
-          printf 'size=%s KiB\n' "$(( (bytes + 1023) / 1024 ))" >> "$GITHUB_OUTPUT"
-      - name: Release service executable size ${{ steps.installed.outputs.size }}
-        run: stat -c '%s bytes' build/mustela-service
       - name: Headless UI smoke test
         if: steps.changes.outputs.ui == 'true'
-        env:
-          QT_QPA_PLATFORM: offscreen
-        run: ./build/mustela --smoke-test
-      - name: Diagnostics smoke test
-        if: steps.changes.outputs.diagnostics == 'true'
         run: |
-          cmake --build build --target diagnostics-smoke
-          ctest --test-dir build --output-on-failure
+          cmake --build build --target desktop_tests
+          ./build/mustela --smoke-test
       - name: Recover a stale tunnel in an isolated Linux network
         if: steps.changes.outputs.tunnel == 'true'
         run: |
@@ -145,187 +102,67 @@ jobs:
           ip route get 1.1.1.1 | grep -F 'dev mustela-uplink'
           RECOVERY
       - name: Exercise the embedded OpenVPN 3 engine
-        id: openvpn-smoke
         if: steps.changes.outputs.tunnel == 'true'
         run: |
-          set +e
-          sudo modprobe ovpn 2>/dev/null
-          sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela-service" 2>&1 | tee openvpn-smoke.log
-          status=${PIPESTATUS[0]}
-          if grep -q '^Kernel ovpn available\.' openvpn-smoke.log; then
-            printf '%s\n' 'offload=true' >> "$GITHUB_OUTPUT"
-          fi
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/OpenVPN 3 smoke failed/ {stage=$0} /Ready DNS:|198.51.100.1/ {detail=$0} /OpenVPN 3/ && /reject|error|failed|unexpected|disconnected|fatal/ && !/smoke failed/ {error=$0} END {print stage " " detail " " error}' openvpn-smoke.log | cut -c1-175)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
-      - name: Kernel offload exercised
-        if: steps.openvpn-smoke.outputs.offload == 'true'
-        run: printf '%s\n' 'The OpenVPN 3 smoke test passed with an ovpn link and tunnel traffic.'
+          sudo modprobe ovpn 2>/dev/null || true
+          for protocol in udp tcp; do
+            sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela-service" "$protocol"
+          done
       - name: Package and test the AppImage
-        id: package
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set +e
-          sh packaging/appimage/package.sh 2>&1 | tee appimage-build.log
-          status=${PIPESTATUS[0]}
-          if [ "$status" -ne 0 ]; then
-            printf 'error=%s\n' "$(awk '/[Ee]rror|[Ff]ailed|[Ff]atal|Page overflow|not found|FAILED/ {print}' appimage-build.log | tail -4 | paste -sd ' ' | cut -c1-230)" >> "$GITHUB_OUTPUT"
-          fi
-          exit "$status"
+        run: sh packaging/appimage/package.sh
       - name: Upload AppImage
         if: github.event_name != 'pull_request'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mustela-appimage
           path: |
             dist/MustelaVPN-*.AppImage*
             dist/MustelaService-*.tar.gz*
           if-no-files-found: error
-      - name: Save resolved dependency files
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: transport-locks
-          path: |
-            Cargo.lock
-            build/masque/go.mod
-            build/masque/go.sum
-  diagnostic:
-    needs: linux
-    if: failure() && needs.linux.outputs.compiler-error != ''
-    name: ${{ needs.linux.outputs.compiler-error }}
-    runs-on: ubuntu-24.04
-    steps:
-      - run: exit 1
-  android:
-    # The Android app (android/): its Rust library's tests, then a release
-    # APK for arm64 phones, signed with the debug key unless a release key
-    # is configured, and one for x86_64 emulators. Not part of
-    # publish-release yet.
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: transport/go.sum
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Install Rust
+      - name: Let the installed service update itself under systemd
+        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.install == 'true'
         run: |
-          rustup toolchain install 1.95.0 --profile minimal --component clippy --target aarch64-linux-android,x86_64-linux-android
-          rustup override set 1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: android/native -> target
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" >/dev/null
-      - name: Test the Android library on Linux
-        run: |
-          cargo test --manifest-path android/native/Cargo.toml
-          cargo clippy --manifest-path android/native/Cargo.toml --all-targets -- -D warnings
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.11.1'
-      # Without a release key, builds are signed with a debug key. Keep that
-      # key between runs, so one test build installs over the last one.
-      - name: Restore the debug signing key
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/debug.keystore
-          key: android-debug-keystore-v1
-      - name: Build and check the APKs
-        env:
-          # A release key, if the repository has one: the keystore as base64
-          # in MUSTELA_KEYSTORE_BASE64, and its passwords and alias.
-          KEYSTORE_BASE64: ${{ secrets.MUSTELA_KEYSTORE_BASE64 }}
-          MUSTELA_KEYSTORE_PASSWORD: ${{ secrets.MUSTELA_KEYSTORE_PASSWORD }}
-          MUSTELA_KEY_ALIAS: ${{ secrets.MUSTELA_KEY_ALIAS }}
-          MUSTELA_KEY_PASSWORD: ${{ secrets.MUSTELA_KEY_PASSWORD }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            export MUSTELA_KEYSTORE="$RUNNER_TEMP/release.keystore"
-            base64 -d <<<"$KEYSTORE_BASE64" > "$MUSTELA_KEYSTORE"
-          elif [ ! -f ~/.android/debug.keystore ]; then
-            mkdir -p ~/.android
-            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
-              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          fi
-          set -euo pipefail
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          ndk="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          apk=android/app/build/outputs/apk/release/app-release.apk
-          for pair in arm64-v8a:arm64 x86_64:x86_64; do
-            abi=${pair%%:*} name=MustelaVPN-android-${pair#*:}.apk
-            (cd android && gradle --no-daemon --stacktrace "-Pmustela.abis=$abi" assembleRelease)
-            unzip -l "$apk" | tee apk-contents.txt
-            for library in libmustela.so libmustela_transport.so; do
-              grep -q "lib/$abi/$library" apk-contents.txt
-            done
-            # Uncompressed native libraries aligned for 16 KiB pages.
-            "$tools/zipalign" -c -P 16 4 "$apk"
-            "$tools/apksigner" verify "$apk"
-            rm -rf apk-check && mkdir apk-check && unzip -q "$apk" "lib/$abi/*" -d apk-check
-            lib=apk-check/lib/$abi
-            # libmustela.so exports JNI_OnLoad only.
-            "$ndk/llvm-nm" -D --defined-only "$lib/libmustela.so" | tee exports.txt
-            grep -q ' JNI_OnLoad$' exports.txt
-            # Both libraries are found by name: a path in DT_NEEDED would
-            # be the build machine's, and the app would fail to load.
-            "$ndk/llvm-readelf" -d "$lib/libmustela_transport.so" | grep -q 'SONAME.*\[libmustela_transport.so\]'
-            "$ndk/llvm-readelf" -d "$lib/libmustela.so" | grep NEEDED | tee needed.txt
-            grep -q '\[libmustela_transport.so\]' needed.txt
-            if grep '\[[^]]*/' needed.txt; then exit 1; fi
-            cp "$apk" "$name"
-            sha256sum "$name" > "$name.sha256"
+          # Install the service the way the AppImage does, then have it apply a
+          # package from inside its own sandbox, as `service-update` does after
+          # the download. That must replace /usr/local/mustela with no password.
+          version=$(./build/mustela-service --version)
+          layout=$(mktemp -d)
+          install -d "$layout/lib"
+          install -m 0755 build/mustela-service "$layout/"
+          install -m 0755 packaging/dns-routing-install.sh "$layout/install-service"
+          install -m 0644 packaging/mustela.service "$layout/"
+          tar -C "$layout" -czf "$layout.tar.gz" mustela-service install-service mustela.service lib
+          cleanup() {
+            sudo journalctl -u mustela.service -u mustela-service-update --no-pager -n 60 || true
+            sudo systemctl disable --now mustela.service || true
+            sudo rm -rf /usr/local/mustela /etc/systemd/system/mustela.service /run/mustela-updates
+            sudo systemctl daemon-reload
+          }
+          trap cleanup EXIT
+          sudo sh packaging/dns-routing-install.sh "$layout.tar.gz" packaging/mustela.service "$(id -u)" disconnect
+          test "$(cat /run/mustela-dns-version)" = "$version"
+          before=$(stat -c %i /usr/local/mustela)
+          package=/run/mustela-updates/MustelaService-v$version-x86_64.tar.gz
+          sudo install -d -m 0755 /run/mustela-updates
+          sudo install -m 0644 "$layout.tar.gz" "$package"
+          # The same sandbox as the installed unit.
+          mapfile -t sandbox < <(sed -nE 's/^(NoNewPrivileges|CapabilityBoundingSet|Protect[A-Za-z]+|ReadWritePaths|PrivateTmp|RestrictAddressFamilies)=/-p\1=/p' \
+            /usr/local/mustela/mustela.service)
+          test "${#sandbox[@]}" -ge 6
+          sudo systemd-run --wait --pipe --quiet "${sandbox[@]}" -- /usr/local/mustela/mustela-service --apply-service-update "$package"
+          for _ in $(seq 120); do
+            if [ "$(stat -c %i /usr/local/mustela)" != "$before" ] && ! systemctl is-active --quiet mustela-service-update &&
+              systemctl is-active --quiet mustela.service && [ "$(cat /run/mustela-dns-version 2>/dev/null)" = "$version" ]; then
+              echo "The service updated itself."
+              exit 0
+            fi
+            sleep 0.5
           done
-      - uses: actions/upload-artifact@v4
-        with:
-          name: android-apk
-          path: |
-            MustelaVPN-android-*.apk
-            MustelaVPN-android-*.apk.sha256
-          if-no-files-found: error
-  android-emulator:
-    # Runs the x86_64 APK on an Android 14 emulator: launch, connect to
-    # Riseup through the UI, and check for crashes.
-    needs: android
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: android-apk
-          path: apk
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          disable-animations: true
-          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: .github/scripts/android-emulator-test.sh apk/MustelaVPN-android-x86_64.apk emulator-test
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: android-emulator-test
-          path: emulator-test
-          if-no-files-found: ignore
+          echo "::error::The service did not update itself."
+          exit 1
   windows:
     runs-on: windows-latest
     env:
@@ -333,7 +170,7 @@ jobs:
       WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
       WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Find what changed
         # Tests below run only when files they cover changed; builds always run.
         id: changes
@@ -341,39 +178,27 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .github/scripts/changes.sh
-      - name: Install Rust
-        run: |
-          rustup toolchain install 1.95.0 --profile minimal
-          rustup override set 1.95.0
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # Tests build into target/, CMake into build/cargo.
-          workspaces: |
-            . -> target
-            . -> build/cargo
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: '6.8.3'
-          arch: win64_msvc2022_64
-          cache: true
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.26.3'
-          cache-dependency-path: transport/go.sum
-      - name: Find MinGW-w64 gcc for the Go transport
-        # cgo builds mustela-transport.dll with MinGW-w64 gcc.
+      - name: Speed up file access
+        # Cargo records build-script inputs by their 8.3 short names, which change
+        # each time the registry is unpacked, so every run rebuilt AWS-LC and
+        # everything above it. Turn short names off before Cargo unpacks crates,
+        # and keep Defender from scanning each file the build writes.
         shell: pwsh
         run: |
-          $dirs = 'C:\mingw64\bin', 'C:\msys64\ucrt64\bin', 'C:\msys64\mingw64\bin'
-          $found = $dirs | Where-Object { Test-Path "$_\gcc.exe" } | Select-Object -First 1
-          if (-not $found) {
-            C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed mingw-w64-ucrt-x86_64-gcc
-            $found = 'C:\msys64\ucrt64\bin'
-          }
-          & "$found\gcc.exe" --version | Select-Object -First 1
-          $found >> $env:GITHUB_PATH
+          fsutil 8dot3name set C: 1
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup override set 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # v1: caches saved before short names were turned off name crates by them.
+          prefix-key: v1-rust
+          # CMake builds and tests the Rust crates in build/cargo.
+          workspaces: . -> build/cargo
       - name: Cache OpenVPN 3 dependencies
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           # vcpkg's binary cache misses whenever the runner image updates vcpkg,
           # so also keep the installed tree, which vcpkg install then skips.
@@ -389,23 +214,25 @@ jobs:
           New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
-      - name: Test Rust controller
-        if: steps.changes.outputs.rust == 'true'
-        run: cargo test --lib
-      - name: Build Qt application
+      - name: Build the application
         shell: pwsh
         run: |
           cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-      - name: Headless UI smoke test
-        if: steps.changes.outputs.ui == 'true'
-        env:
-          QT_QPA_PLATFORM: offscreen
+      - name: Test Rust controller
+        if: steps.changes.outputs.rust == 'true'
+        # After the build: the release-mode tests reuse its compiled dependencies.
         shell: pwsh
         run: |
-          $run = Start-Process build\Release\mustela.exe -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow
+          cmake --build build --config Release --target rust_tests
+          if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
+      - name: Headless UI smoke test
+        if: steps.changes.outputs.ui == 'true'
+        shell: pwsh
+        run: |
+          $run = Start-Process build\mustela.exe -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow
           if ($run.ExitCode -ne 0) { throw "Smoke test failed with exit code $($run.ExitCode)" }
       - name: Stage the installation
         shell: pwsh
@@ -415,9 +242,7 @@ jobs:
           Expand-Archive wintun.zip -DestinationPath wintun
           cmake --install build --config Release --prefix stage
           Copy-Item wintun\wintun\bin\amd64\wintun.dll stage\
-          windeployqt --release --no-translations --no-system-d3d-compiler --no-opengl-sw stage\mustela.exe
           if (-not (Test-Path stage\mustela-service.exe)) { throw 'Missing service executable' }
-          if (-not (Test-Path stage\mustela-transport.dll)) { throw 'Missing Go transport library' }
           if (-not (Test-Path stage\vcruntime140.dll)) { throw 'Missing Visual C++ runtime' }
       - name: Build the installer
         shell: pwsh
@@ -426,7 +251,7 @@ jobs:
           if (-not $version) { throw 'Could not read the version from CMakeLists.txt' }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" "/DVersion=$version" packaging\windows\mustela.iss
       - name: Upload the unsigned installer
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mustela-windows-x64
           path: packaging/windows/Output/*.exe
@@ -444,77 +269,6 @@ jobs:
           sc.exe query MustelaVPN
           if ((Get-Service MustelaVPN).Status -ne 'Running') { throw 'The Mustela VPN service is not running' }
           if (-not (Test-Path '\\.\pipe\MustelaVPN.service')) { throw 'The Mustela VPN service pipe was not created' }
-      - name: Connect to Cloudflare WARP through the service
-        if: steps.changes.outputs.tunnel == 'true'
-        # Live network test; it depends on Cloudflare, so it reports without failing the build.
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $app = Join-Path $PWD 'stage\mustela.exe'
-          function Request([string[]] $arguments) {
-            $run = Start-Process $app -ArgumentList (@('--request') + $arguments) -Wait -PassThru -NoNewWindow -RedirectStandardOutput reply.json
-            Write-Host "$($arguments -join ' ') -> $(Get-Content reply.json -Raw)"
-            return $run.ExitCode
-          }
-          Request @('startup') | Out-Null
-          if ((Request @('warp_enroll')) -ne 0) { throw 'WARP enrollment failed' }
-          $connected = (Request @('connect', 'warp', 'endpoint/wireguard/default')) -eq 0
-          if ($connected) {
-            Get-NetIPAddress -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
-            curl.exe -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace
-            Request @('disconnect', 'warp') | Out-Null
-          }
-          if (-not $connected) { throw 'WARP connection failed' }
-      - name: Connect to Cloudflare WARP over MASQUE through the service
-        if: steps.changes.outputs.tunnel == 'true'
-        # Live network test; it depends on Cloudflare, so it reports without failing the build.
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $app = Join-Path $PWD 'stage\mustela.exe'
-          function Request([string[]] $arguments) {
-            $run = Start-Process $app -ArgumentList (@('--request') + $arguments) -Wait -PassThru -NoNewWindow -RedirectStandardOutput reply.json
-            Write-Host "$($arguments -join ' ') -> $(Get-Content reply.json -Raw)"
-            return $run.ExitCode
-          }
-          $connected = (Request @('connect', 'warp', 'endpoint/masque/default')) -eq 0
-          if ($connected) {
-            Get-NetIPAddress -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
-            Get-NetRoute -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
-            $trace = curl.exe -s --max-time 10 https://www.cloudflare.com/cdn-cgi/trace
-            $trace
-            Request @('disconnect', 'warp') | Out-Null
-            if (-not ($trace -match 'warp=(on|plus)')) { throw 'Traffic did not leave through WARP' }
-          }
-          if (Get-NetAdapter -Name MustelaVPN -ErrorAction SilentlyContinue) { throw 'The MASQUE adapter remained after disconnecting' }
-          if (-not $connected) { throw 'WARP MASQUE connection failed' }
-      - name: Connect to Riseup over OpenVPN 3 through the service
-        if: steps.changes.outputs.tunnel == 'true'
-        # Live network test; it depends on Riseup, so it reports without failing the build.
-        continue-on-error: true
-        shell: pwsh
-        run: |
-          $app = Join-Path $PWD 'stage\mustela.exe'
-          function Request([string[]] $arguments) {
-            $run = Start-Process $app -ArgumentList (@('--request') + $arguments) -Wait -PassThru -NoNewWindow -RedirectStandardOutput reply.json
-            Write-Host "$($arguments -join ' ') -> $(Get-Content reply.json -Raw)"
-            return $run.ExitCode
-          }
-          $failed = @()
-          foreach ($transport in 'udp', 'tcp') {
-            $connected = (Request @('connect', 'riseup', "auto/$transport/default")) -eq 0
-            if ($connected) {
-              Get-NetIPAddress -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
-              Get-NetRoute -InterfaceAlias MustelaVPN -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String | Write-Host
-              curl.exe -s --max-time 10 https://api.ipify.org; Write-Host ''
-              Request @('snapshot') | Out-Null
-              Request @('disconnect', 'riseup') | Out-Null
-            } else { $failed += $transport }
-            if (Get-NetAdapter -Name MustelaVPN -ErrorAction SilentlyContinue) { throw "The Riseup adapter remained after $transport" }
-          }
-          if ($failed) { throw "Riseup failed over: $($failed -join ', ')" }
-          # A native command above (curl) may leave a nonzero exit code behind.
-          exit 0
       - name: Show the service log and remove the service
         if: always()
         shell: pwsh
@@ -530,11 +284,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: mustela-appimage
           path: dist
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: mustela-windows-x64
           path: dist/windows

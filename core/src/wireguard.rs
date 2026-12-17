@@ -3,7 +3,7 @@ use crate::{checked, user, Runner, State};
 use std::fs;
 use std::io::Read;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Provider {
     Warp,
     Proton,
@@ -22,10 +22,6 @@ impl Provider {
 
     pub(crate) fn id(self) -> &'static str {
         match self { Self::Warp => "warp", Self::Proton => "proton" }
-    }
-
-    fn legacy_profile(self) -> Result<std::path::PathBuf, String> {
-        Ok(user::data_dir()?.join("wireguard").join(format!("{}.conf", self.id())))
     }
 
     fn service_profile(self) -> std::path::PathBuf {
@@ -49,15 +45,9 @@ pub(crate) fn refresh_profile_status() -> Result<(), String> {
     fs::write(crate::sys::path(PROFILES), status).map_err(|error| error.to_string())
 }
 
-pub(crate) fn service_import(provider: Provider, config: &str, legacy: bool) -> Result<(), String> {
+pub(crate) fn service_import(provider: Provider, config: &str) -> Result<(), String> {
     let config=validate(config)?;
-    let profile=provider.service_profile();
-    if legacy && profile.is_file() {
-        let previous=fs::read_to_string(&profile).map_err(|error| error.to_string())?;
-        if validate(&previous)?!=config { return Err("A different profile is already saved in the service.".into()); }
-    } else {
-        user::write_private(&profile,config.as_bytes())?;
-    }
+    user::write_private(&provider.service_profile(),config.as_bytes())?;
     refresh_profile_status()
 }
 
@@ -72,7 +62,7 @@ fn read_profile(path: &std::path::Path) -> Result<String,String> {
 }
 
 fn profile_ready(provider: Provider) -> bool {
-    crate::kill_switch::available() && fs::read_to_string(crate::sys::path(PROFILES))
+    crate::control::available() && fs::read_to_string(crate::sys::path(PROFILES))
         .is_ok_and(|status| status.lines().any(|id| id==provider.id()))
 }
 
@@ -82,24 +72,8 @@ pub(crate) fn import(provider: Provider, path: &str) -> Result<String, String> {
         return Err("Select a regular WireGuard configuration file.".into());
     }
     let config=read_profile(std::path::Path::new(path))?;
-    crate::kill_switch::request(&format!("wireguard-import {} {config}",provider.id()))?;
+    crate::control::request(&format!("wireguard-import {} {config}",provider.id()))?;
     Ok("WireGuard profile saved in the system service.".into())
-}
-
-pub(crate) fn migrate_legacy() {
-    for provider in [Provider::Warp,Provider::Proton] {
-        let Ok(path)=provider.legacy_profile() else { continue; };
-        if !path.is_file() || path.is_symlink() { continue; }
-        let result=read_profile(&path).and_then(|config|
-            crate::kill_switch::request(&format!("wireguard-migrate {} {config}",provider.id())));
-        if result.is_ok() {
-            if let Err(error)=fs::remove_file(&path) {
-                crate::diagnostic("WARN",&format!("Could not remove legacy WireGuard profile: {error}"));
-            }
-        } else {
-            crate::diagnostic("WARN","Kept an existing WireGuard profile because the service could not migrate it.");
-        }
-    }
 }
 
 /// Enroll after the user accepts the provider's terms in the GUI.
@@ -108,7 +82,7 @@ pub(crate) fn enroll_warp<R: Runner>(r: &R) -> Result<String, String> {
     if profile_ready(Provider::Warp) { return Ok("Saved WARP profile is ready.".into()); }
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::kill_switch::request("warp-enroll")?;
+    crate::control::request("warp-enroll")?;
     Ok("Cloudflare WARP profile generated and saved in the system service.".into())
 }
 
@@ -119,17 +93,131 @@ pub(crate) fn service_enroll_warp() -> Result<(), String> {
     }
     let dir=service_directory(Provider::Warp);
     if !Provider::Warp.service_profile().is_file() {
-        let config=crate::warp::enroll(&crate::System,&dir)?;
-        service_import(Provider::Warp,&config,false)?;
+        let config=crate::warp::enroll(&dir)?;
+        service_import(Provider::Warp,&config)?;
         let _=fs::remove_file(dir.join("wireguard-registration.json"));
     }
     refresh_profile_status()
 }
 
-pub(crate) use crate::wireguard_profile::validate;
+/// Enroll a Proton guest profile for `region` (a 2-letter country code, or
+/// empty / "auto" for any) after the user accepts the provider's terms.
+/// `transport` is "wireguard" (UDP) or "stealth" (WireGuard over TLS).
+pub(crate) fn enroll_proton<R: Runner>(r: &R, region: &str, transport: &str) -> Result<String, String> {
+    let region = if region.is_empty() { "auto" } else { region };
+    if region != "auto" && !(region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase())) {
+        return Err("Choose a Proton region.".into());
+    }
+    // "<wireguard|stealth> [another]": "another" when the last server failed.
+    let (transport, another) = match transport.split_once(' ') {
+        Some((transport, "another")) => (transport, true),
+        Some(_) => return Err("Choose a Proton protocol.".into()),
+        None => (transport, false),
+    };
+    let transport = if transport.is_empty() { "wireguard" } else { transport };
+    if !matches!(transport, "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
+    let _lock=user::lock()?;
+    crate::ensure_other_vpn_idle()?;
+    crate::ensure_nm_clear(r)?;
+    crate::control::request(&format!("proton-enroll {region} {transport}{}", if another { " another" } else { "" }))?;
+    Ok("Connected to Proton as a guest.".into())
+}
+
+/// Service side of `enroll_proton`: `request` is "<region> [wireguard|stealth] [another]".
+pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
+    let mut fields = request.split_ascii_whitespace();
+    let region = fields.next().unwrap_or("auto");
+    let stealth = match fields.next().unwrap_or("wireguard") {
+        "wireguard" => false,
+        "stealth" => true,
+        _ => return Err("Invalid Proton protocol.".into()),
+    };
+    let another = match fields.next() {
+        None => false,
+        Some("another") => true,
+        Some(_) => return Err("Invalid Proton request.".into()),
+    };
+    if fields.next().is_some() { return Err("Invalid Proton request.".into()); }
+    crate::ensure_other_vpn_idle()?;
+    if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
+        return Err("Disconnect the current VPN before connecting to Proton.".into());
+    }
+    // A guest profile is short-lived, so each enrollment fetches a fresh one.
+    let config=crate::proton::enroll(region,stealth,another)?;
+    service_import(Provider::Proton,&config)?;
+    set_stealth(Provider::Proton, stealth)?;
+    refresh_profile_status()
+}
+
+/// Marks, beside the profile, that `provider` connects through Proton Stealth.
+fn stealth_marker(provider: Provider) -> std::path::PathBuf { service_directory(provider).join("transport") }
+
+fn set_stealth(provider: Provider, stealth: bool) -> Result<(), String> {
+    let marker = stealth_marker(provider);
+    if stealth { user::write_private(&marker, b"stealth\n") }
+    else { match fs::remove_file(&marker) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()), _ => Ok(()) } }
+}
+
+/// Whether `provider`'s saved profile connects through Proton Stealth
+/// (WireGuard over TLS on TCP) instead of UDP. Service side.
+pub(crate) fn stealth(provider: Provider) -> bool {
+    provider == Provider::Proton && fs::read_to_string(stealth_marker(provider)).is_ok_and(|text| text.trim() == "stealth")
+}
+
+/// Addresses a Proton entry layer routes besides the exit servers: the local
+/// agent that lifts a new guest's jail, and the connectivity check's servers.
+pub(crate) const PROTON_LAYER_ROUTES: [std::net::Ipv4Addr; 6] = [
+    std::net::Ipv4Addr::new(10, 2, 0, 1),
+    std::net::Ipv4Addr::new(8, 8, 8, 8), std::net::Ipv4Addr::new(8, 8, 4, 4),
+    std::net::Ipv4Addr::new(9, 9, 9, 9), std::net::Ipv4Addr::new(149, 112, 112, 112),
+    std::net::Ipv4Addr::new(1, 0, 0, 1),
+];
+
+pub(crate) fn validate(config: &str) -> Result<String, String> {
+    if config.len() > 16384 { return Err("WireGuard profile is too large.".into()); }
+    let mut section = "";
+    let mut result = String::new();
+    let mut interface = false;
+    let mut peer = false;
+    let mut fields = std::collections::HashSet::new();
+    let mut default_route = false;
+    let mut ipv6_address=false;
+    let invalid = "Expected one WireGuard interface and peer with keys, endpoint, an IPv6 address and full IPv4 and IPv6 routes. Hooks and custom routing are unsupported.";
+    for raw in config.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() { continue; }
+        match line {
+            "[Interface]" if !interface && !peer => { interface = true; section = "interface"; }
+            "[Peer]" if interface && !peer => { peer = true; section = "peer"; }
+            _ => {
+                let (key, value) = line.split_once('=').ok_or(invalid)?;
+                let (key, value) = (key.trim(), value.trim());
+                let accepted = match section {
+                    "interface" => ["PrivateKey", "Address", "DNS", "MTU"].contains(&key),
+                    "peer" => ["PublicKey", "PresharedKey", "AllowedIPs", "Endpoint", "PersistentKeepalive"].contains(&key),
+                    _ => false,
+                };
+                if !accepted || value.is_empty() || value.chars().any(char::is_control) || !fields.insert(key) {
+                    return Err(invalid.into());
+                }
+                if key=="Address" {ipv6_address=value.split(',').filter_map(|ip|ip.trim().split('/').next())
+                    .any(|ip|ip.parse::<std::net::Ipv6Addr>().is_ok());}
+                if key=="AllowedIPs" {default_route=["0.0.0.0/0","::/0"].iter().all(|route|value.split(',').any(|ip|ip.trim()==*route));}
+            }
+        }
+        result.push_str(line);
+        result.push('\n');
+    }
+    if !peer || !ipv6_address || !default_route || !["PrivateKey", "PublicKey", "Address", "Endpoint"].iter().all(|key| fields.contains(*key)) {
+        return Err(invalid.into());
+    }
+    Ok(result)
+}
 
 pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
     if crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
+        // As an entry layer it carries another VPN, which reports the connection.
+        if crate::gota::layered() { return (State::Disconnected, "In use as the entry layer of a layered VPN.".into()); }
         return if crate::tunnel_has_ipv4_route(r, provider.interface()) {
             (State::Connected, "WireGuard · GotaTun".into())
         } else {
@@ -137,11 +225,15 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
         };
     }
     if profile_ready(provider) {
-        (State::Disconnected, "Imported WireGuard profile ready".into())
+        let ready = match provider {
+            Provider::Warp => "WARP profile ready",
+            Provider::Proton => "Ready to connect as a Proton guest",
+        };
+        (State::Disconnected, ready.into())
     } else {
         let message = match provider {
             Provider::Warp => "WARP enrollment will start on Connect.",
-            Provider::Proton => "Download a WireGuard profile from your Proton account.",
+            Provider::Proton => "Guest connection will start on Connect.",
         };
         (State::NeedsSetup, message.into())
     }
@@ -158,6 +250,46 @@ pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> R
     if !ipv6_routes_via(r, device)? {
         return Err("Missing IPv6 route through the WireGuard tunnel. Check the profile and IPv6 settings.".into());
     }
+    probe(r, provider, device)
+}
+
+/// A reachable HTTPS endpoint for the egress probe: a host, the addresses to
+/// pin for it (so the probe does not depend on DNS), and the URL to fetch.
+struct Checkpoint { host: &'static str, addresses: &'static str, url: &'static str }
+
+/// Non-Cloudflare endpoints for the Proton egress check. Some Proton free
+/// servers cut TLS to cloudflare.com while every other site loads, so the
+/// Cloudflare trace is unreliable there; the probe passes if ANY of these
+/// answers. Stable anycast addresses are pinned to avoid a DNS dependency.
+const PROTON_CHECKPOINTS: [Checkpoint; 3] = [
+    Checkpoint { host: "dns.google", addresses: "dns.google:443:8.8.8.8,8.8.4.4", url: "https://dns.google/" },
+    Checkpoint { host: "dns.quad9.net", addresses: "dns.quad9.net:443:9.9.9.9,149.112.112.112", url: "https://dns.quad9.net/" },
+    Checkpoint { host: "one.one.one.one", addresses: "one.one.one.one:443:1.0.0.1", url: "https://one.one.one.one/" },
+];
+
+/// Confirms the provider answers through `device`, whatever the default route.
+pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
+    match provider {
+        Provider::Warp => probe_cloudflare(r, provider, device),
+        Provider::Proton => {
+            // Proton jails a new guest peer until the client authenticates to
+            // the per-server local agent; without this, the egress check below
+            // fails on a tunnel that is otherwise up.
+            let start = std::time::Instant::now();
+            crate::proton::agent_signin(device, crate::proton::AGENT_CONNECT)?;
+            crate::timing("Proton local-agent sign-in", start);
+            // Proton's guest certificate expires within a day; keep it and the
+            // sign-in renewed for the life of the tunnel.
+            crate::proton::start_refresh(device);
+            // Proton is verified by reaching any non-Cloudflare site through the tunnel.
+            probe_reachable(device, "Proton")
+        }
+    }
+}
+
+/// WARP's probe reads Cloudflare's trace, which also reports the WARP egress
+/// state and the colo used for the status line.
+fn probe_cloudflare<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
     let interface = curl_interface(device)?;
     // Windows curl (Schannel) may fetch a revocation list during the handshake,
     // which can outlast the probe's time limit for the service account. The
@@ -171,6 +303,38 @@ pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> R
     let trace = checked(r, "curl", &args, 5)?;
     if confirms_egress(provider, &trace) { record_exit(device, &trace); Ok(()) }
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
+}
+
+/// Egress check that passes when any of several non-Cloudflare sites answers
+/// through `device` (the tunnel called `name` in the error). The sites are
+/// tried at once and the first answer wins: a Proton server sometimes cuts one
+/// site's TLS while the others load, and trying them in turn spent up to 4 s
+/// on each failure. VPN Gate uses it too.
+pub(crate) fn probe_reachable(device: &str, name: &str) -> Result<(), String> {
+    let interface = curl_interface(device)?;
+    // Proton's exit colo is not read from these sites, so clear any stale value.
+    let _ = fs::remove_file(crate::sys::path(EXIT));
+    let (results, answers) = std::sync::mpsc::channel();
+    for point in &PROTON_CHECKPOINTS {
+        let (results, interface) = (results.clone(), interface.clone());
+        std::thread::spawn(move || {
+            let sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+            let mut args = vec!["--disable", "--noproxy", "*", "--fail", "--silent", "--show-error", "--output", sink];
+            if cfg!(windows) { args.push("--ssl-no-revoke"); }
+            args.extend_from_slice(&["--interface", &interface, "--resolve", point.addresses,
+                "--connect-timeout", "3", "--max-time", "4", point.url]);
+            let start = std::time::Instant::now();
+            let result = checked(&crate::System, "curl", &args, 5);
+            crate::timing(&format!("egress check via {}", point.host), start);
+            let _ = results.send(result.map_err(|error| format!("{} ({error})", point.host)));
+        });
+    }
+    drop(results);
+    let mut last = String::new();
+    for result in answers {
+        match result { Ok(_) => return Ok(()), Err(error) => last = error }
+    }
+    Err(format!("Could not verify egress through the {name} tunnel. Last check: {last}"))
 }
 
 #[cfg(unix)]
@@ -208,7 +372,11 @@ pub(crate) fn exit_location(device: &str) -> Option<(String, String)> {
     Some((keep(fields.next()?), keep(fields.next()?)))
 }
 fn confirms_egress(provider: Provider, trace: &str) -> bool {
-    crate::wireguard_profile::confirms_egress(provider == Provider::Warp, trace)
+    match provider {
+        Provider::Warp => trace.lines().any(|line| matches!(line, "warp=on" | "warp=plus")),
+        Provider::Proton => trace.lines().filter_map(|line| line.strip_prefix("ip="))
+            .any(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()),
+    }
 }
 
 pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result<(String,std::net::SocketAddr), String> {
@@ -244,39 +412,71 @@ pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result
 }
 
 pub(crate) fn endpoints(provider: Provider, endpoint: std::net::SocketAddr) -> Vec<std::net::SocketAddr> {
-    crate::wireguard_profile::endpoints(provider == Provider::Warp, endpoint)
+    let mut result = vec![endpoint];
+    if provider == Provider::Warp {
+        for port in [2408, 500, 1701, 4500] {
+            if port != endpoint.port() {
+                let mut peer = endpoint;
+                peer.set_port(port);
+                result.push(peer);
+            }
+        }
+    }
+    result
 }
 
 pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
     if matches!(provider,Provider::Warp){enroll_warp(r)?;}
     prepare_endpoint(provider,false)
 }
-fn prepare_endpoint(provider: Provider, guard: bool) -> Result<(),String> {
-    let endpoint=crate::kill_switch::read_service_data(&format!("wireguard-endpoint {}",provider.id()))?;
-    let endpoint=endpoint.parse().map_err(|_| "Invalid WireGuard endpoint returned by the service.")?;
-    crate::kill_switch::prepare(provider.interface(),"wireguard",&endpoints(provider,endpoint),guard)
+/// The addresses and ports the service may try for `provider`'s server.
+pub(crate) fn service_endpoints(provider: Provider) -> Result<Vec<std::net::SocketAddr>,String> {
+    service_peer(provider).map(|(endpoints, _)| endpoints)
 }
-pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool) -> Result<(String, String), String> {
+/// The server addresses, and whether the profile uses Proton Stealth (TCP).
+fn service_peer(provider: Provider) -> Result<(Vec<std::net::SocketAddr>, bool),String> {
+    let reply=crate::control::read_service_data(&format!("wireguard-endpoint {}",provider.id()))?;
+    let mut lines=reply.lines();
+    let endpoint=lines.next().unwrap_or("").trim().parse().map_err(|_| "Invalid WireGuard endpoint returned by the service.")?;
+    let stealth=lines.next().is_some_and(|line| line.trim()=="stealth");
+    Ok((endpoints(provider,endpoint),stealth))
+}
+fn prepare_endpoint(provider: Provider, guard: bool) -> Result<(),String> {
+    let (endpoints, stealth) = service_peer(provider)?;
+    crate::kill_switch::prepare(provider.interface(),if stealth {"stealth"} else {"wireguard"},&endpoints,guard)
+}
+/// Connects `provider`, directly or inside an entry layer such as Warp MASQUE.
+pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, guard: bool,
+    entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     let _lock = user::lock()?;
     crate::ensure_nm_clear(r)?;
-    if !crate::kill_switch::available() {
+    if !crate::control::available() {
         return Err("WireGuard requires the Mustela VPN system service. Run install.sh.".into());
     }
-    prepare_endpoint(provider,guard)?;
+    match entry {
+        None => prepare_endpoint(provider,guard)?,
+        Some(entry) => crate::layer::open(Some(entry), provider.id(), &service_endpoints(provider)?, guard)?,
+    }
     let mode = mode.unwrap_or("default");
-    if let Err(error) = crate::kill_switch::request(&format!("wireguard {} {mode}", provider.id())) {
+    if let Err(error) = crate::control::request(&format!("wireguard {} {mode}", provider.id())) {
+        crate::layer::close();
         crate::kill_switch::after_disconnect()?;
         return Err(error);
     }
     let (_, uuid, _) = crate::gota::active().ok_or("WireGuard stopped during activation.")?;
-    Ok(("GotaTun WireGuard tunnel egress verified.".into(), uuid))
+    let through = entry.map(|entry| format!(" {} sees {}'s address, not yours.", provider_name(provider), entry.title())).unwrap_or_default();
+    Ok((format!("GotaTun WireGuard tunnel egress verified.{through}"), uuid))
+}
+
+fn provider_name(provider: Provider) -> &'static str {
+    match provider { Provider::Warp => "Cloudflare WARP", Provider::Proton => "Proton VPN" }
 }
 
 pub(crate) fn disconnect(provider: Provider) -> Result<String, String> {
     if !crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
         return Err("No active WireGuard connection for this provider.".into());
     }
-    crate::kill_switch::request("wireguard-stop")?;
+    crate::control::request("wireguard-stop")?;
     Ok("WireGuard disconnected.".into())
 }
 

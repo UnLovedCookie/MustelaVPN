@@ -6,18 +6,14 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 
 config=${XDG_CONFIG_HOME:-"$HOME/.config"}
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
-state=${XDG_STATE_HOME:-"$HOME/.local/state"}
-for path in "$config" "$data" "$state"; do
+for path in "$config" "$data"; do
     [[ $path = /* && $path != / ]] || die "Invalid account directory: $path"
 done
 
 launcher=$HOME/.local/bin/mustela
 binary=/usr/local/mustela/mustela-service
 unit=/etc/systemd/system/mustela.service
-user_paths=(
-    "$config/Mustela VPN/Mustela VPN.conf"
-    "$data/Mustela VPN/Mustela VPN" "$data/mustela" "$state/mustela"
-)
+user_paths=("$data/mustela")
 
 entry=$data/applications/mustela.desktop
 icon=$data/icons/hicolor/256x256/apps/mustela.png
@@ -27,11 +23,14 @@ if [[ -z ${MUSTELA_UNINSTALL_IMAGE:-} ]]; then
         user_paths+=("$entry" "$icon")
     fi
 fi
+# The release installer (install.sh without a source tree) marks its entry.
+if [[ -f $entry && ! -L $entry ]] && grep -Fxq 'X-Mustela-Installer=release' "$entry"; then
+    user_paths+=("$entry")
+fi
 
 if [[ $# == 1 && $1 == --audit ]]; then
     for path in "$launcher" "${user_paths[@]}" "$binary" "$unit" \
-        /usr/local/mustela /usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy \
-        /etc/mustela-firewall-owner /var/lib/mustela /run/systemd/resolved.conf.d/zzzz-mustela-service.conf; do
+        /usr/local/mustela /run/systemd/resolved.conf.d/zzzz-mustela-service.conf; do
         if [[ -e $path || -L $path ]]; then printf '%s\n' "$path"; fi
     done
     exit 0
@@ -58,9 +57,7 @@ if pgrep -u "$EUID" -x mustela >/dev/null; then
 fi
 
 directory=/usr/local/mustela
-policy=/usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
-if [[ -e $unit || -L $unit || -e $directory || -L $directory || -e $policy ||
-      -e /var/lib/mustela || -e /etc/mustela-firewall-owner || -e /run/mustela-killswitch-armed ||
+if [[ -e $unit || -L $unit || -e $directory || -L $directory || -e /run/mustela-killswitch-armed ||
       -e /run/systemd/resolved.conf.d/zzzz-mustela-service.conf ]]; then
     sudo /bin/bash -s <<'SYSTEM_CLEANUP'
 set -euo pipefail
@@ -73,7 +70,6 @@ flock -x 9
 directory=/usr/local/mustela
 binary=$directory/mustela-service
 unit=/etc/systemd/system/mustela.service
-policy=/usr/share/polkit-1/actions/org.mustela.vpn.install-service.policy
 override=/run/systemd/resolved.conf.d/zzzz-mustela-service.conf
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
@@ -100,7 +96,7 @@ if [[ -e $directory ]]; then
 fi
 
 # Clear the persistent lock before systemd calls the service's recovery hook.
-rm -f -- /var/lib/mustela/block-offline "$directory/state/block-offline"
+rm -f -- "$directory/state/block-offline"
 if [[ -f $unit ]]; then
     systemctl disable --now mustela.service || :
     if systemctl is-active --quiet mustela.service; then die 'Mustela VPN service is still running.'; fi
@@ -149,20 +145,19 @@ else
         if systemctl is-active --quiet systemd-resolved; then systemctl restart systemd-resolved; fi
     fi
 fi
-rm -f -- /etc/mustela-firewall-owner /run/mustela-firewall.sock \
+rm -f -- /run/mustela-firewall.sock \
     /run/mustela-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque,profiles,preferences} \
-    /run/mustela-riseup-ipv6{,.tmp} /run/mustela-killswitch-armed "$unit" "$policy"
-rm -rf -- /var/lib/mustela /run/mustela-openvpn /run/mustela-updates "$directory"
+    /run/mustela-riseup-ipv6{,.tmp} /run/mustela-killswitch-armed "$unit"
+rm -rf -- /run/mustela-openvpn /run/mustela-updates "$directory"
 systemctl daemon-reload
 SYSTEM_CLEANUP
 fi
 
 if [[ -L $launcher ]]; then
     case $(readlink -- "$launcher") in
-        "$binary"|"$data/mustela/desktop/launch"|"$data/mustela/mustela") rm -- "$launcher";;
+        "$binary"|"$data/mustela/mustela") rm -- "$launcher";;
     esac
 fi
 rm -rf -- "${user_paths[@]}"
-rmdir -- "$config/Mustela VPN" "$data/Mustela VPN" 2>/dev/null || :
 if [[ -n $download ]]; then rm -- "$download"; fi
 printf '%s\n' 'Mustela VPN removed.'

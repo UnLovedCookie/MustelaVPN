@@ -1,0 +1,493 @@
+//! The "Automatic" provider: compares every provider's protocols on their
+//! fastest servers and picks the provider, region and protocol to connect with.
+//!
+//! Each provider ranks its own servers with `crate::fastest` (a TCP handshake
+//! to each, weighed by the provider's own hint such as server load or listed
+//! line speed). Automatic runs those side by side and turns each provider's
+//! best server into one offer per protocol, each timed the way that protocol
+//! travels:
+//!
+//! - TCP protocols (Proton Stealth, OpenVPN over TCP) by the TCP handshake.
+//! - WARP MASQUE by a QUIC packet to Cloudflare (see `crate::udp_probe`).
+//! - OpenVPN over UDP by an OpenVPN reset packet to the chosen server's UDP port.
+//! - WireGuard answers nothing without a known key, so it takes the server's
+//!   TCP round trip, and counts as measured only once a QUIC or OpenVPN UDP
+//!   answer showed that UDP gets through this network.
+//!
+//! Offers are compared by
+//!
+//!   cost = round trip × provider hint × `weight(provider)` × `overhead(protocol)`
+//!          × what this network taught (`crate::protocol_history`)
+//!
+//! where the last factor is how far the protocol's measured download speed on
+//! this network falls short of the fastest one measured here, and is higher
+//! after the protocol recently failed here. The desktop connects with exactly
+//! the protocol chosen; when it fails, it asks again with that protocol
+//! skipped, so the next fastest protocol or provider takes over.
+use crate::{fastest::{self, Best, Candidate}, protocol_history::Learned, udp_probe};
+use std::{
+    net::{Ipv4Addr, SocketAddr},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+/// Every provider and protocol Automatic compares, in the order that breaks
+/// ties: the open source, no-logs providers first and the volunteer-run one
+/// last, and within a provider the protocol with the least overhead first.
+const PAIRS: [(&str, &str); 8] = [
+    ("proton", "wireguard"), ("proton", "stealth"), ("warp", "wireguard"), ("warp", "masque"),
+    ("riseup", "udp"), ("riseup", "tcp"), ("vpngate", "udp"), ("vpngate", "tcp"),
+];
+const PROVIDERS: [&str; 4] = ["proton", "warp", "riseup", "vpngate"];
+
+/// Automatic's VPN protocol choices. "stealth" covers both protocols made to
+/// get through blocking networks, Proton Stealth and WARP MASQUE; "masque" is
+/// the older name of that choice.
+const CHOICES: [&str; 6] = ["auto", "wireguard", "stealth", "masque", "udp", "tcp"];
+
+/// How long Automatic waits for every provider's server list and timing. A
+/// list already in memory answers at once and timing takes at most
+/// `fastest::BUDGET`; a provider still downloading its list after this is left
+/// out of this choice.
+const WAIT: Duration = Duration::from_secs(2);
+/// Once one provider has a timed offer, how much longer the others get. Each
+/// times its servers in parallel within `fastest::BUDGET`, and stops early
+/// once a fast one answered, so a provider still busy after this is one whose
+/// servers answer slowly.
+const GRACE: Duration = Duration::from_millis(450);
+
+/// Cloudflare WARP's anycast entries: its WireGuard endpoint and its MASQUE
+/// endpoint, which also answers HTTPS on TCP 443. Anycast reaches the nearest
+/// Cloudflare data center, which is also where WARP traffic leaves, so the
+/// handshake to either is WARP's round trip.
+const WARP_ENTRIES: [Ipv4Addr; 2] = [Ipv4Addr::new(162, 159, 192, 1), Ipv4Addr::new(162, 159, 198, 1)];
+/// WARP's MASQUE (QUIC) endpoint.
+const WARP_MASQUE: (Ipv4Addr, u16) = (Ipv4Addr::new(162, 159, 198, 1), 443);
+
+/// Round trip assumed for WARP when it cannot be timed (the kill switch is
+/// armed): anycast is normally a nearby data center.
+const WARP_UNTIMED_MS: f64 = 15.0;
+
+/// What a round trip does not show about each provider's tunnel:
+///
+/// - Proton and WARP run WireGuard, which adds little beyond the round trip.
+///   Proton's own hint already counts its server load.
+/// - Riseup runs OpenVPN, which is slower in user space than WireGuard, and its
+///   few donated gateways carry everyone with no load figure to weigh. So its
+///   round trip counts a quarter more.
+/// - VPN Gate's volunteer servers are often home lines that are slow or gone,
+///   and they keep connection logs. Its own hint already counts the listed line
+///   speed, and its round trip counts half again on top of that, so it wins
+///   only when it is clearly the closest, or is the only one in the region.
+fn weight(provider: &str) -> f64 {
+    match provider { "riseup" => 1.25, "vpngate" => 1.5, _ => 1.0 }
+}
+
+/// What a protocol costs before this network has shown its speed: tunnels
+/// over TCP stall on every lost packet (Proton Stealth is WireGuard inside
+/// TLS), so they count a little slower than the UDP ones. A measured speed
+/// (see `crate::protocol_history`) then says how much slower they really are.
+fn overhead(protocol: &str) -> f64 {
+    match protocol { "stealth" | "tcp" => 1.15, _ => 1.0 }
+}
+
+/// What this network has not measured yet costs slightly less than what it
+/// has, so each protocol whose round trip ties with the measured best gets one
+/// turn to show its speed.
+const UNTRIED: f64 = 0.97;
+
+/// One provider's protocol on its best server, as compared.
+#[derive(Clone, Debug)]
+struct Offer {
+    provider: &'static str,
+    protocol: &'static str,
+    /// The region id that provider's connect takes: "auto", a country code, or
+    /// for Riseup a gateway location id.
+    region: String,
+    /// Round trip × every factor in ms, or None when nothing is known.
+    cost: Option<f64>,
+    measured: bool,
+    /// A UDP protocol timed over TCP only (WireGuard): measured only once some
+    /// UDP probe answered.
+    needs_udp: bool,
+    /// Whether this offer's own UDP probe answered: Some(false) when it was
+    /// sent and nothing came back.
+    udp_answer: Option<bool>,
+    detail: String,
+}
+
+/// Whether the protocol `chosen` in Automatic's setting covers a provider's
+/// protocol.
+fn covers(chosen: &str, protocol: &str) -> bool {
+    match chosen {
+        "auto" => true,
+        "stealth" | "masque" => matches!(protocol, "stealth" | "masque"),
+        chosen => chosen == protocol,
+    }
+}
+
+fn valid_region(region: &str) -> bool {
+    region == "auto" || (region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// The ISO code for a provider's country code ("uk" is "gb").
+fn iso(code: &str) -> String {
+    let code = code.to_ascii_lowercase();
+    if code == "uk" { "gb".into() } else { code }
+}
+
+/// `skip=` entries: a provider ("proton") or one of its protocols
+/// ("proton:wireguard") that failed on this connect.
+fn skipped(skip: &[&str], provider: &str, protocol: &str) -> bool {
+    skip.iter().any(|entry| match entry.split_once(':') {
+        Some((p, q)) => p == provider && q == protocol,
+        None => *entry == provider,
+    })
+}
+
+/// `auto_pick <region> <protocol>[ skip=<provider>[:<protocol>],...]`: the
+/// provider, region and protocol to connect with, as JSON for the desktop.
+/// `skip` names what just failed on this connect; a failed protocol is also
+/// remembered for this network (see `crate::protocol_history`).
+pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
+    let mut words = request.split_whitespace();
+    let chosen = words.next().unwrap_or("auto");
+    let skip: Vec<&str> = words.find_map(|word| word.strip_prefix("skip=")).map(|list| list.split(',').collect()).unwrap_or_default();
+    if !valid_region(region) { return Err("Choose an Automatic region.".into()); }
+    if !CHOICES.contains(&chosen) { return Err("Unknown Automatic protocol.".into()); }
+    let network = crate::protocol_history::current_network();
+    for (provider, protocol) in skip.iter().filter_map(|entry| entry.split_once(':')) {
+        if PAIRS.contains(&(provider, protocol)) { crate::protocol_history::record_failure(provider, protocol); }
+    }
+    let probe = fastest::can_probe(false);
+    let eligible: Vec<(&'static str, &'static str)> = PAIRS.iter().copied().filter(|(provider, protocol)| covers(chosen, protocol)
+        && !skipped(&skip, provider, protocol)
+        // WARP has no regions: anycast picks the nearest data center.
+        && !(*provider == "warp" && region != "auto")).collect();
+    if eligible.is_empty() {
+        return Err("No other VPN provider can connect with this region and protocol. Choose another in VPN settings.".into());
+    }
+    let start = Instant::now();
+    let mut offers = collect(&eligible, region, probe);
+    crate::timing("Automatic provider comparison", start);
+    let learned = Learned::load(network);
+    settle(&mut offers, &learned);
+    let choice = match choose(&offers) {
+        Some(choice) => choice.clone(),
+        // In a chosen country, no answer means no provider has a server there.
+        None if region != "auto" => return Err("No VPN provider has a server in that region right now. Choose another region.".into()),
+        // Nothing answered in time: WARP needs no list, so take it when it
+        // can serve, else the first eligible pair in tie order, and let its
+        // own connect pick the server.
+        None => {
+            let (provider, protocol) = eligible.iter().copied().find(|(provider, _)| *provider == "warp").unwrap_or(eligible[0]);
+            Offer { provider, protocol, region: "auto".into(), cost: None, measured: false, needs_udp: false, udp_answer: None,
+                detail: "no provider answered in time".into() }
+        }
+    };
+    let mut ranked: Vec<&Offer> = offers.iter().collect();
+    ranked.sort_by(|a, b| rank(a, b));
+    let summary = ranked.iter().map(|offer| format!("{}:{} {}{}", offer.provider, offer.protocol, match offer.cost {
+        Some(cost) if offer.measured => format!("{cost:.0}"),
+        Some(cost) => format!("~{cost:.0} (not timed)"),
+        None => "unknown".into(),
+    }, learned.mbps(offer.provider, offer.protocol).map_or_else(String::new, |mbps| format!(" @{mbps:.0}Mbit/s")))).collect::<Vec<_>>().join(", ");
+    crate::diagnostic("INFO", &format!("Automatic chose {} {} ({}, region {}) by cost [{summary}]; setting {chosen}.",
+        choice.provider, choice.protocol, choice.detail, choice.region));
+    Ok(crate::object(&[
+        ("ok", "true".into()),
+        ("provider", crate::quote(choice.provider)),
+        ("region", crate::quote(&choice.region)),
+        ("protocol", crate::quote(choice.protocol)),
+        ("message", crate::quote(&format!("Automatic chose {} {}.", choice.provider, choice.protocol))),
+    ]))
+}
+
+/// Applies what is known once every offer is in: WireGuard counts as measured
+/// only if some UDP probe answered (and not at all if UDP probes were sent and
+/// none answered), and every cost takes the protocol's overhead and what this
+/// network taught.
+fn settle(offers: &mut [Offer], learned: &Learned) {
+    let udp_answered = offers.iter().any(|offer| offer.udp_answer == Some(true));
+    let udp_silent = !udp_answered && offers.iter().any(|offer| offer.udp_answer == Some(false));
+    for offer in offers.iter_mut() {
+        if offer.needs_udp && offer.measured && !udp_answered {
+            offer.measured = false;
+            if udp_silent { offer.detail.push_str(", UDP did not answer"); }
+        }
+        let known = learned.mbps(offer.provider, offer.protocol).is_some() || learned.factor(offer.provider, offer.protocol) > 1.0;
+        let untried = if known { 1.0 } else { UNTRIED };
+        let factor = overhead(offer.protocol) * learned.factor(offer.provider, offer.protocol) * untried;
+        offer.cost = offer.cost.map(|cost| cost * factor);
+    }
+}
+
+/// Measured offers first by cost, then untimed ones by estimated cost, then
+/// the rest, keeping tie order.
+fn rank(a: &Offer, b: &Offer) -> std::cmp::Ordering {
+    let key = |offer: &Offer| match (offer.measured, offer.cost) {
+        (true, Some(cost)) => (0, cost),
+        (false, Some(cost)) => (1, cost),
+        (_, None) => (2, 0.0),
+    };
+    let position = |offer: &Offer| PAIRS.iter().position(|pair| *pair == (offer.provider, offer.protocol));
+    let (a_key, b_key) = (key(a), key(b));
+    a_key.0.cmp(&b_key.0).then(a_key.1.total_cmp(&b_key.1)).then(position(a).cmp(&position(b)))
+}
+
+fn choose(offers: &[Offer]) -> Option<&Offer> {
+    offers.iter().min_by(|a, b| rank(a, b))
+}
+
+/// Asks every provider with an eligible protocol for its offers at once, and
+/// keeps the answers that come within `WAIT`.
+fn collect(eligible: &[(&'static str, &'static str)], region: &str, probe: bool) -> Vec<Offer> {
+    let (sender, receiver) = mpsc::channel();
+    let providers: Vec<&'static str> = PROVIDERS.iter().copied().filter(|p| eligible.iter().any(|(e, _)| e == p)).collect();
+    for &provider in &providers {
+        let protocols: Vec<&'static str> = eligible.iter().filter(|(p, _)| *p == provider).map(|(_, q)| *q).collect();
+        let (sender, region) = (sender.clone(), region.to_owned());
+        // Detached, so a slow list download does not hold up the choice.
+        let spawned = std::thread::Builder::new().name("mustela-auto".into()).spawn(move || {
+            let offers = offers(provider, &protocols, &region, probe);
+            if let Err(error) = &offers { crate::diagnostic("WARN", &format!("Automatic: {provider} unavailable: {error}")); }
+            let _ = sender.send(offers.unwrap_or_default());
+        });
+        if spawned.is_err() { continue; }
+    }
+    drop(sender);
+    let mut deadline = Instant::now() + WAIT;
+    let mut offers: Vec<Offer> = Vec::new();
+    for _ in &providers {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
+        match receiver.recv_timeout(left) {
+            Ok(list) => {
+                if list.iter().any(|offer| offer.measured) && !offers.iter().any(|known| known.measured) {
+                    deadline = deadline.min(Instant::now() + GRACE);
+                }
+                offers.extend(list);
+            }
+            Err(_) => break,
+        }
+    }
+    offers
+}
+
+/// How long to wait for a UDP answer from a server whose TCP round trip is
+/// `tcp`: a few round trips, within the timing budget.
+fn udp_budget(tcp: Option<Duration>) -> Duration {
+    tcp.map_or(fastest::BUDGET, |tcp| (tcp * 3 + Duration::from_millis(150)).min(fastest::BUDGET))
+}
+
+/// An OpenVPN offer: TCP as timed; UDP retimed with an OpenVPN packet to the
+/// server's UDP port, and not measured when that does not answer.
+fn openvpn_offer(provider: &'static str, protocol: &'static str, best: Best, region: String, detail: String,
+    endpoint: SocketAddr, probe: bool) -> Offer {
+    let hint = match (best.cost_ms, best.time) {
+        (Some(cost), Some(time)) if time.as_secs_f64() > 0.0 => cost / (time.as_secs_f64() * 1000.0),
+        _ => 1.0,
+    };
+    let mut offer = Offer { provider, protocol, region, cost: best.cost_ms.map(|cost| cost * weight(provider)),
+        measured: best.time.is_some(), needs_udp: false, udp_answer: None, detail };
+    if protocol == "udp" && probe {
+        match udp_probe::openvpn(endpoint, udp_budget(best.time)) {
+            Some(time) => {
+                offer.cost = Some(time.as_secs_f64() * 1000.0 * hint * weight(provider));
+                offer.measured = true;
+                offer.udp_answer = Some(true);
+            }
+            None => { offer.measured = false; offer.udp_answer = Some(false); offer.detail.push_str(", UDP did not answer"); }
+        }
+    }
+    offer
+}
+
+fn offers(provider: &'static str, protocols: &[&'static str], region: &str, probe: bool) -> Result<Vec<Offer>, String> {
+    let mut out = Vec::new();
+    match provider {
+        "proton" => if let Some(base) = proton(region, probe)? {
+            for &protocol in protocols {
+                out.push(Offer { protocol, needs_udp: protocol == "wireguard", ..base.clone() });
+            }
+        },
+        "riseup" => for &protocol in protocols {
+            if let Some((best, location, detail, endpoint)) = crate::riseup::fastest(&crate::System, region, protocol, probe)? {
+                let region = if region == "auto" { "auto".into() } else { location };
+                out.push(openvpn_offer(provider, protocol, best, region, detail, endpoint, probe));
+            }
+        },
+        "vpngate" => for &protocol in protocols {
+            if let Some((best, detail, endpoint)) = crate::vpngate::fastest(region, protocol, probe)? {
+                out.push(openvpn_offer(provider, protocol, best, region.to_owned(), detail, endpoint, probe));
+            }
+        },
+        _ => out.extend(warp(protocols, probe)),
+    }
+    Ok(out)
+}
+
+/// Proton's offer, from the service, which holds the guest session. Both
+/// protocols run on the same server, timed on its Stealth port.
+fn proton(region: &str, probe: bool) -> Result<Option<Offer>, String> {
+    let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::proton::FASTEST, u8::from(probe)))?;
+    let reply = crate::json::parse(&reply)?;
+    if reply.get("none").is_some() { return Ok(None); }
+    let cost = match reply.get("cost") { Some(crate::json::Json::Number(cost)) if cost.is_finite() && *cost >= 0.0 => Some(*cost), _ => None };
+    let measured = matches!(reply.get("measured"), Some(crate::json::Json::Bool(true)));
+    let country = reply.get("country").and_then(crate::json::Json::text).unwrap_or("").to_owned();
+    if region != "auto" && !valid_region(&country) && country != "uk" { return Err("Proton named an invalid country.".into()); }
+    let detail: String = reply.get("detail").and_then(crate::json::Json::text).unwrap_or("").chars().take(80).collect();
+    Ok(Some(Offer {
+        provider: "proton", protocol: "stealth", region: if region == "auto" { "auto".into() } else { country },
+        cost: cost.map(|cost| cost * weight("proton")), measured, needs_udp: false, udp_answer: None, detail,
+    }))
+}
+
+/// WARP's offers: WireGuard by the TCP round trip to its anycast entries,
+/// MASQUE by a QUIC packet to its endpoint. The QUIC answer is also what shows
+/// that UDP gets through to Cloudflare.
+fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
+    let quic = std::thread::scope(|scope| {
+        let quic = scope.spawn(|| probe.then(|| udp_probe::quic(SocketAddr::from(WARP_MASQUE), fastest::BUDGET)));
+        let candidates: Vec<Candidate> = WARP_ENTRIES.iter()
+            .map(|ip| Candidate::new(SocketAddr::from((*ip, 443)), "warp")).collect();
+        let tcp = fastest::best(&candidates, probe).and_then(|best| best.time);
+        (tcp, quic.join().ok().flatten())
+    });
+    let (tcp, quic) = quic;
+    let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+    protocols.iter().map(|&protocol| {
+        let (time, udp_answer) = match protocol {
+            // No QUIC answer: MASQUE is likely blocked here, so it only wins
+            // when nothing else was timed.
+            "masque" => (quic.flatten(), quic.map(|answer| answer.is_some())),
+            _ => (tcp, quic.map(|answer| answer.is_some())),
+        };
+        Offer {
+            provider: "warp", protocol, region: "auto".into(),
+            cost: Some(time.map_or(WARP_UNTIMED_MS, ms) * weight("warp")),
+            // Timing was possible and nothing answered: WARP is likely
+            // blocked here, so it only wins when nothing else was timed.
+            measured: time.is_some(), needs_udp: protocol == "wireguard", udp_answer,
+            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("anycast {} ms", time.as_millis())),
+        }
+    }).collect()
+}
+
+/// `auto_regions`: the countries any provider serves, for the Automatic
+/// region menu. Proton's list comes from the service, which signs up a guest
+/// for it when none is warm, so Proton is compared by the time the user connects.
+pub(crate) fn regions() -> Result<String, String> {
+    let (vpngate, riseup, proton) = std::thread::scope(|scope| {
+        let riseup = scope.spawn(|| crate::riseup::countries(&crate::System));
+        let proton = scope.spawn(proton_countries);
+        let vpngate = crate::vpngate::countries();
+        (vpngate, riseup.join().unwrap_or_else(|_| Err("Riseup gateway list failed.".into())), proton.join().unwrap_or_default())
+    });
+    let mut countries: Vec<(String, String)> = Vec::new();
+    let mut add = |code: &str, name: Option<&str>| {
+        let code = iso(code);
+        if !valid_region(&code) || code == "auto" || countries.iter().any(|(known, _)| *known == code) { return; }
+        let name = name.map(str::to_owned).unwrap_or_else(|| crate::proton::country_title(&code));
+        countries.push((code, name));
+    };
+    // Proton's and Riseup's names first, as the other region menus show them.
+    for code in &proton { add(code, None); }
+    for code in riseup.as_deref().unwrap_or_default() { add(code, None); }
+    for (code, name) in vpngate.as_deref().unwrap_or_default() {
+        let known = crate::proton::country_title(&iso(code));
+        add(code, if known.len() == 2 { Some(name.as_str()) } else { None });
+    }
+    if countries.is_empty() {
+        let errors = [riseup.err(), vpngate.err()].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        return Err(if errors.is_empty() { "No provider listed any regions yet.".into() } else { errors });
+    }
+    countries.sort_by(|a, b| a.1.cmp(&b.1));
+    let rows = countries.iter().map(|(code, name)| crate::object(&[
+        ("id", crate::quote(code)), ("name", crate::quote(name)),
+    ])).collect::<Vec<_>>().join(",");
+    Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
+}
+
+/// Proton's free countries, from the service's region list.
+fn proton_countries() -> Vec<String> {
+    let Ok(reply) = crate::control::read_service_data(crate::proton::REGIONS) else { return Vec::new() };
+    let Ok(reply) = crate::json::parse(&reply) else { return Vec::new() };
+    reply.get("regions").and_then(crate::json::Json::array).into_iter().flatten()
+        .filter_map(|region| region.get("id").and_then(crate::json::Json::text).map(str::to_owned)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn offer(provider: &'static str, protocol: &'static str, cost: Option<f64>, measured: bool) -> Offer {
+        Offer { provider, protocol, region: "auto".into(), cost, measured, needs_udp: false, udp_answer: None, detail: String::new() }
+    }
+
+    #[test]
+    fn stealth_choice_covers_proton_stealth_and_warp_masque() {
+        let covered = |chosen: &str| PAIRS.iter().filter(|(_, q)| covers(chosen, q)).copied().collect::<Vec<_>>();
+        assert_eq!(covered("stealth"), vec![("proton", "stealth"), ("warp", "masque")]);
+        assert_eq!(covered("masque"), covered("stealth"));
+        assert_eq!(covered("wireguard"), vec![("proton", "wireguard"), ("warp", "wireguard")]);
+        assert_eq!(covered("tcp"), vec![("riseup", "tcp"), ("vpngate", "tcp")]);
+        assert_eq!(covered("auto").len(), PAIRS.len());
+    }
+
+    #[test]
+    fn skips_providers_or_single_protocols() {
+        assert!(skipped(&["proton"], "proton", "stealth"));
+        assert!(skipped(&["warp:wireguard"], "warp", "wireguard"));
+        assert!(!skipped(&["warp:wireguard"], "warp", "masque"));
+    }
+
+    #[test]
+    fn chooses_lowest_measured_cost_then_estimates() {
+        let offers = [offer("riseup", "udp", Some(30.0), true), offer("proton", "stealth", Some(40.0), true), offer("warp", "masque", Some(15.0), false)];
+        assert_eq!(choose(&offers).unwrap().provider, "riseup");
+        let offers = [offer("vpngate", "udp", Some(20.0), false), offer("proton", "wireguard", Some(25.0), false), offer("riseup", "tcp", None, false)];
+        assert_eq!(choose(&offers).unwrap().provider, "vpngate");
+        // Ties go to the earlier pair in PAIRS.
+        let offers = [offer("warp", "masque", Some(20.0), true), offer("warp", "wireguard", Some(20.0), true), offer("proton", "stealth", Some(20.0), true)];
+        assert_eq!((choose(&offers).unwrap().provider, choose(&offers).unwrap().protocol), ("proton", "stealth"));
+        assert!(choose(&[]).is_none());
+    }
+
+    #[test]
+    fn wireguard_counts_as_timed_only_when_udp_gets_through() {
+        let learned = Learned::load("test-network-none".into());
+        let wireguard = || Offer { needs_udp: true, ..offer("proton", "wireguard", Some(20.0), true) };
+        let stealth = || offer("proton", "stealth", Some(20.0), true);
+        // A QUIC answer from Cloudflare: WireGuard (less overhead) wins.
+        let mut offers = vec![wireguard(), stealth(), Offer { udp_answer: Some(true), ..offer("warp", "masque", Some(40.0), true) }];
+        settle(&mut offers, &learned);
+        assert_eq!(choose(&offers).unwrap().protocol, "wireguard");
+        // UDP probes went unanswered: the TCP protocol wins.
+        let mut offers = vec![wireguard(), stealth(), Offer { udp_answer: Some(false), ..offer("warp", "masque", None, false) }];
+        settle(&mut offers, &learned);
+        assert_eq!(choose(&offers).unwrap().protocol, "stealth");
+    }
+
+    #[test]
+    fn rejects_bad_requests() {
+        assert!(pick("USA", "auto").is_err());
+        assert!(pick("auto", "ipsec").is_err());
+        // Stealth is Proton's and WARP's alone; in a country WARP is out too.
+        assert!(pick("de", "stealth skip=proton").is_err());
+        assert!(pick("auto", "stealth skip=proton,warp").is_err());
+    }
+
+    #[test]
+    fn normalizes_country_codes() {
+        assert_eq!(iso("UK"), "gb");
+        assert_eq!(iso("De"), "de");
+    }
+
+    #[test]
+    fn udp_wait_follows_the_round_trip() {
+        assert_eq!(udp_budget(None), fastest::BUDGET);
+        assert_eq!(udp_budget(Some(Duration::from_millis(20))), Duration::from_millis(210));
+        assert_eq!(udp_budget(Some(Duration::from_millis(400))), fastest::BUDGET);
+    }
+}
