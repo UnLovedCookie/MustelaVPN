@@ -16,6 +16,8 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import org.json.JSONObject
 import java.util.concurrent.ExecutorService
@@ -51,6 +53,8 @@ class MustelaVpnService : VpnService() {
         private const val BLOCK_IPV4 = "10.111.0.1"
         private const val BLOCK_IPV6 = "fd6d:7573:7465:6c61::1"
         private const val TUNNEL_DNS = "198.18.53.53"
+        /** How long a socket waits for Android to list a new tunnel's network. */
+        private const val TUNNEL_NETWORK_WAIT_MS = 5000L
 
         fun start(context: Context, action: String) {
             val intent = Intent(context, MustelaVpnService::class.java).setAction(action)
@@ -66,6 +70,9 @@ class MustelaVpnService : VpnService() {
     private val lock = Any()
     /** The kill switch's interface while it blocks traffic. */
     private var blocking: ParcelFileDescriptor? = null
+    /** The current tunnel's first address, and its network once Android lists it. */
+    @Volatile private var tunnelAddress: String? = null
+    @Volatile private var tunnelNetwork: Network? = null
     private var retries = 0
     /** A tunnel came up since the user last asked to connect. */
     @Volatile private var connectedOnce = false
@@ -158,9 +165,12 @@ class MustelaVpnService : VpnService() {
             synchronized(lock) {
                 // Replaces any earlier interface of this app, including the
                 // kill switch's, without a gap.
+                tunnelNetwork = null
+                tunnelAddress = null
                 val interfaceFd = builder.establish() ?: return -1
                 blocking?.close()
                 blocking = null
+                tunnelAddress = firstAddress(config)
                 interfaceFd.detachFd()
             }
         } catch (error: Exception) {
@@ -183,6 +193,8 @@ class MustelaVpnService : VpnService() {
                 .setBlocking(false)
                 .setConfigureIntent(openApp())
                 .establish() ?: return@synchronized false
+            tunnelNetwork = null
+            tunnelAddress = null
             blocking?.close()
             blocking = interfaceFd
             true
@@ -190,6 +202,64 @@ class MustelaVpnService : VpnService() {
             Log.e(TAG, "Could not block traffic", error)
             false
         }
+    }
+
+    /**
+     * Binds socket [fd] to the current tunnel's network, so its traffic can
+     * only go through the tunnel: if the tunnel is gone or not yet routed,
+     * the socket fails instead of using the phone's own connection. Used for
+     * the encrypted DNS connections. Called before the socket connects.
+     */
+    @Suppress("unused")
+    fun bindToTunnel(fd: Int): Boolean {
+        val network = findTunnelNetwork() ?: run {
+            Log.w(TAG, "The tunnel's network is not ready; not using the socket")
+            return false
+        }
+        return try {
+            ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) }
+            true
+        } catch (error: Exception) {
+            Log.w(TAG, "Could not bind a socket to the tunnel", error)
+            false
+        }
+    }
+
+    /**
+     * This app's VPN network that carries the current tunnel's address.
+     * Android lists a new interface's network a moment after establish(),
+     * so wait for it briefly; the old tunnel's or the kill switch's network
+     * never matches, as its address differs.
+     */
+    private fun findTunnelNetwork(): Network? {
+        tunnelNetwork?.let { return it }
+        val manager = getSystemService(ConnectivityManager::class.java)
+        val deadline = SystemClock.elapsedRealtime() + TUNNEL_NETWORK_WAIT_MS
+        while (true) {
+            val address = tunnelAddress ?: return null
+            @Suppress("DEPRECATION")
+            val found = manager.allNetworks.firstOrNull { network ->
+                val capabilities = manager.getNetworkCapabilities(network) ?: return@firstOrNull false
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+                    capabilities.ownerUid == Process.myUid() &&
+                    manager.getLinkProperties(network)?.linkAddresses
+                        ?.any { it.address.hostAddress == address } == true
+            }
+            if (found != null) {
+                // Keep it only while it is still the current tunnel's.
+                if (tunnelAddress == address) tunnelNetwork = found
+                return found
+            }
+            if (SystemClock.elapsedRealtime() >= deadline) return null
+            SystemClock.sleep(50)
+        }
+    }
+
+    private fun firstAddress(config: JSONObject): String? {
+        val addresses = config.getJSONArray("addresses")
+        if (addresses.length() == 0) return null
+        // A numeric address, so no lookup: only its canonical spelling.
+        return java.net.InetAddress.getByName(addresses.getString(0).substringBefore('/')).hostAddress
     }
 
     /** The tunnel stopped on its own after it was connected. */

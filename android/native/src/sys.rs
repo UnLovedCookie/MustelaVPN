@@ -81,9 +81,19 @@ pub(crate) fn protect(fd: std::os::fd::RawFd) -> io::Result<()> {
     else { Err(io::Error::other("Android refused to exclude the socket from the VPN")) }
 }
 
-/// Encrypted DNS sockets are left unprotected, so Android routes them into
-/// the tunnel like any other app traffic. Nothing to bind.
-pub(crate) fn bind_device(_: socket2::SockRef<'_>, _: &str, _: bool) -> io::Result<()> { Ok(()) }
+/// The tunnel's encrypted DNS (device "tun", tunnel_dns.rs) is bound to the
+/// tunnel's own network. Left to Android's routing, a socket opened just
+/// after the interface came up, or between two tunnels without the kill
+/// switch, could go out over the phone's connection. Bound, it fails instead.
+/// Other devices are uplinks, used by sockets already protect()ed.
+pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _: bool) -> io::Result<()> {
+    if device != TUNNEL_DEVICE { return Ok(()); }
+    if crate::bridge::bind_to_tunnel(socket.as_raw_fd()) { Ok(()) }
+    else { Err(io::Error::other("The tunnel's network is not ready")) }
+}
+
+/// The device name tunnel_dns.rs gives the DNS forwarder.
+pub(crate) const TUNNEL_DEVICE: &str = "tun";
 
 /// BBR suits TCP over long, lossy paths; Android's kernel may not offer
 /// it, and then the default stays.

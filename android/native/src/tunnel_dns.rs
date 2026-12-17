@@ -26,7 +26,7 @@ pub(crate) trait Sink: Send + Sync {
 const WORKERS: usize = 16;
 const QUEUE: usize = 256;
 /// The name upstream sockets report; Android needs no device to bind them to.
-const DEVICE: &str = "tun";
+const DEVICE: &str = crate::sys::TUNNEL_DEVICE;
 
 struct Job { query: Vec<u8>, client: SocketAddrV4, tcp: bool, created: Instant }
 

@@ -9,7 +9,7 @@
 use std::os::fd::RawFd;
 
 #[cfg(target_os = "android")]
-pub(crate) use android::{block, establish, protect, tunnel_down};
+pub(crate) use android::{bind_to_tunnel, block, establish, protect, tunnel_down};
 
 /// Builds without Android (unit tests and the Linux CI check) have no
 /// service to call: sockets stay as they are and no interface is created.
@@ -21,6 +21,8 @@ pub(crate) fn establish(_: &str) -> Result<RawFd, String> { Err("No Android VPN 
 pub(crate) fn tunnel_down(_: &str) {}
 #[cfg(not(target_os = "android"))]
 pub(crate) fn block() -> bool { true }
+#[cfg(not(target_os = "android"))]
+pub(crate) fn bind_to_tunnel(_: RawFd) -> bool { false }
 
 #[cfg(target_os = "android")]
 mod android {
@@ -69,6 +71,14 @@ mod android {
         }).ok_or("The VPN service is not running.")?;
         if fd < 0 { return Err("Android refused to create the VPN interface. Check that no other VPN app is always-on.".into()); }
         Ok(fd)
+    }
+
+    /// Asks the service to bind a socket to the current tunnel's network,
+    /// so it can reach the network only through the tunnel. False when
+    /// there is no service or tunnel, or Android refused.
+    pub(crate) fn bind_to_tunnel(fd: RawFd) -> bool {
+        with_service(|env, service| env.call_method(service, "bindToTunnel", "(I)Z", &[JValue::Int(fd)])?.z())
+            .unwrap_or(false)
     }
 
     /// Asks the service to put its blocking interface in place of the

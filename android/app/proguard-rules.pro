@@ -4,5 +4,6 @@
 -keepclassmembers class net.mustela.vpn.MustelaVpnService {
     public int establishTunnel(java.lang.String);
     public boolean blockTraffic();
+    public boolean bindToTunnel(int);
     public void onTunnelDown(java.lang.String);
 }
