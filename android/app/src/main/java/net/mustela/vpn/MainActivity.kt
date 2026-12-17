@@ -112,6 +112,9 @@ class MainActivity : Activity() {
         palette = Palette.of(this)
         Native.ready(this)
         tab = savedInstanceState?.getInt("tab") ?: 0
+        // Draw edge to edge on every version, as Android 15 does anyway, and
+        // pad for the system bars ourselves.
+        window.setDecorFitsSystemWindows(false)
         setContentView(build())
         styleSystemBars()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -166,6 +169,8 @@ class MainActivity : Activity() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(palette.window)
+            // The desktop's margins, plus the system bars once Android reports them.
+            setPadding(px(18f), px(14f), px(18f), 0)
             setOnApplyWindowInsetsListener { view, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 view.setPadding(bars.left + px(18f), bars.top + px(14f), bars.right + px(18f), bars.bottom)
