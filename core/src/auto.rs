@@ -55,6 +55,18 @@ const WAIT: Duration = Duration::from_secs(2);
 /// once a fast one answered, so a provider still busy after this is one whose
 /// servers answer slowly.
 const GRACE: Duration = Duration::from_millis(450);
+/// How long a provider's offers that came in after a comparison had moved on
+/// stand in for it in the next one. A slow provider (VPN Gate's long list, far
+/// servers) keeps timing after `GRACE` and files its offers here, so the next
+/// comparison, or the connect after a background one, still weighs it.
+const LATE_FOR: Duration = Duration::from_secs(120);
+
+/// Every provider's latest offers: (offer, region asked, whether timed, when).
+static LATEST: std::sync::Mutex<Vec<(Offer, String, bool, Instant)>> = std::sync::Mutex::new(Vec::new());
+/// One comparison at a time: a second one (the connect while a background one
+/// runs) waits and then finds every round trip cached, instead of timing every
+/// server twice at once.
+static COMPARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Cloudflare WARP's anycast entries: its WireGuard endpoint and its MASQUE
 /// endpoint, which also answers HTTPS on TCP 443. Anycast reaches the nearest
@@ -168,7 +180,10 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
         return Err("No other VPN provider can connect with this region and protocol. Choose another in VPN settings.".into());
     }
     let start = Instant::now();
-    let mut offers = collect(&eligible, region, probe);
+    let mut offers = {
+        let _one = COMPARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        collect(&eligible, region, probe)
+    };
     crate::timing("Automatic provider comparison", start);
     let learned = Learned::load(network);
     settle(&mut offers, &learned);
@@ -251,6 +266,7 @@ fn collect(eligible: &[(&'static str, &'static str)], region: &str, probe: bool)
         let spawned = std::thread::Builder::new().name("mustela-auto".into()).spawn(move || {
             let offers = offers(provider, &protocols, &region, probe);
             if let Err(error) = &offers { crate::diagnostic("WARN", &format!("Automatic: {provider} unavailable: {error}")); }
+            if let Ok(list) = &offers { file_latest(provider, &protocols, &region, probe, list); }
             let _ = sender.send(offers.unwrap_or_default());
         });
         if spawned.is_err() { continue; }
@@ -270,7 +286,32 @@ fn collect(eligible: &[(&'static str, &'static str)], region: &str, probe: bool)
             Err(_) => break,
         }
     }
+    add_late(&mut offers, eligible, region, probe);
     offers
+}
+
+/// Files a provider's offers for `add_late`, replacing what it filed before
+/// for the same protocols and region.
+fn file_latest(provider: &str, protocols: &[&str], region: &str, probe: bool, list: &[Offer]) {
+    let Ok(mut latest) = LATEST.lock() else { return };
+    latest.retain(|(offer, asked, _, at)| at.elapsed() < LATE_FOR
+        && !(offer.provider == provider && protocols.contains(&offer.protocol) && asked == region));
+    latest.extend(list.iter().map(|offer| (offer.clone(), region.to_owned(), probe, Instant::now())));
+}
+
+/// Adds, for each eligible protocol that did not answer in time, its offer
+/// from a recent comparison of the same region (see `LATE_FOR`).
+fn add_late(offers: &mut Vec<Offer>, eligible: &[(&'static str, &'static str)], region: &str, probe: bool) {
+    let Ok(latest) = LATEST.lock() else { return };
+    for &(provider, protocol) in eligible {
+        if offers.iter().any(|offer| offer.provider == provider && offer.protocol == protocol) { continue; }
+        if let Some((offer, ..)) = latest.iter().rev().find(|(offer, asked, timed, at)| offer.provider == provider
+            && offer.protocol == protocol && asked == region && *timed == probe && at.elapsed() < LATE_FOR) {
+            let mut offer = offer.clone();
+            offer.detail.push_str(", from the last comparison");
+            offers.push(offer);
+        }
+    }
 }
 
 /// How long to wait for a UDP answer from a server whose TCP round trip is
@@ -476,6 +517,22 @@ mod tests {
         // Stealth is Proton's and WARP's alone; in a country WARP is out too.
         assert!(pick("de", "stealth skip=proton").is_err());
         assert!(pick("auto", "stealth skip=proton,warp").is_err());
+    }
+
+    #[test]
+    fn late_offers_join_the_next_comparison() {
+        let late = Offer { region: "zz".into(), ..offer("vpngate", "udp", Some(90.0), true) };
+        file_latest("vpngate", &["udp", "tcp"], "zz", true, &[late]);
+        let mut offers = vec![Offer { region: "zz".into(), ..offer("riseup", "udp", Some(30.0), true) }];
+        let eligible = [("riseup", "udp"), ("vpngate", "udp"), ("vpngate", "tcp")];
+        add_late(&mut offers, &eligible, "zz", true);
+        assert_eq!(offers.len(), 2);
+        assert!(offers[1].provider == "vpngate" && offers[1].detail.ends_with("from the last comparison"));
+        // Not for another region, nor untimed comparisons.
+        let mut other = Vec::new();
+        add_late(&mut other, &eligible, "yy", true);
+        add_late(&mut other, &eligible, "zz", false);
+        assert!(other.is_empty());
     }
 
     #[test]
