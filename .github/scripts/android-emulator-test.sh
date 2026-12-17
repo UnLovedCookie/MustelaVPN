@@ -17,7 +17,13 @@ screen_text() {
   adb shell cat /sdcard/ui.xml 2>/dev/null || true
 }
 fail() { echo "::error::$1"; shot failure; screen_text > "$out/ui.xml"; exit 1; }
-crashed() { grep -E "FATAL EXCEPTION|Fatal signal|UnsatisfiedLinkError" "$out/logcat.txt" | grep -v "^--" || true; }
+# Only the app's own crashes count: a Java crash names the process on the
+# line after "FATAL EXCEPTION", a native one names it on its own line. Tools
+# such as uiautomator can crash on their own when the theme changes.
+crashed() {
+  grep -E -A1 "FATAL EXCEPTION|Fatal signal|UnsatisfiedLinkError" "$out/logcat.txt" \
+    | grep -E "Process: $package|\($package\)|UnsatisfiedLinkError" || true
+}
 
 adb install -r "$apk"
 # Grant what the first run would ask for: notifications, and the VPN
