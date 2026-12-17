@@ -294,6 +294,7 @@ pub fn serve() -> Result<(),String> {
                 if let Some(resolver) = &resolver { resolver.clear(); }
                 active=None;
                 published = None;
+                reselected = None;
                 if let Some(choice)=requested {
                     let setup = (|| {
                         if resolver.is_none() { resolver=Some(dns::Forwarder::start()?); }
@@ -323,13 +324,17 @@ pub fn serve() -> Result<(),String> {
                 }
             }
             // Automatic DNS compares resolvers again when its pick stops
-            // answering, instead of failing every lookup until a reconnect.
+            // answering or keeps refusing, instead of failing lookups until a
+            // reconnect. Not once the tunnel is gone: the next pass tears
+            // DNS down for the disconnect.
             if let (Some(choice), Some(forwarder)) = (active.as_ref(), resolver.as_ref()) {
-                if forwarder.stalled() && reselected.is_none_or(|time| time.elapsed() >= dns::RESELECT_INTERVAL) {
+                if forwarder.stalled() && crate::sys::interface_exists(choice.device)
+                    && reselected.is_none_or(|time| time.elapsed() >= dns::RESELECT_INTERVAL) {
                     reselected = Some(Instant::now());
+                    let winner = |status: dns::UpstreamStatus| format!("{} over {}", status.resolver.unwrap_or("the same resolver"), status.protocol);
                     match forwarder.reselect(choice.device, &choice.mode) {
-                        Ok(upstream) => eprintln!("Mustela VPN DNS: resolver stopped answering or kept refusing, now using {} over {}",
-                            upstream.resolver.unwrap_or("the same resolver"), upstream.protocol),
+                        Ok((Some(refusing), upstream)) => eprintln!("Mustela VPN DNS: {refusing} kept refusing queries, now using {}", winner(upstream)),
+                        Ok((None, upstream)) => eprintln!("Mustela VPN DNS: resolver stopped answering, now using {}", winner(upstream)),
                         Err(error) => eprintln!("Mustela VPN DNS: resolver stopped answering and no other answered: {error}"),
                     }
                 }
