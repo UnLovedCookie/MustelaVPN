@@ -1,0 +1,482 @@
+//! A TLS client whose handshake looks like Chrome's, for Proton Stealth.
+//!
+//! Handshake fingerprints (JA3, JA4) tell a Rust TLS library apart from a
+//! browser at a glance, even when the server name and port look like ordinary
+//! HTTPS. Chrome is built on BoringSSL, and AWS-LC, the crypto library Mustela
+//! already builds for rustls, is a BoringSSL fork with the same TLS stack and
+//! the same knobs. So this drives AWS-LC's libssl directly, set up the way
+//! Chrome sets up BoringSSL: its cipher suites, groups with the post-quantum
+//! key share, signature algorithms, GREASE, a shuffled extension order, Brotli
+//! certificate compression, OCSP and SCT requests, ALPS and ECH GREASE. The
+//! result has current Chrome's JA4, `t13d1516h2_8daaf6152771_d8a2da3f94cd`
+//! (checked by the tests below), as Proton's own apps look like Chrome through
+//! uTLS. AWS-LC's symbols carry a version prefix, so they never clash with the
+//! OpenSSL that OpenVPN 3 links.
+//!
+//! The server's certificate is not checked: Stealth's server authenticates
+//! itself inside, with WireGuard, and Proton's apps do not check it either.
+//! The handshake signature is still checked. Sessions are never resumed, since
+//! a ticket would link connections.
+//!
+//! AWS-LC runs on a pair of memory BIOs, and this side moves the bytes between
+//! them and the TCP stream, so the stream works with Tokio.
+use aws_lc_sys as ffi;
+use std::{ffi::{c_int, c_void, CString}, io, pin::Pin, task::{Context, Poll}};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+
+/// Chrome's TLS 1.2 cipher suites, in its order. TLS 1.3's three come first
+/// on their own, in the order the library picks for the CPU, as in Chrome.
+const CIPHERS: &str = concat!(
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:",
+    "ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:",
+    "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
+);
+const SIGALGS: &str = concat!(
+    "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:",
+    "rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512",
+);
+const GROUPS: &str = "X25519MLKEM768:X25519:P-256:P-384";
+const ALPN: &[u8] = b"\x02h2\x08http/1.1";
+/// TLS certificate compression algorithm 2, Brotli (RFC 8879).
+const BROTLI: u16 = 2;
+/// Ciphertext waiting for the socket, past which a write waits for it.
+const BACKLOG: usize = 64 * 1024;
+
+fn failed(what: &str) -> io::Error { io::Error::other(format!("Stealth TLS: {what}")) }
+
+/// The shared client settings, made once.
+struct Context_(*mut ffi::SSL_CTX);
+// SAFETY: an SSL_CTX is thread-safe once configured, and this one is never changed again.
+unsafe impl Send for Context_ {}
+unsafe impl Sync for Context_ {}
+
+fn context() -> io::Result<*mut ffi::SSL_CTX> {
+    static CONTEXT: std::sync::OnceLock<Result<Context_, String>> = std::sync::OnceLock::new();
+    CONTEXT.get_or_init(|| unsafe { make_context() }).as_ref().map(|context| context.0).map_err(|error| failed(error))
+}
+
+unsafe fn make_context() -> Result<Context_, String> {
+    let context = ffi::SSL_CTX_new(ffi::TLS_method());
+    if context.is_null() { return Err("could not create the context".into()); }
+    let text = |value: &str| CString::new(value).expect("constant has no NUL");
+    let checks = [
+        ("TLS versions", ffi::SSL_CTX_set_min_proto_version(context, ffi::TLS1_2_VERSION as u16) == 1
+            && ffi::SSL_CTX_set_max_proto_version(context, ffi::TLS1_3_VERSION as u16) == 1),
+        ("cipher suites", ffi::SSL_CTX_set_strict_cipher_list(context, text(CIPHERS).as_ptr()) == 1),
+        ("signature algorithms", ffi::SSL_CTX_set1_sigalgs_list(context, text(SIGALGS).as_ptr()) == 1),
+        ("groups", ffi::SSL_CTX_set1_curves_list(context, text(GROUPS).as_ptr()) == 1),
+        // Unlike OpenSSL, ALPN setters return 0 on success.
+        ("ALPN", ffi::SSL_CTX_set_alpn_protos(context, ALPN.as_ptr(), ALPN.len()) == 0),
+        ("certificate compression", ffi::SSL_CTX_add_cert_compression_alg(context, BROTLI, None, Some(brotli)) == 1),
+    ];
+    if let Some((what, _)) = checks.iter().find(|(_, ok)| !ok) {
+        ffi::SSL_CTX_free(context);
+        return Err(format!("could not set the {what}"));
+    }
+    ffi::SSL_CTX_set_grease_enabled(context, 1);
+    ffi::SSL_CTX_enable_ocsp_stapling(context);
+    ffi::SSL_CTX_enable_signed_cert_timestamps(context);
+    ffi::SSL_CTX_set_session_cache_mode(context, ffi::SSL_SESS_CACHE_OFF as c_int);
+    ffi::SSL_CTX_set_verify(context, ffi::SSL_VERIFY_NONE as c_int, None);
+    Ok(Context_(context))
+}
+
+/// Unpacks a Brotli-compressed server certificate to exactly the length the
+/// server declared.
+unsafe extern "C" fn brotli(
+    _ssl: *mut ffi::SSL, out: *mut *mut ffi::CRYPTO_BUFFER, length: usize, input: *const u8, input_length: usize,
+) -> c_int {
+    // A certificate chain is far smaller; refuse anything absurd.
+    if length > 1 << 20 { return 0; }
+    let mut data: *mut u8 = std::ptr::null_mut();
+    let buffer = ffi::CRYPTO_BUFFER_alloc(&mut data, length);
+    if buffer.is_null() { return 0; }
+    let packed = std::slice::from_raw_parts(input, input_length);
+    let target = std::slice::from_raw_parts_mut(data, length);
+    let mut writer = std::io::Cursor::new(target);
+    let unpacked = brotli_decompressor::BrotliDecompress(&mut &packed[..], &mut writer).is_ok()
+        && writer.position() as usize == length;
+    if !unpacked { ffi::CRYPTO_BUFFER_free(buffer); return 0; }
+    *out = buffer;
+    1
+}
+
+/// A TLS connection over TCP with Chrome's handshake.
+pub(crate) struct ChromeTls {
+    ssl: *mut ffi::SSL,
+    /// The network end of the BIO pair: ciphertext from AWS-LC is read here,
+    /// and ciphertext from the server written here.
+    network: *mut ffi::BIO,
+    tcp: TcpStream,
+    /// Ciphertext taken from AWS-LC that the socket has not taken yet.
+    out: Vec<u8>,
+    sent: usize,
+    eof: bool,
+}
+
+// SAFETY: the SSL and BIOs are owned by this value alone and only touched
+// through `&mut self`, so moving it to another thread is sound.
+unsafe impl Send for ChromeTls {}
+
+impl Drop for ChromeTls {
+    fn drop(&mut self) {
+        // SAFETY: both pointers are owned here; SSL_free also frees the
+        // internal BIO it was given.
+        unsafe {
+            ffi::SSL_free(self.ssl);
+            ffi::BIO_free(self.network);
+        }
+    }
+}
+
+/// Open TLS on `tcp`, sending `server_name` as the SNI.
+pub(crate) async fn connect(tcp: TcpStream, server_name: &str) -> io::Result<ChromeTls> {
+    let mut tls = ChromeTls::new(tcp, server_name)?;
+    loop {
+        // SAFETY: `tls.ssl` is a live SSL.
+        let result = unsafe { ffi::SSL_do_handshake(tls.ssl) };
+        if result == 1 { break; }
+        let error = unsafe { ffi::SSL_get_error(tls.ssl, result) };
+        tls.drain();
+        tls.flush_all().await?;
+        match error as u32 {
+            e if e == ffi::SSL_ERROR_WANT_READ as u32 => {
+                let mut chunk = vec![0u8; tls.room().max(1)];
+                let read = tls.tcp.read(&mut chunk).await?;
+                if read == 0 { return Err(failed("the server closed the connection during the handshake")); }
+                tls.feed(&chunk[..read])?;
+            }
+            e if e == ffi::SSL_ERROR_WANT_WRITE as u32 => {}
+            _ => return Err(failed(&format!("handshake failed ({})", last_error()))),
+        }
+    }
+    tls.drain();
+    tls.flush_all().await?;
+    Ok(tls)
+}
+
+/// The library's newest error, for a message.
+fn last_error() -> String {
+    // SAFETY: ERR_get_error and ERR_error_string_n only read the thread's queue.
+    unsafe {
+        let code = ffi::ERR_get_error();
+        if code == 0 { return "no detail".into(); }
+        let mut text = [0 as std::ffi::c_char; 256];
+        ffi::ERR_error_string_n(code, text.as_mut_ptr(), text.len());
+        std::ffi::CStr::from_ptr(text.as_ptr()).to_string_lossy().into_owned()
+    }
+}
+
+impl ChromeTls {
+    fn new(tcp: TcpStream, server_name: &str) -> io::Result<ChromeTls> {
+        let context = context()?;
+        let name = CString::new(server_name).map_err(|_| failed("invalid server name"))?;
+        // SAFETY: every pointer comes from AWS-LC and is checked before use;
+        // ownership of the internal BIO passes to the SSL.
+        unsafe {
+            let ssl = ffi::SSL_new(context);
+            if ssl.is_null() { return Err(failed("could not create a connection")); }
+            let (mut internal, mut network) = (std::ptr::null_mut(), std::ptr::null_mut());
+            if ffi::BIO_new_bio_pair(&mut internal, 0, &mut network, 0) != 1 {
+                ffi::SSL_free(ssl);
+                return Err(failed("could not create buffers"));
+            }
+            ffi::SSL_set_bio(ssl, internal, internal);
+            let tls = ChromeTls { ssl, network, tcp, out: Vec::new(), sent: 0, eof: false };
+            ffi::SSL_set_connect_state(ssl);
+            // What Chrome sets on each connection: a shuffled extension order,
+            // ECH GREASE, and ALPS for HTTP/2 under its current code point.
+            ffi::SSL_set_permute_extensions(ssl, 1);
+            ffi::SSL_set_enable_ech_grease(ssl, 1);
+            ffi::SSL_set_alps_use_new_codepoint(ssl, 1);
+            if ffi::SSL_set_tlsext_host_name(ssl, name.as_ptr()) != 1
+                || ffi::SSL_add_application_settings(ssl, b"h2".as_ptr(), 2, std::ptr::null(), 0) != 1 {
+                return Err(failed("could not set up the connection"));
+            }
+            Ok(tls)
+        }
+    }
+
+    /// Room in the BIO pair for ciphertext from the server.
+    fn room(&self) -> usize {
+        // SAFETY: `network` is live.
+        unsafe { ffi::BIO_ctrl_get_write_guarantee(self.network) }.min(16 * 1024)
+    }
+
+    /// Hand ciphertext from the server to AWS-LC.
+    fn feed(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            // SAFETY: `network` is live and `data` is a valid slice.
+            let written = unsafe { ffi::BIO_write(self.network, data.as_ptr().cast::<c_void>(), data.len().min(c_int::MAX as usize) as c_int) };
+            if written <= 0 { return Err(failed("buffer full")); }
+            data = &data[written as usize..];
+        }
+        Ok(())
+    }
+
+    /// Move ciphertext AWS-LC produced into `out`.
+    fn drain(&mut self) {
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            // SAFETY: `network` is live and `chunk` is writable.
+            let read = unsafe { ffi::BIO_read(self.network, chunk.as_mut_ptr().cast::<c_void>(), chunk.len() as c_int) };
+            if read <= 0 { break; }
+            self.out.extend_from_slice(&chunk[..read as usize]);
+        }
+    }
+
+    /// Write `out` to the socket as far as it takes it now.
+    fn poll_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.sent < self.out.len() {
+            match Pin::new(&mut self.tcp).poll_write(cx, &self.out[self.sent..]) {
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => self.sent += n,
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        self.out.clear();
+        self.sent = 0;
+        Poll::Ready(Ok(()))
+    }
+
+    async fn flush_all(&mut self) -> io::Result<()> {
+        self.tcp.write_all(&self.out[self.sent..]).await?;
+        self.out.clear();
+        self.sent = 0;
+        Ok(())
+    }
+
+    /// The ALPN protocol the server chose, if any.
+    #[cfg(test)]
+    fn alpn(&self) -> Option<Vec<u8>> {
+        let (mut data, mut length) = (std::ptr::null(), 0);
+        // SAFETY: `ssl` is live; the result points into it.
+        unsafe { ffi::SSL_get0_alpn_selected(self.ssl, &mut data, &mut length) };
+        (length > 0).then(|| unsafe { std::slice::from_raw_parts(data, length as usize) }.to_vec())
+    }
+}
+
+impl AsyncRead for ChromeTls {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if buf.remaining() == 0 || this.eof { return Poll::Ready(Ok(())); }
+            let space = buf.initialize_unfilled();
+            // SAFETY: `ssl` is live and `space` is writable.
+            let read = unsafe { ffi::SSL_read(this.ssl, space.as_mut_ptr().cast::<c_void>(), space.len().min(c_int::MAX as usize) as c_int) };
+            if read > 0 {
+                buf.advance(read as usize);
+                return Poll::Ready(Ok(()));
+            }
+            let error = unsafe { ffi::SSL_get_error(this.ssl, read) };
+            // Reading can produce records to send (alerts, key updates).
+            this.drain();
+            if let Poll::Ready(Err(error)) = this.poll_send(cx) { return Poll::Ready(Err(error)); }
+            if error == ffi::SSL_ERROR_ZERO_RETURN as c_int { this.eof = true; return Poll::Ready(Ok(())); }
+            if error != ffi::SSL_ERROR_WANT_READ as c_int {
+                return Poll::Ready(Err(failed(&format!("read failed ({})", last_error()))));
+            }
+            let mut chunk = [0u8; 16 * 1024];
+            let room = this.room().max(1).min(chunk.len());
+            let mut from_tcp = ReadBuf::new(&mut chunk[..room]);
+            match Pin::new(&mut this.tcp).poll_read(cx, &mut from_tcp) {
+                Poll::Ready(Ok(())) if from_tcp.filled().is_empty() => { this.eof = true; return Poll::Ready(Ok(())); }
+                Poll::Ready(Ok(())) => { let data = from_tcp.filled().to_vec(); this.feed(&data)?; }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ChromeTls {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        // Keep the backlog bounded: wait for the socket when it is full.
+        if this.out.len() - this.sent >= BACKLOG {
+            match this.poll_send(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        if data.is_empty() { return Poll::Ready(Ok(0)); }
+        loop {
+            // SAFETY: `ssl` is live and `data` is a valid slice.
+            let written = unsafe { ffi::SSL_write(this.ssl, data.as_ptr().cast::<c_void>(), data.len().min(16 * 1024) as c_int) };
+            this.drain();
+            if written > 0 {
+                // Best effort now; the rest goes on the next write or flush.
+                if let Poll::Ready(Err(error)) = this.poll_send(cx) { return Poll::Ready(Err(error)); }
+                return Poll::Ready(Ok(written as usize));
+            }
+            let error = unsafe { ffi::SSL_get_error(this.ssl, written) };
+            if error != ffi::SSL_ERROR_WANT_WRITE as c_int {
+                return Poll::Ready(Err(failed(&format!("write failed ({})", last_error()))));
+            }
+            // The BIO pair is full: what `drain` took out has made room.
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.drain();
+        match this.poll_send(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.tcp).poll_flush(cx),
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        // SAFETY: `ssl` is live. Sends close_notify once; repeat calls are harmless.
+        unsafe { ffi::SSL_shutdown(this.ssl) };
+        this.drain();
+        match this.poll_send(cx) {
+            Poll::Ready(Ok(())) => Pin::new(&mut this.tcp).poll_shutdown(cx),
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+    }
+
+    /// The ClientHello the client sends, captured on a local socket.
+    fn captured_hello() -> Vec<u8> {
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = tokio::spawn(async move {
+                let tcp = TcpStream::connect(address).await.unwrap();
+                let _ = connect(tcp, "www.gstatic.com").await;
+            });
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut hello = vec![0u8; 5];
+            socket.read_exact(&mut hello).await.unwrap();
+            let length = u16::from_be_bytes([hello[3], hello[4]]) as usize;
+            hello.resize(5 + length, 0);
+            socket.read_exact(&mut hello[5..]).await.unwrap();
+            drop(socket);
+            client.await.unwrap();
+            hello
+        })
+    }
+
+    fn grease(value: u16) -> bool { value & 0x0f0f == 0x0a0a && value >> 8 == value & 0xff }
+
+    struct Hello { ciphers: Vec<u16>, extensions: Vec<u16>, alpn: Vec<String>, groups: Vec<u16>, sigalgs: Vec<u16> }
+
+    /// The parts of a ClientHello a JA4 fingerprint is made from.
+    fn parse(hello: &[u8]) -> Hello {
+        let u16_at = |i: usize| u16::from_be_bytes([hello[i], hello[i + 1]]);
+        let list = |body: &[u8]| (1..body.len() / 2).map(|i| u16::from_be_bytes([body[2 * i], body[2 * i + 1]])).collect::<Vec<_>>();
+        // Record header 5, handshake header 4, version 2, random 32, session id.
+        let mut at = 5 + 4 + 2 + 32;
+        at += 1 + hello[at] as usize;
+        let ciphers_len = u16_at(at) as usize;
+        let ciphers = (0..ciphers_len / 2).map(|i| u16_at(at + 2 + 2 * i)).collect();
+        at += 2 + ciphers_len;
+        at += 1 + hello[at] as usize;
+        let end = at + 2 + u16_at(at) as usize;
+        at += 2;
+        let mut parsed = Hello { ciphers, extensions: Vec::new(), alpn: Vec::new(), groups: Vec::new(), sigalgs: Vec::new() };
+        while at < end {
+            let (kind, length) = (u16_at(at), u16_at(at + 2) as usize);
+            let body = &hello[at + 4..at + 4 + length];
+            match kind {
+                16 => {
+                    let mut i = 2;
+                    while i < body.len() {
+                        let n = body[i] as usize;
+                        parsed.alpn.push(String::from_utf8_lossy(&body[i + 1..i + 1 + n]).into_owned());
+                        i += 1 + n;
+                    }
+                }
+                10 => parsed.groups = list(body),
+                13 => parsed.sigalgs = list(body),
+                _ => {}
+            }
+            parsed.extensions.push(kind);
+            at += 4 + length;
+        }
+        parsed
+    }
+
+    fn hash12(text: &str) -> String {
+        Sha256::digest(text.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>()[..12].to_owned()
+    }
+    fn hex(values: &[u16]) -> String { values.iter().map(|v| format!("{v:04x}")).collect::<Vec<_>>().join(",") }
+
+    #[test]
+    fn hello_has_chromes_ja4() {
+        let hello = parse(&captured_hello());
+        // GREASE in the cipher suites, extensions and groups, as Chrome sends.
+        assert!(grease(hello.ciphers[0]) && grease(hello.groups[0]));
+        assert_eq!(hello.extensions.iter().filter(|e| grease(**e)).count(), 2);
+        let ciphers: Vec<u16> = hello.ciphers.iter().copied().filter(|c| !grease(*c)).collect();
+        let extensions: Vec<u16> = hello.extensions.iter().copied().filter(|e| !grease(*e)).collect();
+        let sigalgs: Vec<u16> = hello.sigalgs.iter().copied().filter(|s| !grease(*s)).collect();
+        // JA4 a: TLS 1.3, a server name, 15 ciphers, 16 extensions, ALPN h2.
+        assert_eq!(format!("t13d{:02}{:02}{}", ciphers.len(), extensions.len(), hello.alpn[0]), "t13d1516h2");
+        // JA4 b: the sorted cipher suites.
+        let mut sorted = ciphers;
+        sorted.sort_unstable();
+        assert_eq!(hash12(&hex(&sorted)), "8daaf6152771");
+        // JA4 c: the sorted extensions without SNI and ALPN, then the
+        // signature algorithms in order.
+        let mut rest: Vec<u16> = extensions.iter().copied().filter(|e| *e != 0 && *e != 16).collect();
+        rest.sort_unstable();
+        assert_eq!(hash12(&format!("{}_{}", hex(&rest), hex(&sigalgs))), "d8a2da3f94cd");
+        // X25519MLKEM768 first, then X25519, P-256 and P-384.
+        assert_eq!(&hello.groups[1..], &[0x11ec, 0x001d, 0x0017, 0x0018]);
+        // ALPS under its new code point, Brotli certificate compression, ECH GREASE.
+        for kind in [17613, 27, 65037] { assert!(extensions.contains(&kind), "missing extension {kind}"); }
+        assert_eq!(hello.alpn, ["h2", "http/1.1"]);
+        // Chrome shuffles its extensions, so hellos differ in order.
+        let orders: std::collections::HashSet<Vec<u16>> = (0..4).map(|_| parse(&captured_hello()).extensions).collect();
+        assert!(orders.len() > 1);
+    }
+
+    /// A full handshake and an echo through a local rustls server.
+    #[test]
+    fn talks_to_a_tls_server() {
+        let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let cert = key.cert.der().clone();
+        let private = rustls::pki_types::PrivateKeyDer::Pkcs8(key.signing_key.serialize_der().into());
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert], private).unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut tls = acceptor.accept(socket).await.unwrap();
+                let mut data = vec![0u8; 100_000];
+                tls.read_exact(&mut data).await.unwrap();
+                tls.write_all(&data).await.unwrap();
+                tls.flush().await.unwrap();
+            });
+            let tls = connect(TcpStream::connect(address).await.unwrap(), "accounts.google.com").await.unwrap();
+            assert_eq!(tls.alpn().as_deref(), Some(&b"h2"[..]));
+            let sent: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+            let (mut reader, mut writer) = tokio::io::split(tls);
+            let writing = async { writer.write_all(&sent).await.unwrap(); writer.flush().await.unwrap(); };
+            let mut back = vec![0u8; sent.len()];
+            let reading = async { reader.read_exact(&mut back).await.unwrap(); };
+            tokio::join!(writing, reading);
+            assert_eq!(back, sent);
+            server.await.unwrap();
+        });
+    }
+}
