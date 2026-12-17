@@ -324,7 +324,11 @@ class MainActivity : Activity() {
         )
         providerCards.forEach { card ->
             card.setOnClickListener {
-                if (settings.provider != card.id) { settings.provider = card.id; hideNotice(); showProvider(); changed() }
+                if (settings.provider == card.id) return@setOnClickListener
+                val choose = { settings.provider = card.id; hideNotice(); showProvider(); changed() }
+                // WARP is chosen only once Cloudflare's terms are accepted:
+                // Cancel keeps the provider that was chosen before.
+                if (card.id == "warp" && !settings.warpTermsAccepted) showWarpTerms { choose() } else choose()
             }
         }
         cards(column, providerCards)
@@ -517,12 +521,7 @@ class MainActivity : Activity() {
     private fun prepare(then: () -> Unit) {
         if (busy != null) return
         if (settings.provider == "warp" && !settings.warpTermsAccepted) {
-            AlertDialog.Builder(this)
-                .setTitle(R.string.warp_terms_title)
-                .setMessage(R.string.warp_terms)
-                .setPositiveButton(R.string.accept) { _, _ -> settings.warpTermsAccepted = true; prepare(then) }
-                .setNegativeButton(android.R.string.cancel, null)
-                .show()
+            showWarpTerms { prepare(then) }
             return
         }
         if (settings.provider == "warp" && !settings.warpMasque && !profileSaved("warp")) {
@@ -543,6 +542,16 @@ class MainActivity : Activity() {
             return
         }
         then()
+    }
+
+    /** Cloudflare's terms for WARP; [accepted] runs only after Accept. */
+    private fun showWarpTerms(accepted: () -> Unit) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.warp_terms_title)
+            .setMessage(R.string.warp_terms)
+            .setPositiveButton(R.string.accept) { _, _ -> settings.warpTermsAccepted = true; accepted() }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private var afterPermission: (() -> Unit)? = null
