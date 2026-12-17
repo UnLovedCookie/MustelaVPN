@@ -65,9 +65,9 @@ pub(crate) fn classify(packet: &[u8]) -> Option<Hit<'_>> {
 }
 
 fn sum(data: &[u8], mut total: u32) -> u32 {
-    let mut chunks = data.chunks_exact(2);
-    for pair in &mut chunks { total += u32::from(u16::from_be_bytes([pair[0], pair[1]])); }
-    if let [last] = chunks.remainder() { total += u32::from(*last) << 8; }
+    let (pairs, rest) = data.as_chunks::<2>();
+    for pair in pairs { total += u32::from(u16::from_be_bytes(*pair)); }
+    if let [last] = rest { total += u32::from(*last) << 8; }
     total
 }
 fn fold(mut total: u32) -> u16 {
