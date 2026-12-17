@@ -107,7 +107,23 @@ Update checks and downloads use the VPN when connected, and never Tor, because G
 
 On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
 
-Run the AppImage with `--uninstall` (for a quick install, `~/Applications/MustelaVPN.AppImage --uninstall --remove-appimage`), or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops the service, restores system DNS and firewall settings, and removes app data. Add `--audit` to audit its installation paths. For a package-managed AppImage, remove the AppImage and its desktop entry using that same package manager. For a standalone download, pass `--uninstall --remove-appimage` to delete the original file too.
+**Linux** (run as your desktop user):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --uninstall
+```
+
+From a source checkout, run `./install.sh --uninstall`. Both commands close Mustela VPN, stop the service, restore DNS and firewall settings, and remove app data. The quick-installed AppImage is removed along with its launcher entry. Add `--audit` after `--uninstall` to list the installed paths without removing them.
+
+For a standalone AppImage, run it with `--uninstall --remove-appimage` to remove the downloaded file too. If a package manager manages your AppImage and desktop entry, remove those through that package manager.
+
+**Windows** (in PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1))) -Uninstall
+```
+
+If you downloaded the script, run `.\install.ps1 -Uninstall`. Both commands open the uninstaller registered by Mustela VPN Setup.
 
 ### Linux storage
 

@@ -28,7 +28,7 @@ case ${1-} in
     --uninstall)
         shift
         export MUSTELA_UNINSTALL_IMAGE="${APPIMAGE:-}"
-        exec /bin/bash "$share/uninstall.sh" "$@"
+        exec /bin/sh "$share/install.sh" --uninstall "$@"
         ;;
 esac
 
