@@ -3,7 +3,7 @@
 //! Gateway parsing, ordering and the DNS verdicts that steer encrypted DNS
 //! away from exits where Quad9 refuses lookups are the desktop's own code
 //! (riseup_directory.rs); this module adds the Android storage and pings.
-use crate::riseup_directory::{gateways, order_by_dns, parse_verdicts, pem_blocks, prefer_saved_gateway,
+use crate::riseup_directory::{current, gateways, now, order_by_dns, parse_verdicts, pem_blocks, prefer_saved_gateway,
     tcp_port_rank, valid_region, Gateway};
 use crate::user;
 use std::fs;
@@ -27,7 +27,6 @@ fn riseup_dir() -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
-fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
 fn read_credential(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
@@ -46,12 +45,12 @@ fn prepare_credentials() -> Result<std::path::PathBuf, String> {
     let fresh_ca = fs::metadata(&ca_path).ok().and_then(|meta| meta.modified().ok())
         .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86_400));
     if (!fresh_ca && !crate::kill_switch::armed()) || read_credential(&ca_path).and_then(|bytes| validate_ca(&bytes)).is_err() {
-        let ca = crate::kill_switch::control_get("riseup-ca")?;
+        let ca = crate::control_http::control_get("riseup-ca")?;
         validate_ca(ca.as_bytes())?;
         user::write_private(&ca_path, ca.as_bytes())?;
     }
     if read_credential(&client_path).and_then(|bytes| validate_client(&bytes)).is_err() {
-        let client = crate::kill_switch::control_get("riseup-cert")?;
+        let client = crate::control_http::control_get("riseup-cert")?;
         validate_client(client.as_bytes())?;
         user::write_private(&client_path, client.as_bytes())?;
     }
@@ -67,7 +66,7 @@ fn directory() -> Result<String, String> {
         if since.elapsed() < Duration::from_secs(300) { return Ok(text.clone()); }
     }
     let file = riseup_dir()?.join("gateways.json");
-    let text = match crate::kill_switch::control_get("riseup-gateways").and_then(|text| {
+    let text = match crate::control_http::control_get("riseup-gateways").and_then(|text| {
         gateways(&text, "auto", "udp").or_else(|_| gateways(&text, "auto", "tcp"))?;
         user::write_private(&file, text.as_bytes())?;
         Ok(text)
@@ -158,28 +157,45 @@ fn hint(region: &str, mode: &str) -> Result<std::path::PathBuf, String> {
     Ok(riseup_dir()?.join(format!("last-udp-{region}-{mode}")))
 }
 
-static VERDICT_CACHE: Mutex<Option<Vec<(Ipv4Addr, bool, u64)>>> = Mutex::new(None);
+// A refused gateway is never marked bad: refusals come and go. It only moves
+// to the back while this connect retries on other gateways, as on the desktop.
+static GOOD_CACHE: Mutex<Option<Vec<(Ipv4Addr, u64)>>> = Mutex::new(None);
+static TRIED: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
 
-fn with_verdicts<T>(change: impl FnOnce(&mut Vec<(Ipv4Addr, bool, u64)>) -> T) -> Option<T> {
+fn with_good<T>(change: impl FnOnce(&mut Vec<(Ipv4Addr, u64)>) -> T) -> Option<T> {
     let path = riseup_dir().ok()?.join(VERDICTS);
-    let mut cache = VERDICT_CACHE.lock().ok()?;
+    let mut cache = GOOD_CACHE.lock().ok()?;
     let list = cache.get_or_insert_with(|| parse_verdicts(&fs::read_to_string(&path).unwrap_or_default(), now()));
+    // The app process can live for days, so expire entries in memory as well.
+    let at = now();
+    list.retain(|(_, when)| current(*when, at));
     Some(change(list))
 }
 
-/// Records whether encrypted DNS worked through `gateway`. True when a
-/// failure is newly recorded, so another gateway is worth trying.
+/// Records whether encrypted DNS worked through `gateway`: `worked` false
+/// means the resolver refused it (rcode 5). A refusal is kept only until this
+/// connect ends. Returns true after a refusal, so another gateway is worth trying.
 pub(crate) fn record_dns(gateway: Ipv4Addr, worked: bool) -> bool {
-    with_verdicts(|list| {
-        let fresh = !list.iter().any(|(known, good, _)| *known == gateway && *good == worked);
-        list.retain(|(known, _, _)| *known != gateway);
-        list.push((gateway, worked, now()));
-        let text: String = list.iter().map(|(ip, good, when)| format!("{ip} {} {when}\n", if *good { "good" } else { "bad" })).collect();
-        if let Err(error) = riseup_dir().and_then(|dir| user::write_private(&dir.join(VERDICTS), text.as_bytes())) {
-            crate::log::warn(&format!("Could not save Riseup DNS results: {error}"));
+    if !worked {
+        if let Ok(mut tried) = TRIED.lock() { if !tried.contains(&gateway) { tried.push(gateway); } }
+    }
+    with_good(|list| {
+        let known = list.iter().any(|(known, _)| *known == gateway);
+        list.retain(|(known, _)| *known != gateway);
+        if worked { list.push((gateway, now())); }
+        if worked || known {
+            let text: String = list.iter().map(|(ip, when)| format!("{ip} good {when}\n")).collect();
+            if let Err(error) = riseup_dir().and_then(|dir| user::write_private(&dir.join(VERDICTS), text.as_bytes())) {
+                crate::log::warn(&format!("Could not save Riseup DNS results: {error}"));
+            }
         }
-        fresh && !worked
-    }).unwrap_or(false)
+    });
+    !worked
+}
+
+/// Ends a connect's retries: the gateways refused in it are tried normally again.
+pub(crate) fn forget_tried() {
+    if let Ok(mut tried) = TRIED.lock() { tried.clear(); }
 }
 
 /// Remembers a UDP gateway that worked, tried first next time with the kill
@@ -240,7 +256,10 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> 
         let saved = hint(region, mode).ok().and_then(|path| fs::read_to_string(path).ok()).and_then(|value| value.parse().ok());
         prefer_saved_gateway(&mut endpoints, saved);
     }
-    if mode != "default" { with_verdicts(|verdicts| order_by_dns(&mut endpoints, &ranked, verdicts)); }
+    if mode != "default" {
+        let tried = TRIED.lock().map(|tried| tried.clone()).unwrap_or_default();
+        with_good(|good| order_by_dns(&mut endpoints, good, &tried));
+    }
     endpoints.truncate(96);
     let session = crate::openvpn::start(&profile(&credentials, protocol, &endpoints)?, mode, guard)?;
     let gateway = session.server.and_then(|ip| ranked.iter().find(|(gateway, _)| gateway.ip == ip)

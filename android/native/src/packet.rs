@@ -236,7 +236,7 @@ pub(crate) mod tests {
     #[test]
     fn finds_queries_and_drops_other_traffic_for_the_resolver() {
         let client: SocketAddrV4 = "10.0.0.2:40000".parse().unwrap();
-        let query = crate::dns_wire::example_query();
+        let query = crate::dns::example_query();
         match classify(&udp_query(client, 53, &query)) {
             Some(Hit::Query { client: from, query: body }) => { assert_eq!(from, client); assert_eq!(body, &query[..]); }
             _ => panic!("expected a query"),

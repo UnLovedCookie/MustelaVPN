@@ -1,5 +1,5 @@
 //! The VPN interface Android creates for a tunnel, and GotaTun's view of it.
-use crate::dns::{Resolver, Sink};
+use crate::tunnel_dns::{Resolver, Sink};
 use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
 use ipnetwork::IpNetwork;

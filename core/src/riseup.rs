@@ -1,5 +1,8 @@
 //! Riseup gateway discovery and OpenVPN credentials.
-use crate::{checked, json::{self, Json}, user, Runner, State};
+use crate::{checked, user, Runner, State};
+use crate::riseup_directory::*;
+pub use crate::riseup_directory::valid_region;
+pub(crate) use crate::riseup_directory::public_ipv4;
 #[cfg(all(test, unix))] use crate::System;
 use std::fs;
 use std::net::Ipv4Addr;
@@ -39,13 +42,6 @@ fn network_key()->String {
     key
 }
 pub const IFACE: &str = crate::TUNNEL;
-pub fn valid_region(s: &str) -> bool {
-    if let Some(id) = s.strip_prefix("loc-") {
-        return (2..=96).contains(&id.len()) && id.len()%2==0 &&
-            id.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    }
-    (1..=16).contains(&s.len()) && s.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-}
 pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
     if crate::openvpn::provider().as_deref() == Some("vpngate") { return Ok((State::Disconnected,"Ready".into())); }
     if let Some((uuid, _)) = crate::openvpn::active() {
@@ -83,81 +79,6 @@ fn offload<R:Runner>(r:&R)->String {
         Ok(_)=>"OpenVPN · Userspace tunnel", Err(_)=>"OpenVPN",
     }.to_string();
     remember(cache,key,text.clone()); text
-}
-#[derive(Clone, Debug, PartialEq)]
-struct Gateway { host: String, ip: Ipv4Addr, ports: Vec<u16>, region: String, label: String, country: String }
-
-fn gateway_region(g: &Json, directory: &Json, host: &str) -> (String, String) {
-    let hostname = host.split('.').next().unwrap_or(host);
-    let suffix = hostname.rsplit_once('-').map_or(hostname, |(_, suffix)| suffix).to_ascii_lowercase();
-    let valid = |value: &str| !value.is_empty() && value.len() <= 48 && !value.chars().any(char::is_control);
-    if let Some(location) = g.get("location").and_then(Json::text).map(str::trim).filter(|name| valid(name)) {
-        let id = location.as_bytes().iter().map(|byte| format!("{byte:02x}")).collect::<String>();
-        let name = directory.get("locations").and_then(|locs| locs.get(location))
-            .and_then(|entry| entry.get("name")).and_then(Json::text).map(str::trim)
-            .filter(|name| valid(name));
-        let label = if location.len() <= 4 { name.unwrap_or(location) } else { location };
-        return (format!("loc-{id}"), label.to_owned());
-    }
-    let fallback = if valid_region(&suffix) && suffix != "auto" { suffix.as_str() } else { hostname };
-    let id = fallback.as_bytes().iter().take(48).map(|byte| format!("{byte:02x}")).collect::<String>();
-    (format!("loc-{id}"), fallback.to_ascii_uppercase())
-}
-pub(crate) fn public_ipv4(ip: Ipv4Addr) -> bool {
-    let [a,b,c,_] = ip.octets();
-    !(a == 0 || a == 10 || a == 127 || a >= 224 ||
-      (a == 100 && (64..=127).contains(&b)) || (a == 169 && b == 254) ||
-      (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) ||
-      (a == 192 && b == 0) ||
-      (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) ||
-      (a == 203 && b == 0 && c == 113))
-}
-fn gateways(text: &str, region: &str, protocol: &str) -> Result<Vec<Gateway>, String> {
-    if !valid_region(region) { return Err("Unknown Riseup region".into()); }
-    let root = json::parse(text)?;
-    let list = root.get("gateways").and_then(Json::array).ok_or("Missing Riseup gateways")?;
-    let mut out = Vec::new();
-    if list.len() > 64 { return Err("Unexpectedly large Riseup gateway list".into()); }
-    for g in list {
-        let host = g.get("host").and_then(Json::text).ok_or("Missing gateway host")?;
-        if host.len() > 100 || !host.ends_with(".riseup.net") || !host.starts_with("vpn") ||
-            !host.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-') {
-            return Err("Unexpected Riseup gateway host".into());
-        }
-        let (id, label) = gateway_region(g, &root, host);
-        let country = g.get("location").and_then(Json::text)
-            .and_then(|location| root.get("locations")?.get(location)?.get("country_code")?.text())
-            .filter(|code| code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
-            .unwrap_or_default().to_ascii_lowercase();
-        if region != "auto" && region != id { continue; }
-        let ip: Ipv4Addr = g.get("ip_address").and_then(Json::text).ok_or("Missing IPv4 gateway")?
-            .parse().map_err(|_| "Invalid IPv4 gateway")?;
-        if !public_ipv4(ip) { return Err("Riseup advertised a non-public gateway address".into()); }
-        let transports = g.get("capabilities").and_then(|c| c.get("transport"))
-            .and_then(Json::array).ok_or("Missing gateway transports")?;
-        let mut ports = Vec::new();
-        for t in transports {
-            if t.get("type").and_then(Json::text) != Some("openvpn") { continue; }
-            let protocols = t.get("protocols").and_then(Json::array).ok_or("Missing protocols")?;
-            if !protocols.iter().any(|p| p.text() == Some(protocol)) { continue; }
-            for p in t.get("ports").and_then(Json::array).ok_or("Missing UDP ports")? {
-                let value = match p {
-                    Json::String(s) => s.parse::<u16>().ok(),
-                    Json::Number(n) if n.fract() == 0.0 && *n > 0.0 && *n <= 65535.0 => Some(*n as u16),
-                    _ => None,
-                }.filter(|p| *p > 0).ok_or("Invalid UDP port")?;
-                if !ports.contains(&value) { ports.push(value); }
-                if ports.len() > 16 { return Err("Too many gateway ports".into()); }
-            }
-        }
-        // Prefer the usual OpenVPN port, followed by the other advertised ports.
-        ports.sort_by_key(|p| if *p == 1194 { 0u32 } else { 1 + *p as u32 });
-        if !ports.is_empty() && !out.iter().any(|g: &Gateway| g.ip == ip) {
-            out.push(Gateway { host: host.into(), ip, ports, region:id , label, country });
-        }
-    }
-    if out.is_empty() { return Err("No Riseup gateways advertise this protocol in the selected region.".into()); }
-    Ok(out)
 }
 /// Orders gateways fastest first (see `crate::fastest`): each is timed with a
 /// TCP handshake to its first OpenVPN TCP port, else 443, or, without
@@ -362,15 +283,6 @@ fn gateway_hint(dir: &std::path::Path, region: &str, mode: &str) -> std::path::P
     dir.join(format!("last-udp-{region}-{mode}"))
 }
 
-fn prefer_saved_gateway(endpoints: &mut [std::net::SocketAddr], saved: Option<Ipv4Addr>) {
-    let Some(saved) = saved else { return; };
-    if let Some(index) = endpoints.iter().position(|endpoint| {
-        matches!(endpoint, std::net::SocketAddr::V4(address) if *address.ip() == saved)
-    }) {
-        endpoints[..=index].rotate_right(1);
-    }
-}
-
 pub(crate) fn remember_gateway(uuid: &str, region: &str, protocol: &str, mode: &str) {
     if protocol != "udp" || !valid_region(region) || (mode != "default" && !crate::dns::valid_mode(mode)) {
         return;
@@ -389,25 +301,8 @@ pub(crate) fn remember_gateway(uuid: &str, region: &str, protocol: &str, mode: &
 // refusal kept gateways out long after they worked again. It only moves to
 // the back while this connect retries on other gateways.
 const VERDICTS: &str = "dns-verdicts";
-const GOOD_FOR: u64 = 86400;
 static GOOD_CACHE: Mutex<Option<Vec<(Ipv4Addr, u64)>>> = Mutex::new(None);
 static TRIED: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
-
-fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
-
-fn current(when: u64, at: u64) -> bool { at.saturating_sub(when) < GOOD_FOR }
-
-/// Reads the saved gateways where DNS worked. "bad" lines, which older
-/// versions wrote, are ignored.
-fn parse_verdicts(text: &str, at: u64) -> Vec<(Ipv4Addr, u64)> {
-    text.lines().take(256).filter_map(|line| {
-        let mut fields = line.split_whitespace();
-        let ip = fields.next()?.parse().ok()?;
-        if fields.next()? != "good" { return None; }
-        let when = fields.next()?.parse::<u64>().ok()?;
-        current(when, at).then_some((ip, when))
-    }).collect()
-}
 
 fn with_good<T>(change: impl FnOnce(&mut Vec<(Ipv4Addr, u64)>) -> T) -> Option<T> {
     let path = user::data_dir().ok()?.join("riseup").join(VERDICTS);
@@ -445,16 +340,6 @@ pub(crate) fn record_dns(uuid: &str, worked: bool) -> bool {
 /// Ends a connect's retries: the gateways refused in it are tried normally again.
 pub(crate) fn forget_tried() {
     if let Ok(mut tried) = TRIED.lock() { tried.clear(); }
-}
-
-/// Orders endpoints: gateways where encrypted DNS worked, then the rest, then
-/// those refused during this connect, in the order they were refused.
-fn order_by_dns(endpoints: &mut [std::net::SocketAddr], good: &[(Ipv4Addr, u64)], tried: &[Ipv4Addr]) {
-    endpoints.sort_by_key(|endpoint| {
-        let std::net::SocketAddr::V4(address) = endpoint else { return (1, 0); };
-        if let Some(index) = tried.iter().position(|ip| ip == address.ip()) { return (2, index); }
-        if good.iter().any(|(ip, _)| ip == address.ip()) { (0, 0) } else { (1, 0) }
-    });
 }
 
 pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
@@ -506,7 +391,6 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
     };
     Ok((format!("VPN activated.{remote}"), uuid))
 }
-fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 80 => 1, 53 => 2, _ => 3 } }
 /// Stops the OpenVPN session, Riseup's or VPN Gate's, and any entry layer under it.
 pub fn disconnect() -> Result<String, String> {
     // A session lasts until its client stops, also while OpenVPN reconnects:

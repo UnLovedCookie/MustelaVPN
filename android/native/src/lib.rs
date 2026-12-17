@@ -13,23 +13,27 @@
 
 // Shared with core/ (see docs/ARCHITECTURE.md).
 #[path = "../../../core/src/attempt.rs"] mod attempt;
+#[path = "../../../core/src/connect_ip.rs"] mod connect_ip;
+#[path = "../../../core/src/connect_ip_h2.rs"] mod connect_ip_h2;
 // Shared modules carry desktop-only helpers too.
 #[allow(dead_code)] #[path = "../../../core/src/control_http.rs"] mod control_http;
+#[allow(dead_code)] #[path = "../../../core/src/dns.rs"] mod dns;
 #[path = "../../../core/src/dns_transport.rs"] mod dns_transport;
-#[path = "../../../core/src/dns_wire.rs"] mod dns_wire;
 #[path = "../../../core/src/json.rs"] mod json;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
 #[path = "../../../core/src/riseup_pem.rs"] mod riseup_pem;
 #[path = "../../../core/src/tor_setup.rs"] mod tor_setup;
 #[allow(dead_code)] #[path = "../../../core/src/user.rs"] mod user;
-#[path = "../../../core/src/warp.rs"] mod warp;
+#[allow(dead_code)] #[path = "../../../core/src/warp.rs"] mod warp;
+// The app picks the provider itself, so the ids that name it go unused.
+#[allow(dead_code)]
 #[path = "../../../core/src/wireguard_profile.rs"] mod wireguard_profile;
 
 // Android's own layers.
 mod bridge;
 mod controller;
-mod dns;
 mod egress;
+mod gota;
 mod kill_switch;
 mod log;
 mod masque;
@@ -39,6 +43,8 @@ mod riseup;
 mod sys;
 mod tcp_dns;
 mod tun;
+mod tunnel_dns;
+mod vpngate;
 mod wireguard;
 
 /// What the app's Kotlin code can call, through the JNI functions in

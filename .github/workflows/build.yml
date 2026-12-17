@@ -163,6 +163,124 @@ jobs:
           done
           echo "::error::The service did not update itself."
           exit 1
+  android:
+    # The Android app (android/): its Rust library's tests, then a release
+    # APK for arm64 phones, signed with the debug key unless a release key
+    # is configured, and one for x86_64 emulators. Not part of
+    # publish-release yet.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --target aarch64-linux-android,x86_64-linux-android
+          rustup override set 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: android/native -> target
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+      - name: Test the Android library on Linux
+        run: |
+          cargo test --manifest-path android/native/Cargo.toml
+          cargo clippy --manifest-path android/native/Cargo.toml --all-targets -- -D warnings
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      # Without a release key, builds are signed with a debug key. Keep that
+      # key between runs, so one test build installs over the last one.
+      - name: Restore the debug signing key
+        uses: actions/cache@v6
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+      - name: Build and check the APKs
+        env:
+          # A release key, if the repository has one: the keystore as base64
+          # in MUSTELA_KEYSTORE_BASE64, and its passwords and alias.
+          KEYSTORE_BASE64: ${{ secrets.MUSTELA_KEYSTORE_BASE64 }}
+          MUSTELA_KEYSTORE_PASSWORD: ${{ secrets.MUSTELA_KEYSTORE_PASSWORD }}
+          MUSTELA_KEY_ALIAS: ${{ secrets.MUSTELA_KEY_ALIAS }}
+          MUSTELA_KEY_PASSWORD: ${{ secrets.MUSTELA_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export MUSTELA_KEYSTORE="$RUNNER_TEMP/release.keystore"
+            base64 -d <<<"$KEYSTORE_BASE64" > "$MUSTELA_KEYSTORE"
+          elif [ ! -f ~/.android/debug.keystore ]; then
+            mkdir -p ~/.android
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          ndk="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          for pair in arm64-v8a:arm64 x86_64:x86_64; do
+            abi=${pair%%:*} name=MustelaVPN-android-${pair#*:}.apk
+            (cd android && gradle --no-daemon --stacktrace "-Pmustela.abis=$abi" assembleRelease)
+            unzip -l "$apk" | tee apk-contents.txt
+            grep -q "lib/$abi/libmustela.so" apk-contents.txt
+            # Uncompressed native libraries aligned for 16 KiB pages.
+            "$tools/zipalign" -c -P 16 4 "$apk"
+            "$tools/apksigner" verify "$apk"
+            rm -rf apk-check && mkdir apk-check && unzip -q "$apk" "lib/$abi/*" -d apk-check
+            lib=apk-check/lib/$abi
+            # libmustela.so exports JNI_OnLoad only.
+            "$ndk/llvm-nm" -D --defined-only "$lib/libmustela.so" | tee exports.txt
+            grep -q ' JNI_OnLoad$' exports.txt
+            # Libraries are found by name: a path in DT_NEEDED would be the
+            # build machine's, and the app would fail to load.
+            "$ndk/llvm-readelf" -d "$lib/libmustela.so" | grep NEEDED | tee needed.txt
+            if grep '\[[^]]*/' needed.txt; then exit 1; fi
+            cp "$apk" "$name"
+            sha256sum "$name" > "$name.sha256"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-apk
+          path: |
+            MustelaVPN-android-*.apk
+            MustelaVPN-android-*.apk.sha256
+          if-no-files-found: error
+  android-emulator:
+    # Runs the x86_64 APK on an Android 14 emulator: launch, connect to
+    # Riseup through the UI, and check for crashes.
+    needs: android
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-apk
+          path: apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          disable-animations: true
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: .github/scripts/android-emulator-test.sh apk/MustelaVPN-android-x86_64.apk emulator-test
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: android-emulator-test
+          path: emulator-test
+          if-no-files-found: ignore
   windows:
     runs-on: windows-latest
     env:

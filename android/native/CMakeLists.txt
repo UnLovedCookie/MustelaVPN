@@ -1,10 +1,10 @@
-# libmustela.so for one Android ABI: the Rust library (src/), OpenVPN 3
-# Core with OpenSSL (openvpn/client.cpp), and next to it the Go MASQUE
-# transport as libmustela_transport.so. Gradle runs this once per ABI with
-# the NDK's toolchain file (see app/build.gradle.kts).
+# libmustela.so for one Android ABI: the Rust library (src/, with MASQUE
+# in Rust as on the desktop) and OpenVPN 3 Core with OpenSSL
+# (openvpn/client.cpp). Gradle runs this once per ABI with the NDK's
+# toolchain file (see app/build.gradle.kts).
 #
 # Every download is pinned: OpenSSL by SHA-256, OpenVPN 3 Core and Asio by
-# commit. Cargo and Go resolve their modules as the desktop build does.
+# commit. Cargo resolves crates as the desktop build does.
 cmake_minimum_required(VERSION 3.22.1)
 project(MustelaAndroid LANGUAGES C CXX)
 
@@ -15,25 +15,21 @@ endif()
 set(MUSTELA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
 cmake_path(NORMAL_PATH MUSTELA_ROOT)
 
-# Target names for each ABI: Rust, Go, OpenSSL and the NDK's clang wrappers.
+# Target names for each ABI: Rust, OpenSSL and the NDK's clang wrappers.
 if(ANDROID_ABI STREQUAL "arm64-v8a")
     set(RUST_TARGET aarch64-linux-android)
-    set(GO_ARCH arm64)
     set(OPENSSL_TARGET android-arm64)
     set(CLANG_TRIPLE aarch64-linux-android)
 elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
     set(RUST_TARGET armv7-linux-androideabi)
-    set(GO_ARCH arm)
     set(OPENSSL_TARGET android-arm)
     set(CLANG_TRIPLE armv7a-linux-androideabi)
 elseif(ANDROID_ABI STREQUAL "x86_64")
     set(RUST_TARGET x86_64-linux-android)
-    set(GO_ARCH amd64)
     set(OPENSSL_TARGET android-x86_64)
     set(CLANG_TRIPLE x86_64-linux-android)
 elseif(ANDROID_ABI STREQUAL "x86")
     set(RUST_TARGET i686-linux-android)
-    set(GO_ARCH 386)
     set(OPENSSL_TARGET android-x86)
     set(CLANG_TRIPLE i686-linux-android)
 else()
@@ -147,42 +143,6 @@ add_custom_command(OUTPUT "${RUST_LIBRARY}"
     USES_TERMINAL VERBATIM)
 add_custom_target(mustela_rust DEPENDS "${RUST_LIBRARY}")
 
-# The Go MASQUE transport. Android has no c-archive build mode for cgo, so
-# it is a shared library that Gradle packages beside libmustela.so.
-find_program(GO_EXECUTABLE go REQUIRED)
-set(GO_DIR "${CMAKE_BINARY_DIR}/transport")
-set(TRANSPORT_LIBRARY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libmustela_transport.so")
-if(NOT CMAKE_LIBRARY_OUTPUT_DIRECTORY)
-    set(TRANSPORT_LIBRARY "${CMAKE_BINARY_DIR}/libmustela_transport.so")
-endif()
-file(MAKE_DIRECTORY "${GO_DIR}")
-file(GLOB TRANSPORT_SOURCES CONFIGURE_DEPENDS "${MUSTELA_ROOT}/transport/*.go")
-file(STRINGS "${MUSTELA_ROOT}/transport/go.mod" USQUE_REV REGEX "^// usque revision ")
-string(REPLACE "// usque revision " "" USQUE_REV "${USQUE_REV}")
-if(NOT USQUE_REV MATCHES "^[0-9a-f]+$")
-    message(FATAL_ERROR "Invalid usque revision in transport/go.mod")
-endif()
-set(GO_ENV CGO_ENABLED=1 GOOS=android GOARCH=${GO_ARCH} GOARM=7 "CC=${NDK_CC}" "CXX=${NDK_CXX}" GOFLAGS=-mod=mod)
-add_custom_command(OUTPUT "${TRANSPORT_LIBRARY}"
-    COMMAND "${CMAKE_COMMAND}" -E copy_directory "${MUSTELA_ROOT}/transport" "${GO_DIR}"
-    COMMAND "${CMAKE_COMMAND}" -E env ${GO_ENV} "${GO_EXECUTABLE}" get "github.com/Diniboy1123/usque@${USQUE_REV}"
-    # The transport connects to addresses only; netgo keeps cgo's resolver,
-    # which needs glibc-style headers, out of the build. 16 KiB pages for
-    # Android 15 devices that use them. The soname makes libmustela.so
-    # depend on the library by name: without one, the linker records the
-    # build machine's path and the app can't load on a phone.
-    COMMAND "${CMAKE_COMMAND}" -E env ${GO_ENV} "${GO_EXECUTABLE}" build -buildvcs=false -trimpath
-        -tags netgo,osusergo "-ldflags=-s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384,-soname,libmustela_transport.so"
-        -buildmode=c-shared -o "${TRANSPORT_LIBRARY}" .
-    DEPENDS ${TRANSPORT_SOURCES} "${MUSTELA_ROOT}/transport/go.mod" "${MUSTELA_ROOT}/transport/go.sum"
-    WORKING_DIRECTORY "${GO_DIR}"
-    USES_TERMINAL VERBATIM)
-add_custom_target(mustela_transport_build DEPENDS "${TRANSPORT_LIBRARY}")
-add_library(mustela_transport SHARED IMPORTED)
-set_target_properties(mustela_transport PROPERTIES IMPORTED_LOCATION "${TRANSPORT_LIBRARY}"
-    IMPORTED_NO_SONAME FALSE)
-add_dependencies(mustela_transport mustela_transport_build)
-
 # libmustela.so: OpenVPN 3 Core and its Android client, with the Rust
 # library and OpenSSL linked in. It exports JNI_OnLoad only.
 add_library(mustela SHARED openvpn/client.cpp "${openvpn3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp")
@@ -199,5 +159,5 @@ target_link_options(mustela PRIVATE
     "LINKER:-z,max-page-size=16384")
 target_link_libraries(mustela PRIVATE
     "${RUST_LIBRARY}" "${OPENSSL_PREFIX}/lib/libssl.a" "${OPENSSL_PREFIX}/lib/libcrypto.a"
-    mustela_transport log dl m)
+    log dl m)
 set_property(TARGET mustela APPEND PROPERTY LINK_DEPENDS "${RUST_LIBRARY}" "${CMAKE_CURRENT_SOURCE_DIR}/exports.map")

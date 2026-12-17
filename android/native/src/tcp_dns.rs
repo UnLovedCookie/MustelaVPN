@@ -193,7 +193,7 @@ mod tests {
         // The same SYN again gets the same answer.
         assert_eq!(fields(&feed(&connections, &tcp_query(client, 53, 500, 0, SYN, &[])).packets[0]).0, initial);
 
-        let query = crate::dns_wire::example_query();
+        let query = crate::dns::example_query();
         let mut framed = (query.len() as u16).to_be_bytes().to_vec();
         framed.extend_from_slice(&query);
         let first = feed(&connections, &tcp_query(client, 53, 501, initial + 1, ACK, &framed[..5]));

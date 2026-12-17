@@ -7,6 +7,7 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, ipv6, kill_switch, riseup, System};
+use crate::riseup_directory::pem_blocks;
 use std::{
     fs,
     io::Write,
@@ -82,22 +83,6 @@ pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
     fields.nth(1)?.parse().ok()
 }
 
-pub(crate) fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "Invalid OpenVPN PEM encoding.")?;
-    for label in labels {
-        let begin = format!("-----BEGIN {label}-----");
-        let end = format!("-----END {label}-----");
-        if let Some((_, body)) = text.split_once(&begin) {
-            let (body, _) = body.split_once(&end).ok_or("Incomplete OpenVPN PEM block.")?;
-            if body.trim().is_empty() || !body.bytes().all(|byte|
-                byte.is_ascii_alphanumeric() || b"+/=".contains(&byte) || byte.is_ascii_whitespace()) {
-                return Err("Invalid data inside OpenVPN PEM block.".into());
-            }
-            return Ok(format!("{begin}\n{}\n{end}\n", body.trim()));
-        }
-    }
-    Err("Required OpenVPN PEM block is missing.".into())
-}
 
 #[cfg(windows)]
 fn provider_dns(servers: &str) -> Result<(), String> {

@@ -85,6 +85,25 @@ pub(crate) fn protect(fd: std::os::fd::RawFd) -> io::Result<()> {
 /// the tunnel like any other app traffic. Nothing to bind.
 pub(crate) fn bind_device(_: socket2::SockRef<'_>, _: &str, _: bool) -> io::Result<()> { Ok(()) }
 
+/// BBR suits TCP over long, lossy paths; Android's kernel may not offer
+/// it, and then the default stays.
+pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) {
+    use std::os::fd::AsRawFd;
+    // socket2 offers set_tcp_congestion only on desktop Linux, so set it directly.
+    const NAME: &[u8] = b"bbr";
+    // SAFETY: the descriptor is the borrowed socket's, and the option value
+    // is a valid buffer of the length passed.
+    let _ = unsafe { libc::setsockopt(socket.as_raw_fd(), libc::IPPROTO_TCP, libc::TCP_CONGESTION,
+        NAME.as_ptr().cast(), NAME.len() as libc::socklen_t) };
+}
+
+/// Larger buffers for the tunnel's UDP socket, where Android allows them.
+pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
+    const SIZE: usize = 4 * 1024 * 1024;
+    let _ = socket.set_recv_buffer_size(SIZE);
+    let _ = socket.set_send_buffer_size(SIZE);
+}
+
 /// Cancellation comes from the app through attempt::cancel. A request on a
 /// socket counts as abandoned once its peer hung up, as on Linux.
 pub(crate) mod ipc {

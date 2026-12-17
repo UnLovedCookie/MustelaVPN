@@ -20,22 +20,38 @@ class Settings(context: Context) {
     var warpMasque: Boolean
         get() = prefs.getBoolean("warpMasque", false)
         set(value) = prefs.edit().putBoolean("warpMasque", value).apply()
-    /** "default" (the provider's resolver), "quad9" or "adguard". */
+    /** "auto" (the fastest compatible resolver), a resolver provider, or
+     *  "default" (the VPN provider's own resolver), as on the desktop. */
     var dnsProvider: String
-        get() = prefs.getString("dnsProfile", "quad9")!!.takeIf { it in DNS_PROVIDERS } ?: "quad9"
-        set(value) = prefs.edit().putString("dnsProfile", value).apply()
-    /** "h3" (DNS over HTTP/3) or "doq" (DNS over QUIC). */
+        get() = prefs.getString("dnsProvider", null)?.takeIf { it in DNS_PROVIDERS }
+            ?: prefs.getString("dnsProfile", null)?.takeIf { it in DNS_PROVIDERS }
+            ?: "auto"
+        set(value) = prefs.edit().putString("dnsProvider", value).apply()
+    /** "auto" (DoH3, falling back to DoH2), "h3" or "doq". Older versions
+     *  saved "h3" with a fallback switch; that is Automatic now. */
     var dnsProtocol: String
-        get() = prefs.getString("dnsMode", "h3")!!.takeIf { it == "h3" || it == "doq" } ?: "h3"
-        set(value) = prefs.edit().putString("dnsMode", value).apply()
-    /** Falls back to DNS over HTTP/2 with the same provider. */
-    var dnsFallback: Boolean
-        get() = prefs.getBoolean("dnsFallback", true)
-        set(value) = prefs.edit().putBoolean("dnsFallback", value).apply()
+        get() {
+            val saved = prefs.getString("dnsProtocol", null)
+            if (saved in DNS_PROTOCOLS) return saved!!
+            return when (prefs.getString("dnsMode", null)) {
+                "doq" -> "doq"
+                "h3" -> if (prefs.getBoolean("dnsFallback", true)) "auto" else "h3"
+                else -> "auto"
+            }
+        }
+        set(value) = prefs.edit().putString("dnsProtocol", value).apply()
+    /** The filtering configuration saved for one provider, such as
+     *  "quad9_unfiltered". Unknown or missing ones mean the provider's own id,
+     *  its default; the library rejects an id it does not offer. */
+    fun dnsConfiguration(provider: String = dnsProvider): String =
+        prefs.getString("dnsConfiguration.$provider", null) ?: provider
+    fun setDnsConfiguration(provider: String, id: String) =
+        prefs.edit().putString("dnsConfiguration.$provider", id).apply()
     var killSwitch: Boolean
         get() = prefs.getBoolean("killSwitch", false)
         set(value) = prefs.edit().putBoolean("killSwitch", value).apply()
-    /** With the kill switch on, setup requests go through Tor. */
+    /** Requests the app makes itself (provider setup, server lists) go
+     *  through Tor, except GitHub's, which blocks Tor. */
     var torSetup: Boolean
         get() = prefs.getBoolean("torSetup", true)
         set(value) = prefs.edit().putBoolean("torSetup", value).apply()
@@ -53,9 +69,14 @@ class Settings(context: Context) {
         get() = prefs.getBoolean("wanted", false)
         set(value) = prefs.edit().putBoolean("wanted", value).apply()
 
+    /** The desktop's DNS mode string: "default", or "<configuration>-<protocol>".
+     *  Cloudflare offers no DoQ, so it uses Automatic there. */
     val dnsMode: String
-        get() = if (dnsProvider == "default") "default"
-        else "$dnsProvider-$dnsProtocol" + if (dnsFallback) "-fallback" else ""
+        get() {
+            if (dnsProvider == "default") return "default"
+            val protocol = if (dnsProtocol == "doq" && dnsProvider == "cloudflare") "auto" else dnsProtocol
+            return "${dnsConfiguration()}-$protocol"
+        }
 
     /** The options string the library takes (see controller.rs). */
     fun options(provider: String = this.provider, riseupProtocol: String = this.riseupProtocol,
@@ -70,6 +91,7 @@ class Settings(context: Context) {
 
     companion object {
         val PROVIDERS = listOf("riseup", "warp", "proton")
-        val DNS_PROVIDERS = listOf("default", "quad9", "adguard")
+        val DNS_PROVIDERS = listOf("auto", "quad9", "adguard", "controld", "cloudflare", "default")
+        val DNS_PROTOCOLS = listOf("auto", "h3", "doq")
     }
 }

@@ -1,148 +1,269 @@
-//! Cloudflare WARP over MASQUE (CONNECT-IP), through the same Go transport
-//! as the desktop, built as libmustela_transport.so.
-use crate::dns::Resolver;
+//! Cloudflare WARP over MASQUE (CONNECT-IP), on the desktop's own transport
+//! (core/src/connect_ip.rs and connect_ip_h2.rs): HTTP/3 over QUIC, or
+//! HTTP/2 over TCP 443 where UDP does not get through.
+//!
+//! The desktop feeds the tunnel from a tun device; here it is the VPN
+//! interface Android gave the app. The transport's sockets are protected, so
+//! they reach WARP directly. On a network change a QUIC tunnel moves to a new
+//! socket without reconnecting, as the desktop does when its uplink changes.
+use crate::connect_ip::{self, Identity, Sent};
 use crate::tun::{Config, FdSink, Interface};
-use std::ffi::{c_char, c_int, CString};
+use crate::tunnel_dns::Resolver;
+use std::io;
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 
-const IDENTITY: &str = "/usr/local/mustela/state/masque.json";
 const PROVIDER_DNS: [&str; 2] = ["1.1.1.1", "2606:4700:4700::1111"];
-
-/// The resolver the Go transport hands DNS packets to.
-static RESOLVER: RwLock<Option<Arc<Resolver>>> = RwLock::new(None);
-
-#[cfg(target_os = "android")]
-mod native {
-    use std::ffi::{c_char, c_int};
-    #[link(name = "mustela_transport")]
-    extern "C" {
-        pub fn mustela_masque_android_configure(identity: *const c_char, protect: extern "C" fn(c_int) -> c_int,
-            dns: extern "C" fn(*const u8, c_int) -> c_int, address: u32);
-        pub fn mustela_masque_android_start(tun: c_int) -> *mut c_char;
-        pub fn mustela_masque_android_active() -> c_int;
-        pub fn mustela_masque_endpoint() -> *mut c_char;
-        pub fn mustela_masque_stop();
-        pub fn mustela_masque_cancel();
-        pub fn mustela_transport_free(value: *mut c_char);
-    }
-}
-/// Builds without Android have no Go transport.
-#[cfg(not(target_os = "android"))]
-#[allow(clippy::missing_safety_doc)]
-mod native {
-    use std::ffi::{c_char, c_int};
-    pub unsafe fn mustela_masque_android_configure(_: *const c_char, _: extern "C" fn(c_int) -> c_int,
-        _: extern "C" fn(*const u8, c_int) -> c_int, _: u32) {}
-    pub unsafe fn mustela_masque_android_start(_: c_int) -> *mut c_char {
-        c"No MASQUE transport in this build".as_ptr().cast_mut()
-    }
-    pub unsafe fn mustela_masque_android_active() -> c_int { 0 }
-    pub unsafe fn mustela_masque_endpoint() -> *mut c_char { std::ptr::null_mut() }
-    pub unsafe fn mustela_masque_stop() {}
-    pub unsafe fn mustela_masque_cancel() {}
-    pub unsafe fn mustela_transport_free(_: *mut c_char) {}
-}
-
-/// Takes a string the transport allocated.
-fn take(value: *mut c_char) -> Option<String> {
-    if value.is_null() { return None; }
-    let text = unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy().into_owned();
-    if cfg!(target_os = "android") { unsafe { native::mustela_transport_free(value) }; }
-    Some(text)
-}
-
-extern "C" fn protect(fd: c_int) -> c_int { c_int::from(crate::bridge::protect(fd)) }
-
-extern "C" fn intercept(packet: *const u8, length: c_int) -> c_int {
-    if packet.is_null() || length <= 0 { return 0; }
-    // SAFETY: Go passes a live packet buffer for the duration of this call.
-    let packet = unsafe { std::slice::from_raw_parts(packet, length as usize) };
-    let resolver = RESOLVER.read().ok().and_then(|resolver| resolver.clone());
-    // Without a resolver the packet is dropped: lookups never leave in clear text.
-    resolver.map_or(1, |resolver| c_int::from(resolver.intercept(packet) || crate::packet::for_resolver(packet)))
-}
+/// As on the desktop: how long a handshake may take, and the head start
+/// HTTP/3 gets before HTTP/2 over TCP is tried beside it.
+const HANDSHAKE: Duration = Duration::from_secs(12);
+const TCP_HEAD_START: Duration = Duration::from_millis(1500);
+const TCP_CONNECT: Duration = Duration::from_secs(6);
 
 /// Saves a MASQUE identity, enrolling with Cloudflare the first time.
 pub(crate) fn prepare() -> Result<(), String> { crate::warp::prepare_masque() }
 
 /// The interface WARP's MASQUE identity needs.
 pub(crate) fn interface(encrypted: bool) -> Result<Config, String> {
-    let (ipv4, ipv6) = crate::warp::masque_addresses()?;
+    let identity = Identity::load()?;
+    let (ipv4, ipv6) = (identity.ipv4, identity.ipv6);
     let addresses = vec![ipnetwork::IpNetwork::new(ipv4.into(), 32).map_err(|e| e.to_string())?,
         ipnetwork::IpNetwork::new(ipv6.into(), 128).map_err(|e| e.to_string())?];
     let provider: Vec<IpAddr> = PROVIDER_DNS.iter().map(|ip| ip.parse().expect("fixed resolver")).collect();
-    Ok(Config::full("Mustela VPN · WARP MASQUE", 1280, addresses, crate::tun::resolvers(encrypted, &provider)))
+    Ok(Config::full("Mustela VPN · WARP MASQUE", connect_ip::MTU, addresses, crate::tun::resolvers(encrypted, &provider)))
 }
 
 pub(crate) struct Session {
-    fd: Option<OwnedFd>,
+    runtime: Option<tokio::runtime::Runtime>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    done: mpsc::Receiver<()>,
+    network: Arc<Notify>,
     pub(crate) resolver: Option<Arc<Resolver>>,
-    stopping: Arc<AtomicBool>,
-    restart: Arc<AtomicBool>,
-    monitor: Option<JoinHandle<()>>,
     pub(crate) exit: (String, String),
 }
 
-/// Gives the transport the identity file, the socket protector and the DNS
-/// hook. Everything it does reads the identity, so this comes first.
-fn configure(encrypted_dns: bool) -> Result<(), String> {
-    let identity = CString::new(crate::sys::path(IDENTITY).to_string_lossy().into_owned()).map_err(|e| e.to_string())?;
-    let address = if encrypted_dns { u32::from(crate::packet::DNS_V4) } else { 0 };
-    unsafe { native::mustela_masque_android_configure(identity.as_ptr(), protect, intercept, address) };
-    Ok(())
+/// A UDP socket for QUIC, protected so it reaches WARP outside the VPN.
+fn quic_socket() -> Result<std::net::UdpSocket, String> {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
+        .map_err(|error| error.to_string())?;
+    crate::sys::protect(socket.as_raw_fd()).map_err(|error| error.to_string())?;
+    socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
+    socket.set_nonblocking(true).map_err(|error| error.to_string())?;
+    crate::sys::grow_udp_buffers(socket2::SockRef::from(&socket));
+    Ok(socket.into())
 }
 
-/// Starts one transport session on the interface, cancellable by the app.
-fn start_session(fd: &OwnedFd) -> Result<(), String> {
-    crate::attempt::check()?;
-    let done = Arc::new(AtomicBool::new(false));
-    let watcher = {
-        let done = Arc::clone(&done);
-        let source = crate::attempt::source();
-        std::thread::spawn(move || crate::attempt::scoped(source, || {
-            while !done.load(Ordering::Acquire) {
-                if crate::attempt::cancelled() { unsafe { native::mustela_masque_cancel() }; break; }
-                std::thread::sleep(Duration::from_millis(80));
+async fn open_quic(identity: &Identity) -> Result<connect_ip::Tunnel, String> {
+    let socket = quic_socket()?;
+    tokio::time::timeout(HANDSHAKE, connect_ip::connect(identity, socket)).await
+        .map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())?
+}
+
+async fn open_tcp_once(identity: &Identity) -> Result<connect_ip::Tunnel, String> {
+    let socket = tokio::net::TcpSocket::new_v4().map_err(|error| error.to_string())?;
+    crate::sys::protect(socket.as_raw_fd()).map_err(|error| error.to_string())?;
+    crate::sys::use_bbr(socket2::SockRef::from(&socket));
+    let peer = identity.tcp_peer();
+    let tcp = tokio::time::timeout(TCP_CONNECT, socket.connect(peer)).await
+        .map_err(|_| format!("TCP connect to {peer} timed out"))?.map_err(|error| format!("TCP connect to {peer}: {error}"))?;
+    crate::connect_ip_h2::connect(identity, tcp).await
+}
+
+async fn open_tcp(identity: &Identity) -> Result<connect_ip::Tunnel, String> {
+    tokio::time::timeout(HANDSHAKE, async {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match open_tcp_once(identity).await {
+                Err(error) if crate::connect_ip_h2::other_server(&error) && attempt < crate::connect_ip_h2::ATTEMPTS => {
+                    crate::log::info(&format!("MASQUE over HTTP/2 reached a server without MASQUE ({error}); trying another."));
+                }
+                result => return result,
             }
-        }))
-    };
-    let result = take(unsafe { native::mustela_masque_android_start(fd.as_raw_fd()) });
-    done.store(true, Ordering::Release);
-    let _ = watcher.join();
-    match result {
-        None => Ok(()),
-        Some(error) => Err(format!("MASQUE: {error}")),
+        }
+    }).await.map_err(|_| "Timed out opening CONNECT-IP over HTTP/2".to_owned())?
+}
+
+/// Opens the tunnel over HTTP/3, or over HTTP/2 when HTTP/3 has not
+/// connected within `TCP_HEAD_START`, whichever connects first.
+async fn open(identity: &Identity) -> Result<connect_ip::Tunnel, String> {
+    let quic = open_quic(identity);
+    let tcp = async { tokio::time::sleep(TCP_HEAD_START).await; open_tcp(identity).await };
+    tokio::pin!(quic, tcp);
+    let (mut quic_error, mut tcp_error) = (None::<String>, None::<String>);
+    loop {
+        tokio::select! {
+            result = &mut quic, if quic_error.is_none() => match result {
+                Ok(tunnel) => return Ok(tunnel),
+                Err(error) => quic_error = Some(error),
+            },
+            result = &mut tcp, if tcp_error.is_none() => match result {
+                Ok(tunnel) => {
+                    crate::log::info(&format!("HTTP/3 had not connected ({}), so MASQUE uses HTTP/2 over TCP.",
+                        quic_error.as_deref().unwrap_or("still waiting")));
+                    return Ok(tunnel);
+                }
+                Err(error) => tcp_error = Some(error),
+            },
+        }
+        if let (Some(quic), Some(tcp)) = (&quic_error, &tcp_error) {
+            return Err(format!("{quic} (over HTTP/2: {tcp})"));
+        }
+    }
+}
+
+/// Packets from the interface to WARP. Queries for the tunnel's resolver are
+/// answered here; a packet too big for the path gets an ICMP reply so its
+/// sender lowers its size.
+async fn upload(tunnel: &connect_ip::Tunnel, fd: &AsyncFd<OwnedFd>, resolver: Option<&Resolver>) -> Result<(), String> {
+    let mut packet = vec![0u8; 65535];
+    loop {
+        let size = read(fd, &mut packet).await.map_err(|error| error.to_string())?;
+        if size == 0 { return Err("The VPN interface closed.".into()); }
+        if resolver.is_some_and(|resolver| resolver.intercept(&packet[..size])) { continue; }
+        match tunnel.send(&mut packet[..size]) {
+            Sent::Ok => {}
+            Sent::TooLarge => if let Some(reply) = connect_ip::too_big(&packet[..size], tunnel.largest_packet()) {
+                write(fd, &reply).await.map_err(|error| error.to_string())?;
+            },
+            Sent::Closed(error) => return Err(error),
+        }
+    }
+}
+
+/// Packets from WARP to the interface.
+async fn download(tunnel: &connect_ip::Tunnel, fd: &AsyncFd<OwnedFd>) -> Result<(), String> {
+    loop {
+        let packet = tunnel.receive().await?;
+        write(fd, &packet).await.map_err(|error| error.to_string())?;
+    }
+}
+
+async fn read(fd: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        let mut ready = fd.readable().await?;
+        match ready.try_io(|fd| {
+            let count = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
+            if count < 0 { Err(io::Error::last_os_error()) } else { Ok(count as usize) }
+        }) {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(result) => return result,
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+async fn write(fd: &AsyncFd<OwnedFd>, packet: &[u8]) -> io::Result<()> {
+    loop {
+        let mut ready = fd.writable().await?;
+        match ready.try_io(|fd| {
+            let count = unsafe { libc::write(fd.as_raw_fd(), packet.as_ptr().cast(), packet.len()) };
+            if count < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+        }) {
+            Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Ok(result) => return result,
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+/// Waits for a network change, then moves a QUIC tunnel onto a new socket
+/// on the new network. Returns only to end the tunnel: an HTTP/2 tunnel's
+/// TCP connection cannot move, and a move WARP never confirms means
+/// reconnecting.
+async fn roam(tunnel: &connect_ip::Tunnel, network: &Notify) -> String {
+    loop {
+        network.notified().await;
+        if matches!(tunnel, connect_ip::Tunnel::Http2(_)) { return "the network changed".into(); }
+        match tunnel.migrate(quic_socket).await {
+            Ok(attempt) => crate::log::info(&format!("MASQUE moved to the new network without reconnecting (attempt {attempt}).")),
+            Err(error) => return format!("could not move to the new network: {error}"),
+        }
     }
 }
 
 pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String> {
-    configure(mode != "default")?;
-    let endpoint = take(unsafe { native::mustela_masque_endpoint() }).unwrap_or_default();
-    if let Some(error) = endpoint.strip_prefix("error: ") { return Err(error.to_owned()); }
+    crate::attempt::check()?;
+    let identity = Identity::load()?;
     let resolver = if mode != "default" {
         let sink = Arc::new(FdSink::new(interface.duplicate().map_err(|e| e.to_string())?));
-        Some(Resolver::start(mode, true, sink, 1280)?)
+        Some(Resolver::start(mode, sink, usize::from(connect_ip::MTU))?)
     } else { None };
-    *RESOLVER.write().map_err(|_| "DNS state unavailable")? = resolver.clone();
-    let mut session = Session {
-        fd: Some(interface.duplicate().map_err(|e| e.to_string())?), resolver,
-        stopping: Arc::new(AtomicBool::new(false)), restart: Arc::new(AtomicBool::new(false)),
-        monitor: None, exit: Default::default(),
-    };
-    let started = start_session(session.fd.as_ref().expect("descriptor kept"))
-        .and_then(|()| crate::egress::trace_with_retry())
-        .and_then(|trace| if crate::wireguard_profile::confirms_egress(true, &trace) { Ok(trace) }
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("mustela-masque")
+        .enable_all().build().map_err(|error| error.to_string())?;
+    // The app can abandon the handshake.
+    let source = crate::attempt::source();
+    let tunnel = runtime.block_on(async {
+        let cancelled = async {
+            while !crate::attempt::scoped(source, crate::attempt::cancelled) { tokio::time::sleep(Duration::from_millis(80)).await; }
+        };
+        tokio::select! {
+            result = open(&identity) => result,
+            () = cancelled => Err(crate::attempt::CANCELLED.to_owned()),
+        }
+    })?;
+    crate::log::info(&format!("MASQUE connected over {}.", tunnel.transport()));
+    let fd = interface.duplicate().map_err(|e| e.to_string())?;
+    crate::tun::set_nonblocking(fd.as_raw_fd(), true).map_err(|e| e.to_string())?;
+    // SAFETY: the AsyncFd owns this OwnedFd, which stays open and is the same
+    // descriptor until the AsyncFd drops it.
+    let fd = { let _context = runtime.enter(); unsafe { AsyncFd::register(fd) }.map_err(|e| e.to_string())? };
+    let network = Arc::new(Notify::new());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (finished, done) = mpsc::channel::<()>();
+    {
+        let resolver = resolver.clone();
+        let network = Arc::clone(&network);
+        runtime.spawn(async move {
+            let _finished = finished;
+            let mut tunnel = tunnel;
+            tokio::pin!(stopped);
+            loop {
+                let error = tokio::select! {
+                    Err(error) = upload(&tunnel, &fd, resolver.as_deref()) => error,
+                    Err(error) = download(&tunnel, &fd) => error,
+                    error = roam(&tunnel, &network) => error,
+                    _ = &mut stopped => return,
+                };
+                // WARP closes a connection now and then, and a network change
+                // can end one. The interface stays, so traffic waits inside
+                // the VPN while only the connection is opened again.
+                crate::log::warn(&format!("The MASQUE tunnel ended: {error}; reconnecting."));
+                let mut delay = Duration::from_millis(500);
+                tunnel = loop {
+                    let attempt = async { open(&Identity::load()?).await };
+                    tokio::select! {
+                        result = attempt => match result {
+                            Ok(tunnel) => {
+                                crate::log::info(&format!("MASQUE reconnected over {}.", tunnel.transport()));
+                                break tunnel;
+                            }
+                            Err(error) => crate::log::warn(&format!("MASQUE reconnect failed: {error}")),
+                        },
+                        _ = &mut stopped => return,
+                    }
+                    // A network change is worth trying again at once.
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        () = network.notified() => {}
+                        _ = &mut stopped => return,
+                    }
+                    delay = (delay * 2).min(Duration::from_secs(10));
+                };
+            }
+        });
+    }
+    let mut session = Session { runtime: Some(runtime), stop: Some(stop), done, network, resolver, exit: Default::default() };
+    let verified = crate::egress::trace_with_retry()
+        .and_then(|trace| if crate::wireguard_profile::confirms_egress(crate::wireguard_profile::Provider::Warp, &trace) { Ok(trace) }
             else { Err("WARP egress verification failed.".into()) });
-    match started {
+    match verified {
         Ok(trace) => {
             session.exit = crate::egress::location(&trace);
-            session.monitor = Some(monitor(session.fd.as_ref().expect("descriptor kept").try_clone()
-                .map_err(|e| e.to_string())?, Arc::clone(&session.stopping), Arc::clone(&session.restart)));
             crate::log::info("MASQUE tunnel egress verified.");
             Ok(session)
         }
@@ -150,48 +271,14 @@ pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String
     }
 }
 
-/// Keeps the session running. A session that ends on its own, or that a
-/// network change asked to restart, is started again on the same interface,
-/// so traffic waits inside the VPN instead of leaving without it.
-fn monitor(fd: OwnedFd, stopping: Arc<AtomicBool>, restart: Arc<AtomicBool>) -> JoinHandle<()> {
-    std::thread::spawn(move || {
-        let mut failures = 0u32;
-        let mut retry_at = Instant::now();
-        while !stopping.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_millis(250));
-            let requested = restart.swap(false, Ordering::AcqRel);
-            if requested { unsafe { native::mustela_masque_stop() }; }
-            let active = unsafe { native::mustela_masque_android_active() } != 0;
-            if active || Instant::now() < retry_at || stopping.load(Ordering::Acquire) { continue; }
-            if !requested { crate::log::warn("The MASQUE session ended; starting a new one."); }
-            match crate::attempt::scoped(-1, || start_session(&fd)) {
-                Ok(()) => { failures = 0; crate::log::info("MASQUE session restored."); }
-                Err(error) => {
-                    failures += 1;
-                    crate::log::warn(&format!("{error} (attempt {failures})"));
-                    if failures >= 5 {
-                        crate::log::warn("MASQUE could not reconnect.");
-                        if !stopping.load(Ordering::Acquire) { crate::controller::tunnel_failed("WARP MASQUE could not reconnect."); }
-                        return;
-                    }
-                    retry_at = Instant::now() + Duration::from_secs(1 << failures.min(4));
-                }
-            }
-        }
-    })
-}
-
 impl Session {
-    pub(crate) fn network_changed(&self) { self.restart.store(true, Ordering::Release); }
+    /// The device moved to another network: a QUIC tunnel follows it.
+    pub(crate) fn network_changed(&self) { self.network.notify_one(); }
 
     pub(crate) fn stop(mut self) {
-        self.stopping.store(true, Ordering::Release);
-        // A restart may be in its handshake; abandon it rather than wait.
-        unsafe { native::mustela_masque_cancel() };
-        if let Some(monitor) = self.monitor.take() { let _ = monitor.join(); }
-        unsafe { native::mustela_masque_stop() };
+        if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
+        let _ = self.done.recv_timeout(Duration::from_secs(5));
+        if let Some(runtime) = self.runtime.take() { runtime.shutdown_timeout(Duration::from_secs(1)); }
         if let Some(resolver) = self.resolver.take() { resolver.stop(); }
-        if let Ok(mut current) = RESOLVER.write() { *current = None; }
-        drop(self.fd.take());
     }
 }

@@ -47,18 +47,24 @@
     <string name="proton_note">Download a WireGuard configuration from account.protonvpn.com, then import it here. It stays in this app\'s private storage.</string>
 
     <string name="heading_dns">Encrypted DNS</string>
+    <string name="dns_auto">Automatic (fastest response)</string>
     <string name="dns_quad9">Quad9</string>
     <string name="dns_adguard">AdGuard</string>
-    <string name="dns_provider">VPN provider</string>
+    <string name="dns_controld">Control D</string>
+    <string name="dns_cloudflare">Cloudflare</string>
+    <string name="dns_provider">VPN provider\'s DNS</string>
+    <string name="dns_protocol">DNS protocol</string>
+    <string name="dns_protocol_auto">Automatic</string>
+    <string name="dns_filtering">DNS filtering</string>
     <string name="dns_h3">DoH3</string>
     <string name="dns_doq">DoQ</string>
-    <string name="dns_fallback">Fall back to DNS over HTTP/2</string>
-    <string name="dns_note">Lookups are answered inside the tunnel and sent encrypted through it. If encrypted DNS does not work, Mustela VPN disconnects instead of using unencrypted DNS.</string>
+    <string name="dns_note">Lookups are answered inside the tunnel and sent encrypted through it. Automatic uses DoH3 and switches to encrypted DoH2 when UDP is blocked or slow. If encrypted DNS does not work, Mustela VPN disconnects instead of using unencrypted DNS.</string>
 
     <string name="heading_protection">Protection</string>
     <string name="kill_switch">Kill switch</string>
     <string name="kill_switch_note">Blocks all traffic whenever the VPN is not connected, including while it connects or reconnects. Turn it off to use the network without the VPN.</string>
-    <string name="tor_setup">Use Tor for setup requests</string>
+    <string name="tor_setup">Use Tor in app</string>
+    <string name="tor_setup_note">Sends everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Your VPN traffic does not use Tor.</string>
     <string name="always_on_note">To stay protected when this app is not running, open Android\'s VPN settings, tap the gear next to Mustela VPN, and turn on Always-on VPN and Block connections without VPN.</string>
     <string name="always_on_settings">Open VPN settings</string>
     <string name="show_logs">Logs</string>

@@ -10,8 +10,6 @@ import org.json.JSONObject
  */
 object Native {
     init {
-        // libmustela.so needs the Go transport; load it first.
-        System.loadLibrary("mustela_transport")
         System.loadLibrary("mustela")
     }
 

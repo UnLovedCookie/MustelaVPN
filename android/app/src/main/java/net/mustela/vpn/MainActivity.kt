@@ -62,6 +62,8 @@ class MainActivity : Activity() {
     private lateinit var protonState: TextView
     private lateinit var regions: Spinner
     private lateinit var dnsOptions: LinearLayout
+    private lateinit var dnsProtocols: RadioGroup
+    private lateinit var dnsFiltering: LinearLayout
     private lateinit var torSwitch: Switch
     private var regionIds = listOf("auto")
 
@@ -115,6 +117,12 @@ class MainActivity : Activity() {
         textSize = 13f
         alpha = 0.75f
         setPadding(0, dp(2), 0, dp(6))
+    }
+
+    private fun label(text: Int) = TextView(this).apply {
+        setText(text)
+        textSize = 14f
+        setPadding(0, dp(8), 0, dp(2))
     }
 
     private fun toggle(text: Int, checked: Boolean, changed: (Boolean) -> Unit) = Switch(this).apply {
@@ -199,22 +207,28 @@ class MainActivity : Activity() {
         column.addView(protonOptions)
 
         column.addView(heading(R.string.heading_dns))
-        column.addView(choice(listOf(R.string.dns_quad9, R.string.dns_adguard, R.string.dns_provider),
-            listOf("quad9", "adguard", "default"), settings.dnsProvider) { value ->
-            settings.dnsProvider = value; showDns(); changed()
+        val dnsLabels = listOf(R.string.dns_auto, R.string.dns_quad9, R.string.dns_adguard, R.string.dns_controld,
+            R.string.dns_cloudflare, R.string.dns_provider).map(::getString)
+        column.addView(spinner(dnsLabels, Settings.DNS_PROVIDERS.indexOf(settings.dnsProvider)) { index ->
+            val value = Settings.DNS_PROVIDERS[index]
+            if (value != settings.dnsProvider) { settings.dnsProvider = value; showDns(); changed() }
         })
         dnsOptions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        dnsOptions.addView(choice(listOf(R.string.dns_h3, R.string.dns_doq), listOf("h3", "doq"), settings.dnsProtocol) { value ->
-            settings.dnsProtocol = value; changed()
-        })
-        dnsOptions.addView(toggle(R.string.dns_fallback, settings.dnsFallback) { settings.dnsFallback = it; changed() })
+        dnsOptions.addView(label(R.string.dns_protocol))
+        dnsProtocols = choice(listOf(R.string.dns_protocol_auto, R.string.dns_h3, R.string.dns_doq),
+            Settings.DNS_PROTOCOLS, settings.dnsProtocol) { value ->
+            if (value != settings.dnsProtocol) { settings.dnsProtocol = value; changed() }
+        }
+        dnsOptions.addView(dnsProtocols)
+        dnsOptions.addView(label(R.string.dns_filtering))
+        dnsFiltering = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        dnsOptions.addView(dnsFiltering)
         dnsOptions.addView(note(R.string.dns_note))
         column.addView(dnsOptions)
 
         column.addView(heading(R.string.heading_protection))
         column.addView(toggle(R.string.kill_switch, settings.killSwitch) { value ->
             settings.killSwitch = value
-            torSwitch.isEnabled = value
             if (state == "disconnected" && !settings.wanted) {
                 // Applies at once: blocks now, or stops blocking.
                 if (value) requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS) }
@@ -223,8 +237,8 @@ class MainActivity : Activity() {
         })
         column.addView(note(R.string.kill_switch_note))
         torSwitch = toggle(R.string.tor_setup, settings.torSetup) { settings.torSetup = it; changed() }
-        torSwitch.isEnabled = settings.killSwitch
         column.addView(torSwitch)
+        column.addView(note(R.string.tor_setup_note))
         column.addView(note(R.string.always_on_note))
         column.addView(Button(this).apply {
             setText(R.string.always_on_settings)
@@ -246,8 +260,47 @@ class MainActivity : Activity() {
         protonOptions.visibility = if (settings.provider == "proton") View.VISIBLE else View.GONE
     }
 
+    /** "Quad9 · DoH3": the resolver and protocol in use, as the desktop shows them. */
+    private fun dnsSummary(reply: JSONObject): String {
+        val mode = reply.optString("dns")
+        if (mode == "default") return getString(R.string.dns_provider)
+        val resolver = reply.optString("dns_resolver").ifEmpty { mode.substringBefore('-') }
+        val name = when (resolver.substringBefore('_')) {
+            "quad9" -> getString(R.string.dns_quad9)
+            "adguard" -> getString(R.string.dns_adguard)
+            "controld" -> getString(R.string.dns_controld)
+            "cloudflare" -> getString(R.string.dns_cloudflare)
+            "auto" -> getString(R.string.dns_protocol_auto)
+            else -> resolver
+        }
+        val protocol = when (reply.optString("dns_protocol")) {
+            "h3" -> "DoH3"
+            "h2" -> "DoH2"
+            "doq" -> "DoQ"
+            else -> ""
+        }
+        return listOf(name, protocol).filter { it.isNotEmpty() }.joinToString(" · ")
+    }
+
     private fun showDns() {
-        dnsOptions.visibility = if (settings.dnsProvider == "default") View.GONE else View.VISIBLE
+        val provider = settings.dnsProvider
+        dnsOptions.visibility = if (provider == "default") View.GONE else View.VISIBLE
+        if (provider == "default") return
+        // Cloudflare offers no DoQ: the library uses Automatic for it instead.
+        dnsProtocols.findViewWithTag<RadioButton>("doq")?.isEnabled = provider != "cloudflare"
+        // The filtering choices come from the library, so they match the desktop's.
+        dnsFiltering.removeAllViews()
+        val reply = JSONObject(Native.request("dns_configurations", provider, ""))
+        val rows = reply.optJSONArray("configurations") ?: return
+        val ids = (0 until rows.length()).map { rows.getJSONObject(it).optString("id") }
+        val labels = (0 until rows.length()).map { rows.getJSONObject(it).optString("label") }
+        if (ids.isEmpty()) return
+        val current = ids.indexOf(settings.dnsConfiguration(provider)).coerceAtLeast(0)
+        dnsFiltering.addView(spinner(labels, current) { index ->
+            if (ids[index] != settings.dnsConfiguration(provider)) {
+                settings.setDnsConfiguration(provider, ids[index]); changed()
+            }
+        })
     }
 
     // Actions ----------------------------------------------------------------
@@ -428,7 +481,7 @@ class MainActivity : Activity() {
                 val place = listOf(reply.optString("city"), reply.optString("country"), reply.optString("colo"))
                     .filter { it.isNotEmpty() }.joinToString(" · ")
                 val seconds = reply.optLong("connected_seconds")
-                val dns = reply.optString("dns").let { if (it == "default") getString(R.string.dns_provider) else it }
+                val dns = dnsSummary(reply)
                 detail.text = listOf(place, getString(R.string.status_dns, dns),
                     String.format("%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
                     .filter { it.isNotEmpty() }.joinToString("\n")

@@ -1,6 +1,6 @@
 //! WireGuard tunnels (Cloudflare WARP and Proton VPN) through GotaTun, the
 //! same userspace WireGuard the desktop service runs.
-use crate::dns::Resolver;
+use crate::tunnel_dns::Resolver;
 use crate::tun::{Config, FdSink, Interface, Tun};
 use base64::Engine as _;
 use gotatun::device::{Device, Peer};
@@ -121,6 +121,10 @@ impl Profile {
 
 /// Starts the tunnel, waits for a handshake and checks its egress.
 /// `mode` is "default" for the provider's resolvers, or an encrypted mode.
+fn provider(warp: bool) -> crate::wireguard_profile::Provider {
+    if warp { crate::wireguard_profile::Provider::Warp } else { crate::wireguard_profile::Provider::Proton }
+}
+
 pub(crate) fn start(warp: bool, profile: Profile, mode: &str, interface: &Interface) -> Result<Session, String> {
     let encrypted = mode != "default";
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
@@ -134,7 +138,7 @@ pub(crate) fn start(warp: bool, profile: Profile, mode: &str, interface: &Interf
     let fd = interface.duplicate().map_err(|error| error.to_string())?;
     let resolver = if encrypted {
         let sink = Arc::new(FdSink::new(interface.duplicate().map_err(|e| e.to_string())?));
-        Some(Resolver::start(mode, true, sink, usize::from(profile.mtu))?)
+        Some(Resolver::start(mode, sink, usize::from(profile.mtu))?)
     } else { None };
     let device = {
         let _context = runtime.enter();
@@ -152,7 +156,7 @@ pub(crate) fn start(warp: bool, profile: Profile, mode: &str, interface: &Interf
     let mut session = Session { runtime, device: Some(device), resolver, exit: Default::default() };
     match handshake(&session, warp, &profile.public_key, &peer, profile.endpoint).and_then(|()| {
         let trace = crate::egress::trace_with_retry()?;
-        if !crate::wireguard_profile::confirms_egress(warp, &trace) {
+        if !crate::wireguard_profile::confirms_egress(provider(warp), &trace) {
             return Err("Could not verify egress through the WireGuard tunnel.".into());
         }
         Ok(trace)
@@ -170,7 +174,7 @@ pub(crate) fn start(warp: bool, profile: Profile, mode: &str, interface: &Interf
 /// ports, until one completes a handshake.
 fn handshake(session: &Session, warp: bool, key: &PublicKey, peer: &Peer, endpoint: SocketAddr) -> Result<(), String> {
     let device = session.device.as_ref().ok_or("WireGuard stopped.")?;
-    let endpoints = crate::wireguard_profile::endpoints(warp, endpoint);
+    let endpoints = crate::wireguard_profile::endpoints(provider(warp), endpoint);
     let count = endpoints.len();
     let timeout = Duration::from_millis(if count == 1 { 9000 } else { 2500 });
     for (index, candidate) in endpoints.into_iter().enumerate() {

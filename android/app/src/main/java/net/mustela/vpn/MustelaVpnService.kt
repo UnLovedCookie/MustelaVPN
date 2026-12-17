@@ -337,7 +337,12 @@ class MustelaVpnService : VpnService() {
         // after airplane mode), so act once things settle: one reconnect
         // rather than one for each network.
         networkSettled?.let { main.removeCallbacks(it) }
-        if (best == null) { networkSettled = null; return }
+        if (best == null) {
+            // No network at all: show Reconnecting now rather than Connected.
+            networkSettled = null
+            Native.request("network_lost", "", "")
+            return
+        }
         val settled = Runnable {
             networkSettled = null
             // A paused OpenVPN session resumes, MASQUE restarts, gateway

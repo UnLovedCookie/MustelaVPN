@@ -7,7 +7,7 @@
 //! session ends. The core reads packets from the interface; its read path
 //! calls [`mustela_tun_intercept`] first, so lookups sent to the tunnel's
 //! encrypted resolver never reach the Riseup gateway.
-use crate::dns::Resolver;
+use crate::tunnel_dns::Resolver;
 use crate::tun::{Config, FdSink, Interface};
 use ipnetwork::IpNetwork;
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -145,6 +145,12 @@ pub(crate) fn stop() {
     CHANGED.notify_all();
 }
 
+/// Some while an OpenVPN session is starting or running. The shared DNS
+/// code asks, because OpenVPN tunnels here carry no IPv6.
+pub(crate) fn active() -> Option<()> {
+    matches!(state().phase, Phase::Connecting | Phase::Connected).then_some(())
+}
+
 /// True while the session is connected (or reconnecting after a pause).
 pub(crate) fn alive() -> bool { state().phase == Phase::Connected }
 
@@ -204,7 +210,7 @@ pub extern "C" fn mustela_ovpn_establish(settings: *const c_char) -> c_int {
                     Some(sink) => sink.replace(reply),
                     None => {
                         let sink = Arc::new(FdSink::new(reply));
-                        let resolver = Resolver::start(&shared.mode, false, sink.clone(), usize::from(config.mtu))?;
+                        let resolver = Resolver::start(&shared.mode, sink.clone(), usize::from(config.mtu))?;
                         *RESOLVER.write().map_err(|_| "DNS state unavailable")? = Some(Arc::clone(&resolver));
                         shared.sink = Some(sink);
                         shared.resolver = Some(resolver);
