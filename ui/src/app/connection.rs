@@ -7,6 +7,11 @@ impl App {
         if self.smoke || self.polling || (self.operation_busy && self.intent != Intent::None) { return; }
         if self.window_visible && self.tab == 1 {
             self.refresh_regions(); self.refresh_vpngate_regions(); self.refresh_proton_regions(); self.refresh_auto_regions();
+            self.refresh_windscribe_regions();
+        }
+        // The account's data use: on its page, and while it carries the connection.
+        if (self.window_visible && self.tab == 1 && self.selected_provider == "windscribe") || self.active_provider == "windscribe" {
+            self.refresh_windscribe(false);
         }
         self.warm_automatic();
         self.polling = true;
@@ -73,7 +78,7 @@ impl App {
 
     pub(super) fn run(&mut self, action: &str, a: &str, b: &str) {
         if self.operation_busy { return; }
-        if action == "connect" || action == "auto_pick" || action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { invoke("reset_cancel", "", ""); }
+        if action == "connect" || action == "auto_pick" || action.ends_with("_enroll") { invoke("reset_cancel", "", ""); }
         self.operation_busy = true;
         self.generation += 1;
         self.notice = None;
@@ -87,7 +92,7 @@ impl App {
     pub(super) fn finished(&mut self, action: &str, a: &str, b: &str, started: Instant, reply: Object) {
         self.operation_busy = false;
         self.generation += 1;
-        if action.starts_with("warp_enroll") || action.starts_with("proton_enroll") { self.enrolling_warp = false; }
+        if action.ends_with("_enroll") { self.enrolling_warp = false; }
         if action == "auto_pick" { self.picking = false; }
         let message = text(&reply, "message");
         let ok = flag(&reply, "ok");
@@ -103,6 +108,8 @@ impl App {
             warn(&format!("{action} failed after {} ms", started.elapsed().as_millis()));
             self.intent = Intent::None;
             self.restart_after_disconnect = false;
+            // The account's state changed (data used up, signed out): show it.
+            if action == "windscribe_enroll" { self.refresh_windscribe(true); }
             if action == "connect" && self.fall_back(a, b, &message) { return; }
             if self.auto_retry(action, a) { return; }
             // At login the network can come up after the app. Retry a few times before reporting it.
@@ -116,7 +123,7 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
-            if action.starts_with("warp_enroll") || action.starts_with("proton_enroll") || (action == "wireguard_import" && a == "warp") {
+            if action.ends_with("_enroll") || (action == "wireguard_import" && a == "warp") {
                 self.toggle_vpn(true);
                 return;
             }
@@ -142,6 +149,7 @@ impl App {
                 self.vpn_state = "connected".into();
                 self.proton_retries = 0;
                 self.proton_dns_retried = false;
+                self.windscribe_retries = 0;
                 self.active_provider = a.into();
                 self.active_options = b.into();
                 self.connected_base = 0;
@@ -166,6 +174,8 @@ impl App {
                         self.run("warp_enroll", "", "");
                     } else if self.provider() == "proton" {
                         self.start_proton_guest();
+                    } else if self.provider() == "windscribe" {
+                        self.start_windscribe(false);
                     } else { self.request_vpn(false); }
                     return;
                 }
@@ -239,6 +249,15 @@ impl App {
             self.start_proton_on_another_server();
             return true;
         }
+        // A Windscribe server that does not answer: try up to two others.
+        if provider == "windscribe" && (message.contains("egress") || message.contains("handshake")) {
+            if self.provider() != provider || self.windscribe_retries >= 2 { return false; }
+            if self.auto() && message.contains("handshake") { return false; }
+            self.windscribe_retries += 1;
+            info(&format!("Windscribe server failed the connectivity check; trying another ({}/2)", self.windscribe_retries));
+            self.start_windscribe(true);
+            return true;
+        }
         if provider == "warp" && transport == "wireguard" && (message.contains("handshake") || message.contains("egress")) {
             if !self.automatic_fallback(provider) { return false; }
             info("WARP WireGuard failed; retrying over MASQUE");
@@ -255,7 +274,7 @@ impl App {
     /// again, up to four tries per connect. The core also remembers the failed
     /// protocol for this network.
     pub(super) fn auto_retry(&mut self, action: &str, a: &str) -> bool {
-        if !self.auto() || !matches!(action, "connect" | "warp_enroll" | "proton_enroll") { return false; }
+        if !self.auto() || !matches!(action, "connect" | "warp_enroll" | "proton_enroll" | "windscribe_enroll") { return false; }
         let provider = if action == "connect" { a.to_owned() } else { self.provider().to_owned() };
         let protocol = self.protocol_setting(&provider);
         let failed = if action == "connect" && protocol != "auto" { format!("{provider}:{protocol}") } else { provider };
@@ -342,6 +361,12 @@ impl App {
         // guest certificate stays fresh, rather than reusing a saved profile.
         if !down && self.provider() == "proton" && !profile_saved {
             self.start_proton_guest();
+            return;
+        }
+        // Windscribe also asks for a fresh profile on every connect, for the
+        // chosen region; the first connect makes the account.
+        if !down && self.provider() == "windscribe" && !profile_saved {
+            self.start_windscribe(false);
             return;
         }
         if !down && self.using_wireguard() && self.vpn_state == "needs_setup" && !profile_saved {

@@ -1,0 +1,749 @@
+//! Windscribe with a hashed account: the anonymous account Windscribe's own
+//! apps offer, where a random 32-character hash is the whole login (no email,
+//! no username, no password). Connecting asks Windscribe's API for a WireGuard
+//! configuration for that account and builds an ordinary WireGuard profile.
+//!
+//! Every step runs in the privileged service over `control_http` (Tor when the
+//! Tor setting is on), like Proton and WARP. The account hash and session live
+//! in the service's root-only state directory.
+//!
+//! Creating the account needs one captcha, which the user solves in the
+//! desktop: Mustela asks for Windscribe's text (ASCII art) captcha. A free
+//! account has a monthly data allowance. When it is used up, connecting fails
+//! with `OUT_OF_DATA` and Automatic leaves Windscribe out until it resets.
+//! Mustela never creates another account to get around the allowance.
+//!
+//! The requests follow Windscribe's open-source clients
+//! (github.com/Windscribe/Desktop-App, github.com/Windscribe/wsnet): the same
+//! endpoints, form fields, `platform` / `app_version` parameters and captcha
+//! signature, and the same WireGuard address derivation.
+use crate::{json::{self, Json}, object, quote};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use curve25519_dalek::montgomery::MontgomeryPoint;
+use sha2::{Digest, Sha256};
+use std::{fs, net::{Ipv4Addr, Ipv6Addr, SocketAddr}, path::PathBuf, sync::Mutex, time::{Duration, Instant}};
+
+pub(crate) const HOST: &str = "api.windscribe.com";
+/// The platform Windscribe's desktop app reports for this system.
+const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux_deb_x64" };
+/// The Windscribe desktop release whose requests these follow.
+const APP_VERSION: &str = "2.26.8";
+/// Windscribe's apps sign a captcha token with this value (wsnet `signatureToken`).
+const SIGNATURE: &str = "if_you_copy_this_you_might_die_a_painful_death";
+/// `session_type_id` 3 is a desktop session.
+const SESSION_TYPE: &str = "3";
+/// The DNS resolver inside every Windscribe WireGuard tunnel.
+const TUNNEL_DNS: &str = "10.255.255.1";
+/// Largest server list accepted, in bytes.
+const LIST_LIMIT: usize = 4 << 20;
+/// How long the server list and port map are reused.
+const LIST_FOR: Duration = Duration::from_secs(15 * 60);
+/// How long an account's data use is reused before asking again.
+const STATUS_FOR: Duration = Duration::from_secs(60);
+/// How long a server that failed is skipped.
+const FAILED_FOR: Duration = Duration::from_secs(15 * 60);
+const ERR: &str = "Windscribe returned an invalid reply.";
+
+/// The start of the error a connect gets when the free data is used up. The
+/// desktop looks for it to tell the user and to move Automatic elsewhere.
+pub(crate) const OUT_OF_DATA: &str = "Windscribe free data is used up";
+
+/// Service requests (see `control.rs`).
+pub(crate) const ACCOUNT: &str = "windscribe-account";
+pub(crate) const REGIONS: &str = "windscribe-regions";
+pub(crate) const FASTEST: &str = "windscribe-fastest ";
+pub(crate) const SIGNUP: &str = "windscribe-signup";
+pub(crate) const LOGIN: &str = "windscribe-login ";
+pub(crate) const CAPTCHA: &str = "windscribe-captcha ";
+pub(crate) const FORGET: &str = "windscribe-forget";
+
+fn directory() -> PathBuf { crate::sys::path("/usr/local/mustela/state/windscribe") }
+
+// ----- HTTP -----
+
+/// The query or body text for `fields`, as wsnet builds it: the fields sorted
+/// by name (they come from a `std::map`), empty ones left out, then
+/// `platform` and `app_version`, encoded as a URL search string (space as
+/// `+`, only letters, digits and `*-._` left as they are).
+fn form(fields: &[(&str, &str)]) -> String {
+    let encode = |text: &str| text.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => (b as char).to_string(),
+        b' ' => "+".to_owned(),
+        _ => format!("%{b:02X}"),
+    }).collect::<String>();
+    let mut fields: Vec<(&str, &str)> = fields.iter().filter(|(_, value)| !value.is_empty()).copied().collect();
+    fields.sort_by(|a, b| a.0.cmp(b.0));
+    fields.into_iter().chain([("platform", PLATFORM), ("app_version", APP_VERSION)])
+        .map(|(key, value)| format!("{}={}", encode(key), encode(value))).collect::<Vec<_>>().join("&")
+}
+
+/// The `Content-type` wsnet sets for each request it sends: most POSTs say
+/// `text/html` (the server reads the body either way), the sign-up says
+/// nothing (curl's form type), and the port map's GET carries a form type.
+fn content_type(method: &http::Method, endpoint: &str) -> &'static str {
+    match (method.as_str(), endpoint) {
+        ("POST", "Users") => "application/x-www-form-urlencoded",
+        ("POST", _) => "text/html; charset=utf-8",
+        ("GET", "PortMap") => "application/x-www-form-urlencoded",
+        _ => "",
+    }
+}
+
+/// One Windscribe API call. GET and DELETE carry the fields in the query,
+/// POST and PUT in the body. Returns the reply's `data`, or the API's error.
+fn call(method: http::Method, endpoint: &str, bearer: &str, fields: &[(&str, &str)], limit: usize) -> Result<Json, String> {
+    let fields = form(fields);
+    let in_query = matches!(method, http::Method::GET | http::Method::DELETE);
+    let path = if in_query { format!("/{endpoint}?{fields}") } else { format!("/{endpoint}") };
+    let body = if in_query { String::new() } else { fields };
+    let authorization = if bearer.is_empty() { String::new() } else { format!("Bearer {bearer}") };
+    let user_agent = format!("Windscribe/{APP_VERSION} ({PLATFORM})");
+    let content = content_type(&method, endpoint);
+    // The headers curl sends for wsnet, in its order: its own Accept and
+    // Accept-Encoding, then wsnet's list (content type, session token,
+    // user agent). HTTP/2 and a compressed reply, as curl negotiates them.
+    let reply = crate::control_http::request_like_app(HOST, &path, method, &[
+        ("accept", "*/*"), ("accept-encoding", "deflate, gzip"),
+        ("content-type", content), ("authorization", &authorization), ("user-agent", &user_agent),
+    ], &body, limit)?;
+    let parsed = json::parse_bounded(&reply.body, limit)
+        .map_err(|_| format!("Windscribe API returned HTTP {} without a readable reply.", reply.status))?;
+    if let Some(error) = api_error(&parsed) { return Err(error); }
+    match parsed {
+        Json::Object(mut map) => map.remove("data").ok_or_else(|| ERR.to_owned()),
+        _ => Err(ERR.into()),
+    }
+}
+
+fn number(json: &Json, key: &str) -> Option<f64> {
+    match json.get(key) { Some(Json::Number(n)) => Some(*n), _ => None }
+}
+fn text<'a>(json: &'a Json, key: &str) -> &'a str { json.get(key).and_then(Json::text).unwrap_or("") }
+
+/// The user-facing message for an API `errorCode` (see wsnet `SessionStatus`).
+fn api_error(reply: &Json) -> Option<String> {
+    let code = number(reply, "errorCode")?;
+    let detail: String = text(reply, "errorMessage").chars().filter(|c| !c.is_control()).take(200).collect();
+    Some(match code as i64 {
+        701 => {
+            forget_session();
+            "Windscribe signed this account out. Sign in again with your account hash on the VPN page.".into()
+        }
+        702 | 502 => "Windscribe did not accept this account hash. Check it and try again.".into(),
+        703 | 706 => format!("Windscribe disabled this account: {detail}"),
+        707 => "Windscribe is limiting sign-ins from this address. Try again in a few minutes.".into(),
+        708 => "The captcha expired. Try again.".into(),
+        1340 | 1341 => "This Windscribe account uses two-factor authentication, which Mustela VPN does not support yet.".into(),
+        _ if detail.is_empty() => format!("Windscribe API error {code}."),
+        _ => format!("Windscribe: {detail}"),
+    })
+}
+
+// ----- Account -----
+
+/// A hashed-account login: "0x" and 32 lowercase hex digits.
+pub(crate) fn valid_hash(hash: &str) -> bool {
+    hash.len() == 34 && hash.starts_with("0x") && hash[2..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A new random account hash, as Windscribe's apps make one.
+fn new_hash() -> Result<String, String> {
+    let mut bytes = [0u8; 16];
+    crate::sys::random(&mut bytes).map_err(|error| format!("Could not make an account hash: {error}"))?;
+    Ok(format!("0x{}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()))
+}
+
+/// The saved account: its hash and, while signed in, the session token.
+struct Account { hash: String, session: String }
+
+fn load_account() -> Option<Account> {
+    let text = fs::read_to_string(directory().join("account")).ok()?;
+    let mut lines = text.lines();
+    let hash = lines.next()?.trim().to_owned();
+    let session = lines.next().unwrap_or("").trim().to_owned();
+    let session_ok = session.bytes().all(|b| b.is_ascii_graphic()) && session.len() <= 512;
+    (valid_hash(&hash) && session_ok).then_some(Account { hash, session })
+}
+
+fn save_account(account: &Account) -> Result<(), String> {
+    crate::user::write_private(&directory().join("account"), format!("{}\n{}\n", account.hash, account.session).as_bytes())
+}
+
+/// Drops the session but keeps the hash, so signing in again needs no typing.
+fn forget_session() {
+    if let Some(account) = load_account() {
+        let _ = save_account(&Account { hash: account.hash, session: String::new() });
+    }
+    if let Ok(mut status) = STATUS.lock() { *status = None; }
+}
+
+/// A sign-in or sign-up waiting for the user to solve its captcha.
+struct Pending { signup: bool, hash: String, token: String, at: Instant }
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+
+/// `windscribe-signup`: makes a new hashed account. Replies with the captcha
+/// to solve, or, when Windscribe asks for none, with the finished account.
+pub(crate) fn signup() -> Result<String, String> { begin(true, &new_hash()?) }
+
+/// `windscribe-login <hash>`: signs in with an existing account hash, or with
+/// the saved one when `hash` is empty.
+pub(crate) fn login(hash: &str) -> Result<String, String> {
+    let hash = if hash.is_empty() { load_account().map(|account| account.hash).ok_or("Enter your Windscribe account hash.")? }
+        else { hash.to_ascii_lowercase() };
+    if !valid_hash(&hash) { return Err("A Windscribe account hash is 0x followed by 32 letters and digits (0-9, a-f).".into()); }
+    begin(false, &hash)
+}
+
+fn begin(signup: bool, hash: &str) -> Result<String, String> {
+    let endpoint = if signup { "AuthToken/signup" } else { "AuthToken/login" };
+    let data = call(http::Method::POST, endpoint, "", &[("username", hash), ("captcha_type", "ascii")], crate::control_http::LIMIT)?;
+    let token = text(&data, "token");
+    if token.is_empty() || token.len() > 1024 { return Err(ERR.into()); }
+    let Some(captcha) = data.get("captcha") else { return finish(signup, hash, token, "") };
+    let art = text(captcha, "ascii_art");
+    if art.is_empty() {
+        return Err("Windscribe asked for a picture captcha, which Mustela VPN cannot show. Try again in a few minutes.".into());
+    }
+    if let Ok(mut pending) = PENDING.lock() {
+        *pending = Some(Pending { signup, hash: hash.to_owned(), token: token.to_owned(), at: Instant::now() });
+    }
+    Ok(object(&[("captcha", quote(art))]))
+}
+
+/// `windscribe-captcha <solution>`: finishes the waiting sign-in or sign-up.
+pub(crate) fn solve(solution: &str) -> Result<String, String> {
+    let solution = solution.trim();
+    if solution.is_empty() || solution.len() > 64 || solution.chars().any(char::is_control) {
+        return Err("Type the characters shown in the captcha.".into());
+    }
+    let pending = PENDING.lock().ok().and_then(|mut pending| pending.take())
+        .filter(|pending| pending.at.elapsed() < Duration::from_secs(600))
+        .ok_or("The captcha expired. Try again.")?;
+    finish(pending.signup, &pending.hash, &pending.token, solution)
+}
+
+/// Sends the account and the signed captcha token, and saves the session.
+fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<String, String> {
+    let signature = Sha256::digest(format!("{token}{SIGNATURE}").as_bytes())
+        .iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut fields = vec![
+        ("session_type_id", SESSION_TYPE), ("username", hash), ("password", hash),
+        ("secure_token", token), ("secure_token_sig", signature.as_str()), ("captcha_solution", solution),
+    ];
+    // Windscribe treats a signup without `installer` as from an old app.
+    if signup { fields.push(("installer", "none")); }
+    let data = call(http::Method::POST, if signup { "Users" } else { "Session" }, "", &fields, crate::control_http::LIMIT)?;
+    let session = text(&data, "session_auth_hash");
+    if session.is_empty() || session.len() > 512 || !session.bytes().all(|b| b.is_ascii_graphic()) { return Err(ERR.into()); }
+    save_account(&Account { hash: hash.to_owned(), session: session.to_owned() })?;
+    if let Ok(mut status) = STATUS.lock() { *status = parse_status(&data).map(|status| (status, Instant::now())); }
+    let mut reply = vec![("done", "true".to_owned())];
+    // The new hash is shown once, so the user can keep it for other devices.
+    if signup { reply.push(("hash", quote(hash))); }
+    Ok(object(&reply))
+}
+
+/// `windscribe-forget`: signs out and removes the saved account and key.
+pub(crate) fn forget() -> Result<String, String> {
+    if let Some(account) = load_account().filter(|account| !account.session.is_empty()) {
+        // Best effort: the session ends on Windscribe's side too.
+        let _ = call(http::Method::DELETE, "Session", &account.session, &[], crate::control_http::LIMIT);
+    }
+    for file in ["account", "wireguard-key", "wireguard-config"] {
+        match fs::remove_file(directory().join(file)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
+            _ => {}
+        }
+    }
+    if let Ok(mut status) = STATUS.lock() { *status = None; }
+    if let Ok(mut list) = LIST.lock() { *list = None; }
+    Ok(object(&[("done", "true".into())]))
+}
+
+/// The account's data use, as Windscribe's session reports it.
+#[derive(Clone, Debug, PartialEq)]
+struct Status {
+    /// 1 active, 2 out of data, 3 banned.
+    state: i64,
+    premium: bool,
+    used: f64,
+    /// The monthly allowance in bytes, or -1 for unlimited.
+    max: f64,
+    /// The date the allowance last reset (YYYY-MM-DD).
+    last_reset: String,
+}
+
+impl Status {
+    fn out_of_data(&self) -> bool { self.state == 2 || (!self.premium && self.max > 0.0 && self.used >= self.max) }
+}
+
+fn parse_status(data: &Json) -> Option<Status> {
+    let last_reset: String = text(data, "last_reset").chars().take(10).collect();
+    Some(Status {
+        state: number(data, "status")? as i64,
+        premium: number(data, "is_premium") == Some(1.0),
+        used: number(data, "traffic_used")?.max(0.0),
+        max: number(data, "traffic_max")?,
+        last_reset: if last_reset.len() == 10 && last_reset.bytes().all(|b| b.is_ascii_digit() || b == b'-') { last_reset } else { String::new() },
+    })
+}
+
+static STATUS: Mutex<Option<(Status, Instant)>> = Mutex::new(None);
+
+/// The account's data use, at most `STATUS_FOR` old unless `fresh`.
+fn status(account: &Account, fresh: bool) -> Result<Status, String> {
+    if !fresh {
+        if let Some((status, at)) = STATUS.lock().ok().and_then(|status| status.clone()) {
+            if at.elapsed() < STATUS_FOR { return Ok(status); }
+        }
+    }
+    let data = call(http::Method::GET, "Session", &account.session, &[], crate::control_http::LIMIT)?;
+    let status = parse_status(&data).ok_or(ERR)?;
+    if let Ok(mut cached) = STATUS.lock() { *cached = Some((status.clone(), Instant::now())); }
+    Ok(status)
+}
+
+/// The cached data use, without asking Windscribe.
+fn cached_status() -> Option<Status> { STATUS.lock().ok()?.as_ref().map(|(status, _)| status.clone()) }
+
+/// The date a free allowance resets: a month after its last reset.
+fn reset_date(last_reset: &str) -> Option<String> {
+    let mut parts = last_reset.split('-').map(|part| part.parse::<u32>().ok());
+    let (year, month, day) = (parts.next()??, parts.next()??, parts.next()??);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) { return None; }
+    let (year, month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    // A reset on the 31st falls on the last day of a shorter month.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month { 2 if leap => 29, 2 => 28, 4 | 6 | 9 | 11 => 30, _ => 31 };
+    Some(format!("{year:04}-{month:02}-{:02}", day.min(last)))
+}
+
+/// Why `status` keeps this account from connecting, if it does.
+fn blocked(status: &Status) -> Option<String> {
+    if status.state == 3 { return Some("Windscribe has disabled this account.".into()); }
+    if !status.out_of_data() { return None; }
+    let reset = reset_date(&status.last_reset).map_or_else(String::new, |date| format!(" It resets on {date}."));
+    Some(format!("{OUT_OF_DATA} for this month.{reset} Confirm an email address on the account at windscribe.com for more \
+        free data, or choose another provider."))
+}
+
+/// `windscribe-account`: whether an account is saved, whether it is signed
+/// in, and its data use, as JSON for the desktop.
+pub(crate) fn account_summary() -> Result<String, String> {
+    let Some(account) = load_account() else { return Ok(object(&[("account", "false".into())])) };
+    let hint = format!("{}…{}", &account.hash[..6], &account.hash[30..]);
+    let mut fields = vec![("account", "true".to_owned()), ("hint", quote(&hint))];
+    if account.session.is_empty() {
+        fields.push(("signed_in", "false".into()));
+        return Ok(object(&fields));
+    }
+    match status(&account, false) {
+        Ok(status) => {
+            fields.extend([
+                ("signed_in", "true".to_owned()), ("premium", status.premium.to_string()),
+                ("used", format!("{:.0}", status.used)), ("max", format!("{:.0}", status.max)),
+                ("out_of_data", status.out_of_data().to_string()),
+                ("reset", quote(&reset_date(&status.last_reset).unwrap_or_default())),
+            ]);
+            if let Some(reason) = blocked(&status) { fields.push(("blocked", quote(&reason))); }
+        }
+        // Signed out on Windscribe's side: `api_error` already dropped the session.
+        Err(_) if load_account().is_some_and(|account| account.session.is_empty()) => fields.push(("signed_in", "false".into())),
+        Err(error) => { fields.push(("signed_in", "true".into())); fields.push(("error", quote(&error))); }
+    }
+    Ok(object(&fields))
+}
+
+/// The signed-in account, or why there is none.
+fn signed_in() -> Result<Account, String> {
+    let account = load_account().ok_or("Create a Windscribe account, or add your account hash, on the VPN page first.")?;
+    if account.session.is_empty() { return Err("Sign in to Windscribe again on the VPN page.".into()); }
+    Ok(account)
+}
+
+// ----- Servers -----
+
+/// One Windscribe server a free account can use.
+#[derive(Clone, Debug, PartialEq)]
+struct Server {
+    host: String,
+    /// The WireGuard endpoint and the TCP address timed for it.
+    endpoint: SocketAddr,
+    probe: SocketAddr,
+    /// The datacenter's WireGuard key.
+    public: String,
+    country: String,
+    load: f64,
+}
+
+/// The server list and port map for the signed-in account.
+static LIST: Mutex<Option<(Vec<Server>, Instant)>> = Mutex::new(None);
+static FAILED: Mutex<Vec<(String, Instant)>> = Mutex::new(Vec::new());
+static LAST_PICK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Which address of a server a protocol uses ("ip", "ip2" or "ip3") and its
+/// first port, from the port map's entry headed `heading`.
+fn port_entry<'a>(portmap: &'a Json, heading: &str) -> Option<(&'a str, u16)> {
+    portmap.get("portmap")?.array()?.iter().find(|entry| text(entry, "heading").eq_ignore_ascii_case(heading)).and_then(|entry| {
+        let port = entry.get("ports")?.array()?.iter().find_map(|port| match port {
+            Json::String(port) => port.parse::<u16>().ok(),
+            Json::Number(port) if (1.0..=65535.0).contains(port) => Some(*port as u16),
+            _ => None,
+        })?;
+        Some((text(entry, "use"), port))
+    })
+}
+
+/// Free servers from `/Inventory/locations` and `/Inventory/servers`, with
+/// the WireGuard and TCP entries the port map names.
+fn servers_from(locations: &Json, servers: &Json, portmap: &Json) -> Vec<Server> {
+    let (wg_use, wg_port) = port_entry(portmap, "wireguard").unwrap_or(("ip3", 443));
+    let (tcp_use, tcp_port) = port_entry(portmap, "tcp").unwrap_or(("ip2", 443));
+    // Datacenter id → (country, WireGuard key).
+    let mut datacenters: Vec<(f64, String, String)> = Vec::new();
+    for location in locations.get("locations").and_then(Json::array).unwrap_or_default() {
+        let country = crate::auto::iso(text(location, "country_code"));
+        if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_lowercase()) { continue; }
+        for dc in location.get("datacenters").and_then(Json::array).unwrap_or_default() {
+            let (Some(id), key) = (number(dc, "id"), text(dc, "wg_pubkey")) else { continue };
+            // Premium-only and retired datacenters are not for a free account.
+            if number(dc, "premium").is_some_and(|p| p != 0.0) || number(dc, "status") == Some(0.0) || !valid_key(key) { continue; }
+            datacenters.push((id, country.clone(), key.to_owned()));
+        }
+    }
+    let address = |server: &Json, field: &str| text(server, if matches!(field, "ip" | "ip2" | "ip3") { field } else { "ip3" })
+        .parse::<Ipv4Addr>().ok().filter(|ip| !ip.is_private() && !ip.is_loopback() && !ip.is_unspecified());
+    let mut found = Vec::new();
+    for server in servers.get("servers").and_then(Json::array).unwrap_or_default() {
+        if number(server, "fd") == Some(1.0) { continue; }
+        let Some((_, country, public)) = number(server, "dc_id").and_then(|dc| datacenters.iter().find(|known| known.0 == dc)) else { continue };
+        let (Some(wg), Some(tcp)) = (address(server, wg_use), address(server, tcp_use).or_else(|| address(server, "ip"))) else { continue };
+        let host: String = text(server, "host").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-')).take(80).collect();
+        found.push(Server {
+            host: if host.is_empty() { wg.to_string() } else { host },
+            endpoint: SocketAddr::from((wg, wg_port)), probe: SocketAddr::from((tcp, tcp_port)),
+            public: public.clone(), country: country.clone(),
+            load: number(server, "net_load").filter(|load| (0.0..=100.0).contains(load)).unwrap_or(50.0),
+        });
+    }
+    found
+}
+
+fn valid_key(key: &str) -> bool {
+    key.len() == 44 && key.ends_with('=')
+        && key.as_bytes()[..43].iter().all(|c| c.is_ascii_alphanumeric() || b"+/".contains(c))
+}
+
+/// The account's servers, from memory when recent.
+fn server_list(account: &Account, fresh: bool) -> Result<Vec<Server>, String> {
+    if !fresh {
+        if let Some((list, at)) = LIST.lock().ok().and_then(|list| list.clone()) {
+            if at.elapsed() < LIST_FOR { return Ok(list); }
+        }
+    }
+    let start = Instant::now();
+    let session = account.session.as_str();
+    let locations = call(http::Method::GET, "Inventory/locations", session, &[], LIST_LIMIT)?;
+    let servers = call(http::Method::GET, "Inventory/servers", session, &[], LIST_LIMIT)?;
+    let portmap = call(http::Method::GET, "PortMap", session, &[("version", "6")], crate::control_http::LIMIT)?;
+    crate::timing("Windscribe server list", start);
+    let list = servers_from(&locations, &servers, &portmap);
+    if list.is_empty() { return Err("Windscribe listed no servers this account can use.".into()); }
+    if let Ok(mut cached) = LIST.lock() { *cached = Some((list.clone(), Instant::now())); }
+    Ok(list)
+}
+
+/// The list in memory, without asking Windscribe.
+fn cached_list() -> Option<Vec<Server>> { LIST.lock().ok()?.as_ref().map(|(list, _)| list.clone()) }
+
+fn recently_failed(host: &str) -> bool {
+    FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, at)| known == host && at.elapsed() < FAILED_FOR))
+}
+
+/// The servers in `region` ("auto" for any), leaving out ones that just
+/// failed unless no others are left.
+fn candidates(list: &[Server], region: &str) -> Vec<Server> {
+    let mut servers: Vec<Server> = list.iter().filter(|server| region == "auto" || server.country == region).cloned().collect();
+    if servers.iter().any(|server| !recently_failed(&server.host)) { servers.retain(|server| !recently_failed(&server.host)); }
+    servers
+}
+
+/// Each server as `crate::fastest` times it: a busy server counts for more.
+fn timing(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
+    servers.iter().map(|server| crate::fastest::Candidate {
+        probe: server.probe, group: server.country.clone(), place: crate::fastest::country_place(&server.country),
+        factor: 1.0 + server.load / 200.0,
+    }).collect()
+}
+
+/// `windscribe-regions`: the countries the account's servers are in.
+pub(crate) fn regions() -> Result<String, String> {
+    let Ok(account) = signed_in() else { return Ok(object(&[("ok", "true".into()), ("regions", "[]".into())])) };
+    let list = server_list(&account, false)?;
+    let mut countries: Vec<String> = list.iter().map(|server| server.country.clone()).collect();
+    countries.sort_unstable();
+    countries.dedup();
+    let mut named: Vec<(String, String)> = countries.into_iter().map(|code| { let name = crate::proton::country_title(&code); (code, name) }).collect();
+    named.sort_by(|a, b| a.1.cmp(&b.1));
+    let rows = named.iter().map(|(code, name)| object(&[("id", quote(code)), ("name", quote(name))])).collect::<Vec<_>>().join(",");
+    Ok(object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
+}
+
+/// `windscribe-fastest <region> <probe 0|1>`: Automatic's Windscribe offer, or
+/// `{"none":true}` when there is no signed-in account with data left, or the
+/// server list is not in memory yet (it is then fetched in the background).
+pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
+    let (region, probe) = request.split_once(' ').ok_or("Invalid Windscribe comparison request.")?;
+    if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Windscribe comparison request.".into()) };
+    let none = || Ok(object(&[("none", "true".into())]));
+    let Ok(account) = signed_in() else { return none() };
+    // Data use and the list come from the last connect or page visit; without
+    // them, fetch both in the background for the next comparison.
+    let (Some(status), Some(list)) = (cached_status(), cached_list()) else { warm(account); return none() };
+    if blocked(&status).is_some() { return none(); }
+    let servers = candidates(&list, region);
+    let Some(best) = crate::fastest::best(&timing(&servers), probe) else { return none() };
+    let server = &servers[best.index];
+    Ok(object(&[
+        ("cost", best.cost_ms.map_or_else(|| "null".into(), |cost| format!("{cost:.3}"))),
+        ("measured", best.time.is_some().to_string()),
+        ("country", quote(&server.country)),
+        ("detail", quote(&format!("{} {} load {:.0}%", server.host, server.country.to_ascii_uppercase(), server.load))),
+    ]))
+}
+
+/// Fetches data use and the server list in the background, once at a time.
+fn warm(account: Account) {
+    static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if crate::kill_switch::armed() || WARMING.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    std::thread::spawn(move || {
+        if let Err(error) = status(&account, false).and_then(|_| server_list(&account, false)) {
+            eprintln!("Mustela VPN Windscribe: background refresh failed: {error}");
+        }
+        WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+}
+
+// ----- WireGuard -----
+
+/// The account's WireGuard key, made once and kept: Windscribe limits how
+/// many keys an account registers.
+fn key_pair() -> Result<(String, String), String> {
+    let path = directory().join("wireguard-key");
+    let saved = fs::read_to_string(&path).ok().and_then(|text| STANDARD.decode(text.trim()).ok())
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    let secret = match saved {
+        Some(secret) => secret,
+        None => {
+            let mut secret = [0u8; 32];
+            crate::sys::random(&mut secret).map_err(|error| format!("Could not make a WireGuard key: {error}"))?;
+            secret[0] &= 248;
+            secret[31] = (secret[31] & 127) | 64;
+            crate::user::write_private(&path, STANDARD.encode(secret).as_bytes())?;
+            let _ = fs::remove_file(directory().join("wireguard-config"));
+            secret
+        }
+    };
+    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
+    Ok((STANDARD.encode(secret), STANDARD.encode(public)))
+}
+
+/// What `WgConfigs/init` gives a key: the preshared key and the client's
+/// IPv4 and IPv6 address ranges.
+#[derive(Debug, PartialEq)]
+struct Registration { preshared: String, cidr4: String, cidr6: String }
+
+/// Registers the key with the account, or reuses the registration saved
+/// within the last day unless `fresh`.
+fn register(account: &Account, public: &str, fresh: bool) -> Result<Registration, String> {
+    let path = directory().join("wireguard-config");
+    let young = fs::metadata(&path).and_then(|meta| meta.modified()).ok()
+        .and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86_400));
+    if !fresh && young {
+        if let Some(saved) = fs::read_to_string(&path).ok().and_then(|text| {
+            let mut lines = text.lines().map(str::to_owned);
+            let (key, preshared, cidr4, cidr6) = (lines.next()?, lines.next()?, lines.next()?, lines.next().unwrap_or_default());
+            (key == public).then_some(Registration { preshared, cidr4, cidr6 })
+        }) { return Ok(saved); }
+    }
+    let attempt = |force: bool| call(http::Method::POST, "WgConfigs/init", &account.session,
+        &[("wg_pubkey", public), ("force_init", if force { "1" } else { "" })], crate::control_http::LIMIT);
+    let data = match attempt(false) {
+        Ok(data) => data,
+        // 1310: try again. 1313: the account has too many keys, so replace the oldest.
+        Err(error) if error.contains("1310") => attempt(false)?,
+        Err(error) if error.contains("1313") || error.to_ascii_lowercase().contains("key limit") => attempt(true)?,
+        Err(error) => return Err(error),
+    };
+    let config = data.get("config").ok_or(ERR)?;
+    let preshared = text(config, "PresharedKey");
+    let first = |key: &str| config.get(key).and_then(Json::array).and_then(|list| list.first())
+        .and_then(Json::text).unwrap_or("").to_owned();
+    let registration = Registration { preshared: preshared.to_owned(), cidr4: first("HashedCIDR"), cidr6: first("HashedCIDRv6") };
+    if !valid_key(&registration.preshared) || registration.cidr4.is_empty() { return Err(ERR.into()); }
+    crate::user::write_private(&path, format!("{public}\n{}\n{}\n{}\n", registration.preshared, registration.cidr4, registration.cidr6).as_bytes())?;
+    Ok(registration)
+}
+
+/// The client's IPv4 address: the range's network bits, and the host bits
+/// from the first four bytes of SHA-256(public key) (Windscribe's
+/// `generateClientAddress`).
+fn client_ipv4(cidr: &str, public: &[u8]) -> Option<Ipv4Addr> {
+    let (network, prefix) = cidr.split_once('/')?;
+    let (network, prefix) = (network.parse::<Ipv4Addr>().ok()?, prefix.parse::<u32>().ok().filter(|p| *p <= 32)?);
+    let hash = Sha256::digest(public);
+    let host_mask = if prefix == 0 { u32::MAX } else { (1u32 << (32 - prefix)).wrapping_sub(1) };
+    let value = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]);
+    Some(Ipv4Addr::from((u32::from(network) & !host_mask) | (value & host_mask)))
+}
+
+/// The client's IPv6 address: the range's network bits, and the host bits
+/// from SHA-256(public key) in order (`generateClientIpv6Address`).
+fn client_ipv6(cidr: &str, public: &[u8]) -> Option<Ipv6Addr> {
+    let (network, prefix) = cidr.split_once('/')?;
+    let (network, prefix) = (network.parse::<Ipv6Addr>().ok()?, prefix.parse::<usize>().ok().filter(|p| *p <= 128)?);
+    let hash = Sha256::digest(public);
+    let mut bytes = network.octets();
+    for bit in prefix..128 {
+        let source = bit - prefix;
+        let set = source < 256 && hash[source / 8] & (1 << (7 - source % 8)) != 0;
+        if set { bytes[bit / 8] |= 1 << (7 - bit % 8); } else { bytes[bit / 8] &= !(1 << (7 - bit % 8)); }
+    }
+    Some(Ipv6Addr::from(bytes))
+}
+
+/// Without an IPv6 range, the tunnel still takes all IPv6 (so none leaks
+/// outside it) on this unique local address, and the service refuses IPv6 in
+/// the tunnel once nothing answers (see `gota::refuse_dead_ipv6`).
+const NO_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd6d, 0x7573, 0x7465, 0x6c61, 0, 0, 0, 2);
+
+fn profile(secret: &str, public: &str, registration: &Registration, server: &Server) -> Result<String, String> {
+    let public_bytes = STANDARD.decode(public).map_err(|_| ERR)?;
+    let ipv4 = client_ipv4(&registration.cidr4, &public_bytes).ok_or(ERR)?;
+    let ipv6 = client_ipv6(&registration.cidr6, &public_bytes).unwrap_or(NO_IPV6);
+    Ok(format!("[Interface]\nPrivateKey = {secret}\nAddress = {ipv4}/32, {ipv6}/128\nDNS = {TUNNEL_DNS}\n\
+        [Peer]\nPublicKey = {}\nPresharedKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {}\n",
+        server.public, registration.preshared, server.endpoint))
+}
+
+/// A WireGuard profile for the signed-in account on the fastest free server
+/// in `region` ("auto" for any). `another` skips the server handed out last.
+pub(crate) fn enroll(region: &str, another: bool) -> Result<String, String> {
+    if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    let account = signed_in()?;
+    if another {
+        if let Some(last) = LAST_PICK.lock().ok().and_then(|mut last| last.take()) {
+            if let Ok(mut failed) = FAILED.lock() {
+                failed.retain(|(host, at)| *host != last && at.elapsed() < FAILED_FOR);
+                failed.push((last, Instant::now()));
+            }
+        }
+    }
+    let start = Instant::now();
+    let status = status(&account, true)?;
+    if let Some(reason) = blocked(&status) { return Err(reason); }
+    let list = server_list(&account, false)?;
+    let mut servers = candidates(&list, region);
+    if servers.is_empty() {
+        return Err(if region == "auto" { "Windscribe has no server available right now.".into() }
+            else { "Windscribe has no free server in that region. Choose another region.".into() });
+    }
+    let ranked = crate::fastest::order(&timing(&servers), crate::fastest::can_probe(false));
+    let (index, time) = ranked.first().copied().ok_or(ERR)?;
+    let server = servers.swap_remove(index);
+    crate::diagnostic("INFO", &format!("Windscribe chose {} ({}, load {:.0}%{}).", server.host, server.country.to_ascii_uppercase(),
+        server.load, time.map_or_else(|| ", not timed".to_owned(), |t| format!(", {} ms", t.as_millis()))));
+    if let Ok(mut last) = LAST_PICK.lock() { *last = Some(server.host.clone()); }
+    let (secret, public) = key_pair()?;
+    let registration = register(&account, &public, another)?;
+    let config = profile(&secret, &public, &registration, &server)?;
+    crate::timing("Windscribe setup", start);
+    Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hashes_match_the_apps_format() {
+        assert!(valid_hash("0x0123456789abcdef0123456789abcdef"));
+        assert!(!valid_hash("0x0123456789ABCDEF0123456789abcdef"));
+        assert!(!valid_hash("0123456789abcdef0123456789abcdef"));
+        assert!(!valid_hash("0x0123456789abcdef0123456789abcde"));
+        assert!(valid_hash(&new_hash().unwrap()));
+    }
+
+    #[test]
+    fn form_fields_are_sorted_encoded_and_empty_ones_left_out() {
+        let body = form(&[("username", "0xab"), ("email", ""), ("captcha_solution", "a b&c~")]);
+        assert_eq!(body, format!("captcha_solution=a+b%26c%7E&username=0xab&platform={PLATFORM}&app_version={APP_VERSION}"));
+    }
+
+    #[test]
+    fn client_addresses_follow_the_public_key() {
+        let public = [7u8; 32];
+        let hash = Sha256::digest(public);
+        let ipv4 = client_ipv4("100.64.0.0/10", &public).unwrap();
+        let host = u32::from_be_bytes([hash[0], hash[1], hash[2], hash[3]]) & 0x003f_ffff;
+        assert_eq!(u32::from(ipv4), 0x6440_0000 | host);
+        assert!(client_ipv4("100.64.0.0/33", &public).is_none());
+        let ipv6 = client_ipv6("fd00:1::/64", &public).unwrap();
+        assert_eq!(&ipv6.octets()[..8], &[0xfd, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(&ipv6.octets()[8..], &hash[..8]);
+    }
+
+    #[test]
+    fn data_cap_blocks_connecting_and_names_the_reset() {
+        let status = Status { state: 2, premium: false, used: 2.0e9, max: 2.0e9, last_reset: "2026-12-04".into() };
+        let reason = blocked(&status).unwrap();
+        assert!(reason.starts_with(OUT_OF_DATA) && reason.contains("resets on 2027-01-04"));
+        assert_eq!(reset_date("2026-05-31").as_deref(), Some("2026-06-30"));
+        assert_eq!(reset_date("2028-01-31").as_deref(), Some("2028-02-29"));
+        assert_eq!(reset_date("bad"), None);
+        assert!(blocked(&Status { state: 1, used: 1.0e9, ..status.clone() }).is_none());
+        assert!(blocked(&Status { state: 1, premium: true, max: -1.0, ..status.clone() }).is_none());
+        assert!(blocked(&Status { state: 3, ..status }).unwrap().contains("disabled"));
+    }
+
+    #[test]
+    fn free_servers_take_their_ports_from_the_port_map() {
+        let locations = json::parse(r#"{"locations":[{"id":1,"name":"US East","country_code":"US","short_name":"US","datacenters":[
+            {"id":10,"city":"NY","nick":"x","iata":"JFK","status":1,"p2p":1,"premium":0,"wg_pubkey":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","wg_endpoint":"","ovpn_x509":"","link_speed":1000},
+            {"id":11,"city":"DC","nick":"y","iata":"IAD","status":1,"p2p":1,"premium":1,"wg_pubkey":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=","wg_endpoint":"","ovpn_x509":"","link_speed":1000}]},
+            {"id":2,"name":"UK","country_code":"GB","short_name":"GB","datacenters":[
+            {"id":20,"city":"London","nick":"z","iata":"LHR","status":1,"p2p":1,"premium":0,"wg_pubkey":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=","wg_endpoint":"","ovpn_x509":"","link_speed":1000}]}]}"#).unwrap();
+        let servers = json::parse(r#"{"servers":[
+            {"id":1,"host":"us-east-1.windscribe.com","ip":"198.51.100.1","ip2":"198.51.100.2","ip3":"198.51.100.3","dc_id":10,"net_load":20},
+            {"id":2,"host":"us-dc-1.windscribe.com","ip":"198.51.100.4","ip2":"198.51.100.5","ip3":"198.51.100.6","dc_id":11,"net_load":20},
+            {"id":3,"host":"gb-1.windscribe.com","ip":"203.0.113.1","ip2":"203.0.113.2","ip3":"203.0.113.3","dc_id":20,"net_load":80,"fd":1}],"revision":5}"#).unwrap();
+        let portmap = json::parse(r#"{"portmap":[{"heading":"wireguard","use":"ip3","ports":["443","80"]},{"heading":"tcp","use":"ip2","ports":["1194"]}]}"#).unwrap();
+        let list = servers_from(&locations, &servers, &portmap);
+        assert_eq!(list.len(), 1, "premium-only and force-disconnected servers are left out");
+        assert_eq!(list[0].endpoint, "198.51.100.3:443".parse::<SocketAddr>().unwrap());
+        assert_eq!(list[0].probe, "198.51.100.2:1194".parse::<SocketAddr>().unwrap());
+        assert_eq!(list[0].country, "us");
+        assert_eq!(candidates(&list, "gb"), Vec::new());
+    }
+
+    #[test]
+    fn profiles_pass_the_wireguard_check_with_or_without_ipv6() {
+        let (secret, public) = (STANDARD.encode([1u8; 32]), STANDARD.encode([2u8; 32]));
+        let server = Server { host: "x".into(), endpoint: "198.51.100.3:443".parse().unwrap(), probe: "198.51.100.2:443".parse().unwrap(),
+            public: STANDARD.encode([3u8; 32]), country: "us".into(), load: 0.0 };
+        let mut registration = Registration { preshared: STANDARD.encode([4u8; 32]), cidr4: "100.64.0.0/10".into(), cidr6: "fd00:1::/64".into() };
+        assert!(crate::wireguard::validate(&profile(&secret, &public, &registration, &server).unwrap()).is_ok());
+        registration.cidr6.clear();
+        let config = profile(&secret, &public, &registration, &server).unwrap();
+        assert!(config.contains(&NO_IPV6.to_string()) && crate::wireguard::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn api_errors_read_as_sentences() {
+        let error = |code: i64| api_error(&json::parse(&format!(r#"{{"errorCode":{code},"errorMessage":"x"}}"#)).unwrap()).unwrap();
+        assert!(error(707).contains("Try again"));
+        assert!(error(702).contains("account hash"));
+        assert!(api_error(&json::parse(r#"{"data":{}}"#).unwrap()).is_none());
+    }
+}

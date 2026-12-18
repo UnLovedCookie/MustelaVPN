@@ -14,6 +14,7 @@ impl App {
             if id == "riseup" { self.refresh_regions(); }
             if id == "vpngate" { self.refresh_vpngate_regions(); }
             if id == "proton" { self.refresh_proton_regions(); }
+            if id == "windscribe" { self.refresh_windscribe(true); self.refresh_windscribe_regions(); }
             if id == AUTO { self.refresh_auto_regions(); }
             if self.active_provider.is_empty() {
                 let state = state_of(&self.latest, self.provider());
@@ -142,6 +143,7 @@ impl App {
         self.stealth_fallback = false;
         self.proton_retries = 0;
         self.proton_dns_retried = false;
+        self.windscribe_retries = 0;
         let state = state_of(&self.latest, &pick.provider);
         self.auto_pick = Some(pick);
         if self.active_provider.is_empty() { self.vpn_state = if state.is_empty() { "disconnected".into() } else { state }; }
@@ -152,6 +154,7 @@ impl App {
     pub(super) fn begin_connect(&mut self) {
         if self.using_masque() { self.request_vpn(false); return; }
         if self.provider() == "proton" { self.start_proton_guest(); return; }
+        if self.provider() == "windscribe" { self.start_windscribe(false); return; }
         if self.provider() == "warp" && self.vpn_state == "needs_setup" {
             self.enrolling_warp = true;
             self.run("warp_enroll", "", "");

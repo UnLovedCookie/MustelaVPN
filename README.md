@@ -12,6 +12,7 @@
 | Riseup VPN | OpenVPN UDP or TCP | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
 | Cloudflare WARP | WireGuard or MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. |
 | Proton VPN | WireGuard or Stealth | Connect as a Proton guest with no account, on Proton's free servers. **Stealth** carries WireGuard over TLS, so it looks like ordinary HTTPS to a network filter. You can also import a WireGuard profile from your own Proton account in **VPN Settings**. |
+| Windscribe | WireGuard | The first time you choose Windscribe, Mustela VPN creates an anonymous **hashed account** for you: a random hash is the whole login, with no email or username. Windscribe asks you to solve one short text captcha, and Mustela VPN shows the hash once so you can keep a copy. The free plan includes 2 GB a month. When it is used up, Mustela VPN says so and when it resets, and **Automatic** picks another provider. You can also sign in with a hash you already have (right-click the account button). |
 | VPN Gate | OpenVPN UDP or TCP | Choose a region from VPN Gate's live server list. Servers are run by volunteers, not a company, so they are **not private**: the operator can see traffic that is not encrypted end to end, and the VPN Gate project keeps connection logs for 3 months. |
 
 Every provider has the same options: **VPN region**, **VPN protocol** and **Route through**, all **Automatic** or **Direct** by default.
@@ -130,7 +131,7 @@ If you downloaded the script, run `.\install.ps1 -Uninstall`. Both commands open
 | Directory | Contents |
 | --- | --- |
 | `$XDG_DATA_HOME/mustela` (usually `~/.local/share/mustela`) | Desktop settings, logs, public provider cache and the extracted AppImage cache |
-| `/usr/local/mustela` | Service executable, libraries and unit. The root-only `state/` directory holds WARP WireGuard and MASQUE identities, Proton profiles, Riseup credentials, Tor state and firewall preferences. |
+| `/usr/local/mustela` | Service executable, libraries and unit. The root-only `state/` directory holds WARP WireGuard and MASQUE identities, Proton profiles, the Windscribe account hash and WireGuard key, Riseup credentials, Tor state and firewall preferences. |
 
 systemd links to the service unit. Sockets, status and the active DNS configuration live under `/run` until reboot.
 

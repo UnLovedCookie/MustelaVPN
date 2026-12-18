@@ -110,7 +110,11 @@ fn app_request(call: &AppCall, http2: bool) -> Result<Request<Full<Bytes>>, Stri
         builder.uri(&call.path).header(header::HOST, &call.host)
     };
     for (name, value) in &call.headers { builder = builder.header(name, value); }
-    builder = builder.header(header::ACCEPT_ENCODING, "gzip");
+    // OkHttp adds gzip after the app's headers; an app whose client sends its
+    // own (curl, earlier in its order) names it in `headers` instead.
+    if !call.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding")) {
+        builder = builder.header(header::ACCEPT_ENCODING, "gzip");
+    }
     if !http2 { builder = builder.header(header::CONNECTION, "close"); }
     builder.body(Full::new(Bytes::copy_from_slice(call.body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.".to_owned())
@@ -135,13 +139,26 @@ async fn app_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Re
         (sender.send_request(request).await.map_err(|_| "HTTPS request failed")?, driver)
     };
     let status = response.status().as_u16();
-    let gzipped = response.headers().get(header::CONTENT_ENCODING)
-        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let encoding = response.headers().get(header::CONTENT_ENCODING).map(|value| value.as_bytes().to_ascii_lowercase());
     let bytes = Limited::new(response.into_body(), limit).collect().await
         .map_err(|_| "Invalid or oversized HTTPS response")?.to_bytes();
-    let bytes = if gzipped { gunzip(&bytes, limit)? } else { bytes.to_vec() };
+    let bytes = match encoding.as_deref() {
+        Some(b"gzip") => gunzip(&bytes, limit)?,
+        Some(b"deflate") => inflate(&bytes, limit)?,
+        _ => bytes.to_vec(),
+    };
     let body = String::from_utf8(bytes).map_err(|_| "HTTPS response was not UTF-8")?;
     Ok(Reply { status, body })
+}
+
+/// Unpack a `deflate` (zlib) body of up to `limit` bytes once unpacked.
+fn inflate(packed: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    flate2::read::ZlibDecoder::new(packed).take(limit as u64 + 1).read_to_end(&mut body)
+        .map_err(|_| "Invalid deflated HTTPS response")?;
+    if body.len() > limit { return Err("Invalid or oversized HTTPS response".into()); }
+    Ok(body)
 }
 
 /// Unpack a gzipped body of up to `limit` bytes once unpacked.
