@@ -405,8 +405,12 @@ static LAST_PICK: Mutex<Option<String>> = Mutex::new(None);
 
 /// Which address of a server a protocol uses ("ip", "ip2" or "ip3") and its
 /// first port, from the port map's entry headed `heading`.
-fn port_entry<'a>(portmap: &'a Json, heading: &str) -> Option<(&'a str, u16)> {
-    portmap.get("portmap")?.array()?.iter().find(|entry| text(entry, "heading").eq_ignore_ascii_case(heading)).and_then(|entry| {
+fn port_entry<'a>(portmap: &'a Json, names: &[&str]) -> Option<(&'a str, u16)> {
+    // The desktop app reads `heading` ("WireGuard", "TCP"); the reply also
+    // carries a short `protocol` ("wg", "tcp"), so either names the entry.
+    let named = |entry: &Json| ["heading", "protocol"].iter()
+        .any(|field| names.iter().any(|name| text(entry, field).eq_ignore_ascii_case(name)));
+    portmap.get("portmap")?.array()?.iter().find(|entry| named(entry)).and_then(|entry| {
         let port = entry.get("ports")?.array()?.iter().find_map(|port| match port {
             Json::String(port) => port.parse::<u16>().ok(),
             Json::Number(port) if (1.0..=65535.0).contains(port) => Some(*port as u16),
@@ -419,8 +423,8 @@ fn port_entry<'a>(portmap: &'a Json, heading: &str) -> Option<(&'a str, u16)> {
 /// Free servers from `/Inventory/locations` and `/Inventory/servers`, with
 /// the WireGuard and TCP entries the port map names.
 fn servers_from(locations: &Json, servers: &Json, portmap: &Json) -> Vec<Server> {
-    let (wg_use, wg_port) = port_entry(portmap, "wireguard").unwrap_or(("ip3", 443));
-    let (tcp_use, tcp_port) = port_entry(portmap, "tcp").unwrap_or(("ip2", 443));
+    let (wg_use, wg_port) = port_entry(portmap, &["wireguard", "wg"]).unwrap_or(("ip3", 443));
+    let (tcp_use, tcp_port) = port_entry(portmap, &["tcp"]).unwrap_or(("ip2", 443));
     // Datacenter id → (country, WireGuard key).
     let mut datacenters: Vec<(f64, String, String)> = Vec::new();
     for location in locations.get("locations").and_then(Json::array).unwrap_or_default() {
@@ -745,6 +749,8 @@ mod tests {
             {"id":3,"host":"gb-1.windscribe.com","ip":"203.0.113.1","ip2":"203.0.113.2","ip3":"203.0.113.3","dc_id":20,"net_load":80,"fd":1}],"revision":5}"#).unwrap();
         let portmap = json::parse(r#"{"portmap":[{"heading":"wireguard","use":"ip3","ports":["443","80"]},{"heading":"tcp","use":"ip2","ports":["1194"]}]}"#).unwrap();
         let list = servers_from(&locations, &servers, &portmap);
+        let short = json::parse(r#"{"portmap":[{"protocol":"wg","use":"ip3","ports":["53"]}]}"#).unwrap();
+        assert_eq!(port_entry(&short, &["wireguard", "wg"]), Some(("ip3", 53)));
         assert_eq!(list.len(), 1, "premium-only and force-disconnected servers are left out");
         assert_eq!(list[0].endpoint, "198.51.100.3:443".parse::<SocketAddr>().unwrap());
         assert_eq!(list[0].probe, "198.51.100.2:1194".parse::<SocketAddr>().unwrap());
