@@ -137,12 +137,13 @@ enum Event {
 
 /// The protocol to fall back to when the chosen one stops working: the
 /// fastest of the other kind (UDP or TCP) measured for the same resolver.
-/// Before the benchmark has finished, a UDP protocol falls back to HTTP/2.
+/// Without one, DoH2, or DoT for DoH2 itself (another port, so it still
+/// helps when one is blocked).
 fn alternate_for(primary: &Upstream, measured: &[(Arc<Upstream>, f64)]) -> Option<ProtocolKind> {
     measured.iter()
         .filter(|(upstream, _)| upstream.resolver().id == primary.resolver().id && upstream.primary().udp() != primary.primary().udp())
         .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(upstream, _)| upstream.primary())
-        .or_else(|| primary.primary().udp().then_some(ProtocolKind::H2))
+        .or(Some(if primary.primary() == ProtocolKind::H2 { ProtocolKind::Dot } else { ProtocolKind::H2 }))
 }
 
 /// DNS configurations in display order, with each provider's default first.
@@ -395,7 +396,7 @@ impl Forwarder {
     pub(crate) fn select(&self, device: &'static str, mode: &str) -> Result<UpstreamStatus, String> {
         self.excluded.lock().unwrap().clear();
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.select_from(device, mode, &[], generation)
+        self.select_from(device, mode, &[], generation, crate::openvpn::active().is_none())
     }
 
     /// Compares resolvers again for a stalled Automatic DNS selection. A
@@ -411,8 +412,9 @@ impl Forwarder {
         if let Some(resolver) = refusing {
             if !excluded.contains(&resolver) { excluded.push(resolver); }
         }
-        let result = match self.select_from(device, mode, &excluded, generation) {
-            Err(error) if error == NO_CANDIDATES => { excluded.clear(); self.select_from(device, mode, &[], generation) }
+        let ipv6 = crate::openvpn::active().is_none();
+        let result = match self.select_from(device, mode, &excluded, generation, ipv6) {
+            Err(error) if error == NO_CANDIDATES => { excluded.clear(); self.select_from(device, mode, &[], generation, ipv6) }
             result => result,
         };
         *self.excluded.lock().unwrap() = excluded;
@@ -423,9 +425,9 @@ impl Forwarder {
     /// The first pair to answer is installed at once, so DNS works while the
     /// rest are timed; the fastest pair then replaces it, keeping its warmed
     /// connection, unless the selection changed in the meantime.
-    fn select_from(&self, device: &'static str, mode: &str, excluded: &[&str], generation: u64) -> Result<UpstreamStatus, String> {
+    /// `ipv6`: whether the tunnel carries IPv6 (OpenVPN tunnels here do not).
+    fn select_from(&self, device: &'static str, mode: &str, excluded: &[&str], generation: u64, ipv6: bool) -> Result<UpstreamStatus, String> {
         let transport = transport(mode).ok_or("Invalid DNS mode.")?;
-        let ipv6 = crate::openvpn::active().is_none();
         let pairs = candidates(&transport, excluded, crate::gota::over_stealth());
         if pairs.is_empty() { return Err(NO_CANDIDATES.into()); }
         let automatic = matches!(transport.resolver, ResolverChoice::Automatic(_));
@@ -749,7 +751,8 @@ mod tests {
         let measured = [(upstream(ProtocolKind::H2), 40.0), (upstream(ProtocolKind::Dot), 25.0), (upstream(ProtocolKind::H3), 20.0)];
         assert_eq!(alternate_for(&doq, &measured), Some(ProtocolKind::Dot), "fastest TCP protocol");
         assert_eq!(alternate_for(&upstream(ProtocolKind::Dot), &measured), Some(ProtocolKind::H3), "fastest UDP protocol");
-        assert_eq!(alternate_for(&upstream(ProtocolKind::H2), &[]), None);
+        assert_eq!(alternate_for(&upstream(ProtocolKind::H2), &[]), Some(ProtocolKind::Dot));
+        assert_eq!(alternate_for(&upstream(ProtocolKind::Dot), &[]), Some(ProtocolKind::H2));
     }
 
     #[test] fn only_repeated_failures_without_answers_count_as_stalled() {
@@ -816,11 +819,13 @@ mod tests {
     /// `MUSTELA_DNS_DEVICE=wlan0 cargo test -p mustela-core --lib live_dns -- --ignored --nocapture`
     #[test] #[ignore] fn live_dns_protocols_and_benchmark() {
         let device: &'static str = std::env::var("MUSTELA_DNS_DEVICE").expect("MUSTELA_DNS_DEVICE").leak();
+        // Set MUSTELA_DNS_IPV6=1 on a link with IPv6.
+        let ipv6 = std::env::var("MUSTELA_DNS_IPV6").is_ok_and(|value| value == "1");
         let runtime = crate::control_http::runtime().unwrap();
         let mut failures = Vec::new();
         for resolver in RESOLVERS {
             for protocol in ProtocolKind::ALL.into_iter().filter(|protocol| resolver.supports(*protocol)) {
-                let upstream = Upstream::new(device, *resolver, true, protocol, None);
+                let upstream = Upstream::new(device, *resolver, ipv6, protocol, None);
                 let start = Instant::now();
                 let cold = runtime.block_on(upstream.probe(&example_query()));
                 let setup = start.elapsed();
@@ -833,9 +838,12 @@ mod tests {
             }
         }
         let forwarder = Forwarder { selection: Arc::default(), excluded: Mutex::new(Vec::new()), generation: AtomicU64::new(0), stats: Arc::default() };
-        for mode in ["auto-auto", "quad9-auto", "auto_ads-dnscrypt"] {
+        for mode in ["auto-auto", "quad9-auto", "adguard-auto", "auto_ads-dnscrypt"] {
             let start = Instant::now();
-            let first = forwarder.select(device, mode).unwrap();
+            let first = match forwarder.select_from(device, mode, &[], 1, ipv6) {
+                Ok(first) => first,
+                Err(error) => { failures.push(format!("{mode}: {error}")); continue; }
+            };
             println!("{mode}: first answer {:?} over {} after {} ms", first.resolver, first.protocol, start.elapsed().as_millis());
             std::thread::sleep(BENCHMARK_BUDGET + Duration::from_millis(500));
             let best = forwarder.status().unwrap();
