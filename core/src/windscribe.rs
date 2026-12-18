@@ -30,6 +30,10 @@ const PLATFORM: &str = if cfg!(windows) { "windows" } else { "linux_deb_x64" };
 const APP_VERSION: &str = "2.26.8";
 /// Windscribe's apps sign a captcha token with this value (wsnet `signatureToken`).
 const SIGNATURE: &str = "if_you_copy_this_you_might_die_a_painful_death";
+/// The key every request's `client_auth_hash` is made with (wsnet
+/// `serverSharedKey`). The API refuses any call without that hash, even the
+/// public port map ("Missing client authentication values").
+const SHARED_KEY: &str = "952b4412f002315aa50751032fcaab03";
 /// `session_type_id` 3 is a desktop session.
 const SESSION_TYPE: &str = "3";
 /// The DNS resolver inside every Windscribe WireGuard tunnel.
@@ -62,10 +66,26 @@ fn directory() -> PathBuf { crate::sys::path("/usr/local/mustela/state/windscrib
 // ----- HTTP -----
 
 /// The query or body text for `fields`, as wsnet builds it: the fields sorted
-/// by name (they come from a `std::map`), empty ones left out, then
-/// `platform` and `app_version`, encoded as a URL search string (space as
-/// `+`, only letters, digits and `*-._` left as they are).
+/// by name (they come from a `std::map`), empty ones left out, then `time`
+/// and `client_auth_hash` (MD5 of the shared key and the time, wsnet
+/// `addAuthQueryItems`), then `platform` and `app_version`, encoded as a URL
+/// search string (space as `+`, only letters, digits and `*-._` left as
+/// they are).
 fn form(fields: &[(&str, &str)]) -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    form_at(fields, now)
+}
+
+/// The hex MD5 of `SHARED_KEY` followed by the Unix time `time`.
+fn client_auth_hash(time: &str) -> String {
+    let text = format!("{SHARED_KEY}{time}");
+    let mut digest = [0u8; 16];
+    // SAFETY: `text` is a valid buffer of its length and `digest` holds MD5's 16 bytes.
+    unsafe { aws_lc_sys::MD5(text.as_ptr(), text.len(), digest.as_mut_ptr()) };
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn form_at(fields: &[(&str, &str)], now: u64) -> String {
     let encode = |text: &str| text.bytes().map(|b| match b {
         b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => (b as char).to_string(),
         b' ' => "+".to_owned(),
@@ -73,7 +93,9 @@ fn form(fields: &[(&str, &str)]) -> String {
     }).collect::<String>();
     let mut fields: Vec<(&str, &str)> = fields.iter().filter(|(_, value)| !value.is_empty()).copied().collect();
     fields.sort_by(|a, b| a.0.cmp(b.0));
-    fields.into_iter().chain([("platform", PLATFORM), ("app_version", APP_VERSION)])
+    let time = now.to_string();
+    let hash = client_auth_hash(&time);
+    fields.into_iter().chain([("time", time.as_str()), ("client_auth_hash", hash.as_str()), ("platform", PLATFORM), ("app_version", APP_VERSION)])
         .map(|(key, value)| format!("{}={}", encode(key), encode(value))).collect::<Vec<_>>().join("&")
 }
 
@@ -677,8 +699,11 @@ mod tests {
 
     #[test]
     fn form_fields_are_sorted_encoded_and_empty_ones_left_out() {
-        let body = form(&[("username", "0xab"), ("email", ""), ("captcha_solution", "a b&c~")]);
-        assert_eq!(body, format!("captcha_solution=a+b%26c%7E&username=0xab&platform={PLATFORM}&app_version={APP_VERSION}"));
+        let body = form_at(&[("username", "0xab"), ("email", ""), ("captcha_solution", "a b&c~")], 1_766_000_000);
+        // md5("952b4412f002315aa50751032fcaab03" + "1766000000"), worked out apart from this code.
+        const MD5_1766000000: &str = "2f988bae0115759d297836e377bc0929";
+        assert_eq!(client_auth_hash("1766000000"), MD5_1766000000);
+        assert_eq!(body, format!("captcha_solution=a+b%26c%7E&username=0xab&time=1766000000&client_auth_hash={MD5_1766000000}&platform={PLATFORM}&app_version={APP_VERSION}"));
     }
 
     #[test]
