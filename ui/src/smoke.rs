@@ -185,6 +185,16 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(h.app.connection_options().starts_with("masque>auto/udp/"), "VPN Gate keeps its own settings after Automatic")?;
     h.app.select_provider("auto");
     check(h.app.provider().is_empty(), "choosing Automatic again compares again")?;
+    // The benchmark connects each pair as Automatic would, with exactly that protocol.
+    for (provider, protocol) in crate::app::BENCHMARK_PAIRS {
+        h.app.apply_pick(pick(provider, "auto", protocol));
+        let got = h.app.connection_options();
+        check(got.split('/').nth(1) == Some(protocol) && h.app.provider() == provider, &format!("benchmark {provider} {protocol}: {got}"))?;
+    }
+    h.app.auto_pick = None;
+    h.app.tab = 1;
+    h.frames(2);
+    check(!h.placed("button").is_empty(), "Automatic's page shows Benchmark now")?;
     // Proton offers Stealth as a VPN protocol, so it cannot also pick it under
     // Route through; Warp MASQUE it can.
     h.app.select_provider("proton");

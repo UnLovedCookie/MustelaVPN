@@ -190,10 +190,12 @@ impl App {
                 route_summary(AUTO, &format!("auto/auto/{dns}"))
             }
             else { route_summary(&self.selected_provider, &self.connection_options()) };
-        let editable = self.can_edit_dns();
-        let open = !self.operation_busy && !self.active_transition();
+        let benchmarking = self.benchmark.is_some();
+        let editable = self.can_edit_dns() && !benchmarking;
+        let open = !self.operation_busy && !self.active_transition() && !benchmarking;
+        let power_enabled = power_enabled && !benchmarking;
         View {
-            text: text.into(),
+            text: self.benchmark_status().unwrap_or_else(|| text.into()),
             phase, online, engaged, changing, can_cancel, power_enabled, power_name,
             power_tip: if profile_missing { "Connect as a Proton guest".into() } else { power_name.into() },
             profile_missing,

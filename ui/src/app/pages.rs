@@ -210,6 +210,25 @@ impl App {
         }
     }
 
+    /// "Speed benchmark": connects with each of Automatic's pairs in turn and
+    /// measures it; the tooltip lists the last run's results.
+    pub(super) fn benchmark_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32) {
+        let palette = self.palette;
+        let running = self.benchmark.is_some();
+        let mut tip = String::from("Connects with each provider and protocol Automatic compares (about a minute in all) and measures download, upload and round trip through each. Automatic then picks by those speeds on this network.");
+        if !self.benchmark_summary.is_empty() { tip.push_str("\n\nLast run:\n"); tip.push_str(&self.benchmark_summary); }
+        self.row_label(ui, panel.min.x, *y + 15.0, "Speed benchmark", &tip);
+        let stopping = self.benchmark.as_ref().is_some_and(|bench| bench.stopping);
+        let text = if running { "Stop" } else { "Benchmark now" };
+        let enabled = if running { !stopping } else { self.can_benchmark() };
+        let width = widgets::button_width(ui, text);
+        let rect = self.place(Rect::from_min_size(pos2(panel.max.x - width, *y), vec2(width, 30.0)), "button");
+        if widgets::button(ui, rect.min, Id::unique("benchmark"), text, enabled, &palette).on_hover_text(&tip).clicked() && enabled {
+            if running { self.stop_benchmark(); } else { self.start_benchmark(); }
+        }
+        *y += 30.0 + 6.0;
+    }
+
     /// The "VPN protocol" row. Automatic is first in every provider's list.
     pub(super) fn protocol_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View, protocols: &[(&str, &str)], current: usize, tip: &str) -> Option<usize> {
         let labels: Vec<String> = protocols.iter().map(|p| p.1.to_owned()).collect();
@@ -246,6 +265,7 @@ impl App {
                     "Automatic times every provider's protocols on this network and connects with the fastest, then moves to the next fastest if it fails. Stealth / MASQUE (Proton Stealth or Warp MASQUE) gets through networks that block VPNs. Choosing a protocol compares only the providers that offer it.") {
                     self.set_auto_protocol(index);
                 }
+                self.benchmark_row(ui, panel, &mut y);
             }
             "riseup" => {
                 let regions: Vec<String> = self.regions.iter().map(|r| r.0.clone()).collect();

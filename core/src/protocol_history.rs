@@ -10,6 +10,10 @@
 //! then weighs every protocol by how far its speed falls short of the fastest
 //! one measured here (`factor`). A protocol never measured here counts as fast
 //! as the best, so it gets its turn when its round trip wins.
+//!
+//! The desktop's "Benchmark now" connects with each of Automatic's protocols in
+//! turn and asks for `benchmark` on each: the tunnel's round trip, download and
+//! upload, which then all count in `factor`.
 use std::{
     fs,
     sync::Mutex,
@@ -34,6 +38,19 @@ const KEEP: usize = 200;
 const SPEED_URL: &str = "https://speed.cloudflare.com/__down?bytes=10000000";
 /// Downloads smaller than this did not run long enough to show the speed.
 const SPEED_MIN_BYTES: f64 = 1_000_000.0;
+/// The benchmark's download: large enough to fill a fast tunnel for its time limit.
+const BENCH_DOWN_URL: &str = "https://speed.cloudflare.com/__down?bytes=50000000";
+/// The benchmark's upload goes to Cloudflare's speed test too, which discards it.
+const BENCH_UP_URL: &str = "https://speed.cloudflare.com/__up";
+const BENCH_UP_BYTES: usize = 25_000_000;
+/// An empty download, timed for its TCP handshake: one round trip through
+/// the tunnel to Cloudflare's nearest data center.
+const PING_URL: &str = "https://speed.cloudflare.com/__down?bytes=0";
+const PINGS: usize = 5;
+/// How much each measurement counts in `factor` when it is known.
+const DOWN_WEIGHT: f64 = 0.6;
+const UP_WEIGHT: f64 = 0.2;
+const PING_WEIGHT: f64 = 0.2;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Entry {
@@ -44,6 +61,10 @@ struct Entry {
     mbps: Option<f64>,
     speed_at: u64,
     failed_at: u64,
+    /// From the last benchmark (same time as `speed_at`): upload speed in
+    /// Mbit/s and the tunnel's round trip in milliseconds.
+    up_mbps: Option<f64>,
+    ping_ms: Option<f64>,
 }
 
 /// The network Automatic last compared on. A speed is measured while the
@@ -72,18 +93,25 @@ fn compared_network() -> String {
 fn parse(text: &str) -> Vec<Entry> {
     text.lines().filter_map(|line| {
         let fields: Vec<&str> = line.split('\t').collect();
-        let [network, provider, protocol, mbps, speed_at, failed_at] = fields[..] else { return None };
+        // Builds before the benchmark wrote six fields.
+        let (network, provider, protocol, mbps, speed_at, failed_at, up, ping) = match fields[..] {
+            [network, provider, protocol, mbps, speed_at, failed_at] => (network, provider, protocol, mbps, speed_at, failed_at, "-", "-"),
+            [network, provider, protocol, mbps, speed_at, failed_at, up, ping] => (network, provider, protocol, mbps, speed_at, failed_at, up, ping),
+            _ => return None,
+        };
+        let positive = |text: &str| text.parse().ok().filter(|value: &f64| value.is_finite() && *value > 0.0);
         Some(Entry {
             network: network.into(), provider: provider.into(), protocol: protocol.into(),
-            mbps: mbps.parse().ok().filter(|mbps: &f64| mbps.is_finite() && *mbps > 0.0),
-            speed_at: speed_at.parse().ok()?, failed_at: failed_at.parse().ok()?,
+            mbps: positive(mbps), speed_at: speed_at.parse().ok()?, failed_at: failed_at.parse().ok()?,
+            up_mbps: positive(up), ping_ms: positive(ping),
         })
     }).collect()
 }
 
 fn format(entries: &[Entry]) -> String {
-    entries.iter().map(|e| format!("{}\t{}\t{}\t{}\t{}\t{}\n", e.network, e.provider, e.protocol,
-        e.mbps.map_or_else(|| "-".to_owned(), |mbps| format!("{mbps:.1}")), e.speed_at, e.failed_at)).collect()
+    let value = |value: Option<f64>| value.map_or_else(|| "-".to_owned(), |value| format!("{value:.1}"));
+    entries.iter().map(|e| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n", e.network, e.provider, e.protocol,
+        value(e.mbps), e.speed_at, e.failed_at, value(e.up_mbps), value(e.ping_ms))).collect()
 }
 
 fn load() -> Vec<Entry> {
@@ -99,7 +127,7 @@ fn update(change: impl FnOnce(&mut Entry), network: &str, provider: &str, protoc
     let index = entries.iter().position(|e| e.network == network && e.provider == provider && e.protocol == protocol)
         .unwrap_or_else(|| {
             entries.push(Entry { network: network.into(), provider: provider.into(), protocol: protocol.into(),
-                mbps: None, speed_at: 0, failed_at: 0 });
+                mbps: None, speed_at: 0, failed_at: 0, up_mbps: None, ping_ms: None });
             entries.len() - 1
         });
     change(&mut entries[index]);
@@ -114,16 +142,26 @@ fn update(change: impl FnOnce(&mut Entry), network: &str, provider: &str, protoc
 
 /// How much slower than the best measured protocol on `network` this one is
 /// expected to run: 1.0 for the fastest or one never measured, more for a
-/// slower one, and more again after a recent failure here.
+/// slower one, and more again after a recent failure here. Download, upload
+/// and the tunnel's round trip each count by their weight, among those known
+/// for this protocol.
 fn factor_in(entries: &[Entry], network: &str, provider: &str, protocol: &str, now: u64) -> f64 {
     let here = entries.iter().filter(|e| e.network == network);
     let fresh = |e: &&Entry| now.saturating_sub(e.speed_at) < SPEED_FOR;
-    let best = here.clone().filter(fresh).filter_map(|e| e.mbps).fold(0.0, f64::max);
+    let best_down = here.clone().filter(fresh).filter_map(|e| e.mbps).fold(0.0, f64::max);
+    let best_up = here.clone().filter(fresh).filter_map(|e| e.up_mbps).fold(0.0, f64::max);
+    let best_ping = here.clone().filter(fresh).filter_map(|e| e.ping_ms).fold(f64::INFINITY, f64::min);
     let Some(entry) = here.clone().find(|e| e.provider == provider && e.protocol == protocol) else { return 1.0 };
-    let speed = match entry.mbps.filter(|_| fresh(&entry)) {
-        Some(mbps) if best > 0.0 => (best / mbps).clamp(1.0, MAX_SPEED_FACTOR),
-        _ => 1.0,
-    };
+    let speed = if fresh(&entry) {
+        let shortfalls = [
+            (entry.mbps.filter(|_| best_down > 0.0).map(|mbps| best_down / mbps), DOWN_WEIGHT),
+            (entry.up_mbps.filter(|_| best_up > 0.0).map(|mbps| best_up / mbps), UP_WEIGHT),
+            (entry.ping_ms.filter(|_| best_ping.is_finite()).map(|ping| ping / best_ping), PING_WEIGHT),
+        ];
+        let known: f64 = shortfalls.iter().filter(|(ratio, _)| ratio.is_some()).map(|(_, weight)| weight).sum();
+        let combined = shortfalls.iter().filter_map(|(ratio, weight)| ratio.map(|ratio| ratio.powf(weight / known))).product::<f64>();
+        if known > 0.0 { combined.clamp(1.0, MAX_SPEED_FACTOR) } else { 1.0 }
+    } else { 1.0 };
     let failed = if entry.failed_at > 0 && now.saturating_sub(entry.failed_at) < FAILED_FOR { FAILED_FACTOR } else { 1.0 };
     speed * failed
 }
@@ -157,6 +195,81 @@ fn record_speed(network: &str, provider: &str, protocol: &str, mbps: f64) {
         entry.speed_at = at;
         entry.failed_at = 0;
     }, network, provider, protocol);
+}
+
+/// A benchmark replaces what was known: it ran on purpose, on an idle tunnel.
+fn record_benchmark(network: &str, provider: &str, protocol: &str, result: &Benchmark) {
+    let at = now();
+    update(|entry| {
+        entry.mbps = result.down;
+        entry.up_mbps = result.up;
+        entry.ping_ms = result.ping;
+        entry.speed_at = at;
+        entry.failed_at = 0;
+    }, network, provider, protocol);
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Benchmark { down: Option<f64>, up: Option<f64>, ping: Option<f64> }
+
+fn json_number(value: Option<f64>) -> String { value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}")) }
+
+/// `protocol_benchmark start`: notes the network before the first tunnel
+/// is up, so every result is filed under it.
+/// `protocol_benchmark <provider> <protocol>`: with that connection up,
+/// times the tunnel's round trip (median of five TCP handshakes), download
+/// (up to 5 s) and upload (up to 5 s), and remembers them for this network.
+pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str) -> Result<String, String> {
+    if provider == "start" {
+        current_network();
+        return Ok(crate::object(&[("ok", "true".into())]));
+    }
+    if !valid(provider, protocol) { return Err("Unknown provider or protocol to benchmark.".into()); }
+    let network = compared_network();
+    let up = || crate::sys::interface_exists(crate::TUNNEL) && !crate::layer::layered();
+    if !up() { return Err("The VPN is not connected.".into()); }
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let curl = |extra: &[&str], write_out: &str, url: &str, limit: u64| {
+        let mut args = vec!["--disable", "--noproxy", "*", "--silent", "--proto", "=https", "--connect-timeout", "4", "--output", null];
+        args.extend_from_slice(extra);
+        let limit_text = limit.to_string();
+        args.extend_from_slice(&["--max-time", &limit_text, "--write-out", write_out, url]);
+        r.run("curl", &args, limit + 4).map(|reply| reply.out)
+    };
+    let mut pings = Vec::new();
+    for _ in 0..PINGS {
+        if let Ok(out) = curl(&[], "%{time_namelookup} %{time_connect}", PING_URL, 4) {
+            if let Some(ping) = handshake_ms(&out) { pings.push(ping); }
+        }
+    }
+    pings.sort_by(f64::total_cmp);
+    let ping = pings.get(pings.len() / 2).copied();
+    let down = curl(&[], "%{size_download} %{time_total} %{time_starttransfer}", BENCH_DOWN_URL, 5).ok().and_then(|out| speed(&out));
+    let upload = (|| {
+        let dir = crate::user::data_dir().ok()?;
+        crate::user::private_dir(&dir).ok()?;
+        let path = dir.join("benchmark-upload");
+        fs::write(&path, vec![0u8; BENCH_UP_BYTES]).ok()?;
+        let body = format!("@{}", path.display());
+        let out = curl(&["--request", "POST", "--header", "Content-Type: application/octet-stream", "--data-binary", &body],
+            "%{size_upload} %{time_total} %{time_pretransfer}", BENCH_UP_URL, 5);
+        let _ = fs::remove_file(&path);
+        speed(&out.ok()?)
+    })();
+    if !up() { return Err("The VPN disconnected during the benchmark.".into()); }
+    let result = Benchmark { down, up: upload, ping };
+    if result == Benchmark::default() { return Err("Nothing answered through the tunnel.".into()); }
+    record_benchmark(&network, provider, protocol, &result);
+    crate::diagnostic("INFO", &format!("Benchmark {provider} {protocol}: {} Mbit/s down, {} Mbit/s up, {} ms",
+        json_number(result.down), json_number(result.up), json_number(result.ping)));
+    Ok(crate::object(&[("ok", "true".into()), ("down", json_number(result.down)), ("up", json_number(result.up)), ("ping", json_number(result.ping))]))
+}
+
+/// The TCP handshake in milliseconds from curl's "namelookup connect" write-out.
+fn handshake_ms(out: &str) -> Option<f64> {
+    let values: Vec<f64> = out.split_whitespace().map(|value| value.parse().ok()).collect::<Option<_>>()?;
+    let [lookup, connect] = values[..] else { return None };
+    (connect > lookup).then(|| (connect - lookup) * 1000.0)
 }
 
 fn valid(provider: &str, protocol: &str) -> bool {
@@ -203,7 +316,29 @@ mod tests {
     use super::*;
 
     fn entry(provider: &str, protocol: &str, mbps: Option<f64>, failed_at: u64) -> Entry {
-        Entry { network: "n".into(), provider: provider.into(), protocol: protocol.into(), mbps, speed_at: 1000, failed_at }
+        Entry { network: "n".into(), provider: provider.into(), protocol: protocol.into(), mbps, speed_at: 1000, failed_at, up_mbps: None, ping_ms: None }
+    }
+
+    #[test]
+    fn benchmarks_weigh_download_upload_and_ping() {
+        let bench = |provider: &str, down, up, ping| Entry { up_mbps: Some(up), ping_ms: Some(ping), ..entry(provider, "wireguard", Some(down), 0) };
+        let entries = vec![bench("warp", 100.0, 40.0, 20.0), bench("proton", 50.0, 40.0, 20.0), bench("riseup", 100.0, 10.0, 80.0)];
+        assert_eq!(factor_in(&entries, "n", "warp", "wireguard", 2000), 1.0);
+        // Half the download: 2^0.6.
+        assert!((factor_in(&entries, "n", "proton", "wireguard", 2000) - 2f64.powf(0.6)).abs() < 1e-9);
+        // A quarter of the upload and four times the round trip: 4^0.2 * 4^0.2.
+        assert!((factor_in(&entries, "n", "riseup", "wireguard", 2000) - 4f64.powf(0.4)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_old_and_new_lines() {
+        let old = parse("n\twarp\tmasque\t50.0\t1000\t0\n");
+        assert_eq!(old[0].mbps, Some(50.0));
+        assert_eq!((old[0].up_mbps, old[0].ping_ms), (None, None));
+        let new = Entry { up_mbps: Some(12.5), ping_ms: Some(31.0), ..entry("warp", "masque", Some(50.0), 0) };
+        assert_eq!(parse(&format(&[new.clone()])), vec![new]);
+        assert_eq!(handshake_ms("0.010 0.040").map(|ms| ms.round()), Some(30.0));
+        assert!(handshake_ms("0.010").is_none());
     }
 
     #[test]

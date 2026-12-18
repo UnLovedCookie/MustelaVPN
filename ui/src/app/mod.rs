@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+mod benchmark;
+pub(crate) use benchmark::BENCHMARK_PAIRS;
 mod choices;
 mod connection;
 mod pages;
@@ -224,6 +226,9 @@ pub struct App {
     auto_failed: Vec<String>,
     /// Automatic is comparing providers.
     picking: bool,
+    /// "Benchmark now" in progress, and the results of the last run.
+    benchmark: Option<benchmark::Benchmark>,
+    benchmark_summary: String,
     /// When Automatic last compared in the background, so a connect finds
     /// every round trip already measured.
     auto_warmed: Option<Instant>,
@@ -485,6 +490,8 @@ impl App {
             auto_pick: None,
             auto_failed: Vec::new(),
             picking: false,
+            benchmark: None,
+            benchmark_summary: String::new(),
             auto_warmed: None,
             dns_mode_index: DNS_PROTOCOLS.iter().position(|(id, _)| settings.string("dnsMode") == Some(*id)).unwrap_or(0),
             dns_provider,

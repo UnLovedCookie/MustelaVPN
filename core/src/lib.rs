@@ -600,6 +600,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "auto_regions" => auto::regions(),
         "auto_pick" => auto::pick(arg1, arg2),
         "protocol_speed" => protocol_history::measure_speed(runner, arg1, arg2),
+        "protocol_benchmark" => protocol_history::benchmark(runner, arg1, arg2),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
