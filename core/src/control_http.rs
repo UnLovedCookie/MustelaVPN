@@ -251,11 +251,20 @@ pub(crate) fn github_host(host: &str) -> bool {
     host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com")
 }
 
+/// Hosts that refuse Tor exit relays, which always connect directly, even
+/// with the Tor setting on: GitHub (update checks and release downloads) and
+/// Windscribe's API, whose edge closes connections from Tor exits during the
+/// TLS handshake. Windscribe learns nothing new from this: the tunnel it is
+/// setting up connects from the same address moments later.
+pub(crate) fn refuses_tor(host: &str) -> bool {
+    github_host(host) || host == crate::windscribe::HOST
+}
+
 /// With the Tor setting on, everything the app fetches itself (provider
-/// registration, server and region lists) uses Tor, except GitHub update
-/// checks and downloads, whether or not the kill switch blocks traffic.
+/// registration, server and region lists) uses Tor, except the hosts that
+/// refuse it (`refuses_tor`), whether or not the kill switch blocks traffic.
 fn uses_tor(route: SetupRoute, host: &str) -> bool {
-    if github_host(host) { return false; }
+    if refuses_tor(host) { return false; }
     match route {
         SetupRoute::Tor => true,
         SetupRoute::Normal => crate::kill_switch::tor_setup_enabled(),
@@ -474,6 +483,8 @@ mod tests {
         for host in ["api.black.riseup.net", "www.vpngate.net", "notgithub.com", "github.com.example"] {
             assert!(!super::github_host(host), "{host}");
         }
+        assert!(super::refuses_tor("api.windscribe.com") && super::refuses_tor("api.github.com"));
+        assert!(!super::refuses_tor("windscribe.com.example") && !super::refuses_tor("api.black.riseup.net"));
     }
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {

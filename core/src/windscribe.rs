@@ -3,8 +3,9 @@
 //! no username, no password). Connecting asks Windscribe's API for a WireGuard
 //! configuration for that account and builds an ordinary WireGuard profile.
 //!
-//! Every step runs in the privileged service over `control_http` (Tor when the
-//! Tor setting is on), like Proton and WARP. The account hash and session live
+//! Every step runs in the privileged service over `control_http`, like Proton
+//! and WARP, but always directly: Windscribe's API closes connections from
+//! Tor exits (`control_http::refuses_tor`). The account hash and session live
 //! in the service's root-only state directory.
 //!
 //! Creating the account needs one captcha, which the user solves in the

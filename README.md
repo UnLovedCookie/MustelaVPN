@@ -28,7 +28,7 @@ Every provider has the same options: **VPN region**, **VPN protocol** and **Rout
 - **Warp MASQUE** can carry Riseup, VPN Gate and Proton VPN. VPN Gate uses it by default, since that is the safe way to use VPN Gate.
 - **Proton Stealth** can carry Riseup, VPN Gate and Cloudflare WARP (over MASQUE), so the network sees only TLS to a Proton server.
 
-With **Use Tor in app** on, everything Mustela VPN fetches itself (provider registration, Riseup's and VPN Gate's server lists, and Proton's regions) goes through Tor, whether or not the kill switch is on. Update checks and downloads always go directly to GitHub, because GitHub blocks Tor.
+With **Use Tor in app** on, everything Mustela VPN fetches itself (provider registration, Riseup's and VPN Gate's server lists, and Proton's regions) goes through Tor, whether or not the kill switch is on. Update checks and downloads always go directly to GitHub, because GitHub blocks Tor. Windscribe's account and server requests also go directly, because Windscribe's API refuses Tor.
 
 ## Quick install
 
