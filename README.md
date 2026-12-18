@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Mustela VPN</h1>
 <p align="center">An open-source VPN client for Linux and Windows with encrypted DNS, a system-wide kill switch, and no account needed for any provider.</p>
-<p align="center"><a href="#quick-install">Quick install</a> · <a href="../../releases">Downloads</a> · <a href="#choose-a-vpn">VPN providers</a> · <a href="#dns-and-traffic-protection">DNS and traffic protection</a></p>
+<p align="center"><a href="https://mustelavpn.pages.dev/">Website</a> · <a href="#quick-install">Quick install</a> · <a href="../../releases">Downloads</a> · <a href="#choose-a-vpn">VPN providers</a> · <a href="#dns-and-traffic-protection">DNS and traffic protection</a></p>
 
 ## Choose a VPN
 
