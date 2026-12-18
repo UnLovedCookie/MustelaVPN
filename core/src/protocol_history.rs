@@ -43,6 +43,13 @@ const BENCH_DOWN_URL: &str = "https://speed.cloudflare.com/__down?bytes=50000000
 /// The benchmark's upload goes to Cloudflare's speed test too, which discards it.
 const BENCH_UP_URL: &str = "https://speed.cloudflare.com/__up";
 const BENCH_UP_BYTES: usize = 25_000_000;
+/// The benchmark's time limit for each transfer. Over a slow moment the
+/// first byte can take 2-3 s, so this leaves a few seconds of transfer.
+const BENCH_TIME: u64 = 8;
+/// A benchmark transfer counts from this much: a slow tunnel is a result to
+/// rank, not a missing one (WARP MASQUE once moved 0.9 MB in 5 s on a busy
+/// Wi-Fi and was left unmeasured).
+const BENCH_MIN_BYTES: f64 = 200_000.0;
 /// An empty download, timed for its TCP handshake: one round trip through
 /// the tunnel to Cloudflare's nearest data center.
 const PING_URL: &str = "https://speed.cloudflare.com/__down?bytes=0";
@@ -218,7 +225,7 @@ fn json_number(value: Option<f64>) -> String { value.map_or_else(|| "null".to_ow
 /// is up, so every result is filed under it.
 /// `protocol_benchmark <provider> <protocol>`: with that connection up,
 /// times the tunnel's round trip (median of five TCP handshakes), download
-/// (up to 5 s) and upload (up to 5 s), and remembers them for this network.
+/// (up to 8 s) and upload (up to 8 s), and remembers them for this network.
 pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str) -> Result<String, String> {
     if provider == "start" {
         current_network();
@@ -244,7 +251,8 @@ pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str)
     }
     pings.sort_by(f64::total_cmp);
     let ping = pings.get(pings.len() / 2).copied();
-    let down = curl(&[], "%{size_download} %{time_total} %{time_starttransfer}", BENCH_DOWN_URL, 5).ok().and_then(|out| speed(&out));
+    let down = curl(&[], "%{size_download} %{time_total} %{time_starttransfer}", BENCH_DOWN_URL, BENCH_TIME).ok()
+        .and_then(|out| speed_from(&out, BENCH_MIN_BYTES));
     let upload = (|| {
         let dir = crate::user::data_dir().ok()?;
         crate::user::private_dir(&dir).ok()?;
@@ -252,16 +260,17 @@ pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str)
         fs::write(&path, vec![0u8; BENCH_UP_BYTES]).ok()?;
         let body = format!("@{}", path.display());
         let out = curl(&["--request", "POST", "--header", "Content-Type: application/octet-stream", "--data-binary", &body],
-            "%{size_upload} %{time_total} %{time_pretransfer}", BENCH_UP_URL, 5);
+            "%{size_upload} %{time_total} %{time_pretransfer}", BENCH_UP_URL, BENCH_TIME);
         let _ = fs::remove_file(&path);
-        speed(&out.ok()?)
+        speed_from(&out.ok()?, BENCH_MIN_BYTES)
     })();
     if !up() { return Err("The VPN disconnected during the benchmark.".into()); }
     let result = Benchmark { down, up: upload, ping };
     if result == Benchmark::default() { return Err("Nothing answered through the tunnel.".into()); }
     record_benchmark(&network, provider, protocol, &result);
-    crate::diagnostic("INFO", &format!("Benchmark {provider} {protocol}: {} Mbit/s down, {} Mbit/s up, {} ms",
-        json_number(result.down), json_number(result.up), json_number(result.ping)));
+    let shown = |value: Option<f64>, unit: &str| value.map_or_else(|| "–".to_owned(), |value| format!("{value:.1} {unit}"));
+    crate::diagnostic("INFO", &format!("Benchmark {provider} {protocol}: {} down, {} up, {}",
+        shown(result.down, "Mbit/s"), shown(result.up, "Mbit/s"), shown(result.ping, "ms")));
     Ok(crate::object(&[("ok", "true".into()), ("down", json_number(result.down)), ("up", json_number(result.up)), ("ping", json_number(result.ping))]))
 }
 
@@ -304,11 +313,14 @@ pub(crate) fn measure_speed<R: crate::Runner>(r: &R, provider: &str, protocol: &
 /// Mbit/s from curl's "size total start" write-out, counting from the first
 /// byte so connection setup does not count against the tunnel. A download cut
 /// off by the time limit still shows its speed.
-fn speed(out: &str) -> Option<f64> {
+fn speed(out: &str) -> Option<f64> { speed_from(out, SPEED_MIN_BYTES) }
+
+/// As `speed`, counting a transfer of at least `minimum` bytes.
+fn speed_from(out: &str, minimum: f64) -> Option<f64> {
     let values: Vec<f64> = out.split_whitespace().map(|value| value.parse().ok()).collect::<Option<_>>()?;
     let [size, total, start] = values[..] else { return None };
     let seconds = total - start;
-    (size >= SPEED_MIN_BYTES && seconds > 0.05).then(|| size * 8.0 / seconds / 1_000_000.0)
+    (size >= minimum && seconds > 0.05).then(|| size * 8.0 / seconds / 1_000_000.0)
 }
 
 #[cfg(test)]
@@ -372,6 +384,8 @@ mod tests {
         // 10 MB in 0.8 s after the first byte: 100 Mbit/s.
         assert!((speed("10000000 1.000 0.200").unwrap() - 100.0).abs() < 0.01);
         assert!(speed("200000 0.3 0.2").is_none());
+        // The benchmark keeps a slow tunnel's speed: 0.9 MB in the 3.3 s after a late first byte.
+        assert!((speed_from("900000 5.0 1.7", BENCH_MIN_BYTES).unwrap() - 900000.0 * 8.0 / 3.3 / 1e6).abs() < 0.01);
         assert!(speed("").is_none());
         assert!(valid("warp", "masque") && !valid("warp", "stealth"));
     }
