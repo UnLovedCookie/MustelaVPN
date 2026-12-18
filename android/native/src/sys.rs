@@ -107,6 +107,17 @@ pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) {
         NAME.as_ptr().cast(), NAME.len() as libc::socklen_t) };
 }
 
+/// Server timing (fastest.rs) reaches servers directly, outside the VPN.
+pub(crate) fn probe_socket(socket: socket2::SockRef<'_>) -> io::Result<()> { protect(socket.as_raw_fd()) }
+
+/// Server timing asks whether a tunnel is up, as its probes would otherwise
+/// time the tunnel's path; here they are protected, so never.
+pub(crate) fn interface_exists(_: &str) -> bool { false }
+
+/// Android has no tz database zone table (zone.tab) to place the phone
+/// with, so server timing goes without distance estimates.
+pub(crate) fn time_zone() -> Option<String> { None }
+
 /// Larger buffers for the tunnel's UDP socket, where Android allows them.
 pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
     const SIZE: usize = 4 * 1024 * 1024;

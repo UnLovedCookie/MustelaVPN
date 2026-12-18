@@ -76,23 +76,7 @@ fn offload<R:Runner>(r:&R)->String {
     }.to_string();
     remember(cache,key,text.clone()); text
 }
-/// Orders gateways fastest first (see `crate::fastest`): each is timed with a
-/// TCP handshake to its first OpenVPN TCP port, else 443, or, without
-/// `probe`, ordered by distance from this computer's time zone.
-fn rank(list: Vec<Gateway>, tcp: &[Gateway], probe: bool) -> Vec<(Gateway, Option<f64>)> {
-    crate::fastest::order(&timing_choices(&list, tcp), probe).into_iter()
-        .map(|(index, time)| (list[index].clone(), time.map(|time| time.as_secs_f64() * 1000.0))).collect()
-}
-fn timing_choices(list: &[Gateway], tcp: &[Gateway]) -> Vec<crate::fastest::Candidate> {
-    list.iter().map(|gateway| {
-        let port = tcp.iter().find(|other| other.ip == gateway.ip)
-            .and_then(|other| other.ports.iter().copied().min_by_key(|port| tcp_port_rank(*port))).unwrap_or(443);
-        crate::fastest::Candidate {
-            place: crate::fastest::country_place(&gateway.country),
-            ..crate::fastest::Candidate::new((gateway.ip, port).into(), gateway.region.clone())
-        }
-    }).collect()
-}
+use crate::riseup_state::{rank, timing_choices};
 /// Riseup's fastest gateway for `protocol` (udp or tcp) in `country` (a
 /// lowercase ISO code, or "auto"), for Automatic: its cost (see
 /// `crate::fastest::best`), the region id to connect to and a description.

@@ -19,6 +19,8 @@
 #[allow(dead_code)] #[path = "../../../core/src/control_http.rs"] mod control_http;
 #[allow(dead_code)] #[path = "../../../core/src/dns.rs"] mod dns;
 #[path = "../../../core/src/dns_transport.rs"] mod dns_transport;
+// Automatic (best) is the desktop's alone so far.
+#[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
@@ -33,6 +35,9 @@
 #[path = "../../../core/src/wireguard_profile.rs"] mod wireguard_profile;
 
 // Android's own layers.
+/// The tunnel's device name for the shared code that asks (fastest.rs).
+pub(crate) const TUNNEL: &str = sys::TUNNEL_DEVICE;
+
 mod bridge;
 mod controller;
 mod egress;

@@ -5,17 +5,11 @@
 //! (riseup_directory.rs); this module adds the Android storage and pings.
 use crate::riseup_directory::{gateways, valid_region, Gateway};
 use crate::riseup_state;
-use std::net::{Ipv4Addr, SocketAddr};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::net::SocketAddr;
 
 const CREDENTIALS: &str = "/usr/local/mustela/state/riseup";
-/// Bumped when Android reports a new default network: rankings are per network.
-static NETWORK: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn network_changed() { NETWORK.fetch_add(1, Ordering::Relaxed); }
+/// Gateway timings belong to the network they were measured on.
+pub(crate) fn network_changed() { crate::fastest::forget(); }
 
 /// Fetches Riseup's CA and client certificate as the desktop service does
 /// (riseup_state.rs).
@@ -36,65 +30,15 @@ pub(crate) fn regions(protocol: &str) -> Result<String, String> {
     riseup_state::regions(&directory()?, protocol)
 }
 
-/// One ICMP echo over a protected datagram socket, which Android allows
-/// without privileges. Milliseconds, or None after 400 ms.
-fn ping(ip: Ipv4Addr) -> Option<f64> {
-    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, libc::IPPROTO_ICMP) };
-    if raw < 0 { return None; }
-    // SAFETY: socket() returned a new descriptor.
-    let socket = unsafe { OwnedFd::from_raw_fd(raw) };
-    if !crate::bridge::protect(socket.as_raw_fd()) { return None; }
-    // Echo request; the kernel sets the identifier and checksum.
-    let mut request = [0u8; 16];
-    request[0] = 8;
-    request[7] = 1;
-    let address = libc::sockaddr_in {
-        sin_family: libc::AF_INET as libc::sa_family_t, sin_port: 0,
-        sin_addr: libc::in_addr { s_addr: u32::from(ip).to_be() }, sin_zero: [0; 8],
-    };
-    let started = Instant::now();
-    let sent = unsafe { libc::sendto(socket.as_raw_fd(), request.as_ptr().cast(), request.len(), 0,
-        std::ptr::addr_of!(address).cast(), std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t) };
-    if sent < 0 { return None; }
-    let deadline = started + Duration::from_millis(400);
-    loop {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() { return None; }
-        let mut event = libc::pollfd { fd: socket.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-        if unsafe { libc::poll(&mut event, 1, left.as_millis().max(1) as libc::c_int) } <= 0 { return None; }
-        let mut reply = [0u8; 64];
-        let read = unsafe { libc::recv(socket.as_raw_fd(), reply.as_mut_ptr().cast(), reply.len(), libc::MSG_DONTWAIT) };
-        // A connected-less ping socket only receives replies to its own identifier.
-        if read >= 8 && reply[0] == 0 { return Some(started.elapsed().as_secs_f64() * 1000.0); }
-    }
-}
-
-/// Gateways for `region`, fastest first. With the kill switch on they are
-/// not pinged, as on the desktop, so no packet leaves outside a tunnel.
+/// Gateways for `region`, fastest first, timed as on the desktop
+/// (fastest.rs) from sockets protected from the VPN. With the kill switch on
+/// they are not timed, so no packet leaves outside a tunnel.
 fn ranked(region: &str, protocol: &str) -> Result<Vec<(Gateway, Option<f64>)>, String> {
-    type Ranking = Vec<(Gateway, Option<f64>)>;
-    static ORDER: Mutex<Option<(String, Instant, Ranking)>> = Mutex::new(None);
     let text = directory()?;
     let list = gateways(&text, region, protocol)?;
     if list.is_empty() { return Err("No Riseup gateways available".into()); }
-    if crate::kill_switch::armed() { return Ok(list.into_iter().map(|gateway| (gateway, None)).collect()); }
-    let key = format!("{region}/{protocol}/{}/{}", NETWORK.load(Ordering::Relaxed), text.len());
-    if let Ok(order) = ORDER.lock() {
-        if let Some((known, since, value)) = order.as_ref() {
-            if *known == key && since.elapsed() < Duration::from_secs(120) { return Ok(value.clone()); }
-        }
-    }
-    let mut results: Vec<_> = std::thread::scope(|scope| {
-        let source = crate::attempt::source();
-        let jobs: Vec<_> = list.into_iter().map(|gateway| scope.spawn(move || {
-            let measured = crate::attempt::scoped(source, || if crate::attempt::cancelled() { None } else { ping(gateway.ip) });
-            (gateway, measured)
-        })).collect();
-        jobs.into_iter().filter_map(|job| job.join().ok()).collect()
-    });
-    results.sort_by(|a: &(Gateway, Option<f64>), b| a.1.unwrap_or(f64::INFINITY).total_cmp(&b.1.unwrap_or(f64::INFINITY)));
-    if let Ok(mut order) = ORDER.lock() { *order = Some((key, Instant::now(), results.clone())); }
-    Ok(results)
+    let tcp = if protocol == "tcp" { list.clone() } else { gateways(&text, region, "tcp").unwrap_or_default() };
+    Ok(riseup_state::rank(list, &tcp, crate::fastest::can_probe(false)))
 }
 
 pub(crate) use riseup_state::{forget_tried, location, record_dns, remember_gateway};
