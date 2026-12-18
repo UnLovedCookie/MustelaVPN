@@ -6,13 +6,13 @@ use std::sync::OnceLock;
 
 const RATE: u32 = 22_050;
 
-/// A two-note chime, D3 then F3, ~0.6 s, 16-bit mono WAV (~26 KB): a soft
+/// A two-note chime, F3 then D3, ~0.6 s, 16-bit mono WAV (~26 KB): a soft
 /// short pickup note, then the main note peaking at 0.15 s and fading out.
 fn wav() -> &'static [u8] {
     static WAV: OnceLock<Vec<u8>> = OnceLock::new();
     WAV.get_or_init(|| {
         // (start s, frequency Hz, level, decay per s)
-        const NOTES: [(f32, f32, f32, f32); 2] = [(0.0, 146.8, 0.4, 14.0), (0.15, 174.6, 1.0, 5.5)];
+        const NOTES: [(f32, f32, f32, f32); 2] = [(0.0, 174.6, 0.4, 14.0), (0.15, 146.8, 1.0, 5.5)];
         let samples = (RATE as f32 * 0.6) as usize;
         let mut pcm = Vec::with_capacity(samples * 2);
         for i in 0..samples {
