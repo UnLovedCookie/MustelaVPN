@@ -71,7 +71,21 @@ MainActivity / MustelaVpnService (Kotlin)  ──JNI──>  libmustela.so (andr
 | `android/native/CMakeLists.txt` | Builds OpenSSL, OpenVPN 3 and the Rust library for one ABI; Gradle runs it |
 | `android/app/` | The Kotlin service and screen |
 
-Logic that both apps need lives in shared modules without desktop dependencies: `riseup_directory.rs`, `wireguard_profile.rs`, `dns.rs` (the `Forwarder` answers one query; the desktop's listeners are configured out on Android), `dns_transport.rs`, `connect_ip.rs`, `connect_ip_h2.rs`, `control_http.rs`, `tor_setup.rs`, `warp.rs`.
+### What the two apps share
+
+Both apps build the same files from `core/src/`: a fix there reaches the desktop and Android in one change. Android's own code is only what a phone does differently: the `VpnService` interface instead of a service and firewall, `protect()` instead of routing marks, and DNS answered inside the tunnel instead of a local forwarder.
+
+| Shared module (`core/src/`) | What both apps get from it | Android's own part |
+|---|---|---|
+| `riseup_directory.rs`, `riseup_pem.rs`, `riseup_state.rs` | Riseup gateway list, credential checks, the cached directory with stale-while-revalidate, location, DNS verdicts, endpoint ranking and the remembered gateway | `src/riseup.rs`: which data directory, and the profile header |
+| `openvpn_profile.rs` | The OpenVPN profile's credential block and `remote` lines | `src/openvpn.rs`: OpenVPN 3's TunBuilder on `VpnService` |
+| `fastest.rs` | Server timing (TCP handshakes) and the nearest-by-time-zone fallback | `sys::probe_socket` protects each probe from the tunnel |
+| `wireguard_profile.rs` | Profile validation, parsing (`parse`, `dns`), the Cloudflare trace reader and egress check | `src/wireguard.rs`: GotaTun on the VPN interface, MTU capped at 1500 |
+| `connect_ip.rs`, `connect_ip_h2.rs`, `masque_open.rs` | WARP MASQUE: CONNECT-IP over HTTP/3 or HTTP/2, and opening it (QUIC first, TCP after a head start) | `src/masque.rs`: the `exempt` hook is `protect()` |
+| `dns.rs`, `dns_transport.rs` | The encrypted DNS `Forwarder` (DoH3, DoH2, DoQ), server choice, health and refusal retries | `src/tunnel_dns.rs`, `tcp_dns.rs`, `packet.rs`: answering the tunnel's own resolver address |
+| `warp.rs`, `control_http.rs`, `tor_setup.rs`, `json.rs`, `user.rs`, `attempt.rs` | WARP registration, the app's own HTTPS (with Tor), JSON, settings files, connect attempts | none |
+
+Shared modules reach the system only through `crate::sys::...` and `crate::diagnostic`: each crate supplies its own `sys` (`core/src/sys/` on the desktop, `android/native/src/sys.rs` on Android) with the same function names. When a shared module needs a new system call, add it to both, with a no-op where a platform has nothing to do. Small shims (`android/native/src/routing_service.rs`, `gota.rs`, `vpngate.rs`) stand in for desktop modules that shared code names.
 
 ## Rules of thumb
 
@@ -81,6 +95,7 @@ Logic that both apps need lives in shared modules without desktop dependencies: 
 - CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
 - Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together. The `android` job builds the APK as an artifact.
 - A change to a shared core module affects the Android app too: run `cargo test --manifest-path android/native/Cargo.toml` as well.
+- Before copying logic into `android/native`, check whether it can move into a shared module instead. Keep only what differs on a phone in `android/native/src/`.
 
 ## Updates
 
