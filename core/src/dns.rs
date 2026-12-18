@@ -823,7 +823,9 @@ mod tests {
         let ipv6 = std::env::var("MUSTELA_DNS_IPV6").is_ok_and(|value| value == "1");
         let runtime = crate::control_http::runtime().unwrap();
         let mut failures = Vec::new();
-        for resolver in RESOLVERS {
+        // MUSTELA_DNS_ONLY=cloudflare limits the run to one provider.
+        let only = std::env::var("MUSTELA_DNS_ONLY").ok();
+        for resolver in RESOLVERS.iter().filter(|resolver| only.as_deref().is_none_or(|only| resolver.provider() == only)) {
             for protocol in ProtocolKind::ALL.into_iter().filter(|protocol| resolver.supports(*protocol)) {
                 let upstream = Upstream::new(device, *resolver, ipv6, protocol, None);
                 let start = Instant::now();
@@ -838,7 +840,8 @@ mod tests {
             }
         }
         let forwarder = Forwarder { selection: Arc::default(), excluded: Mutex::new(Vec::new()), generation: AtomicU64::new(0), stats: Arc::default() };
-        for mode in ["auto-auto", "quad9-auto", "adguard-auto", "auto_ads-dnscrypt"] {
+        let modes: &[&str] = if only.is_some() { &[] } else { &["auto-auto", "quad9-auto", "adguard-auto", "auto_ads-dnscrypt"] };
+        for mode in modes.iter().copied() {
             let start = Instant::now();
             let first = match forwarder.select_from(device, mode, &[], 1, ipv6) {
                 Ok(first) => first,

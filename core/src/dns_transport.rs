@@ -499,9 +499,12 @@ impl Upstream {
         Ok(Connection::H3(sender, quic, Arc::new(endpoint)))
     }
 
-    fn doh<T>(&self, body: T) -> Result<Request<T>, String> {
+    /// A DoH POST for a query of `length` bytes. The length is sent because
+    /// Cloudflare answers an HTTP/3 POST without it with 400 or 405.
+    fn doh<T>(&self, body: T, length: usize) -> Result<Request<T>, String> {
         Request::post(self.doh_uri.clone())
             .header(header::CONTENT_TYPE, DNS_TYPE).header(header::ACCEPT, DNS_TYPE)
+            .header(header::CONTENT_LENGTH, length)
             .body(body).map_err(|e| e.to_string())
     }
 
@@ -509,14 +512,14 @@ impl Upstream {
         let wire = query.wire;
         let reply = match connection {
             Connection::H2(mut sender) => {
-                let reply = sender.send_request(self.doh(Full::new(Bytes::copy_from_slice(wire)))?)
+                let reply = sender.send_request(self.doh(Full::new(Bytes::copy_from_slice(wire)), wire.len())?)
                     .await.map_err(|e| e.to_string())?;
                 check_doh(reply.status(), reply.headers())?;
                 let body = Limited::new(reply.into_body(), LIMIT).collect().await.map_err(|e| e.to_string())?;
                 body.to_bytes().to_vec()
             }
             Connection::H3(mut sender, _, _endpoint) => {
-                let mut stream = sender.send_request(self.doh(())?).await.map_err(|e| e.to_string())?;
+                let mut stream = sender.send_request(self.doh((), wire.len())?).await.map_err(|e| e.to_string())?;
                 stream.send_data(Bytes::copy_from_slice(wire)).await.map_err(|e| e.to_string())?;
                 stream.finish().await.map_err(|e| e.to_string())?;
                 let reply = stream.recv_response().await.map_err(|e| e.to_string())?;
