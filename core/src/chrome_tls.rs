@@ -1,4 +1,5 @@
-//! A TLS client whose handshake looks like Chrome's, for Proton Stealth.
+//! TLS clients whose handshakes look like a known app's, on AWS-LC's libssl:
+//! Chrome's for Proton Stealth, and curl with OpenSSL's for Windscribe's API.
 //!
 //! Handshake fingerprints (JA3, JA4) tell a Rust TLS library apart from a
 //! browser at a glance, even when the server name and port look like ordinary
@@ -18,10 +19,22 @@
 //! The handshake signature is still checked. Sessions are never resumed, since
 //! a ticket would link connections.
 //!
+//! The curl profile ([`connect_like_curl`]) is what Windscribe's own apps
+//! send: their wsnet library is curl on OpenSSL, with its own signature
+//! algorithm and group lists. Mustela copies those lists and OpenSSL's cipher
+//! suites in OpenSSL's order, with no GREASE, no shuffling and none of
+//! Chrome's extras, so a request carrying Windscribe's User-Agent also has a
+//! handshake shaped like Windscribe's, not like Chrome's or rustls'. AWS-LC
+//! lacks a few of OpenSSL's choices (x448, Ed448, brainpool, DSA, finite-field
+//! DHE, encrypt-then-MAC), so it is close rather than identical. Unlike
+//! Stealth, this one checks the server's certificate chain and name against
+//! the bundled web roots, during the handshake.
+//!
 //! AWS-LC runs on a pair of memory BIOs, and this side moves the bytes between
-//! them and the TCP stream, so the stream works with Tokio.
+//! them and the stream (TCP, or Tor for the curl profile), so it works with
+//! Tokio.
 use aws_lc_sys as ffi;
-use std::{ffi::{c_int, c_void, CString}, io, pin::Pin, task::{Context, Poll}};
+use std::{ffi::{c_int, c_void, CString}, io, pin::Pin, sync::Arc, task::{Context, Poll}};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
@@ -36,6 +49,11 @@ mod ssl {
     pub(super) const TLS1_3_VERSION: c_int = 0x0304;
     pub(super) const SSL_SESS_CACHE_OFF: c_int = 0;
     pub(super) const SSL_VERIFY_NONE: c_int = 0;
+    pub(super) const SSL_VERIFY_PEER: c_int = 1;
+    /// `ssl_verify_ok` and `ssl_verify_invalid` of `enum ssl_verify_result_t`.
+    pub(super) const SSL_VERIFY_OK: c_int = 0;
+    pub(super) const SSL_VERIFY_INVALID: c_int = 1;
+    pub(super) const SSL_AD_BAD_CERTIFICATE: u8 = 42;
     pub(super) const SSL_ERROR_WANT_READ: c_int = 2;
     pub(super) const SSL_ERROR_WANT_WRITE: c_int = 3;
     pub(super) const SSL_ERROR_ZERO_RETURN: c_int = 6;
@@ -49,6 +67,8 @@ mod ssl {
     }
     /// Unpacks a compressed certificate (see `SSL_CTX_add_cert_compression_alg`).
     pub(super) type Decompress = unsafe extern "C" fn(*mut SSL, *mut *mut CRYPTO_BUFFER, usize, *const u8, usize) -> c_int;
+    /// Checks the server's certificates (see `SSL_CTX_set_custom_verify`).
+    pub(super) type Verify = unsafe extern "C" fn(*mut SSL, *mut u8) -> c_int;
     prefixed! {
         fn TLS_method() -> *const SSL_METHOD;
         fn SSL_CTX_new(method: *const SSL_METHOD) -> *mut SSL_CTX;
@@ -65,6 +85,12 @@ mod ssl {
         fn SSL_CTX_enable_signed_cert_timestamps(context: *mut SSL_CTX);
         fn SSL_CTX_set_session_cache_mode(context: *mut SSL_CTX, mode: c_int) -> c_int;
         fn SSL_CTX_set_verify(context: *mut SSL_CTX, mode: c_int, callback: Option<unsafe extern "C" fn()>);
+        fn SSL_CTX_set_ciphersuites(context: *mut SSL_CTX, list: *const c_char) -> c_int;
+        fn SSL_CTX_set_custom_verify(context: *mut SSL_CTX, mode: c_int, callback: Option<Verify>);
+        fn SSL_get0_peer_certificates(ssl: *const SSL) -> *const super::ffi::OPENSSL_STACK;
+        fn SSL_set_ex_data(ssl: *mut SSL, index: c_int, data: *mut std::ffi::c_void) -> c_int;
+        fn SSL_get_ex_data(ssl: *const SSL, index: c_int) -> *mut std::ffi::c_void;
+        fn SSL_get0_alpn_selected(ssl: *const SSL, data: *mut *const u8, length: *mut std::ffi::c_uint);
         fn SSL_new(context: *mut SSL_CTX) -> *mut SSL;
         fn SSL_free(ssl: *mut SSL);
         fn SSL_set_bio(ssl: *mut SSL, read: *mut BIO, write: *mut BIO);
@@ -79,10 +105,6 @@ mod ssl {
         fn SSL_read(ssl: *mut SSL, buffer: *mut std::ffi::c_void, length: c_int) -> c_int;
         fn SSL_write(ssl: *mut SSL, buffer: *const std::ffi::c_void, length: c_int) -> c_int;
         fn SSL_shutdown(ssl: *mut SSL) -> c_int;
-    }
-    #[cfg(test)]
-    prefixed! {
-        fn SSL_get0_alpn_selected(ssl: *const SSL, data: *mut *const u8, length: *mut std::ffi::c_uint);
     }
 }
 
@@ -101,20 +123,61 @@ const GROUPS: &str = "X25519MLKEM768:X25519:P-256:P-384";
 const ALPN: &[u8] = b"\x02h2\x08http/1.1";
 /// TLS certificate compression algorithm 2, Brotli (RFC 8879).
 const BROTLI: u16 = 2;
+/// OpenSSL 3's default TLS 1.3 suites, in its order (curl keeps them).
+const CURL_TLS13: &str = "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256";
+/// OpenSSL 3's default TLS 1.2 suites in its order, less those AWS-LC does
+/// not have (finite-field DHE, ECDSA with CBC-SHA-2, AES256-SHA256).
+const CURL_CIPHERS: &str = concat!(
+    "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:",
+    "ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:",
+    "ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES128-SHA256:",
+    "ECDHE-ECDSA-AES256-SHA:ECDHE-RSA-AES256-SHA:ECDHE-ECDSA-AES128-SHA:ECDHE-RSA-AES128-SHA:",
+    "AES256-GCM-SHA384:AES128-GCM-SHA256:AES128-SHA256:AES256-SHA:AES128-SHA",
+);
+/// wsnet's signature algorithm list (its CURLOPT_SSL_SIGNATURE_ALGORITHMS),
+/// in its order, keeping those AWS-LC has.
+const CURL_SIGALGS: &str = concat!(
+    "mldsa65:mldsa87:mldsa44:ecdsa_secp256r1_sha256:ecdsa_secp384r1_sha384:ecdsa_secp521r1_sha512:ed25519:",
+    "rsa_pss_rsae_sha256:rsa_pss_rsae_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha256:rsa_pkcs1_sha384:rsa_pkcs1_sha512",
+);
+/// wsnet's groups (CURLOPT_SSL_EC_CURVES "X25519MLKEM768:x448:secp384r1:
+/// secp521r1"), without x448, which AWS-LC lacks.
+const CURL_GROUPS: &str = "X25519MLKEM768:P-384:P-521";
 /// Ciphertext waiting for the socket, past which a write waits for it.
 const BACKLOG: usize = 64 * 1024;
 
-fn failed(what: &str) -> io::Error { io::Error::other(format!("Stealth TLS: {what}")) }
+/// Which app's handshake a connection copies.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Profile {
+    /// Chrome's, unverified (Proton Stealth).
+    Chrome,
+    /// curl with OpenSSL's, as Windscribe's apps send it, verified.
+    Curl,
+}
 
-/// The shared client settings, made once.
+impl Profile {
+    fn label(self) -> &'static str {
+        match self { Profile::Chrome => "Stealth TLS", Profile::Curl => "TLS" }
+    }
+}
+
+fn failed(profile: Profile, what: &str) -> io::Error { io::Error::other(format!("{}: {what}", profile.label())) }
+
+/// The shared client settings, made once per profile.
 struct Context_(*mut ffi::SSL_CTX);
 // SAFETY: an SSL_CTX is thread-safe once configured, and this one is never changed again.
 unsafe impl Send for Context_ {}
 unsafe impl Sync for Context_ {}
 
-fn context() -> io::Result<*mut ffi::SSL_CTX> {
-    static CONTEXT: std::sync::OnceLock<Result<Context_, String>> = std::sync::OnceLock::new();
-    CONTEXT.get_or_init(|| unsafe { make_context() }).as_ref().map(|context| context.0).map_err(|error| failed(error))
+fn context(profile: Profile) -> io::Result<*mut ffi::SSL_CTX> {
+    type Made = std::sync::OnceLock<Result<Context_, String>>;
+    static CHROME: Made = Made::new();
+    static CURL: Made = Made::new();
+    let made = match profile {
+        Profile::Chrome => CHROME.get_or_init(|| unsafe { make_context() }),
+        Profile::Curl => CURL.get_or_init(|| unsafe { make_curl_context() }),
+    };
+    made.as_ref().map(|context| context.0).map_err(|error| failed(profile, error))
 }
 
 unsafe fn make_context() -> Result<Context_, String> {
@@ -143,6 +206,69 @@ unsafe fn make_context() -> Result<Context_, String> {
     Ok(Context_(context))
 }
 
+/// The curl profile: OpenSSL's suites in its order, wsnet's signature
+/// algorithms and groups, ALPN h2 then HTTP/1.1 (curl with HTTP/2), and the
+/// certificate checked by [`verify`].
+unsafe fn make_curl_context() -> Result<Context_, String> {
+    let context = ssl::SSL_CTX_new(ssl::TLS_method());
+    if context.is_null() { return Err("could not create the context".into()); }
+    let text = |value: &str| CString::new(value).expect("constant has no NUL");
+    let checks = [
+        ("TLS versions", ssl::SSL_CTX_set_min_proto_version(context, ssl::TLS1_2_VERSION as u16) == 1
+            && ssl::SSL_CTX_set_max_proto_version(context, ssl::TLS1_3_VERSION as u16) == 1),
+        ("TLS 1.3 suites", ssl::SSL_CTX_set_ciphersuites(context, text(CURL_TLS13).as_ptr()) == 1),
+        ("cipher suites", ssl::SSL_CTX_set_strict_cipher_list(context, text(CURL_CIPHERS).as_ptr()) == 1),
+        ("signature algorithms", ssl::SSL_CTX_set1_sigalgs_list(context, text(CURL_SIGALGS).as_ptr()) == 1),
+        ("groups", ssl::SSL_CTX_set1_curves_list(context, text(CURL_GROUPS).as_ptr()) == 1),
+        ("ALPN", ssl::SSL_CTX_set_alpn_protos(context, ALPN.as_ptr(), ALPN.len()) == 0),
+    ];
+    if let Some((what, _)) = checks.iter().find(|(_, ok)| !ok) {
+        ssl::SSL_CTX_free(context);
+        return Err(format!("could not set the {what}"));
+    }
+    ssl::SSL_CTX_set_session_cache_mode(context, ssl::SSL_SESS_CACHE_OFF as c_int);
+    ssl::SSL_CTX_set_custom_verify(context, ssl::SSL_VERIFY_PEER as c_int, Some(verify));
+    Ok(Context_(context))
+}
+
+/// What [`verify`] checks a connection's certificates against: kept beside
+/// the connection, and reached from the SSL through its app data (index 0).
+pub(crate) struct Checker {
+    verifier: Arc<rustls::client::WebPkiServerVerifier>,
+    name: rustls::pki_types::ServerName<'static>,
+}
+
+/// The bundled web roots, as `control_http` trusts for its other requests.
+fn web_verifier() -> io::Result<Arc<rustls::client::WebPkiServerVerifier>> {
+    static VERIFIER: std::sync::OnceLock<Result<Arc<rustls::client::WebPkiServerVerifier>, String>> = std::sync::OnceLock::new();
+    VERIFIER.get_or_init(|| {
+        let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider())).build().map_err(|error| error.to_string())
+    }).clone().map_err(|error| failed(Profile::Curl, &error))
+}
+
+/// Checks the server's chain and name during the handshake, so a bad
+/// certificate ends it with an alert before anything is sent. AWS-LC has
+/// already checked that the server holds the leaf's key.
+unsafe extern "C" fn verify(ssl: *mut ffi::SSL, alert: *mut u8) -> c_int {
+    let result = std::panic::catch_unwind(|| {
+        let checker = ssl::SSL_get_ex_data(ssl, 0).cast::<Checker>();
+        let chain = ssl::SSL_get0_peer_certificates(ssl);
+        if checker.is_null() || chain.is_null() { return false; }
+        let certificates: Vec<rustls::pki_types::CertificateDer<'_>> = (0..ffi::OPENSSL_sk_num(chain)).map(|i| {
+            let buffer = ffi::OPENSSL_sk_value(chain, i).cast::<ffi::CRYPTO_BUFFER>();
+            std::slice::from_raw_parts(ffi::CRYPTO_BUFFER_data(buffer), ffi::CRYPTO_BUFFER_len(buffer)).into()
+        }).collect();
+        let Some((leaf, rest)) = certificates.split_first() else { return false };
+        use rustls::client::danger::ServerCertVerifier;
+        (*checker).verifier.verify_server_cert(leaf, rest, &(*checker).name, &[], rustls::pki_types::UnixTime::now()).is_ok()
+    });
+    if matches!(result, Ok(true)) { return ssl::SSL_VERIFY_OK; }
+    *alert = ssl::SSL_AD_BAD_CERTIFICATE;
+    ssl::SSL_VERIFY_INVALID
+}
+
 /// Unpacks a Brotli-compressed server certificate to exactly the length the
 /// server declared.
 unsafe extern "C" fn brotli(
@@ -163,13 +289,19 @@ unsafe extern "C" fn brotli(
     1
 }
 
-/// A TLS connection over TCP with Chrome's handshake.
-pub(crate) struct ChromeTls {
+/// A Stealth connection: Chrome's handshake over TCP.
+pub(crate) type ChromeTls = AppTls<TcpStream>;
+
+/// A TLS connection over `S` with an app's handshake.
+pub(crate) struct AppTls<S> {
+    profile: Profile,
     ssl: *mut ffi::SSL,
     /// The network end of the BIO pair: ciphertext from AWS-LC is read here,
     /// and ciphertext from the server written here.
     network: *mut ffi::BIO,
-    tcp: TcpStream,
+    tcp: S,
+    /// What the curl profile's certificate check reads; it must outlive `ssl`.
+    checker: Option<Box<Checker>>,
     /// Ciphertext taken from AWS-LC that the socket has not taken yet.
     out: Vec<u8>,
     sent: usize,
@@ -178,9 +310,9 @@ pub(crate) struct ChromeTls {
 
 // SAFETY: the SSL and BIOs are owned by this value alone and only touched
 // through `&mut self`, so moving it to another thread is sound.
-unsafe impl Send for ChromeTls {}
+unsafe impl<S: Send> Send for AppTls<S> {}
 
-impl Drop for ChromeTls {
+impl<S> Drop for AppTls<S> {
     fn drop(&mut self) {
         // SAFETY: both pointers are owned here; SSL_free also frees the
         // internal BIO it was given.
@@ -191,9 +323,27 @@ impl Drop for ChromeTls {
     }
 }
 
-/// Open TLS on `tcp`, sending `server_name` as the SNI.
+/// Open TLS on `tcp` with Chrome's handshake, sending `server_name` as the
+/// SNI. The certificate is not checked (see the module notes).
 pub(crate) async fn connect(tcp: TcpStream, server_name: &str) -> io::Result<ChromeTls> {
-    let mut tls = ChromeTls::new(tcp, server_name)?;
+    handshake(AppTls::new(tcp, server_name, Profile::Chrome, None)?).await
+}
+
+/// Open TLS to `host` on `stream` with curl's handshake on OpenSSL, as
+/// Windscribe's apps send it, checking the certificate against the web roots.
+pub(crate) async fn connect_like_curl<S: AsyncRead + AsyncWrite + Unpin>(stream: S, host: &str) -> io::Result<AppTls<S>> {
+    connect_like_curl_with(stream, host, web_verifier()?).await
+}
+
+async fn connect_like_curl_with<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S, host: &str, verifier: Arc<rustls::client::WebPkiServerVerifier>,
+) -> io::Result<AppTls<S>> {
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| failed(Profile::Curl, "invalid server name"))?;
+    handshake(AppTls::new(stream, host, Profile::Curl, Some(Box::new(Checker { verifier, name })))?).await
+}
+
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(mut tls: AppTls<S>) -> io::Result<AppTls<S>> {
+    let profile = tls.profile;
     loop {
         // SAFETY: `tls.ssl` is a live SSL.
         let result = unsafe { ssl::SSL_do_handshake(tls.ssl) };
@@ -205,11 +355,11 @@ pub(crate) async fn connect(tcp: TcpStream, server_name: &str) -> io::Result<Chr
             e if e == ssl::SSL_ERROR_WANT_READ as u32 => {
                 let mut chunk = vec![0u8; tls.room().max(1)];
                 let read = tls.tcp.read(&mut chunk).await?;
-                if read == 0 { return Err(failed("the server closed the connection during the handshake")); }
+                if read == 0 { return Err(failed(profile, "the server closed the connection during the handshake")); }
                 tls.feed(&chunk[..read])?;
             }
             e if e == ssl::SSL_ERROR_WANT_WRITE as u32 => {}
-            _ => return Err(failed(&format!("handshake failed ({})", last_error()))),
+            _ => return Err(failed(profile, &format!("handshake failed ({})", last_error()))),
         }
     }
     tls.drain();
@@ -229,31 +379,38 @@ fn last_error() -> String {
     }
 }
 
-impl ChromeTls {
-    fn new(tcp: TcpStream, server_name: &str) -> io::Result<ChromeTls> {
-        let context = context()?;
-        let name = CString::new(server_name).map_err(|_| failed("invalid server name"))?;
+impl<S: AsyncRead + AsyncWrite + Unpin> AppTls<S> {
+    fn new(tcp: S, server_name: &str, profile: Profile, checker: Option<Box<Checker>>) -> io::Result<AppTls<S>> {
+        let context = context(profile)?;
+        let name = CString::new(server_name).map_err(|_| failed(profile, "invalid server name"))?;
         // SAFETY: every pointer comes from AWS-LC and is checked before use;
         // ownership of the internal BIO passes to the SSL.
         unsafe {
             let ssl = ssl::SSL_new(context);
-            if ssl.is_null() { return Err(failed("could not create a connection")); }
+            if ssl.is_null() { return Err(failed(profile, "could not create a connection")); }
             let (mut internal, mut network) = (std::ptr::null_mut(), std::ptr::null_mut());
             if ffi::BIO_new_bio_pair(&mut internal, 0, &mut network, 0) != 1 {
                 ssl::SSL_free(ssl);
-                return Err(failed("could not create buffers"));
+                return Err(failed(profile, "could not create buffers"));
             }
             ssl::SSL_set_bio(ssl, internal, internal);
-            let tls = ChromeTls { ssl, network, tcp, out: Vec::new(), sent: 0, eof: false };
+            let mut tls = AppTls { profile, ssl, network, tcp, checker, out: Vec::new(), sent: 0, eof: false };
             ssl::SSL_set_connect_state(ssl);
+            if ssl::SSL_set_tlsext_host_name(ssl, name.as_ptr()) != 1 {
+                return Err(failed(profile, "could not set up the connection"));
+            }
+            if let Some(checker) = tls.checker.as_mut() {
+                // The box stays put for the connection's life, so the pointer holds.
+                ssl::SSL_set_ex_data(ssl, 0, std::ptr::from_mut::<Checker>(checker).cast());
+                return Ok(tls);
+            }
             // What Chrome sets on each connection: a shuffled extension order,
             // ECH GREASE, and ALPS for HTTP/2 under its current code point.
             ssl::SSL_set_permute_extensions(ssl, 1);
             ssl::SSL_set_enable_ech_grease(ssl, 1);
             ssl::SSL_set_alps_use_new_codepoint(ssl, 1);
-            if ssl::SSL_set_tlsext_host_name(ssl, name.as_ptr()) != 1
-                || ssl::SSL_add_application_settings(ssl, b"h2".as_ptr(), 2, std::ptr::null(), 0) != 1 {
-                return Err(failed("could not set up the connection"));
+            if ssl::SSL_add_application_settings(ssl, b"h2".as_ptr(), 2, std::ptr::null(), 0) != 1 {
+                return Err(failed(profile, "could not set up the connection"));
             }
             Ok(tls)
         }
@@ -270,7 +427,7 @@ impl ChromeTls {
         while !data.is_empty() {
             // SAFETY: `network` is live and `data` is a valid slice.
             let written = unsafe { ffi::BIO_write(self.network, data.as_ptr().cast::<c_void>(), data.len().min(c_int::MAX as usize) as c_int) };
-            if written <= 0 { return Err(failed("buffer full")); }
+            if written <= 0 { return Err(failed(self.profile, "buffer full")); }
             data = &data[written as usize..];
         }
         Ok(())
@@ -310,8 +467,7 @@ impl ChromeTls {
     }
 
     /// The ALPN protocol the server chose, if any.
-    #[cfg(test)]
-    fn alpn(&self) -> Option<Vec<u8>> {
+    pub(crate) fn alpn(&self) -> Option<Vec<u8>> {
         let (mut data, mut length) = (std::ptr::null(), 0);
         // SAFETY: `ssl` is live; the result points into it.
         unsafe { ssl::SSL_get0_alpn_selected(self.ssl, &mut data, &mut length) };
@@ -319,7 +475,7 @@ impl ChromeTls {
     }
 }
 
-impl AsyncRead for ChromeTls {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AppTls<S> {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
@@ -337,7 +493,7 @@ impl AsyncRead for ChromeTls {
             if let Poll::Ready(Err(error)) = this.poll_send(cx) { return Poll::Ready(Err(error)); }
             if error == ssl::SSL_ERROR_ZERO_RETURN as c_int { this.eof = true; return Poll::Ready(Ok(())); }
             if error != ssl::SSL_ERROR_WANT_READ as c_int {
-                return Poll::Ready(Err(failed(&format!("read failed ({})", last_error()))));
+                return Poll::Ready(Err(failed(this.profile, &format!("read failed ({})", last_error()))));
             }
             let mut chunk = [0u8; 16 * 1024];
             let room = this.room().max(1).min(chunk.len());
@@ -352,7 +508,7 @@ impl AsyncRead for ChromeTls {
     }
 }
 
-impl AsyncWrite for ChromeTls {
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for AppTls<S> {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         // Keep the backlog bounded: wait for the socket when it is full.
@@ -375,7 +531,7 @@ impl AsyncWrite for ChromeTls {
             }
             let error = unsafe { ssl::SSL_get_error(this.ssl, written) };
             if error != ssl::SSL_ERROR_WANT_WRITE as c_int {
-                return Poll::Ready(Err(failed(&format!("write failed ({})", last_error()))));
+                return Poll::Ready(Err(failed(this.profile, &format!("write failed ({})", last_error()))));
             }
             // The BIO pair is full: what `drain` took out has made room.
         }
@@ -412,13 +568,18 @@ mod tests {
     }
 
     /// The ClientHello the client sends, captured on a local socket.
-    fn captured_hello() -> Vec<u8> {
+    fn captured_hello() -> Vec<u8> { captured(Profile::Chrome) }
+
+    fn captured(profile: Profile) -> Vec<u8> {
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let client = tokio::spawn(async move {
                 let tcp = TcpStream::connect(address).await.unwrap();
-                let _ = connect(tcp, "www.gstatic.com").await;
+                let _ = match profile {
+                    Profile::Chrome => connect(tcp, "www.gstatic.com").await.map(drop),
+                    Profile::Curl => connect_like_curl(tcp, "api.windscribe.com").await.map(drop),
+                };
             });
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut hello = vec![0u8; 5];
@@ -507,16 +668,79 @@ mod tests {
         assert!(orders.len() > 1);
     }
 
-    /// A full handshake and an echo through a local rustls server.
     #[test]
-    fn talks_to_a_tls_server() {
+    fn curl_hello_follows_windscribes_client() {
+        let hello = parse(&captured(Profile::Curl));
+        // No GREASE anywhere, as OpenSSL sends none.
+        assert!(!hello.ciphers.iter().chain(&hello.extensions).chain(&hello.groups).any(|v| grease(*v)));
+        // OpenSSL's TLS 1.3 order first, then its TLS 1.2 order.
+        assert_eq!(&hello.ciphers[..5], &[0x1302, 0x1303, 0x1301, 0xc02c, 0xc030]);
+        assert!(hello.ciphers.iter().all(|c| *c != 0x009e && *c != 0x009f), "no DHE suites");
+        // wsnet's groups as far as AWS-LC has them: X25519MLKEM768, P-384, P-521.
+        assert_eq!(hello.groups, [0x11ec, 0x0018, 0x0019]);
+        // wsnet's signature algorithms, ML-DSA first.
+        assert_eq!(hello.sigalgs, [0x0905, 0x0906, 0x0904, 0x0403, 0x0503, 0x0603, 0x0807,
+            0x0804, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601]);
+        assert_eq!(hello.alpn, ["h2", "http/1.1"]);
+        // None of Chrome's extras: OCSP, SCT, certificate compression, ALPS, ECH.
+        for kind in [5, 18, 27, 17513, 17613, 65037] { assert!(!hello.extensions.contains(&kind), "has extension {kind}"); }
+        // A fixed extension order, as OpenSSL's.
+        let orders: std::collections::HashSet<Vec<u16>> = (0..3).map(|_| parse(&captured(Profile::Curl)).extensions).collect();
+        assert_eq!(orders.len(), 1);
+    }
+
+    /// A local rustls server for `localhost` with a fresh self-signed
+    /// certificate, and that certificate.
+    fn local_server() -> (tokio_rustls::TlsAcceptor, rustls::pki_types::CertificateDer<'static>) {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let cert = key.cert.der().clone();
         let private = rustls::pki_types::PrivateKeyDer::Pkcs8(key.signing_key.serialize_der().into());
         let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert], private).unwrap();
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth().with_single_cert(vec![cert.clone()], private).unwrap();
         config.alpn_protocols = vec![b"h2".to_vec()];
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        (tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config)), cert)
+    }
+
+    /// The curl profile completes against a server whose certificate chains
+    /// to a trusted root and names the host, and refuses one that does not.
+    #[test]
+    fn curl_profile_checks_the_certificate() {
+        let (acceptor, cert) = local_server();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let trusting = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots),
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider())).build().unwrap();
+        runtime().block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let (socket, _) = listener.accept().await.unwrap();
+                    if let Ok(mut tls) = acceptor.accept(socket).await {
+                        let mut data = [0u8; 5];
+                        if tls.read_exact(&mut data).await.is_ok() { tls.write_all(&data).await.unwrap(); tls.flush().await.unwrap(); }
+                    }
+                }
+            });
+            let mut tls = connect_like_curl_with(TcpStream::connect(address).await.unwrap(), "localhost", trusting.clone()).await.unwrap();
+            assert_eq!(tls.alpn().as_deref(), Some(&b"h2"[..]));
+            tls.write_all(b"hello").await.unwrap();
+            tls.flush().await.unwrap();
+            let mut back = [0u8; 5];
+            tls.read_exact(&mut back).await.unwrap();
+            assert_eq!(&back, b"hello");
+            // Trusted root, wrong name.
+            assert!(connect_like_curl_with(TcpStream::connect(address).await.unwrap(), "example.com", trusting).await.is_err());
+            // The web roots do not trust a self-signed certificate.
+            assert!(connect_like_curl(TcpStream::connect(address).await.unwrap(), "localhost").await.is_err());
+            server.await.unwrap();
+        });
+    }
+
+    /// A full handshake and an echo through a local rustls server.
+    #[test]
+    fn talks_to_a_tls_server() {
+        let (acceptor, _) = local_server();
         runtime().block_on(async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();

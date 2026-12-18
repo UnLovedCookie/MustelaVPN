@@ -102,7 +102,7 @@ fn call(method: http::Method, endpoint: &str, bearer: &str, fields: &[(&str, &st
     // The headers curl sends for wsnet, in its order: its own Accept and
     // Accept-Encoding, then wsnet's list (content type, session token,
     // user agent). HTTP/2 and a compressed reply, as curl negotiates them.
-    let reply = crate::control_http::request_like_app(HOST, &path, method, &[
+    let reply = crate::control_http::request_like_curl(HOST, &path, method, &[
         ("accept", "*/*"), ("accept-encoding", "deflate, gzip"),
         ("content-type", content), ("authorization", &authorization), ("user-agent", &user_agent),
     ], &body, limit)?;

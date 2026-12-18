@@ -125,6 +125,20 @@ async fn app_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Re
     let stream = TlsConnector::from(app_tls()).connect(name, stream).await
         .map_err(|error| format!("TLS handshake failed: {error}"))?;
     let http2 = stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
+    app_exchange(stream, http2, call, limit).await
+}
+
+/// `app_send` with curl's TLS handshake on OpenSSL (see
+/// `chrome_tls::connect_like_curl`) instead of rustls'.
+async fn curl_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Reply, String> {
+    let stream = crate::chrome_tls::connect_like_curl(stream, &call.host).await
+        .map_err(|error| format!("TLS handshake failed: {error}"))?;
+    let http2 = stream.alpn().as_deref() == Some(&b"h2"[..]);
+    app_exchange(stream, http2, call, limit).await
+}
+
+/// Sends `call` on an open TLS stream and reads the (possibly compressed) reply.
+async fn app_exchange(stream: impl Io, http2: bool, call: AppCall, limit: usize) -> Result<Reply, String> {
     let request = app_request(&call, http2)?;
     let (response, _driver) = if http2 {
         let (mut sender, connection) = hyper::client::conn::http2::handshake(
@@ -281,13 +295,27 @@ pub(crate) fn request_limited(
 pub(crate) fn request_like_app(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
+    let call = app_call(host, path, method, headers, body)?;
+    routed(host, |stream| app_send(stream, call, limit))
+}
+
+/// `request_like_app` for an app whose client is curl on OpenSSL
+/// (Windscribe's): the same request, over a TLS handshake shaped like that
+/// client's rather than rustls'. The certificate is checked as usual.
+pub(crate) fn request_like_curl(
+    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
+) -> Result<Reply, String> {
+    let call = app_call(host, path, method, headers, body)?;
+    routed(host, |stream| curl_send(stream, call, limit))
+}
+
+fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str) -> Result<AppCall, String> {
     if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || body.len() > LIMIT {
         return Err("Invalid HTTPS setup request.".into());
     }
     let headers: Vec<(String, String)> = headers.iter().filter(|(_, value)| !value.is_empty())
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
-    let call = AppCall { host: host.to_owned(), path: path.to_owned(), method, headers, body: body.to_owned() };
-    routed(host, |stream| app_send(stream, call, limit))
+    Ok(AppCall { host: host.to_owned(), path: path.to_owned(), method, headers, body: body.to_owned() })
 }
 
 /// Runs one setup exchange on a connection to `host`, over Tor or direct as
