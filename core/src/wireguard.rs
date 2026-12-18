@@ -7,6 +7,7 @@ use std::io::Read;
 pub(crate) enum Provider {
     Warp,
     Proton,
+    Windscribe,
 }
 
 impl Provider {
@@ -14,6 +15,7 @@ impl Provider {
         match id {
             "warp" => Some(Self::Warp),
             "proton" => Some(Self::Proton),
+            "windscribe" => Some(Self::Windscribe),
             _ => None,
         }
     }
@@ -21,7 +23,7 @@ impl Provider {
     pub(crate) fn interface(self) -> &'static str { crate::TUNNEL }
 
     pub(crate) fn id(self) -> &'static str {
-        match self { Self::Warp => "warp", Self::Proton => "proton" }
+        match self { Self::Warp => "warp", Self::Proton => "proton", Self::Windscribe => "windscribe" }
     }
 
     fn service_profile(self) -> std::path::PathBuf {
@@ -35,11 +37,12 @@ fn service_directory(provider: Provider) -> std::path::PathBuf {
     crate::sys::path(match provider {
         Provider::Warp => "/usr/local/mustela/state/warp-wireguard",
         Provider::Proton => "/usr/local/mustela/state/proton-wireguard",
+        Provider::Windscribe => "/usr/local/mustela/state/windscribe-wireguard",
     })
 }
 
 pub(crate) fn refresh_profile_status() -> Result<(), String> {
-    let status=[Provider::Warp,Provider::Proton].into_iter()
+    let status=[Provider::Warp,Provider::Proton,Provider::Windscribe].into_iter()
         .filter(|provider| provider.service_profile().is_file())
         .map(Provider::id).collect::<Vec<_>>().join("\n");
     fs::write(crate::sys::path(PROFILES), status).map_err(|error| error.to_string())
@@ -149,6 +152,38 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
     refresh_profile_status()
 }
 
+/// Connect-time setup for Windscribe: a fresh WireGuard profile for the
+/// saved hashed account in `region` ("auto" or a country code). `another`
+/// asks for a server other than the one that just failed.
+pub(crate) fn enroll_windscribe<R: Runner>(r: &R, region: &str, another: &str) -> Result<String, String> {
+    let region = if region.is_empty() { "auto" } else { region };
+    if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    let another = match another { "" => false, "another" => true, _ => return Err("Invalid Windscribe request.".into()) };
+    let _lock=user::lock()?;
+    crate::ensure_other_vpn_idle()?;
+    crate::ensure_nm_clear(r)?;
+    crate::control::request(&format!("{}{region}{}", WINDSCRIBE_ENROLL, if another { " another" } else { "" }))?;
+    Ok("Windscribe profile ready.".into())
+}
+
+/// The service request behind `enroll_windscribe`: "windscribe-enroll <region> [another]".
+pub(crate) const WINDSCRIBE_ENROLL: &str = "windscribe-enroll ";
+
+/// Service side of `enroll_windscribe`.
+pub(crate) fn service_enroll_windscribe(request: &str) -> Result<(), String> {
+    let mut fields = request.split_ascii_whitespace();
+    let region = fields.next().unwrap_or("auto");
+    let another = match fields.next() { None => false, Some("another") => true, Some(_) => return Err("Invalid Windscribe request.".into()) };
+    if fields.next().is_some() { return Err("Invalid Windscribe request.".into()); }
+    crate::ensure_other_vpn_idle()?;
+    if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
+        return Err("Disconnect the current VPN before connecting to Windscribe.".into());
+    }
+    let config = crate::windscribe::enroll(region, another)?;
+    service_import(Provider::Windscribe, &config)?;
+    refresh_profile_status()
+}
+
 /// Marks, beside the profile, that `provider` connects through Proton Stealth.
 fn stealth_marker(provider: Provider) -> std::path::PathBuf { service_directory(provider).join("transport") }
 
@@ -228,12 +263,14 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
         let ready = match provider {
             Provider::Warp => "WARP profile ready",
             Provider::Proton => "Ready to connect as a Proton guest",
+            Provider::Windscribe => "Ready to connect with your Windscribe account",
         };
         (State::Disconnected, ready.into())
     } else {
         let message = match provider {
             Provider::Warp => "WARP enrollment will start on Connect.",
             Provider::Proton => "Guest connection will start on Connect.",
+            Provider::Windscribe => "Windscribe connects with your hashed account on Connect.",
         };
         (State::NeedsSetup, message.into())
     }
@@ -284,6 +321,7 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
             // Proton is verified by reaching any non-Cloudflare site through the tunnel.
             probe_reachable(device, "Proton")
         }
+        Provider::Windscribe => probe_reachable(device, "Windscribe"),
     }
 }
 
@@ -374,7 +412,7 @@ pub(crate) fn exit_location(device: &str) -> Option<(String, String)> {
 fn confirms_egress(provider: Provider, trace: &str) -> bool {
     match provider {
         Provider::Warp => trace.lines().any(|line| matches!(line, "warp=on" | "warp=plus")),
-        Provider::Proton => trace.lines().filter_map(|line| line.strip_prefix("ip="))
+        Provider::Proton | Provider::Windscribe => trace.lines().filter_map(|line| line.strip_prefix("ip="))
             .any(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()),
     }
 }
@@ -465,7 +503,7 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
 }
 
 fn provider_name(provider: Provider) -> &'static str {
-    match provider { Provider::Warp => "Cloudflare WARP", Provider::Proton => "Proton VPN" }
+    match provider { Provider::Warp => "Cloudflare WARP", Provider::Proton => "Proton VPN", Provider::Windscribe => "Windscribe" }
 }
 
 pub(crate) fn disconnect(provider: Provider) -> Result<String, String> {

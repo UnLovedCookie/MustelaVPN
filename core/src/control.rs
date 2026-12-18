@@ -36,7 +36,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
         && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint ",
-            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::vpngate::RESOURCE]
+            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -53,7 +53,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         || message.starts_with("wireguard-layer ") || message.starts_with("masque-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
-        || message == crate::proton::REGIONS
+        || message == crate::proton::REGIONS || windscribe_account_request(message)
         { 90 } else { 16 };
     stream.send(message.as_bytes()).map_err(|e| e.to_string())?;
     let mut output = Vec::new();
@@ -88,10 +88,32 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
 
 fn is_download(message: &str) -> bool {
     message.starts_with("https ") || message == crate::proton::REGIONS || message == crate::vpngate::RESOURCE
+        || windscribe_account_request(message)
+}
+
+/// Windscribe's account and list requests: each is one or two API calls that
+/// change no tunnel state, so they run beside other requests like downloads.
+fn windscribe_account_request(message: &str) -> bool {
+    use crate::windscribe::*;
+    [ACCOUNT, REGIONS, SIGNUP, FORGET].contains(&message) || message.starts_with(LOGIN) || message.starts_with(CAPTCHA)
+}
+
+/// The reply to a Windscribe account request (see `windscribe_account_request`).
+fn windscribe_account(message: &str) -> Result<String, String> {
+    use crate::windscribe::*;
+    let reply = if message == ACCOUNT { account_summary() }
+        else if message == REGIONS { regions() }
+        else if message == SIGNUP { signup() }
+        else if message == FORGET { forget() }
+        else if let Some(hash) = message.strip_prefix(LOGIN) { login(hash.trim()) }
+        else if let Some(solution) = message.strip_prefix(CAPTCHA) { solve(solution) }
+        else { Err("Unknown Windscribe request.".into()) };
+    reply.map(|data| format!("data\n{data}"))
 }
 
 /// The reply to a download request (see `is_download`).
 fn download(message: &str) -> Result<String, String> {
+    if windscribe_account_request(message) { return windscribe_account(message); }
     if message == crate::proton::REGIONS {
         return crate::proton::regions().map(|regions| format!("data\n{regions}"));
     }
@@ -133,6 +155,15 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
+                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::windscribe::FASTEST)) {
+                        let args = args.to_owned();
+                        thread::spawn(move || {
+                            let reply = crate::windscribe::service_fastest(&args).map(|data| format!("data\n{data}"))
+                                .unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
                     // Downloads (provider lists, setup files) can take seconds
                     // over Tor. They change no tunnel state, so they run beside
                     // other requests: a background refresh used to hold up the
@@ -163,6 +194,9 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             }
                             if let Some(request) = message.strip_prefix("proton-enroll") {
                                 return crate::wireguard::service_enroll_proton(request.trim()).map(|()| String::from("ok"));
+                            }
+                            if let Some(request) = message.strip_prefix(crate::wireguard::WINDSCRIBE_ENROLL) {
+                                return crate::wireguard::service_enroll_windscribe(request.trim()).map(|()| String::from("ok"));
                             }
                             if message == crate::masque::ENDPOINT_REQUEST {
                                 return crate::masque::endpoint().map(|endpoint| format!("data\n{endpoint}"));

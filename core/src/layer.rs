@@ -53,7 +53,7 @@ pub(crate) fn split(value: &str) -> Result<(Option<Entry>, &str), String> {
 pub(crate) fn exit_supported(provider: &str, entry: Entry) -> bool {
     match provider {
         "riseup" | "vpngate" => true,
-        "proton" => entry == Entry::Masque,
+        "proton" | "windscribe" => entry == Entry::Masque,
         "warp" => entry == Entry::Stealth,
         _ => false,
     }
