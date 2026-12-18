@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), check it against the release's SHA-256 checksums, and stop without installing anything if a checksum does not match. On Linux, the script asks for your password once to install the system service, saves the AppImage to `~/Applications/MustelaVPN.AppImage` and adds Mustela VPN to your application menu. On Windows, the script runs Setup, which asks for administrator approval, installs the service for your account and opens Mustela VPN.
 
-To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.7.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.7.1'` before the PowerShell command. Running the command again updates or repairs an existing installation.
+To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.8.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.8.0'` before the PowerShell command. Running the command again updates or repairs an existing installation.
 
 ## Install on Linux
 
@@ -55,8 +55,8 @@ To install a specific version, pass it to the script: `curl -fsSL https://raw.gi
 Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.7.1-x86_64.AppImage
-./MustelaVPN-v1.7.1-x86_64.AppImage
+chmod +x MustelaVPN-v1.8.0-x86_64.AppImage
+./MustelaVPN-v1.8.0-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
