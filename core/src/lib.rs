@@ -13,6 +13,9 @@ mod ipv6;
 mod control;
 mod kill_switch;
 mod masque;
+// Used by masque.rs outside tests.
+#[cfg_attr(test, allow(dead_code))]
+mod masque_open;
 #[cfg(unix)]
 mod mtu;
 mod connect_ip;

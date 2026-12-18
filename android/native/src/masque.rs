@@ -18,11 +18,6 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::Notify;
 
 const PROVIDER_DNS: [&str; 2] = ["1.1.1.1", "2606:4700:4700::1111"];
-/// As on the desktop: how long a handshake may take, and the head start
-/// HTTP/3 gets before HTTP/2 over TCP is tried beside it.
-const HANDSHAKE: Duration = Duration::from_secs(12);
-const TCP_HEAD_START: Duration = Duration::from_millis(1500);
-const TCP_CONNECT: Duration = Duration::from_secs(6);
 
 /// Saves a MASQUE identity, enrolling with Cloudflare the first time.
 pub(crate) fn prepare() -> Result<(), String> { crate::warp::prepare_masque() }
@@ -46,74 +41,14 @@ pub(crate) struct Session {
     pub(crate) exit: (String, String),
 }
 
-/// A UDP socket for QUIC, protected so it reaches WARP outside the VPN.
-fn quic_socket() -> Result<std::net::UdpSocket, String> {
-    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
-        .map_err(|error| error.to_string())?;
-    crate::sys::protect(socket.as_raw_fd()).map_err(|error| error.to_string())?;
-    socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
-    socket.set_nonblocking(true).map_err(|error| error.to_string())?;
-    crate::sys::grow_udp_buffers(socket2::SockRef::from(&socket));
-    Ok(socket.into())
-}
-
-async fn open_quic(identity: &Identity) -> Result<connect_ip::Tunnel, String> {
-    let socket = quic_socket()?;
-    tokio::time::timeout(HANDSHAKE, connect_ip::connect(identity, socket)).await
-        .map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())?
-}
-
-async fn open_tcp_once(identity: &Identity) -> Result<connect_ip::Tunnel, String> {
-    let socket = tokio::net::TcpSocket::new_v4().map_err(|error| error.to_string())?;
-    crate::sys::protect(socket.as_raw_fd()).map_err(|error| error.to_string())?;
-    crate::sys::use_bbr(socket2::SockRef::from(&socket));
-    let peer = identity.tcp_peer();
-    let tcp = tokio::time::timeout(TCP_CONNECT, socket.connect(peer)).await
-        .map_err(|_| format!("TCP connect to {peer} timed out"))?.map_err(|error| format!("TCP connect to {peer}: {error}"))?;
-    crate::connect_ip_h2::connect(identity, tcp).await
-}
-
-async fn open_tcp(identity: &Identity) -> Result<connect_ip::Tunnel, String> {
-    tokio::time::timeout(HANDSHAKE, async {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match open_tcp_once(identity).await {
-                Err(error) if crate::connect_ip_h2::other_server(&error) && attempt < crate::connect_ip_h2::ATTEMPTS => {
-                    crate::log::info(&format!("MASQUE over HTTP/2 reached a server without MASQUE ({error}); trying another."));
-                }
-                result => return result,
-            }
-        }
-    }).await.map_err(|_| "Timed out opening CONNECT-IP over HTTP/2".to_owned())?
-}
-
-/// Opens the tunnel over HTTP/3, or over HTTP/2 when HTTP/3 has not
-/// connected within `TCP_HEAD_START`, whichever connects first.
+/// Opens the tunnel as the desktop does (masque_open.rs), with its sockets
+/// protected so they reach WARP outside the VPN.
 async fn open(identity: &Identity) -> Result<connect_ip::Tunnel, String> {
-    let quic = open_quic(identity);
-    let tcp = async { tokio::time::sleep(TCP_HEAD_START).await; open_tcp(identity).await };
-    tokio::pin!(quic, tcp);
-    let (mut quic_error, mut tcp_error) = (None::<String>, None::<String>);
-    loop {
-        tokio::select! {
-            result = &mut quic, if quic_error.is_none() => match result {
-                Ok(tunnel) => return Ok(tunnel),
-                Err(error) => quic_error = Some(error),
-            },
-            result = &mut tcp, if tcp_error.is_none() => match result {
-                Ok(tunnel) => {
-                    crate::log::info(&format!("HTTP/3 had not connected ({}), so MASQUE uses HTTP/2 over TCP.",
-                        quic_error.as_deref().unwrap_or("still waiting")));
-                    return Ok(tunnel);
-                }
-                Err(error) => tcp_error = Some(error),
-            },
-        }
-        if let (Some(quic), Some(tcp)) = (&quic_error, &tcp_error) {
-            return Err(format!("{quic} (over HTTP/2: {tcp})"));
-        }
-    }
+    crate::masque_open::open(identity, true, &exempt).await
+}
+
+fn exempt(socket: socket2::SockRef<'_>, _: crate::masque_open::Transport) -> Result<(), String> {
+    crate::sys::protect(socket.as_raw_fd()).map_err(|error| error.to_string())
 }
 
 /// Packets from the interface to WARP. Queries for the tunnel's resolver are
@@ -179,7 +114,7 @@ async fn roam(tunnel: &connect_ip::Tunnel, network: &Notify) -> String {
     loop {
         network.notified().await;
         if matches!(tunnel, connect_ip::Tunnel::Http2(_)) { return "the network changed".into(); }
-        match tunnel.migrate(quic_socket).await {
+        match tunnel.migrate(|| crate::masque_open::quic_socket(&exempt)).await {
             Ok(attempt) => crate::log::info(&format!("MASQUE moved to the new network without reconnecting (attempt {attempt}).")),
             Err(error) => return format!("could not move to the new network: {error}"),
         }
