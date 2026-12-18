@@ -811,6 +811,40 @@ mod tests {
         assert!(replacement(&shared, &chosen).is_none());
     }
 
+    /// Live check of every resolver and protocol, and of the Automatic
+    /// benchmark, on a real interface (no root needed):
+    /// `MUSTELA_DNS_DEVICE=wlan0 cargo test -p mustela-core --lib live_dns -- --ignored --nocapture`
+    #[test] #[ignore] fn live_dns_protocols_and_benchmark() {
+        let device: &'static str = std::env::var("MUSTELA_DNS_DEVICE").expect("MUSTELA_DNS_DEVICE").leak();
+        let runtime = crate::control_http::runtime().unwrap();
+        let mut failures = Vec::new();
+        for resolver in RESOLVERS {
+            for protocol in ProtocolKind::ALL.into_iter().filter(|protocol| resolver.supports(*protocol)) {
+                let upstream = Upstream::new(device, *resolver, true, protocol, None);
+                let start = Instant::now();
+                let cold = runtime.block_on(upstream.probe(&example_query()));
+                let setup = start.elapsed();
+                let start = Instant::now();
+                let warm = runtime.block_on(upstream.probe(&example_query()));
+                let big = upstream.query(&[0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 6, b'g', b'o', b'o', b'g', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 16, 0, 1]);
+                println!("{:22} {:9} cold {:>5} ms  warm {:>4} ms  TXT {}", resolver.id, protocol.id(), setup.as_millis(), start.elapsed().as_millis(),
+                    big.as_ref().map_or_else(|error| format!("ERR {error}"), |(reply, _)| format!("{} bytes", reply.len())));
+                if let Err(error) = cold.and(warm) { failures.push(format!("{} {}: {error}", resolver.id, protocol.id())); }
+            }
+        }
+        let forwarder = Forwarder { selection: Arc::default(), excluded: Mutex::new(Vec::new()), generation: AtomicU64::new(0), stats: Arc::default() };
+        for mode in ["auto-auto", "quad9-auto", "auto_ads-dnscrypt"] {
+            let start = Instant::now();
+            let first = forwarder.select(device, mode).unwrap();
+            println!("{mode}: first answer {:?} over {} after {} ms", first.resolver, first.protocol, start.elapsed().as_millis());
+            std::thread::sleep(BENCHMARK_BUDGET + Duration::from_millis(500));
+            let best = forwarder.status().unwrap();
+            let selection = forwarder.selection.read().unwrap().clone().unwrap();
+            println!("{mode}: benchmark chose {:?} over {} (fallback {:?})", best.resolver, best.protocol, selection.upstream.alternate());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     #[test] fn edns_udp_budget_is_bounded() {
         let mut q = example_query();
         assert_eq!(udp_limit(&q, q.len()), 512);
