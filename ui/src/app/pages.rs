@@ -371,6 +371,12 @@ impl App {
             self.close_to_tray = !self.close_to_tray;
             self.settings.set_flag("closeToTray", self.close_to_tray);
         }
+        if self.switch_row(ui, panel, &mut y, "Connect sound", self.connect_sound, true,
+            "Play a short ding when the VPN connects.") {
+            self.connect_sound = !self.connect_sound;
+            self.settings.set_flag("connectSound", self.connect_sound);
+            if self.connect_sound && !self.smoke { crate::sound::ding(); }
+        }
         y += 8.0 - 6.0;
         let label = widgets::label(ui, pos2(panel.min.x, y + 15.0), Align2::LEFT_CENTER, &format!("Mustela VPN {VERSION}"),
             theme::regular(theme::REGULAR), palette.text, 1.0);

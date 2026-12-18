@@ -5,6 +5,7 @@ mod diagnostics;
 mod platform;
 mod settings;
 mod smoke;
+mod sound;
 mod theme;
 mod tray;
 mod wake;

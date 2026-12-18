@@ -3,6 +3,10 @@
 use super::*;
 
 impl App {
+    fn ding(&self) {
+        if self.connect_sound && !self.smoke { crate::sound::ding(); }
+    }
+
     pub(super) fn poll(&mut self) {
         if self.smoke || self.polling || (self.operation_busy && self.intent != Intent::None) { return; }
         if self.window_visible && self.tab == 1 {
@@ -48,6 +52,9 @@ impl App {
             self.connected_clock = Some(Instant::now());
         } else { self.connected_clock = None; }
         let first_online = next == "connected" && self.vpn_state != next;
+        // Ding when the service comes back online by itself, but not when the
+        // app starts with the VPN already up.
+        if first_online && self.initialized { self.ding(); }
         self.initialized = true;
         if next != self.vpn_state {
             info(&format!("VPN state: {} {next} {}", self.selected_provider, text(&child(&reply, &provider), "message")));
@@ -137,6 +144,7 @@ impl App {
             if action == "connect" {
                 let dns_error = text(&reply, "dns_error");
                 self.dns_setup = if dns_error.is_empty() { DnsSetup::Confirmed } else { DnsSetup::Failed };
+                if self.vpn_state != "connected" { self.ding(); }
                 self.firewall_armed = self.offline_lock;
                 self.intent = Intent::None;
                 self.vpn_state = "connected".into();
