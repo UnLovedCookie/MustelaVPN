@@ -163,6 +163,178 @@ jobs:
           done
           echo "::error::The service did not update itself."
           exit 1
+  android:
+    # The Android app (android/), one APK per ABI, built side by side: a
+    # release APK for arm64 phones and one for x86_64 emulators, signed with
+    # the debug key unless a release key is configured. The arm64 build also
+    # runs the Rust library's tests; the x86_64 build then runs its APK on an
+    # Android 14 emulator: launch, connect to Riseup through the UI, and
+    # check for crashes. Not part of publish-release yet.
+    name: android (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            name: arm64
+            rust: aarch64-linux-android
+          - abi: x86_64
+            name: x86_64
+            rust: x86_64-linux-android
+    env:
+      # Compiled crates and the OpenSSL build are kept between runs (see
+      # android/native/CMakeLists.txt); C++ goes through ccache.
+      MUSTELA_CARGO_TARGET_DIR: ${{ github.workspace }}/android/native/target
+      MUSTELA_OPENSSL_CACHE: ${{ github.workspace }}/.openssl-cache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_MAXSIZE: 500M
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --target ${{ matrix.rust }}
+          rustup override set 1.100.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+          workspaces: android/native -> target
+      - name: Cache OpenSSL and C++ objects
+        uses: actions/cache@v6
+        with:
+          path: |
+            .openssl-cache
+            .ccache
+          key: android-native-${{ matrix.name }}-${{ hashFiles('android/native/CMakeLists.txt', 'android/native/openvpn/**') }}
+          restore-keys: android-native-${{ matrix.name }}-
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev ccache
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+      - name: Test the Android library on Linux
+        if: matrix.name == 'arm64'
+        run: |
+          cargo test --manifest-path android/native/Cargo.toml
+          cargo clippy --manifest-path android/native/Cargo.toml --all-targets -- -D warnings
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      # Without a release key, builds are signed with a debug key. Keep that
+      # key between runs, so one test build installs over the last one.
+      - name: Restore the debug signing key
+        uses: actions/cache@v6
+        with:
+          path: ~/.android/debug.keystore
+          key: android-debug-keystore-v1
+      - name: Build and check the APK
+        env:
+          # A release key, if the repository has one: the keystore as base64
+          # in MUSTELA_KEYSTORE_BASE64, and its passwords and alias.
+          KEYSTORE_BASE64: ${{ secrets.MUSTELA_KEYSTORE_BASE64 }}
+          MUSTELA_KEYSTORE_PASSWORD: ${{ secrets.MUSTELA_KEYSTORE_PASSWORD }}
+          MUSTELA_KEY_ALIAS: ${{ secrets.MUSTELA_KEY_ALIAS }}
+          MUSTELA_KEY_PASSWORD: ${{ secrets.MUSTELA_KEY_PASSWORD }}
+          ABI: ${{ matrix.abi }}
+          NAME: MustelaVPN-android-${{ matrix.name }}.apk
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            export MUSTELA_KEYSTORE="$RUNNER_TEMP/release.keystore"
+            base64 -d <<<"$KEYSTORE_BASE64" > "$MUSTELA_KEYSTORE"
+          else
+            export MUSTELA_DEBUG_KEYSTORE=~/.android/debug.keystore
+          fi
+          if [ -z "$KEYSTORE_BASE64" ] && [ ! -f ~/.android/debug.keystore ]; then
+            mkdir -p ~/.android
+            keytool -genkeypair -keystore ~/.android/debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          ndk="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          apk=android/app/build/outputs/apk/release/app-release.apk
+          (cd android && gradle --no-daemon --stacktrace "-Pmustela.abis=$ABI" assembleRelease)
+          ccache --show-stats || true
+          unzip -l "$apk" | tee apk-contents.txt
+          grep -q "lib/$ABI/libmustela.so" apk-contents.txt
+          # Uncompressed native libraries aligned for 16 KiB pages.
+          "$tools/zipalign" -c -P 16 4 "$apk"
+          # The signing certificate: the same on every run, or updates won't install.
+          "$tools/apksigner" verify --print-certs "$apk" | grep -i 'SHA-256'
+          rm -rf apk-check && mkdir apk-check && unzip -q "$apk" "lib/$ABI/*" -d apk-check
+          lib=apk-check/lib/$ABI
+          # libmustela.so exports JNI_OnLoad only.
+          "$ndk/llvm-nm" -D --defined-only "$lib/libmustela.so" | tee exports.txt
+          grep -q ' JNI_OnLoad$' exports.txt
+          # Libraries are found by name: a path in DT_NEEDED would be the
+          # build machine's, and the app would fail to load.
+          "$ndk/llvm-readelf" -d "$lib/libmustela.so" | grep NEEDED | tee needed.txt
+          if grep '\[[^]]*/' needed.txt; then exit 1; fi
+          cp "$apk" "$NAME"
+          sha256sum "$NAME" > "$NAME.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-apk-${{ matrix.name }}
+          path: |
+            MustelaVPN-android-*.apk
+            MustelaVPN-android-*.apk.sha256
+          if-no-files-found: error
+      # The emulator test, on the x86_64 build only. A booted emulator is
+      # kept as a snapshot between runs, so most runs skip the cold boot.
+      - name: Enable KVM
+        if: matrix.name == 'x86_64'
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Restore the emulator snapshot
+        if: matrix.name == 'x86_64'
+        id: avd-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-34-google_apis-x86_64-v1
+      - name: Create the emulator snapshot
+        if: matrix.name == 'x86_64' && steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          disable-animations: false
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: echo "Saved a booted emulator for later runs."
+      - name: Run the app on the emulator
+        if: matrix.name == 'x86_64'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          arch: x86_64
+          target: google_apis
+          force-avd-creation: false
+          disable-animations: true
+          # Starts from the saved snapshot and never writes back to it, so
+          # every run begins from the same clean state.
+          emulator-options: -no-window -no-snapshot-save -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: .github/scripts/android-emulator-test.sh MustelaVPN-android-x86_64.apk emulator-test
+      - uses: actions/upload-artifact@v7
+        if: always() && matrix.name == 'x86_64'
+        with:
+          name: android-emulator-test
+          path: emulator-test
+          if-no-files-found: ignore
   windows:
     runs-on: windows-latest
     env:

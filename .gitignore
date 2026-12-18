@@ -6,3 +6,15 @@
 *.key
 *.conf
 /packaging/windows/Output/
+
+# Android app
+android/.gradle/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+android/native/target/
+android/native/Cargo.lock
+*.apk
+*.keystore
+*.jks

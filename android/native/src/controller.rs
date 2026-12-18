@@ -1,0 +1,465 @@
+//! Connections: the Android form of the desktop's change(), status and
+//! request (core/src/lib.rs), for one tunnel at a time.
+//!
+//! Options use the desktop's form, "region/transport/dns" with "/guard"
+//! when the kill switch is on: "auto/udp/default" for Riseup,
+//! "endpoint/wireguard/quad9-h3-fallback" for WARP or Proton over
+//! WireGuard, "endpoint/masque/default/guard" for WARP over MASQUE.
+use crate::tun::Interface;
+use crate::{failure, object, quote, success};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+enum Engine {
+    WireGuard(crate::wireguard::Session),
+    Masque(crate::masque::Session),
+    /// openvpn.rs keeps its own interface, which OpenVPN 3 may replace.
+    OpenVpn,
+}
+
+struct Active {
+    id: u64,
+    provider: String,
+    options: String,
+    engine: Engine,
+    interface: Option<Interface>,
+    since: Instant,
+    exit: Option<(String, String)>,
+    city: Option<String>,
+    mode: String,
+    message: String,
+}
+
+impl Active {
+    /// Stops the engine, then closes the interface: until then the
+    /// interface still captures traffic, so nothing leaves outside the VPN.
+    fn stop(self) {
+        match self.engine {
+            Engine::WireGuard(session) => session.stop(),
+            Engine::Masque(session) => session.stop(),
+            Engine::OpenVpn => crate::openvpn::stop(),
+        }
+        drop(self.interface);
+    }
+}
+
+/// Serializes connects, disconnects and failure handling.
+static BUSY: Mutex<()> = Mutex::new(());
+static ACTIVE: Mutex<Option<Active>> = Mutex::new(None);
+/// The provider being connected, for status.
+static CONNECTING: Mutex<Option<String>> = Mutex::new(None);
+/// Why the last connection failed or stopped on its own.
+static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
+static IDS: AtomicU64 = AtomicU64::new(1);
+
+fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct Options<'a> { region: &'a str, protocol: &'a str, mode: &'a str, guard: bool }
+
+fn options(value: &str) -> Result<Options<'_>, String> {
+    let (region, transport) = value.split_once('/').unwrap_or((value, "udp"));
+    let (protocol, dns) = transport.split_once('/').unwrap_or((transport, "default"));
+    let (mode, guard) = match dns.split_once('/') {
+        Some((mode, "guard")) => (mode, true),
+        Some(_) => return Err("Invalid firewall setting.".into()),
+        None => (dns, false),
+    };
+    if mode != "default" && !crate::dns::valid_mode(mode) { return Err("Invalid VPN DNS mode.".into()); }
+    Ok(Options { region, protocol, mode, guard })
+}
+
+/// Saved WireGuard profiles, in the app's private storage.
+fn profile_path(provider: &str) -> Option<std::path::PathBuf> {
+    matches!(provider, "warp" | "proton").then(|| crate::sys::path(&format!("/usr/local/mustela/state/{provider}/profile.conf")))
+}
+
+fn read_profile(provider: &str) -> Result<String, String> {
+    let path = profile_path(provider).ok_or("Unknown WireGuard provider")?;
+    let text = std::fs::read_to_string(&path).map_err(|_| match provider {
+        "warp" => "Accept Cloudflare's terms to create a WARP profile first.",
+        _ => "Import a Proton VPN WireGuard profile first.",
+    })?;
+    crate::wireguard_profile::validate(&text)
+}
+
+fn save_profile(provider: &str, text: &str) -> Result<(), String> {
+    let profile = crate::wireguard_profile::validate(text)?;
+    let path = profile_path(provider).ok_or("Unknown WireGuard provider")?;
+    crate::user::write_private(&path, profile.as_bytes())?;
+    // A new profile may name another endpoint.
+    let _ = std::fs::remove_file(path.with_file_name("endpoint"));
+    Ok(())
+}
+
+/// The profile with its Endpoint as an address. A host name is resolved
+/// once and remembered, so a reconnect with the kill switch on needs no
+/// lookup, as on the desktop.
+fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
+    use std::net::ToSocketAddrs;
+    let profile = read_profile(provider)?;
+    let cache = profile_path(provider).ok_or("Unknown WireGuard provider")?.with_file_name("endpoint");
+    let mut text = String::new();
+    let mut endpoint = None;
+    for line in profile.lines() {
+        match line.split_once('=').map(|(key, value)| (key.trim(), value.trim())) {
+            Some(("Endpoint", value)) => {
+                let cached = std::fs::read_to_string(&cache).ok().and_then(|stored| {
+                    let (original, address) = stored.split_once('\n')?;
+                    (original == value).then(|| address.trim().parse::<SocketAddr>().ok()).flatten()
+                });
+                let address = match value.parse::<SocketAddr>() {
+                    Ok(address) => address,
+                    Err(_) if crate::kill_switch::armed() => cached.ok_or("No saved address for this VPN endpoint. Connect once with the kill switch off.")?,
+                    Err(_) => {
+                        let mut found: Vec<_> = value.to_socket_addrs().into_iter().flatten().collect();
+                        found.sort_by_key(|address| !address.is_ipv4());
+                        found.first().copied().or(cached).ok_or("Could not resolve the WireGuard endpoint.")?
+                    }
+                };
+                crate::user::write_private(&cache, format!("{value}\n{address}").as_bytes())?;
+                text.push_str(&format!("Endpoint = {address}\n"));
+                endpoint = Some(address);
+            }
+            _ => { text.push_str(line); text.push('\n'); }
+        }
+    }
+    Ok((text, endpoint.ok_or("Missing WireGuard endpoint")?))
+}
+
+/// Waits until an encrypted resolver answers through the tunnel, as the
+/// desktop waits for its DNS service: each compatible resolver is probed and
+/// the first to answer is used. A resolver that refuses this exit (REFUSED)
+/// keeps refusing, so that ends the wait at once.
+fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        crate::attempt::check()?;
+        match resolver.select() {
+            Ok(status) => {
+                let name = status.resolver.map(|id| format!("{id}, ")).unwrap_or_default();
+                return Ok(format!("{name}{}", status.protocol));
+            }
+            Err(error) if error.contains("rcode 5") || Instant::now() >= deadline =>
+                return Err(format!("Encrypted DNS setup failed: {error}")),
+            Err(_) => std::thread::sleep(Duration::from_millis(500)),
+        }
+    }
+}
+
+/// Why the connection ended after encrypted DNS failed, and what to try.
+fn dns_advice(error: &str) -> &'static str {
+    if error.contains("rcode 5") {
+        "Mustela VPN disconnected so your DNS lookups stay private. The DNS provider refuses this exit's address: choose Automatic DNS or another provider, or another region."
+    } else {
+        "Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."
+    }
+}
+
+fn start(provider: &str, value: &str) -> Result<Active, String> {
+    let Options { region, protocol, mode, guard } = options(value)?;
+    crate::kill_switch::set(guard, crate::kill_switch::tor_setup_enabled());
+    let encrypted = mode != "default";
+    let id = IDS.fetch_add(1, Ordering::Relaxed);
+    let active = |engine, interface, exit: Option<(String, String)>, city, message: String| Active {
+        id, provider: provider.to_owned(), options: value.to_owned(), engine, interface,
+        since: Instant::now(), exit, city, mode: mode.to_owned(), message,
+    };
+    match provider {
+        "riseup" => {
+            // Refusals steer only this connect's retries, as on the desktop.
+            struct ForgetTried;
+            impl Drop for ForgetTried { fn drop(&mut self) { crate::riseup::forget_tried(); } }
+            let _forget = ForgetTried;
+            let mut last = String::new();
+            // Up to three more gateways when encrypted DNS fails on one,
+            // each avoiding the gateways and cities that already failed.
+            for round in 0..4 {
+                if round != 0 { crate::log::warn(&format!("{last} Retrying on another Riseup gateway.")); }
+                let connected = crate::riseup::connect(region, protocol, mode, guard)?;
+                let server = connected.session.server;
+                let checked = match &connected.session.resolver {
+                    Some(resolver) => select_dns(resolver).map(Some),
+                    None => Ok(None),
+                };
+                match checked {
+                    Ok(upstream) => {
+                        if let Some(ip) = server {
+                            if encrypted { crate::riseup::record_dns(ip, true); }
+                            crate::riseup::remember_gateway(ip, region, protocol, mode);
+                        }
+                        let city = server.and_then(crate::riseup::location);
+                        let message = match upstream { Some(upstream) => format!("{} Encrypted DNS is on ({upstream}).", connected.message), None => connected.message };
+                        return Ok(active(Engine::OpenVpn, None, None, city, message));
+                    }
+                    Err(error) => {
+                        // Only a refusal (rcode 5) says the resolver blocks this
+                        // gateway; a timeout says nothing about the gateway.
+                        let refused = error.contains("rcode 5");
+                        let other = refused && server.is_some_and(|ip: Ipv4Addr| crate::riseup::record_dns(ip, false));
+                        crate::openvpn::stop();
+                        last = error;
+                        if !other || crate::attempt::cancelled() { break; }
+                    }
+                }
+            }
+            Err(format!("{last} {}", dns_advice(&last)))
+        }
+        "warp" if region == "endpoint" && protocol == "masque" => {
+            crate::masque::prepare()?;
+            crate::attempt::check()?;
+            let interface = crate::masque::interface(encrypted)?.establish(guard)?;
+            let session = crate::masque::start(mode, &interface)?;
+            if let Some(resolver) = &session.resolver {
+                if let Err(error) = select_dns(resolver) {
+                    session.stop();
+                    return Err(format!("{error} {}", dns_advice(&error)));
+                }
+            }
+            let exit = Some(session.exit.clone());
+            Ok(active(Engine::Masque(session), Some(interface), exit, None, "MASQUE tunnel egress verified.".into()))
+        }
+        "warp" | "proton" if region == "endpoint" && protocol == "wireguard" => {
+            let (profile, endpoint) = pinned(provider)?;
+            let profile = crate::wireguard::parse(&profile, endpoint)?;
+            let session_name = if provider == "warp" { "Mustela VPN · WARP" } else { "Mustela VPN · Proton VPN" };
+            crate::attempt::check()?;
+            let interface = profile.interface(session_name, encrypted)?.establish(guard)?;
+            let session = crate::wireguard::start(provider == "warp", profile, mode, &interface)?;
+            if let Some(resolver) = &session.resolver {
+                if let Err(error) = select_dns(resolver) {
+                    session.stop();
+                    return Err(format!("{error} {}", dns_advice(&error)));
+                }
+            }
+            let exit = Some(session.exit.clone());
+            Ok(active(Engine::WireGuard(session), Some(interface), exit, None, "GotaTun WireGuard tunnel egress verified.".into()))
+        }
+        _ => Err("Unsupported VPN provider or protocol.".into()),
+    }
+}
+
+/// Takes the active tunnel out of the shared state, so stopping it never
+/// holds the lock that a failing engine's own thread may need.
+fn take_active() -> Option<Active> { lock(&ACTIVE).take() }
+
+pub(crate) fn connect(provider: &str, value: &str) -> String {
+    crate::attempt::reset();
+    let _busy = lock(&BUSY);
+    // Switching providers: the old tunnel's interface stays until the new
+    // one replaces it, or until the kill switch's blocking interface does.
+    if let Some(previous) = take_active() { previous.stop(); }
+    *lock(&CONNECTING) = Some(provider.to_owned());
+    *lock(&LAST_ERROR) = None;
+    // A connect that succeeds had a network, whatever was reported before.
+    OFFLINE.store(false, std::sync::atomic::Ordering::Release);
+    crate::log::info(&format!("Connecting {provider} ({value})."));
+    let result = crate::attempt::scoped(crate::attempt::DESKTOP, || start(provider, value));
+    *lock(&CONNECTING) = None;
+    match result {
+        Ok(active) => {
+            // An OpenVPN session that ended between connecting and now has
+            // already reported itself to nobody; treat it as a failure.
+            if matches!(active.engine, Engine::OpenVpn) && !crate::openvpn::alive() {
+                active.stop();
+                return failure("OpenVPN stopped during activation.");
+            }
+            let message = active.message.clone();
+            crate::log::info(&message);
+            *lock(&ACTIVE) = Some(active);
+            success(&message)
+        }
+        Err(error) => {
+            let error = if crate::attempt::scoped(crate::attempt::DESKTOP, crate::attempt::cancelled) {
+                crate::attempt::CANCELLED.to_owned()
+            } else { error };
+            crate::log::warn(&error);
+            *lock(&LAST_ERROR) = Some(error.clone());
+            failure(&error)
+        }
+    }
+}
+
+pub(crate) fn disconnect() -> String {
+    crate::attempt::cancel();
+    let _busy = lock(&BUSY);
+    match take_active() {
+        Some(active) => {
+            let provider = active.provider.clone();
+            active.stop();
+            crate::log::info(&format!("Disconnected {provider}."));
+            success("Disconnected.")
+        }
+        None => success("Not connected."),
+    }
+}
+
+pub(crate) fn cancel() { crate::attempt::cancel(); }
+
+/// Set when Android reports no usable network at all, so the app shows the
+/// tunnel as reconnecting at once; OpenVPN itself only notices later.
+static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn network_changed() {
+    OFFLINE.store(false, std::sync::atomic::Ordering::Release);
+    crate::riseup::network_changed();
+    if let Some(active) = lock(&ACTIVE).as_ref() {
+        match &active.engine {
+            Engine::Masque(session) => session.network_changed(),
+            Engine::OpenVpn => crate::openvpn::network_changed(),
+            // GotaTun's protected socket follows the new default network,
+            // and WireGuard roams on its next authenticated packet.
+            Engine::WireGuard(_) => {}
+        }
+    }
+}
+
+/// Called by an engine whose tunnel stopped on its own. The work runs on a
+/// new thread: the caller may be a thread that stopping the engine joins.
+pub(crate) fn tunnel_failed(reason: &str) {
+    let id = lock(&ACTIVE).as_ref().map(|active| active.id);
+    let reason = reason.to_owned();
+    std::thread::spawn(move || {
+        let _busy = lock(&BUSY);
+        let taken = {
+            let mut active = lock(&ACTIVE);
+            if id.is_some() && active.as_ref().map(|active| active.id) == id { active.take() } else { None }
+        };
+        let Some(active) = taken else { return };
+        active.stop();
+        crate::log::warn(&reason);
+        *lock(&LAST_ERROR) = Some(reason.clone());
+        crate::bridge::tunnel_down(&reason);
+    });
+}
+
+pub(crate) fn status() -> String {
+    // The app polls status, which is a cheap moment to free an idle Tor client.
+    crate::tor_setup::release_idle();
+    let mut fields = vec![("ok", "true".to_owned())];
+    let connecting = lock(&CONNECTING).clone();
+    let active = lock(&ACTIVE);
+    if let Some(active) = active.as_ref() {
+        let reconnecting = OFFLINE.load(std::sync::atomic::Ordering::Acquire)
+            || matches!(active.engine, Engine::OpenVpn) && crate::openvpn::reconnecting();
+        fields.push(("state", quote(if reconnecting { "reconnecting" } else { "connected" })));
+        fields.push(("provider", quote(&active.provider)));
+        fields.push(("options", quote(&active.options)));
+        fields.push(("message", quote(&active.message)));
+        fields.push(("dns", quote(&active.mode)));
+        fields.push(("connected_seconds", active.since.elapsed().as_secs().to_string()));
+        if let Some((country, colo)) = &active.exit {
+            if !country.is_empty() { fields.push(("country", quote(country))); }
+            if !colo.is_empty() { fields.push(("colo", quote(colo))); }
+        }
+        if let Some(city) = &active.city { fields.push(("city", quote(city))); }
+        let resolver = match &active.engine {
+            Engine::WireGuard(session) => session.resolver.clone(),
+            Engine::Masque(session) => session.resolver.clone(),
+            Engine::OpenVpn => crate::openvpn::resolver(),
+        };
+        if let Some(resolver) = resolver {
+            let (queries, errors) = resolver.counts();
+            fields.push(("dns_queries", queries.to_string()));
+            fields.push(("dns_errors", errors.to_string()));
+            if let Some(status) = resolver.status() {
+                fields.push(("dns_protocol", quote(status.protocol)));
+                if let Some(id) = status.resolver { fields.push(("dns_resolver", quote(id))); }
+            }
+        }
+    } else if let Some(provider) = connecting {
+        fields.push(("state", quote("connecting")));
+        fields.push(("provider", quote(&provider)));
+    } else {
+        fields.push(("state", quote("disconnected")));
+        if let Some(error) = lock(&LAST_ERROR).as_ref() { fields.push(("message", quote(error))); }
+    }
+    drop(active);
+    fields.push(("kill_switch", crate::kill_switch::armed().to_string()));
+    fields.push(("tor_setup", crate::kill_switch::tor_setup_enabled().to_string()));
+    fields.push(("profiles", object(&[
+        ("warp", profile_path("warp").is_some_and(|path| path.is_file()).to_string()),
+        ("proton", profile_path("proton").is_some_and(|path| path.is_file()).to_string()),
+    ])));
+    object(&fields)
+}
+
+pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
+    let flag = |value: &str| match value { "on" => Ok(true), "off" => Ok(false), _ => Err("Expected on or off.".to_owned()) };
+    let result = match action {
+        // The app's settings, sent at start and whenever they change, so
+        // setup requests made while disconnected take the right route.
+        "settings" => flag(first).and_then(|guard| flag(second).map(|tor| {
+            if lock(&ACTIVE).is_none() { crate::kill_switch::set(guard, tor); }
+            else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }
+            success("Settings applied.")
+        })),
+        // Android lost its last network; network_changed clears this.
+        "network_lost" => {
+            OFFLINE.store(true, std::sync::atomic::Ordering::Release);
+            Ok(success("Network lost."))
+        }
+        // The desktop's filtering choices for one DNS provider, in its order.
+        "dns_configurations" => {
+            let rows: Vec<String> = crate::dns::dns_configurations(first).map(|(id, label)|
+                crate::object(&[("id", crate::quote(id)), ("label", crate::quote(label))])).collect();
+            Ok(crate::object(&[("ok", "true".into()), ("configurations", format!("[{}]", rows.join(",")))]))
+        }
+        "riseup_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::riseup::regions(first) }),
+        "warp_enroll" => crate::attempt::scoped(crate::attempt::DESKTOP, || {
+            crate::attempt::reset();
+            let _busy = lock(&BUSY);
+            if read_profile("warp").is_ok() { return Ok(success("Saved WARP profile is ready.")); }
+            let directory = crate::sys::path("/usr/local/mustela/state/warp");
+            crate::user::private_dir(&directory)?;
+            let profile = crate::warp::enroll(&directory)?;
+            save_profile("warp", &profile)?;
+            let _ = std::fs::remove_file(directory.join("wireguard-registration.json"));
+            Ok(success("Cloudflare WARP profile created."))
+        }),
+        "wireguard_import" if first == "proton" => {
+            let _busy = lock(&BUSY);
+            save_profile("proton", second).map(|()| success("Proton VPN profile saved."))
+        }
+        "wireguard_import" => Err("Unknown WireGuard provider".into()),
+        "forget_profile" => match profile_path(first) {
+            Some(path) => {
+                let _busy = lock(&BUSY);
+                let _ = std::fs::remove_file(path.with_file_name("endpoint"));
+                match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(success("Profile removed.")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(success("No saved profile.")),
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            None => Err("Unknown WireGuard provider".into()),
+        },
+        _ => Err("Unsupported operation".into()),
+    };
+    result.unwrap_or_else(|error| failure(&error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn options_match_the_desktop_form() {
+        let parsed = options("auto/udp/quad9-h3-fallback/guard").unwrap();
+        assert_eq!((parsed.region, parsed.protocol, parsed.mode, parsed.guard), ("auto", "udp", "quad9-h3-fallback", true));
+        let parsed = options("endpoint/masque/default").unwrap();
+        assert_eq!((parsed.region, parsed.protocol, parsed.mode, parsed.guard), ("endpoint", "masque", "default", false));
+        assert!(options("auto/udp/quad9-udp").is_err());
+        assert!(options("auto/udp/default/open").is_err());
+    }
+
+    #[test]
+    fn status_without_a_tunnel_reports_settings() {
+        let text = status();
+        assert!(text.contains(r#""state":"disconnected""#));
+        assert!(text.contains(r#""profiles":{"warp":"#));
+        assert!(request("settings", "on", "maybe").contains(r#""ok":false"#));
+    }
+}

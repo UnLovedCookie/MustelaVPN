@@ -51,13 +51,51 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 | `packaging/` | CMake modules (`OpenVPN3*.cmake` for the C++ library, `Rust.cmake` for Cargo), the systemd unit, the AppImage, the Inno Setup installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh` |
 | `.github/workflows/build.yml` | Build, tests and releases |
 
+## Android
+
+`android/` is a separate app with the same providers. `android/native` is a Rust crate that includes the core's provider, DNS and HTTPS modules by path (`#[path]` in `android/native/src/lib.rs`) and replaces the service, firewall and system layer with Android's `VpnService`:
+
+```
+MainActivity / MustelaVpnService (Kotlin)  ──JNI──>  libmustela.so (android/native, Rust + OpenVPN 3)
+        ▲ establishTunnel, blockTraffic, protect          ├─ GotaTun (WARP, Proton)     src/wireguard.rs
+        └──────────────────────────────────────────────── ├─ OpenVPN 3 TunBuilder       openvpn/client.cpp, src/openvpn.rs
+                                                          ├─ MASQUE (CONNECT-IP)        core connect_ip*.rs, src/masque.rs
+                                                          └─ tunnel DNS (UDP and TCP)   core dns.rs, src/tunnel_dns.rs, src/tcp_dns.rs, src/packet.rs
+```
+
+| Path | What it does |
+|---|---|
+| `android/native/src/controller.rs` | Connect, disconnect, status and setup requests; the Android form of `change()` in `core/src/lib.rs` |
+| `android/native/src/tun.rs` | The VPN interface. With the kill switch on, closing it puts the blocking interface in its place first |
+| `android/native/src/bridge.rs` | JNI: the natives on `net.mustela.vpn.Native` and the calls back into the service |
+| `android/native/CMakeLists.txt` | Builds OpenSSL, OpenVPN 3 and the Rust library for one ABI; Gradle runs it |
+| `android/app/` | The Kotlin service and screen |
+
+### What the two apps share
+
+Both apps build the same files from `core/src/`: a fix there reaches the desktop and Android in one change. Android's own code is only what a phone does differently: the `VpnService` interface instead of a service and firewall, `protect()` instead of routing marks, and DNS answered inside the tunnel instead of a local forwarder.
+
+| Shared module (`core/src/`) | What both apps get from it | Android's own part |
+|---|---|---|
+| `riseup_directory.rs`, `riseup_pem.rs`, `riseup_state.rs` | Riseup gateway list, credential checks, the cached directory with stale-while-revalidate, location, DNS verdicts, endpoint ranking and the remembered gateway | `src/riseup.rs`: which data directory, and the profile header |
+| `openvpn_profile.rs` | The OpenVPN profile's credential block and `remote` lines | `src/openvpn.rs`: OpenVPN 3's TunBuilder on `VpnService` |
+| `fastest.rs` | Server timing (TCP handshakes) and the nearest-by-time-zone fallback | `sys::probe_socket` protects each probe from the tunnel |
+| `wireguard_profile.rs` | Profile validation, parsing (`parse`, `dns`), the Cloudflare trace reader and egress check | `src/wireguard.rs`: GotaTun on the VPN interface, MTU capped at 1500 |
+| `connect_ip.rs`, `connect_ip_h2.rs`, `masque_open.rs` | WARP MASQUE: CONNECT-IP over HTTP/3 or HTTP/2, and opening it (QUIC first, TCP after a head start) | `src/masque.rs`: the `exempt` hook is `protect()` |
+| `dns.rs`, `dns_transport.rs` | The encrypted DNS `Forwarder` (DoH3, DoH2, DoQ), server choice, health and refusal retries | `src/tunnel_dns.rs`, `tcp_dns.rs`, `packet.rs`: answering the tunnel's own resolver address |
+| `warp.rs`, `control_http.rs`, `tor_setup.rs`, `json.rs`, `user.rs`, `attempt.rs` | WARP registration, the app's own HTTPS (with Tor), JSON, settings files, connect attempts | none |
+
+Shared modules reach the system only through `crate::sys::...` and `crate::diagnostic`: each crate supplies its own `sys` (`core/src/sys/` on the desktop, `android/native/src/sys.rs` on Android) with the same function names. When a shared module needs a new system call, add it to both, with a no-op where a platform has nothing to do. Small shims (`android/native/src/routing_service.rs`, `gota.rs`, `vpngate.rs`) stand in for desktop modules that shared code names.
+
 ## Rules of thumb
 
 - Put new logic in Rust in `core/`, not in `ui/`. The interface only shows state and calls actions.
 - Platform differences belong in `core/src/sys/`. Shared modules call `crate::sys::...` and stay free of `#[cfg]` where possible.
 - The service trusts nothing from the desktop: every request is parsed and validated in `control.rs`, `kill_switch.rs` or the module it is handed to.
 - CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
-- Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together.
+- Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together. The `android` job builds the APK as an artifact.
+- A change to a shared core module affects the Android app too: run `cargo test --manifest-path android/native/Cargo.toml` as well.
+- Before copying logic into `android/native`, check whether it can move into a shared module instead. Keep only what differs on a phone in `android/native/src/`.
 
 ## Updates
 

@@ -119,7 +119,7 @@ fn profile_body(profile: &str, listed: Ipv4Addr) -> Result<(u16, bool, String), 
     let inline = |tag: &str, labels: &[&str]| -> Result<Option<String>, String> {
         let Some((_, rest)) = profile.split_once(&format!("<{tag}>")) else { return Ok(None); };
         let (block, _) = rest.split_once(&format!("</{tag}>")).ok_or("Incomplete VPN Gate profile")?;
-        crate::openvpn::pem_blocks(block.as_bytes(), labels).map(Some)
+        crate::riseup_directory::pem_blocks(block.as_bytes(), labels).map(Some)
     };
     let ca = inline("ca", &["CERTIFICATE"])?.ok_or("VPN Gate profile has no certificate authority")?;
     let cert = inline("cert", &["CERTIFICATE"])?;

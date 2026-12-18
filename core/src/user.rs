@@ -4,13 +4,13 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn home() -> Result<PathBuf, String> {
     let p = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is not set")?;
     if !p.is_absolute() { return Err("HOME must be an absolute path".into()); }
     Ok(p)
 }
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn base(variable: &str, fallback: &str) -> Result<PathBuf, String> {
     match std::env::var_os(variable).filter(|v| !v.is_empty()) {
         Some(v) => {
@@ -21,8 +21,11 @@ fn base(variable: &str, fallback: &str) -> Result<PathBuf, String> {
         None => Ok(home()?.join(fallback)),
     }
 }
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn data_root() -> Result<PathBuf, String> { base("XDG_DATA_HOME", ".local/share") }
+/// The app's private storage on Android.
+#[cfg(target_os = "android")]
+fn data_root() -> Result<PathBuf, String> { sys::data_root() }
 /// %LOCALAPPDATA% holds per-user application data on Windows.
 #[cfg(windows)]
 fn data_root() -> Result<PathBuf, String> {

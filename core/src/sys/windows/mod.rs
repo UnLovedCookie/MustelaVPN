@@ -186,6 +186,10 @@ pub(crate) fn use_bbr(_: socket2::SockRef<'_>) {}
 /// Gives a tunnel's UDP socket room for bursts. Windows starts UDP sockets
 /// with 64 KiB, which overflows at a few dozen Mbit/s of tunnel traffic.
 /// Failure leaves the default.
+/// Server timing (fastest.rs) runs only while no tunnel is up, so its
+/// sockets need nothing to reach the server directly.
+pub(crate) fn probe_socket(_: socket2::SockRef<'_>) -> io::Result<()> { Ok(()) }
+
 pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
     let _ = socket.set_recv_buffer_size(super::UDP_BUFFER);
     let _ = socket.set_send_buffer_size(super::UDP_BUFFER);

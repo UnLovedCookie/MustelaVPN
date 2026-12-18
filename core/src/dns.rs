@@ -2,8 +2,11 @@
 use crate::dns_transport::{ProtocolKind, Resolver, Upstream, RESOLVERS};
 use futures::{stream::FuturesUnordered, StreamExt};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::{atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex, RwLock};
+use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::sync::{atomic::{AtomicU32, AtomicU64, Ordering}, mpsc, Arc, Mutex, RwLock};
+// Only the desktop's local listeners use these; Android answers from the tun.
+#[cfg(not(target_os = "android"))]
+use std::{net::TcpListener, sync::atomic::AtomicUsize};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
@@ -98,7 +101,7 @@ pub(crate) fn valid_status_resolver(mode: &str, winner: Option<&str>) -> bool {
     }
 }
 
-fn example_query() -> Vec<u8> {
+pub(crate) fn example_query() -> Vec<u8> {
     vec![0x54,0x51,1,0,0,1,0,0,0,0,0,0,7,b'e',b'x',b'a',b'm',b'p',b'l',b'e',
          3,b'c',b'o',b'm',0,0,1,0,1]
 }
@@ -136,14 +139,14 @@ fn skip_name(data: &[u8], mut p: usize) -> Option<usize> {
         p += n;
     }
 }
-fn question_end(query: &[u8]) -> Option<usize> {
+pub(crate) fn question_end(query: &[u8]) -> Option<usize> {
     if query.len() < 12 || query.len() > 4096 || query[2] & 0xf8 != 0 ||
         u16_at(query, 4)? != 1 || u16_at(query, 6)? != 0 || u16_at(query, 8)? != 0 ||
         u16_at(query, 10)? > 1 { return None; }
     let end = skip_name(query, 12)?.checked_add(4)?;
     if end > query.len() { None } else { Some(end) }
 }
-fn udp_limit(query: &[u8], end: usize) -> usize {
+pub(crate) fn udp_limit(query: &[u8], end: usize) -> usize {
     if u16_at(query, 10) == Some(1) {
         if let Some(rr) = skip_name(query, end) {
             if u16_at(query, rr) == Some(41) {
@@ -153,7 +156,7 @@ fn udp_limit(query: &[u8], end: usize) -> usize {
     }
     512
 }
-fn error_reply(query: &[u8], truncated: bool) -> Vec<u8> {
+pub(crate) fn error_reply(query: &[u8], truncated: bool) -> Vec<u8> {
     let Some(end) = question_end(query) else { return Vec::new(); };
     let mut reply = query[..end].to_vec();
     reply[2] = 0x80 | (query[2] & 1) | if truncated { 2 } else { 0 };
@@ -312,6 +315,7 @@ pub struct Forwarder {
     excluded: Mutex<Vec<&'static str>>,
     generation: AtomicU64,
     stats: Arc<Stats>,
+    last_error: Arc<Mutex<Option<Instant>>>,
 }
 impl Forwarder {
     pub fn report_stats(&self, previous: &mut u64) {
@@ -413,69 +417,89 @@ impl Forwarder {
         *self.selection.write().unwrap() = None;
         self.excluded.lock().unwrap().clear();
     }
-    pub fn start() -> Result<Self,String> {
-        let selection=Arc::new(RwLock::new(None::<Selection>));
+    /// A forwarder with no listener: queries come to `answer`. Android's
+    /// tunnel hands it the packets addressed to its resolver.
+    pub(crate) fn new() -> Self {
+        Self { selection: Arc::new(RwLock::new(None)), excluded: Mutex::new(Vec::new()), generation: AtomicU64::new(0),
+            stats: Arc::new(Stats::default()), last_error: Arc::new(Mutex::new(None)) }
+    }
+    /// Answers one query through the selected resolver: its reply, a
+    /// SERVFAIL when the resolver fails, or `None` when the selection changed
+    /// meanwhile (the reply belongs to an old tunnel, so the client retries).
+    pub(crate) fn answer(&self, query: &[u8], created: Instant) -> Option<Vec<u8>> {
+        self.stats.queries.fetch_add(1, Ordering::Relaxed);
+        if created.elapsed() > MAX_WAIT {
+            self.stats.errors.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let mut chosen = self.selection.read().unwrap().clone()?;
+        let mut result = chosen.upstream.query(query);
+        let mut refusal_counted = false;
+        // A query the refusing resolver turned away is asked again on
+        // the resolver Automatic DNS switches to, instead of failing.
+        if result.as_ref().is_err_and(|error| crate::dns_transport::is_refusal(error)) {
+            chosen.health.refused();
+            refusal_counted = true;
+            if let Some(replacement) = replacement(&self.selection, &chosen) {
+                chosen = replacement;
+                refusal_counted = false;
+                result = chosen.upstream.query(query);
+            }
+        }
+        let reply = match result {
+            Ok((reply, protocol)) => {
+                let count = match protocol {
+                    ProtocolKind::H3 => &self.stats.h3,
+                    ProtocolKind::H2 => &self.stats.h2,
+                    ProtocolKind::Doq => &self.stats.doq,
+                };
+                count.fetch_add(1, Ordering::Relaxed);
+                chosen.health.answered();
+                reply
+            }
+            Err(error) => {
+                let mut last = self.last_error.lock().unwrap();
+                if last.is_none_or(|time| time.elapsed() >= Duration::from_secs(5)) {
+                    let message = format!("Mustela VPN upstream DNS on {}: {error}", chosen.device);
+                    #[cfg(target_os = "android")]
+                    crate::diagnostic("WARN", &message);
+                    #[cfg(not(target_os = "android"))]
+                    eprintln!("{message}");
+                    *last = Some(Instant::now());
+                }
+                self.stats.errors.fetch_add(1, Ordering::Relaxed);
+                if !crate::dns_transport::is_refusal(&error) { chosen.health.failed(); }
+                else if !refusal_counted { chosen.health.refused(); }
+                error_reply(query, false)
+            }
+        };
+        self.selection.read().unwrap().as_ref().is_some_and(|current| current.generation == chosen.generation)
+            .then_some(reply)
+    }
+    /// Queries answered and failed so far.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub(crate) fn counts(&self) -> (u64, u64) {
+        (self.stats.queries.load(Ordering::Relaxed), self.stats.errors.load(Ordering::Relaxed))
+    }
+    #[cfg(not(target_os = "android"))]
+    pub fn start() -> Result<Arc<Self>,String> {
+        let forwarder = Arc::new(Self::new());
         let socket = Arc::new(bind_udp(ADDRESS).map_err(|e| format!("Could not bind DNS UDP: {e}"))?);
         let tcp = TcpListener::bind(ADDRESS).map_err(|e| format!("Could not bind DNS TCP: {e}"))?;
         // Each worker blocks on one upstream query, so a page that starts dozens
         // of lookups at once needs several workers and room to queue the rest.
         let (sender, receiver) = mpsc::sync_channel::<Job>(QUEUE);
         let receiver = Arc::new(Mutex::new(receiver));
-        let stats = Arc::new(Stats::default());
-        let last_error=Arc::new(Mutex::new(None::<Instant>));
         for _ in 0..WORKERS {
-            let last_error=Arc::clone(&last_error);
             let receiver = Arc::clone(&receiver);
-            let stats = Arc::clone(&stats);
-            let selection=Arc::clone(&selection);
+            let forwarder = Arc::clone(&forwarder);
             std::thread::spawn(move || loop {
                 let job = { receiver.lock().unwrap().recv() };
                 let Ok(job) = job else { break; };
-                stats.queries.fetch_add(1, Ordering::Relaxed);
-                if job.created.elapsed() > MAX_WAIT {
-                    stats.errors.fetch_add(1, Ordering::Relaxed);
-                    job.reject(); continue;
+                match forwarder.answer(&job.query, job.created) {
+                    Some(reply) => job.deliver(reply),
+                    None => job.reject(),
                 }
-                let Some(mut chosen)=selection.read().unwrap().clone() else {job.reject(); continue;};
-                let mut result = chosen.upstream.query(&job.query);
-                let mut refusal_counted = false;
-                // A query the refusing resolver turned away is asked again on
-                // the resolver Automatic DNS switches to, instead of failing.
-                if result.as_ref().is_err_and(|error| crate::dns_transport::is_refusal(error)) {
-                    chosen.health.refused();
-                    refusal_counted = true;
-                    if let Some(replacement) = replacement(&selection, &chosen) {
-                        chosen = replacement;
-                        refusal_counted = false;
-                        result = chosen.upstream.query(&job.query);
-                    }
-                }
-                let reply = match result {
-                    Ok((reply, protocol)) => {
-                        let count = match protocol {
-                            ProtocolKind::H3 => &stats.h3,
-                            ProtocolKind::H2 => &stats.h2,
-                            ProtocolKind::Doq => &stats.doq,
-                        };
-                        count.fetch_add(1, Ordering::Relaxed);
-                        chosen.health.answered();
-                        reply
-                    }
-                    Err(error) => {
-                        let mut last=last_error.lock().unwrap();
-                        if last.is_none_or(|time|time.elapsed()>=Duration::from_secs(5)){
-                            eprintln!("Mustela VPN upstream DNS on {}: {error}",chosen.device);
-                            *last=Some(Instant::now());
-                        }
-                        stats.errors.fetch_add(1, Ordering::Relaxed);
-                        if !crate::dns_transport::is_refusal(&error) { chosen.health.failed(); }
-                        else if !refusal_counted { chosen.health.refused(); }
-                        error_reply(&job.query, false)
-                    }
-                };
-                if selection.read().unwrap().as_ref().is_some_and(|current|current.generation==chosen.generation) {
-                    job.deliver(reply);
-                } else {job.reject();}
             });
         }
         let tcp_sender = sender.clone();
@@ -505,7 +529,7 @@ impl Forwarder {
                 Err(_) => break,
             }
         });
-        Ok(Self {selection,excluded:Mutex::new(Vec::new()),generation:AtomicU64::new(0),stats})
+        Ok(forwarder)
     }
 }
 

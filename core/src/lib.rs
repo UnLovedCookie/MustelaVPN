@@ -13,14 +13,19 @@ mod ipv6;
 mod control;
 mod kill_switch;
 mod masque;
+// Used by masque.rs outside tests.
+#[cfg_attr(test, allow(dead_code))]
+mod masque_open;
 #[cfg(unix)]
 mod mtu;
 mod connect_ip;
 mod connect_ip_h2;
 mod openvpn;
+mod openvpn_profile;
 pub mod openvpn3_client;
 mod user;
 mod wireguard;
+mod wireguard_profile;
 mod update;
 mod warp;
 mod proton;
@@ -34,6 +39,8 @@ mod udp_probe;
 mod protocol_history;
 mod vpngate;
 mod riseup_pem;
+mod riseup_directory;
+mod riseup_state;
 mod sys;
 pub mod riseup;
 use std::io::Read;

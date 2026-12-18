@@ -225,7 +225,7 @@ pub(crate) fn enroll_masque() -> Result<String, String> {
 }
 
 /// The tunnel addresses Cloudflare assigned to the saved MASQUE identity.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "android"))]
 pub(crate) fn masque_addresses() -> Result<(Ipv4Addr, Ipv6Addr), String> {
     let identity = crate::connect_ip::Identity::load()?;
     Ok((identity.ipv4, identity.ipv6))

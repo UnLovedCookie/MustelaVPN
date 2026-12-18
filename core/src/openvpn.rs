@@ -82,22 +82,6 @@ pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
     fields.nth(1)?.parse().ok()
 }
 
-pub(crate) fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
-    let text = std::str::from_utf8(bytes).map_err(|_| "Invalid OpenVPN PEM encoding.")?;
-    for label in labels {
-        let begin = format!("-----BEGIN {label}-----");
-        let end = format!("-----END {label}-----");
-        if let Some((_, body)) = text.split_once(&begin) {
-            let (body, _) = body.split_once(&end).ok_or("Incomplete OpenVPN PEM block.")?;
-            if body.trim().is_empty() || !body.bytes().all(|byte|
-                byte.is_ascii_alphanumeric() || b"+/=".contains(&byte) || byte.is_ascii_whitespace()) {
-                return Err("Invalid data inside OpenVPN PEM block.".into());
-            }
-            return Ok(format!("{begin}\n{}\n{end}\n", body.trim()));
-        }
-    }
-    Err("Required OpenVPN PEM block is missing.".into())
-}
 
 #[cfg(windows)]
 fn provider_dns(servers: &str) -> Result<(), String> {
@@ -163,12 +147,7 @@ pub fn start(request: &str) -> Result<(), String> {
         Ok(endpoint)
     }).collect::<Result<Vec<_>, _>>()?;
     if endpoints.len() > 96 { return Err("Too many OpenVPN endpoints.".into()); }
-    let credentials = riseup::credential_directory();
-    let ca = pem_blocks(&riseup::read_credential(&credentials.join("ca.pem"))?, &["CERTIFICATE"])?;
-    let cert = riseup::read_credential(&credentials.join("client.pem"))?;
-    let key = pem_blocks(&cert, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
-    let cert = pem_blocks(&cert, &["CERTIFICATE"])?;
-    let body = format!("remote-cert-tls server\ntls-version-min 1.2\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n");
+    let body = crate::openvpn_profile::riseup_credentials(&riseup::credential_directory())?;
     launch(mode, Plan { provider: "riseup", protocol, endpoints, body, wait: Duration::from_secs(30) })
 }
 
@@ -220,7 +199,6 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     let id = crate::sys::random_uuid()?;
     let id = id.as_str();
     let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nredirect-gateway def1\n{body}");
-    match protocol { "udp" => config.push_str("server-poll-timeout 5\n"), "tcp" => config.push_str("server-poll-timeout 8\n"), _ => {} }
     // Inside a layer, keep OpenVPN's packets small enough for the entry
     // tunnel's 1280-byte MTU (MASQUE or Proton Stealth) so they are not fragmented.
     if crate::layer::layered() { config.push_str("mssfix 1200\n"); }
@@ -228,10 +206,8 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     // block-ipv6 also keeps the client from routing IPv6 to the adapter.
     #[cfg(windows)]
     config.push_str("block-ipv6\npull-filter ignore \"dhcp-option\"\npull-filter ignore \"dns \"\npull-filter ignore \"block-outside-dns\"\n");
-    for endpoint in &endpoints {
-        let transport = if protocol == "udp" { "udp4" } else { "tcp-client" };
-        config.push_str(&format!("remote {} {} {transport}\n", endpoint.ip(), endpoint.port()));
-    }
+    let remotes: Vec<std::net::SocketAddr> = endpoints.iter().map(|endpoint| (*endpoint).into()).collect();
+    config.push_str(&crate::openvpn_profile::remotes(protocol, &remotes));
     fs::write(crate::sys::path(PROVIDER), provider).map_err(|e| e.to_string())?;
     if let Ok(mut servers) = SERVERS.lock() {
         *servers = endpoints.iter().map(|endpoint| *endpoint.ip()).collect();

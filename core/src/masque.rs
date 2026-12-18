@@ -260,7 +260,6 @@ mod native {
     }
 
     static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-    const HANDSHAKE: Duration = Duration::from_secs(12);
 
     pub fn endpoint() -> Result<String,String> { Ok(Identity::load()?.peer().to_string()) }
 
@@ -349,99 +348,32 @@ mod native {
         Ok(())
     }
 
-    /// UDP gets this head start before HTTP/2 over TCP is tried beside it. A
-    /// QUIC handshake with WARP normally takes well under 500 ms; UDP that is
-    /// blocked never answers, and throttled UDP answers late.
-    const TCP_HEAD_START: Duration = Duration::from_millis(1500);
-    const TCP_CONNECT: Duration = Duration::from_secs(6);
-
-    /// Opens the CONNECT-IP tunnel: over HTTP/3, or over HTTP/2 on TCP 443
-    /// when HTTP/3 has not connected within `TCP_HEAD_START`, whichever
-    /// connects first. Outside an entry layer the sockets are bound to the
-    /// physical uplink, found again on each connect since a network change
-    /// can move it. Inside Proton Stealth the layer carries only the HTTP/3
-    /// endpoint, so HTTP/2 is not tried.
+    /// Opens the CONNECT-IP tunnel (masque_open.rs: HTTP/3 first, HTTP/2 on
+    /// TCP 443 after a head start). Outside an entry layer the sockets are
+    /// bound to the physical uplink, found again on each connect since a
+    /// network change can move it. Inside Proton Stealth the layer carries
+    /// only the HTTP/3 endpoint, so HTTP/2 is not tried.
     async fn open(identity: &Identity, inside: bool) -> Result<connect_ip::Tunnel, String> {
         let uplink = if inside { None } else { Some(crate::sys::transport::uplink(identity.endpoint)?) };
-        let quic = open_quic(identity, uplink.clone());
-        let tcp = async {
-            if inside { return std::future::pending().await; }
-            tokio::time::sleep(TCP_HEAD_START).await;
-            open_tcp(identity, uplink).await
-        };
-        tokio::pin!(quic, tcp);
-        let (mut quic_error, mut tcp_error) = (None::<String>, None::<String>);
-        loop {
-            tokio::select! {
-                result = &mut quic, if quic_error.is_none() => match result {
-                    Ok(tunnel) => return Ok(tunnel),
-                    Err(error) => quic_error = Some(error),
-                },
-                result = &mut tcp, if tcp_error.is_none() => match result {
-                    Ok(tunnel) => {
-                        eprintln!("Mustela VPN MASQUE: HTTP/3 had not connected ({}), using HTTP/2 over TCP",
-                            quic_error.as_deref().unwrap_or("still waiting"));
-                        return Ok(tunnel);
-                    }
-                    Err(error) => tcp_error = Some(error),
-                },
-            }
-            match (&quic_error, &tcp_error) {
-                (Some(quic), Some(tcp)) => return Err(format!("{quic} (over HTTP/2: {tcp})")),
-                (Some(quic), None) if inside => return Err(quic.clone()),
-                _ => {}
-            }
-        }
+        crate::masque_open::open(identity, !inside, &exempt(uplink)).await
     }
 
-    fn quic_socket(uplink: Option<&str>) -> Result<std::net::UdpSocket, String> {
-        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
-            .map_err(|error| error.to_string())?;
-        socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;
-        socket.set_nonblocking(true).map_err(|error| error.to_string())?;
-        crate::sys::grow_udp_buffers(socket2::SockRef::from(&socket));
-        // Bound before the handshake: on a reconnect the tunnel's routes
-        // already exist and would otherwise carry the handshake into itself.
-        if let Some(uplink) = uplink {
-            crate::sys::transport::bind_uplink(socket2::SockRef::from(&socket), uplink).map_err(|error| error.to_string())?;
-        }
-        Ok(socket.into())
-    }
-
-    async fn open_quic(identity: &Identity, uplink: Option<String>) -> Result<connect_ip::Tunnel, String> {
-        let socket = quic_socket(uplink.as_deref())?;
-        tokio::time::timeout(HANDSHAKE, connect_ip::connect(identity, socket)).await
-            .map_err(|_| "Timed out connecting to WARP over MASQUE".to_owned())?
-    }
-
-    async fn open_tcp(identity: &Identity, uplink: Option<String>) -> Result<connect_ip::Tunnel, String> {
-        tokio::time::timeout(HANDSHAKE, async {
-            let mut attempt = 0;
-            loop {
-                attempt += 1;
-                match open_tcp_once(identity, uplink.as_deref()).await {
-                    Err(error) if crate::connect_ip_h2::other_server(&error) && attempt < crate::connect_ip_h2::ATTEMPTS => {
-                        eprintln!("Mustela VPN MASQUE: HTTP/2 attempt {attempt} reached a server without MASQUE ({error}), trying another");
-                    }
-                    result => return result,
+    /// Binds MASQUE's sockets to `uplink`, when there is one, so they reach
+    /// WARP outside the tunnel.
+    fn exempt(uplink: Option<String>) -> impl Fn(socket2::SockRef<'_>, crate::masque_open::Transport) -> Result<(), String> + Sync {
+        move |socket, transport| {
+            let Some(uplink) = uplink.as_deref() else { return Ok(()) };
+            match transport {
+                crate::masque_open::Transport::Quic =>
+                    crate::sys::transport::bind_uplink(socket, uplink).map_err(|error| error.to_string()),
+                crate::masque_open::Transport::Tcp => {
+                    #[cfg(unix)]
+                    crate::sys::mark_socket(socket2::SockRef::from(&*socket), crate::gota::MARK.parse().expect("numeric mark"))
+                        .map_err(|error| error.to_string())?;
+                    crate::sys::bind_device(socket, uplink, false).map_err(|error| error.to_string())
                 }
             }
-        }).await.map_err(|_| "Timed out opening CONNECT-IP over HTTP/2".to_owned())?
-    }
-
-    async fn open_tcp_once(identity: &Identity, uplink: Option<&str>) -> Result<connect_ip::Tunnel, String> {
-        let socket = tokio::net::TcpSocket::new_v4().map_err(|error| error.to_string())?;
-        if let Some(uplink) = uplink {
-            #[cfg(unix)]
-            crate::sys::mark_socket(socket2::SockRef::from(&socket), crate::gota::MARK.parse().expect("numeric mark"))
-                .map_err(|error| error.to_string())?;
-            crate::sys::bind_device(socket2::SockRef::from(&socket), uplink, false).map_err(|error| error.to_string())?;
         }
-        crate::sys::use_bbr(socket2::SockRef::from(&socket));
-        let peer = identity.tcp_peer();
-        let tcp = tokio::time::timeout(TCP_CONNECT, socket.connect(peer)).await
-            .map_err(|_| format!("TCP connect to {peer} timed out"))?.map_err(|error| format!("TCP connect to {peer}: {error}"))?;
-        crate::connect_ip_h2::connect(identity, tcp).await
     }
 
     /// Follows the computer onto another network without reconnecting. When
@@ -467,7 +399,8 @@ mod native {
             if matches!(tunnel, connect_ip::Tunnel::Http2(_)) {
                 return format!("the network changed to {device} ({source})");
             }
-            match tunnel.migrate(|| quic_socket(Some(device))).await {
+            let exempt = exempt(Some(device.clone()));
+            match tunnel.migrate(|| crate::masque_open::quic_socket(&exempt)).await {
                 Ok(attempt) => {
                     eprintln!("Mustela VPN MASQUE: moved the tunnel to {device} ({source}) without reconnecting (attempt {attempt})");
                     // The new path may carry less; measure it again.
