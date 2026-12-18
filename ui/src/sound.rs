@@ -6,13 +6,13 @@ use std::sync::OnceLock;
 
 const RATE: u32 = 22_050;
 
-/// A two-note chime, D6 then F6, ~0.6 s, 16-bit mono WAV (~26 KB): a soft
+/// A two-note chime, D3 then F3, ~0.6 s, 16-bit mono WAV (~26 KB): a soft
 /// short pickup note, then the main note peaking at 0.15 s and fading out.
 fn wav() -> &'static [u8] {
     static WAV: OnceLock<Vec<u8>> = OnceLock::new();
     WAV.get_or_init(|| {
         // (start s, frequency Hz, level, decay per s)
-        const NOTES: [(f32, f32, f32, f32); 2] = [(0.0, 1174.7, 0.4, 14.0), (0.15, 1396.9, 1.0, 5.5)];
+        const NOTES: [(f32, f32, f32, f32); 2] = [(0.0, 146.8, 0.4, 14.0), (0.15, 174.6, 1.0, 5.5)];
         let samples = (RATE as f32 * 0.6) as usize;
         let mut pcm = Vec::with_capacity(samples * 2);
         for i in 0..samples {
@@ -21,15 +21,17 @@ fn wav() -> &'static [u8] {
             for (start, frequency, level, decay) in NOTES {
                 let t = now - start;
                 if t < 0.0 { continue; }
-                let attack = (t / 0.003).min(1.0);
-                // Bell-like partials: the fundamental rings longest.
+                let attack = (t / 0.006).min(1.0);
+                // Low notes need strong overtones to be heard on laptop
+                // speakers; higher ones fade sooner, like a struck bell.
                 let tone = (TAU * frequency * t).sin() * (-t * decay).exp()
-                    + 0.25 * (TAU * frequency * 2.0 * t).sin() * (-t * decay * 1.8).exp()
-                    + 0.08 * (TAU * frequency * 2.76 * t).sin() * (-t * decay * 3.0).exp();
+                    + 0.6 * (TAU * frequency * 2.0 * t).sin() * (-t * decay * 1.3).exp()
+                    + 0.3 * (TAU * frequency * 3.0 * t).sin() * (-t * decay * 1.8).exp()
+                    + 0.12 * (TAU * frequency * 5.4 * t).sin() * (-t * decay * 3.0).exp();
                 value += level * attack * tone;
             }
             let fade = ((0.6 - now) / 0.05).clamp(0.0, 1.0);
-            pcm.extend_from_slice(&((value * fade * 0.45 * i16::MAX as f32) as i16).to_le_bytes());
+            pcm.extend_from_slice(&(((value * fade * 0.36).clamp(-1.0, 1.0) * i16::MAX as f32) as i16).to_le_bytes());
         }
         let mut out = Vec::with_capacity(44 + pcm.len());
         out.extend_from_slice(b"RIFF");
