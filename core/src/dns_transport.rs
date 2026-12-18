@@ -7,8 +7,8 @@ use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::{crypto::rustls::QuicClientConfig, Endpoint};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
-use std::{future::Future, net::{IpAddr, SocketAddr, UdpSocket}, sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Arc}, time::Duration};
-use tokio::{net::TcpSocket, sync::Mutex};
+use std::{collections::HashMap, future::Future, net::{IpAddr, SocketAddr, UdpSocket}, sync::{atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}, Arc}, time::Duration};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpSocket, sync::{mpsc, oneshot, Mutex}};
 use tokio_rustls::TlsConnector;
 
 const LIMIT: usize = u16::MAX as usize;
@@ -37,16 +37,25 @@ const REFUSED: &str = "Resolver refused the query";
 pub(crate) fn is_refusal(error: &str) -> bool { error.starts_with(REFUSED) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProtocolKind { H3, H2, Doq }
+pub(crate) enum ProtocolKind { H3, H2, Dot, Doq, DnsCrypt }
 
 impl ProtocolKind {
+    pub(crate) const ALL: [Self; 5] = [Self::H3, Self::H2, Self::Dot, Self::Doq, Self::DnsCrypt];
+
     pub(crate) fn id(self) -> &'static str {
         match self {
             Self::H3 => "h3",
             Self::H2 => "h2",
+            Self::Dot => "dot",
             Self::Doq => "doq",
+            Self::DnsCrypt => "dnscrypt",
         }
     }
+
+    pub(crate) fn from_id(id: &str) -> Option<Self> { Self::ALL.into_iter().find(|protocol| protocol.id() == id) }
+
+    /// Runs over UDP, so a network that blocks or throttles UDP stops it.
+    pub(crate) fn udp(self) -> bool { matches!(self, Self::H3 | Self::Doq | Self::DnsCrypt) }
 }
 
 #[derive(Clone, Copy)]
@@ -56,6 +65,7 @@ pub(crate) struct Resolver {
     https_host: &'static str,
     https_path: &'static str,
     quic_host: Option<&'static str>,
+    dnscrypt: Option<crate::dnscrypt::Provider>,
     addresses: [&'static str; 4],
 }
 
@@ -66,13 +76,19 @@ impl Resolver {
     ) -> Self {
         Self {
             id, label, https_host: host, https_path: "/dns-query",
-            quic_host: if doq { Some(host) } else { None }, addresses,
+            quic_host: if doq { Some(host) } else { None }, dnscrypt: None, addresses,
         }
+    }
+
+    /// The resolver also answers DNSCrypt on `port` of the same addresses.
+    const fn dnscrypt(mut self, name: &'static str, port: u16, key: [u8; 32]) -> Self {
+        self.dnscrypt = Some(crate::dnscrypt::Provider { name, port, key });
+        self
     }
 
     const fn control_d(id: &'static str, label: &'static str, path: &'static str, quic_host: &'static str) -> Self {
         Self {
-            id, label, https_host: "freedns.controld.com", https_path: path, quic_host: Some(quic_host),
+            id, label, https_host: "freedns.controld.com", https_path: path, quic_host: Some(quic_host), dnscrypt: None,
             addresses: ["2606:1a40::11", "76.76.2.11", "2606:1a40:1::11", "76.76.10.11"],
         }
     }
@@ -82,26 +98,49 @@ impl Resolver {
     }
 
     pub(crate) fn supports(&self, protocol: ProtocolKind) -> bool {
-        !matches!(protocol, ProtocolKind::Doq) || self.quic_host.is_some()
+        match protocol {
+            ProtocolKind::Doq => self.quic_host.is_some(),
+            ProtocolKind::DnsCrypt => self.dnscrypt.is_some(),
+            ProtocolKind::H3 | ProtocolKind::H2 | ProtocolKind::Dot => true,
+        }
     }
+
+    /// The name DNS over TLS checks the certificate for: Control D and the
+    /// DoQ providers use their DoQ name, Cloudflare its DoH name.
+    fn tls_host(&self) -> &'static str { self.quic_host.unwrap_or(self.https_host) }
 }
+
+/// DNSCrypt keys from the providers' stamps in the public resolver list
+/// (https://github.com/DNSCrypt/dnscrypt-resolvers, v3/public-resolvers.md).
+const QUAD9_DNSCRYPT: [u8; 32] = [0x67, 0xc8, 0x47, 0xb8, 0xc8, 0x75, 0x8c, 0xd1, 0x20, 0x24, 0x55, 0x43, 0xbe, 0x75, 0x67, 0x46, 0xdf, 0x34, 0xdf, 0x1d, 0x84, 0xc0, 0x0b, 0x8c, 0x47, 0x03, 0x68, 0xdf, 0x82, 0x1d, 0x86, 0x3e];
+const ADGUARD_DNSCRYPT: [u8; 32] = [0xd1, 0x2b, 0x47, 0xf2, 0x52, 0xdc, 0xf2, 0xc2, 0xbb, 0xf8, 0x99, 0x10, 0x86, 0xea, 0xf7, 0x9c, 0xe4, 0x49, 0x5d, 0x8b, 0x16, 0xc8, 0xa0, 0xc4, 0x32, 0x2e, 0x52, 0xca, 0x3f, 0x39, 0x08, 0x73];
+const ADGUARD_UNFILTERED_DNSCRYPT: [u8; 32] = [0xb5, 0xe8, 0x44, 0xd6, 0xb8, 0x3a, 0x3e, 0x3e, 0x12, 0x68, 0xeb, 0x68, 0x1f, 0xbe, 0xa7, 0x0d, 0xe3, 0xc5, 0xfa, 0x68, 0xdb, 0xd6, 0x88, 0x14, 0x1d, 0xbf, 0x2e, 0xc0, 0x66, 0xb2, 0xda, 0xfa];
+const ADGUARD_FAMILY_DNSCRYPT: [u8; 32] = [0xb8, 0x31, 0x5d, 0xd7, 0xb1, 0x4b, 0x6e, 0xe3, 0x20, 0xa4, 0x70, 0xdc, 0x2e, 0xd6, 0xb1, 0xaa, 0x39, 0x8c, 0xc9, 0xe5, 0x86, 0xf8, 0x5d, 0x45, 0x45, 0xd6, 0xb8, 0xc9, 0xb5, 0x00, 0x5a, 0xba];
+const QUAD9_PROVIDER: &str = "2.dnscrypt-cert.quad9.net";
 
 // Each provider's first configuration is its default when selected manually.
 pub(crate) const RESOLVERS: &[Resolver] = &[
     Resolver::doh("quad9", "Malware Blocking", "dns.quad9.net", true,
-        ["2620:fe::fe", "9.9.9.9", "2620:fe::9", "149.112.112.112"]),
+        ["2620:fe::fe", "9.9.9.9", "2620:fe::9", "149.112.112.112"])
+        .dnscrypt(QUAD9_PROVIDER, 8443, QUAD9_DNSCRYPT),
     Resolver::doh("quad9_unfiltered", "Unfiltered", "dns10.quad9.net", true,
-        ["2620:fe::10", "9.9.9.10", "2620:fe::fe:10", "149.112.112.10"]),
+        ["2620:fe::10", "9.9.9.10", "2620:fe::fe:10", "149.112.112.10"])
+        .dnscrypt(QUAD9_PROVIDER, 8443, QUAD9_DNSCRYPT),
     Resolver::doh("quad9_ecs", "Malware + ECS", "dns11.quad9.net", true,
-        ["2620:fe::11", "9.9.9.11", "2620:fe::fe:11", "149.112.112.11"]),
+        ["2620:fe::11", "9.9.9.11", "2620:fe::fe:11", "149.112.112.11"])
+        .dnscrypt(QUAD9_PROVIDER, 8443, QUAD9_DNSCRYPT),
     Resolver::doh("quad9_unfiltered_ecs", "Unfiltered + ECS", "dns12.quad9.net", true,
-        ["2620:fe::12", "9.9.9.12", "2620:fe::fe:12", "149.112.112.12"]),
+        ["2620:fe::12", "9.9.9.12", "2620:fe::fe:12", "149.112.112.12"])
+        .dnscrypt(QUAD9_PROVIDER, 8443, QUAD9_DNSCRYPT),
     Resolver::doh("adguard", "Ads & Tracking", "dns.adguard-dns.com", true,
-        ["2a10:50c0::ad1:ff", "94.140.14.14", "2a10:50c0::ad2:ff", "94.140.15.15"]),
+        ["2a10:50c0::ad1:ff", "94.140.14.14", "2a10:50c0::ad2:ff", "94.140.15.15"])
+        .dnscrypt("2.dnscrypt.default.ns1.adguard.com", 5443, ADGUARD_DNSCRYPT),
     Resolver::doh("adguard_unfiltered", "Unfiltered", "unfiltered.adguard-dns.com", true,
-        ["2a10:50c0::1:ff", "94.140.14.140", "2a10:50c0::2:ff", "94.140.14.141"]),
+        ["2a10:50c0::1:ff", "94.140.14.140", "2a10:50c0::2:ff", "94.140.14.141"])
+        .dnscrypt("2.dnscrypt.unfiltered.ns1.adguard.com", 5443, ADGUARD_UNFILTERED_DNSCRYPT),
     Resolver::doh("adguard_family", "Family Protection", "family.adguard-dns.com", true,
-        ["2a10:50c0::bad1:ff", "94.140.14.15", "2a10:50c0::bad2:ff", "94.140.15.16"]),
+        ["2a10:50c0::bad1:ff", "94.140.14.15", "2a10:50c0::bad2:ff", "94.140.15.16"])
+        .dnscrypt("2.dnscrypt.family.ns1.adguard.com", 5443, ADGUARD_FAMILY_DNSCRYPT),
     Resolver::control_d("controld", "Unfiltered", "/p0", "p0.freedns.controld.com"),
     Resolver::control_d("controld_malware", "Malware Blocking", "/p1", "p1.freedns.controld.com"),
     Resolver::control_d("controld_ads", "Ads & Tracking", "/p2", "p2.freedns.controld.com"),
@@ -120,7 +159,9 @@ pub(crate) const RESOLVERS: &[Resolver] = &[
 enum Connection {
     H3(h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>, quinn::Connection, Arc<Endpoint>),
     H2(http2::SendRequest<Full<Bytes>>),
+    Dot(Dot),
     Doq(quinn::Connection, Arc<Endpoint>),
+    DnsCrypt(Arc<crate::dnscrypt::Session>),
 }
 
 impl Connection {
@@ -130,7 +171,76 @@ impl Connection {
         match self {
             Connection::H3(_, quic, _) | Connection::Doq(quic, _) => quic.close_reason().is_none(),
             Connection::H2(sender) => !sender.is_closed(),
+            Connection::Dot(dot) => !dot.closed.load(Ordering::Relaxed),
+            Connection::DnsCrypt(session) => session.alive(),
         }
+    }
+}
+
+type Pending = Arc<std::sync::Mutex<HashMap<u16, ([u8; 2], oneshot::Sender<Vec<u8>>)>>>;
+
+/// A DNS-over-TLS connection (RFC 7858). Queries are pipelined: each gets an
+/// ID unique on this connection, and the original ID is put back on its answer.
+#[derive(Clone)]
+struct Dot {
+    requests: mpsc::Sender<(Vec<u8>, oneshot::Sender<Vec<u8>>)>,
+    closed: Arc<AtomicBool>,
+}
+
+impl Dot {
+    fn start<S>(stream: S) -> Self
+    where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static {
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (requests, mut receiver) = mpsc::channel::<(Vec<u8>, oneshot::Sender<Vec<u8>>)>(64);
+        let closed = Arc::new(AtomicBool::new(false));
+        let pending: Pending = Arc::default();
+        let reading = {
+            let (closed, pending) = (Arc::clone(&closed), Arc::clone(&pending));
+            tokio::spawn(async move {
+                loop {
+                    let Ok(length) = reader.read_u16().await else { break };
+                    let mut reply = vec![0; length as usize];
+                    if length < 12 || reader.read_exact(&mut reply).await.is_err() { break; }
+                    let waiting = pending.lock().unwrap().remove(&u16::from_be_bytes([reply[0], reply[1]]));
+                    if let Some((id, answer)) = waiting {
+                        reply[..2].copy_from_slice(&id);
+                        let _ = answer.send(reply);
+                    }
+                }
+                closed.store(true, Ordering::Relaxed);
+                pending.lock().unwrap().clear();
+            })
+        };
+        let writing_closed = Arc::clone(&closed);
+        tokio::spawn(async move {
+            let mut next: u16 = 0;
+            while let Some((mut wire, answer)) = receiver.recv().await {
+                if writing_closed.load(Ordering::Relaxed) { break; }
+                let id = {
+                    let mut pending = pending.lock().unwrap();
+                    if pending.len() >= u16::MAX as usize { continue; }
+                    while pending.contains_key(&next) { next = next.wrapping_add(1); }
+                    let id = next;
+                    next = next.wrapping_add(1);
+                    pending.insert(id, ([wire[0], wire[1]], answer));
+                    id
+                };
+                wire[..2].copy_from_slice(&id.to_be_bytes());
+                let mut framed = (wire.len() as u16).to_be_bytes().to_vec();
+                framed.extend_from_slice(&wire);
+                if writer.write_all(&framed).await.is_err() || writer.flush().await.is_err() { break; }
+            }
+            writing_closed.store(true, Ordering::Relaxed);
+            reading.abort();
+        });
+        Self { requests, closed }
+    }
+
+    async fn query(&self, wire: &[u8]) -> Result<Vec<u8>, String> {
+        if wire.len() < 12 { return Err("Invalid DNS query.".into()); }
+        let (answer, reply) = oneshot::channel();
+        self.requests.send((wire.to_vec(), answer)).await.map_err(|_| "DNS over TLS connection closed.")?;
+        reply.await.map_err(|_| "DNS over TLS connection closed.".into())
     }
 }
 
@@ -149,11 +259,12 @@ struct Query<'a> {
 const PROBE_HEDGE: Duration = Duration::from_millis(900);
 
 /// Reuse the transport that worked on this tunnel. If it stops working,
-/// try the other transport for the same resolver and promote it on success.
+/// try the alternate transport for the same resolver and promote it on success.
 /// With `hedge`, the other transport also starts once the first has taken
 /// that long, and whichever answers first is kept.
 async fn query_with_fallback<T, F>(
     primary: ProtocolKind,
+    alternate: ProtocolKind,
     prefer_h2: &AtomicBool,
     hedge: Option<Duration>,
     attempt: impl Fn(ProtocolKind) -> F,
@@ -162,7 +273,7 @@ where
     F: Future<Output = Result<T, String>>,
 {
     let using_h2 = prefer_h2.load(Ordering::Relaxed);
-    let (first, second) = if using_h2 { (ProtocolKind::H2, primary) } else { (primary, ProtocolKind::H2) };
+    let (first, second) = if using_h2 { (alternate, primary) } else { (primary, alternate) };
     let first_attempt = attempt(first);
     tokio::pin!(first_attempt);
     let first_result = match hedge {
@@ -198,30 +309,54 @@ pub(crate) struct Upstream {
     doh_uri: Uri,
     ipv6: bool,
     primary: ProtocolKind,
-    prefer_h2: Option<AtomicBool>,
+    /// The protocol a query moves to when the primary one stops working
+    /// (0: none, else 1 + its index in `ProtocolKind::ALL`), and whether
+    /// it is in use now.
+    alternate: AtomicU8,
+    prefer_alternate: AtomicBool,
     connection_id: AtomicU64,
     primary_pool: Pool,
     fallback_pool: Pool,
 }
 
 impl Upstream {
-    pub(crate) fn new(device: &'static str, resolver: Resolver, ipv6: bool, primary: ProtocolKind, fallback: bool) -> Self {
+    pub(crate) fn new(device: &'static str, resolver: Resolver, ipv6: bool, primary: ProtocolKind, alternate: Option<ProtocolKind>) -> Self {
         let doh_uri = format!("https://{}{}", resolver.https_host, resolver.https_path)
             .parse().expect("fixed DoH endpoint");
-        Self {
+        let upstream = Self {
             device, resolver, doh_uri, ipv6, primary,
-            prefer_h2: fallback.then(|| AtomicBool::new(false)),
+            alternate: AtomicU8::new(0),
+            prefer_alternate: AtomicBool::new(false),
             connection_id: AtomicU64::new(0),
             primary_pool: Mutex::new(None),
             fallback_pool: Mutex::new(None),
+        };
+        upstream.set_alternate(alternate);
+        upstream
+    }
+
+    pub(crate) fn resolver(&self) -> &Resolver { &self.resolver }
+    pub(crate) fn primary(&self) -> ProtocolKind { self.primary }
+
+    /// Sets the fallback protocol. Only before the upstream carries queries:
+    /// the fallback pool would otherwise hold the old protocol's connection.
+    pub(crate) fn set_alternate(&self, alternate: Option<ProtocolKind>) {
+        let code = alternate.filter(|alternate| *alternate != self.primary && self.resolver.supports(*alternate))
+            .and_then(|alternate| ProtocolKind::ALL.iter().position(|kind| *kind == alternate)).map_or(0, |index| index as u8 + 1);
+        self.alternate.store(code, Ordering::Relaxed);
+    }
+
+    pub(crate) fn alternate(&self) -> Option<ProtocolKind> {
+        match self.alternate.load(Ordering::Relaxed) {
+            0 => None,
+            code => ProtocolKind::ALL.get(code as usize - 1).copied(),
         }
     }
 
     pub(crate) fn active_protocol(&self) -> ProtocolKind {
-        if self.prefer_h2.as_ref().is_some_and(|preferred| preferred.load(Ordering::Relaxed)) {
-            ProtocolKind::H2
-        } else {
-            self.primary
+        match self.alternate() {
+            Some(alternate) if self.prefer_alternate.load(Ordering::Relaxed) => alternate,
+            _ => self.primary,
         }
     }
 
@@ -235,8 +370,9 @@ impl Upstream {
     }
 
     async fn resolve(&self, query: Query<'_>, hedge: Option<Duration>) -> Result<(Vec<u8>, ProtocolKind), String> {
-        if let Some(prefer_h2) = &self.prefer_h2 {
-            query_with_fallback(self.primary, prefer_h2, hedge, |protocol| self.query_protocol(query, protocol, FALLBACK_BUDGET)).await
+        if let Some(alternate) = self.alternate() {
+            query_with_fallback(self.primary, alternate, &self.prefer_alternate, hedge,
+                |protocol| self.query_protocol(query, protocol, FALLBACK_BUDGET)).await
         } else {
             self.query_protocol(query, self.primary, QUERY_BUDGET).await
         }
@@ -281,7 +417,7 @@ impl Upstream {
             address.parse::<IpAddr>().expect("fixed resolver IP")
         });
         let attempts = addresses.filter(|ip| self.ipv6 || ip.is_ipv4()).map(|ip| async move {
-            let limit = if matches!(protocol, ProtocolKind::H2) { ATTEMPT_H2 } else { ATTEMPT };
+            let limit = if protocol.udp() { ATTEMPT } else { ATTEMPT_H2 };
             tokio::time::timeout(limit, async {
                 // Give IPv6 a chance without making a broken IPv6 path delay IPv4.
                 if self.ipv6 && ip.is_ipv4() { tokio::time::sleep(Duration::from_millis(30)).await; }
@@ -306,10 +442,27 @@ impl Upstream {
     async fn connect(&self, ip: IpAddr, protocol: ProtocolKind) -> Result<Connection, String> {
         let (host, port) = match protocol {
             ProtocolKind::Doq => (self.resolver.quic_host.ok_or("Resolver does not support DoQ.")?, 853),
-            _ => (self.resolver.https_host, 443),
+            ProtocolKind::Dot => (self.resolver.tls_host(), 853),
+            ProtocolKind::DnsCrypt => {
+                let provider = self.resolver.dnscrypt.ok_or("Resolver does not support DNSCrypt.")?;
+                let session = crate::dnscrypt::Session::open(SocketAddr::new(ip, provider.port), self.device, &provider).await?;
+                return Ok(Connection::DnsCrypt(Arc::new(session)));
+            }
+            ProtocolKind::H3 | ProtocolKind::H2 => (self.resolver.https_host, 443),
         };
         let peer = SocketAddr::new(ip, port);
         let mut tls = (*crate::control_http::tls()).clone();
+        if matches!(protocol, ProtocolKind::Dot) {
+            let socket = if ip.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }
+                .map_err(|e| e.to_string())?;
+            crate::sys::bind_device(SockRef::from(&socket), self.device, ip.is_ipv6()).map_err(|e| e.to_string())?;
+            let stream = socket.connect(peer).await.map_err(|e| e.to_string())?;
+            let _ = stream.set_nodelay(true);
+            tls.alpn_protocols.clear();
+            let host = rustls::pki_types::ServerName::try_from(host).map_err(|e| e.to_string())?;
+            let stream = TlsConnector::from(Arc::new(tls)).connect(host, stream).await.map_err(|e| e.to_string())?;
+            return Ok(Connection::Dot(Dot::start(stream)));
+        }
         if matches!(protocol, ProtocolKind::H2) {
             let socket = if ip.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }
                 .map_err(|e| e.to_string())?;
@@ -346,9 +499,12 @@ impl Upstream {
         Ok(Connection::H3(sender, quic, Arc::new(endpoint)))
     }
 
-    fn doh<T>(&self, body: T) -> Result<Request<T>, String> {
+    /// A DoH POST for a query of `length` bytes. The length is sent because
+    /// Cloudflare answers an HTTP/3 POST without it with 400 or 405.
+    fn doh<T>(&self, body: T, length: usize) -> Result<Request<T>, String> {
         Request::post(self.doh_uri.clone())
             .header(header::CONTENT_TYPE, DNS_TYPE).header(header::ACCEPT, DNS_TYPE)
+            .header(header::CONTENT_LENGTH, length)
             .body(body).map_err(|e| e.to_string())
     }
 
@@ -356,14 +512,14 @@ impl Upstream {
         let wire = query.wire;
         let reply = match connection {
             Connection::H2(mut sender) => {
-                let reply = sender.send_request(self.doh(Full::new(Bytes::copy_from_slice(wire)))?)
+                let reply = sender.send_request(self.doh(Full::new(Bytes::copy_from_slice(wire)), wire.len())?)
                     .await.map_err(|e| e.to_string())?;
                 check_doh(reply.status(), reply.headers())?;
                 let body = Limited::new(reply.into_body(), LIMIT).collect().await.map_err(|e| e.to_string())?;
                 body.to_bytes().to_vec()
             }
             Connection::H3(mut sender, _, _endpoint) => {
-                let mut stream = sender.send_request(self.doh(())?).await.map_err(|e| e.to_string())?;
+                let mut stream = sender.send_request(self.doh((), wire.len())?).await.map_err(|e| e.to_string())?;
                 stream.send_data(Bytes::copy_from_slice(wire)).await.map_err(|e| e.to_string())?;
                 stream.finish().await.map_err(|e| e.to_string())?;
                 let reply = stream.recv_response().await.map_err(|e| e.to_string())?;
@@ -376,6 +532,8 @@ impl Upstream {
                 }
                 body
             }
+            Connection::Dot(dot) => dot.query(wire).await?,
+            Connection::DnsCrypt(session) => session.query(wire).await?,
             Connection::Doq(connection, _endpoint) => {
                 let (mut send, mut recv) = connection.open_bi().await.map_err(|e| e.to_string())?;
                 send.write_all(&doq_query(wire)).await.map_err(|e| e.to_string())?;
@@ -452,7 +610,7 @@ mod tests {
             (primary, vec![primary]),
         ] {
             let attempts = std::sync::Mutex::new(Vec::new());
-            let reply = runtime.block_on(query_with_fallback(primary, &prefer_h2, None, |protocol| {
+            let reply = runtime.block_on(query_with_fallback(primary, alternate, &prefer_h2, None, |protocol| {
                 attempts.lock().unwrap().push(protocol);
                 std::future::ready(if protocol == working { Ok(protocol) } else { Err("Unavailable".into()) })
             }));
@@ -466,7 +624,7 @@ mod tests {
         let prefer_h2 = AtomicBool::new(false);
         let attempts = std::sync::Mutex::new(Vec::new());
         let runtime = crate::control_http::runtime().unwrap();
-        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, None, |protocol| {
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, ProtocolKind::H2, &prefer_h2, None, |protocol| {
             attempts.lock().unwrap().push(protocol);
             std::future::ready(Err::<ProtocolKind, _>(format!("{REFUSED} (HTTP 403 Forbidden).")))
         }));
@@ -482,7 +640,7 @@ mod tests {
         // DoH3 stalls (UDP blocked): HTTP/2 answers well before DoH3's budget runs out.
         let prefer_h2 = AtomicBool::new(false);
         let started = std::time::Instant::now();
-        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |protocol| async move {
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, ProtocolKind::H2, &prefer_h2, hedge, |protocol| async move {
             if protocol == ProtocolKind::H3 { tokio::time::sleep(Duration::from_secs(5)).await; }
             Ok::<_, String>(protocol)
         }));
@@ -492,7 +650,7 @@ mod tests {
 
         // DoH3 is slow but still first: it stays the working protocol.
         let prefer_h2 = AtomicBool::new(false);
-        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |protocol| async move {
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, ProtocolKind::H2, &prefer_h2, hedge, |protocol| async move {
             let delay = if protocol == ProtocolKind::H3 { 40 } else { 400 };
             tokio::time::sleep(Duration::from_millis(delay)).await;
             Ok::<_, String>(protocol)
@@ -502,7 +660,7 @@ mod tests {
 
         // Both fail: the error comes back.
         let prefer_h2 = AtomicBool::new(false);
-        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, hedge, |_| async {
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, ProtocolKind::H2, &prefer_h2, hedge, |_| async {
             tokio::time::sleep(Duration::from_millis(30)).await;
             Err::<ProtocolKind, _>("Unavailable".to_owned())
         }));

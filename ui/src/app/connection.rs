@@ -98,6 +98,7 @@ impl App {
         let ok = flag(&reply, "ok");
         if self.cancelling {
             self.cancelling = false;
+            if self.benchmark.take().is_some() { self.auto_pick = None; }
             if action == "connect" && ok { self.request_vpn(true); return; }
             self.intent = Intent::None;
             info(&format!("Connection cancellation finished: {message}"));
@@ -111,6 +112,12 @@ impl App {
             // The account's state changed (data used up, signed out): show it.
             if action == "windscribe_enroll" { self.refresh_windscribe(true); }
             if action == "connect" && self.fall_back(a, b, &message) { return; }
+            // The benchmark notes a pair that does not connect and moves on.
+            if self.benchmark.is_some() && matches!(action, "connect" | "warp_enroll" | "proton_enroll") {
+                self.benchmark_failed(&message);
+                return;
+            }
+            if action == "disconnect" && self.benchmark.take().is_some() { self.auto_pick = None; }
             if self.auto_retry(action, a) { return; }
             // At login the network can come up after the app. Retry a few times before reporting it.
             if action == "connect" && std::mem::take(&mut self.auto_connecting) && self.auto_connect_retries < 4 {
@@ -155,7 +162,7 @@ impl App {
                 self.connected_base = 0;
                 self.connected_clock = Some(Instant::now());
                 if !dns_error.is_empty() { self.error(&dns_error); }
-                self.measure_auto_speed(a);
+                if self.benchmark.is_some() { self.benchmark_connected(); } else { self.measure_auto_speed(a); }
             }
             if action == "disconnect" {
                 self.intent = Intent::None;
@@ -164,6 +171,7 @@ impl App {
                 self.active_provider.clear();
                 self.connected_clock = None;
                 self.firewall_armed = self.offline_lock;
+                if self.benchmark.is_some() { self.benchmark_next(); return; }
                 if std::mem::take(&mut self.restart_after_disconnect) {
                     if self.auto() && self.auto_pick.is_none() {
                         self.auto_failed.clear();
@@ -338,6 +346,8 @@ impl App {
     }
 
     pub fn toggle_vpn(&mut self, profile_saved: bool) {
+        // The tray or a shortcut during a benchmark stops it instead.
+        if self.benchmark.is_some() && !profile_saved { self.stop_benchmark(); return; }
         if self.operation_busy && (self.intent == Intent::Connect || self.enrolling_warp) && !self.cancelling {
             self.cancelling = true;
             invoke("cancel_connect", "", "");

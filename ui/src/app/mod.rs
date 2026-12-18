@@ -14,6 +14,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+mod benchmark;
+pub(crate) use benchmark::BENCHMARK_PAIRS;
 mod choices;
 mod connection;
 mod pages;
@@ -251,6 +253,9 @@ pub struct App {
     auto_failed: Vec<String>,
     /// Automatic is comparing providers.
     picking: bool,
+    /// "Benchmark now" in progress, and the results of the last run.
+    benchmark: Option<benchmark::Benchmark>,
+    benchmark_summary: String,
     /// When Automatic last compared in the background, so a connect finds
     /// every round trip already measured.
     auto_warmed: Option<Instant>,
@@ -287,7 +292,9 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
 
 const DEFAULT_DNS_PROVIDER: &str = "auto";
 const DNS_PROVIDERS: [&str; 6] = [DEFAULT_DNS_PROVIDER, "quad9", "adguard", "controld", "cloudflare", "default"];
-const DNS_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("h3", "DoH3"), ("doq", "DoQ")];
+const DNS_PROTOCOLS: [(&str, &str); 6] = [
+    ("auto", "Automatic"), ("h3", "DoH3"), ("h2", "DoH2"), ("dot", "DoT"), ("doq", "DoQ"), ("dnscrypt", "DNSCrypt"),
+];
 
 /// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
 /// (on unless turned off). DoH3 with fallbacks is what the Automatic protocol
@@ -368,7 +375,7 @@ fn route_summary_with_dns(provider: &str, options: &str, active_dns: Option<(&st
         match key {
             "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "windscribe" => "Windscribe", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
             "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth",
-            "h3" => "DoH3", "h2" => "DoH2", "doq" => "DoQ", _ => "",
+            "h3" => "DoH3", "h2" => "DoH2", "dot" => "DoT", "doq" => "DoQ", "dnscrypt" => "DNSCrypt", _ => "",
         }.to_owned()
     };
     let (entry, options) = options.split_once('>').map_or(("", options), |(entry, rest)| (entry, rest));
@@ -524,6 +531,8 @@ impl App {
             auto_pick: None,
             auto_failed: Vec::new(),
             picking: false,
+            benchmark: None,
+            benchmark_summary: String::new(),
             auto_warmed: None,
             dns_mode_index: DNS_PROTOCOLS.iter().position(|(id, _)| settings.string("dnsMode") == Some(*id)).unwrap_or(0),
             dns_provider,

@@ -55,12 +55,13 @@ impl App {
             _ => false,
         }
     }
+    /// The saved protocol, or Automatic where this provider and filtering
+    /// choice do not offer it (DoQ on Cloudflare, DNSCrypt on Control D).
     pub(super) fn dns_protocol_index(&self) -> usize {
-        if DNS_PROTOCOLS[self.dns_mode_index].0 == "doq" && self.dns_provider == "cloudflare" {
-            0
-        } else {
-            self.dns_mode_index
-        }
+        if self.dns_protocol_available(self.dns_mode_index) { self.dns_mode_index } else { 0 }
+    }
+    pub(super) fn dns_protocol_available(&self, index: usize) -> bool {
+        mustela_core::valid_dns_mode(&format!("{}-{}", self.dns_configuration(), DNS_PROTOCOLS[index].0))
     }
     pub(super) fn dns_configuration_key(&self) -> String {
         format!("dnsConfiguration.{}", self.dns_provider)
@@ -191,10 +192,12 @@ impl App {
                 route_summary(AUTO, &format!("auto/auto/{dns}"))
             }
             else { route_summary(&self.selected_provider, &self.connection_options()) };
-        let editable = self.can_edit_dns();
-        let open = !self.operation_busy && !self.active_transition();
+        let benchmarking = self.benchmark.is_some();
+        let editable = self.can_edit_dns() && !benchmarking;
+        let open = !self.operation_busy && !self.active_transition() && !benchmarking;
+        let power_enabled = power_enabled && !benchmarking;
         View {
-            text: text.into(),
+            text: self.benchmark_status().unwrap_or_else(|| text.into()),
             phase, online, engaged, changing, can_cancel, power_enabled, power_name,
             power_tip: if profile_missing { "Connect as a Proton guest".into() } else { power_name.into() },
             profile_missing,

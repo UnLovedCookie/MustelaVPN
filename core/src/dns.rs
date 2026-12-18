@@ -40,10 +40,18 @@ enum ResolverChoice {
     Fixed(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProtocolChoice {
+    /// Benchmark every protocol the resolvers support and keep the fastest.
+    Automatic,
+    /// One protocol. With `true`, HTTP/2 takes over when it stops working
+    /// (the "DoQ with fallback" setting of older builds).
+    Fixed(ProtocolKind, bool),
+}
+
 struct Transport {
     resolver: ResolverChoice,
-    protocol: ProtocolKind,
-    fallback: bool,
+    protocol: ProtocolChoice,
 }
 
 impl Transport {
@@ -52,7 +60,10 @@ impl Transport {
             ResolverChoice::Automatic(configuration) => configuration.includes(resolver),
             ResolverChoice::Fixed(id) => resolver.id == id,
         };
-        selected && resolver.supports(self.protocol)
+        selected && match self.protocol {
+            ProtocolChoice::Automatic => true,
+            ProtocolChoice::Fixed(protocol, _) => resolver.supports(protocol),
+        }
     }
 }
 
@@ -61,21 +72,78 @@ fn transport(mode: &str) -> Option<Transport> {
         "h3" | "auto" | "h3-fallback" | "h2" | "doq" | "doq-fallback" => ("quad9", mode),
         _ => mode.split_once('-')?,
     };
-    let (protocol, fallback) = match kind {
-        "h3" => (ProtocolKind::H3, false),
-        "auto" | "h3-fallback" => (ProtocolKind::H3, true),
-        "h2" => (ProtocolKind::H2, false),
-        "doq" => (ProtocolKind::Doq, false),
-        "doq-fallback" => (ProtocolKind::Doq, true),
-        _ => return None,
+    let protocol = match kind {
+        // DoH3 with fallback was the Automatic protocol before it benchmarked.
+        "auto" | "h3-fallback" => ProtocolChoice::Automatic,
+        "doq-fallback" => ProtocolChoice::Fixed(ProtocolKind::Doq, true),
+        other => ProtocolChoice::Fixed(ProtocolKind::from_id(other)?, false),
     };
     let automatic = AutomaticConfiguration::OPTIONS.into_iter().find(|(key, _, _)| *key == id);
     let resolver = if let Some((_, _, configuration)) = automatic {
         ResolverChoice::Automatic(configuration)
     } else {
-        ResolverChoice::Fixed(RESOLVERS.iter().find(|entry| entry.id == id && entry.supports(protocol))?.id)
+        let resolver = RESOLVERS.iter().find(|entry| entry.id == id)?;
+        if let ProtocolChoice::Fixed(protocol, _) = protocol { if !resolver.supports(protocol) { return None; } }
+        ResolverChoice::Fixed(resolver.id)
     };
-    Some(Transport { resolver, protocol, fallback })
+    Some(Transport { resolver, protocol })
+}
+
+fn provider_of(resolver: &str) -> &str { resolver.split_once('_').map_or(resolver, |(provider, _)| provider) }
+
+/// The (resolver, protocol) pairs to benchmark. Configurations of one
+/// provider share its servers, so only the first eligible one of each
+/// provider is timed. Through Proton Stealth (a TCP tunnel) the Automatic
+/// protocol only considers TCP protocols: QUIC handshakes stall over TCP.
+fn candidates(transport: &Transport, excluded: &[&str], over_stealth: bool) -> Vec<(Resolver, ProtocolKind)> {
+    let mut providers = Vec::new();
+    let mut pairs = Vec::new();
+    for resolver in RESOLVERS.iter().filter(|resolver| transport.compatible(resolver)) {
+        let provider = resolver.provider();
+        if providers.contains(&provider) || excluded.iter().any(|id| provider_of(id) == provider) { continue; }
+        providers.push(provider);
+        match transport.protocol {
+            ProtocolChoice::Fixed(protocol, _) => pairs.push((*resolver, protocol)),
+            ProtocolChoice::Automatic => pairs.extend(ProtocolKind::ALL.into_iter()
+                .filter(|protocol| resolver.supports(*protocol) && !(over_stealth && protocol.udp()))
+                .map(|protocol| (*resolver, protocol))),
+        }
+    }
+    pairs
+}
+
+/// Queries each benchmarked pair answers after its first one. The first
+/// answer includes the handshake; these show the round trip every later
+/// lookup pays on the pooled connection.
+const WARM_QUERIES: usize = 3;
+const WARM_LIMIT: Duration = Duration::from_millis(1000);
+/// How long the benchmark may take before the fastest finished pair wins.
+/// DNS already works on the first pair to answer while it runs.
+const BENCHMARK_BUDGET: Duration = Duration::from_secs(4);
+
+/// A pair's benchmark score in milliseconds: the median round trip on the
+/// warm connection, plus a tenth of the handshake (paid again only when an
+/// idle connection is reopened). None if no warm query answered.
+fn score(setup: Duration, warm: &mut [Duration]) -> Option<f64> {
+    if warm.is_empty() { return None; }
+    warm.sort();
+    Some(warm[warm.len() / 2].as_secs_f64() * 1000.0 + setup.as_secs_f64() * 100.0)
+}
+
+enum Event {
+    Answered(Arc<Upstream>),
+    Failed(String),
+}
+
+/// The protocol to fall back to when the chosen one stops working: the
+/// fastest of the other kind (UDP or TCP) measured for the same resolver.
+/// Without one, DoH2, or DoT for DoH2 itself (another port, so it still
+/// helps when one is blocked).
+fn alternate_for(primary: &Upstream, measured: &[(Arc<Upstream>, f64)]) -> Option<ProtocolKind> {
+    measured.iter()
+        .filter(|(upstream, _)| upstream.resolver().id == primary.resolver().id && upstream.primary().udp() != primary.primary().udp())
+        .min_by(|a, b| a.1.total_cmp(&b.1)).map(|(upstream, _)| upstream.primary())
+        .or(Some(if primary.primary() == ProtocolKind::H2 { ProtocolKind::Dot } else { ProtocolKind::H2 }))
 }
 
 /// DNS configurations in display order, with each provider's default first.
@@ -178,7 +246,7 @@ impl Job {
     fn reject(self) { let reply = error_reply(&self.query, false); self.deliver(reply); }
 }
 #[derive(Default)]
-struct Stats { queries: AtomicU64, h3: AtomicU64, doq: AtomicU64, h2: AtomicU64, errors: AtomicU64 }
+struct Stats { queries: AtomicU64, h3: AtomicU64, h2: AtomicU64, dot: AtomicU64, doq: AtomicU64, dnscrypt: AtomicU64, errors: AtomicU64 }
 fn handle_tcp(mut stream: TcpStream, sender: &mpsc::SyncSender<Job>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -318,16 +386,17 @@ impl Forwarder {
         let current = self.stats.queries.load(Ordering::Relaxed);
         if current == *previous { return; }
         *previous = current;
-        eprintln!("Mustela VPN DNS: {current} queries, {} DoH3, {} HTTP/2, {} DoQ, {} errors",
+        eprintln!("Mustela VPN DNS: {current} queries, {} DoH3, {} DoH2, {} DoT, {} DoQ, {} DNSCrypt, {} errors",
             self.stats.h3.load(Ordering::Relaxed), self.stats.h2.load(Ordering::Relaxed),
-            self.stats.doq.load(Ordering::Relaxed), self.stats.errors.load(Ordering::Relaxed));
+            self.stats.dot.load(Ordering::Relaxed), self.stats.doq.load(Ordering::Relaxed),
+            self.stats.dnscrypt.load(Ordering::Relaxed), self.stats.errors.load(Ordering::Relaxed));
     }
     /// Probes each eligible resolver through the tunnel, then installs the
     /// winner with its warmed connection pool.
     pub(crate) fn select(&self, device: &'static str, mode: &str) -> Result<UpstreamStatus, String> {
         self.excluded.lock().unwrap().clear();
         let generation = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
-        self.select_from(device, mode, &[], generation)
+        self.select_from(device, mode, &[], generation, crate::openvpn::active().is_none())
     }
 
     /// Compares resolvers again for a stalled Automatic DNS selection. A
@@ -343,56 +412,108 @@ impl Forwarder {
         if let Some(resolver) = refusing {
             if !excluded.contains(&resolver) { excluded.push(resolver); }
         }
-        let result = match self.select_from(device, mode, &excluded, generation) {
-            Err(error) if error == NO_CANDIDATES => { excluded.clear(); self.select_from(device, mode, &[], generation) }
+        let ipv6 = crate::openvpn::active().is_none();
+        let result = match self.select_from(device, mode, &excluded, generation, ipv6) {
+            Err(error) if error == NO_CANDIDATES => { excluded.clear(); self.select_from(device, mode, &[], generation, ipv6) }
             result => result,
         };
         *self.excluded.lock().unwrap() = excluded;
         result.map(|status| (refusing, status))
     }
 
-    fn select_from(&self, device: &'static str, mode: &str, excluded: &[&str], generation: u64) -> Result<UpstreamStatus, String> {
+    /// Benchmarks the eligible (resolver, protocol) pairs through the tunnel.
+    /// The first pair to answer is installed at once, so DNS works while the
+    /// rest are timed; the fastest pair then replaces it, keeping its warmed
+    /// connection, unless the selection changed in the meantime.
+    /// `ipv6`: whether the tunnel carries IPv6 (OpenVPN tunnels here do not).
+    fn select_from(&self, device: &'static str, mode: &str, excluded: &[&str], generation: u64, ipv6: bool) -> Result<UpstreamStatus, String> {
         let transport = transport(mode).ok_or("Invalid DNS mode.")?;
-        // Through Proton Stealth, HTTP/2 avoids a stalled QUIC handshake over TCP.
-        let (protocol, fallback) = if transport.fallback && matches!(transport.protocol, ProtocolKind::H3) && crate::gota::over_stealth() {
-            (ProtocolKind::H2, false)
-        } else {
-            (transport.protocol, transport.fallback)
-        };
-        let ipv6 = crate::openvpn::active().is_none();
-        let query = example_query();
-        let candidates: Vec<_> = RESOLVERS.iter().copied()
-            .filter(|resolver| transport.compatible(resolver) && !excluded.contains(&resolver.id)).collect();
-        if candidates.is_empty() { return Err(NO_CANDIDATES.into()); }
-        let (resolver, upstream) = crate::control_http::runtime()?.block_on(async {
-            let mut pending: FuturesUnordered<_> = candidates.into_iter()
-                .map(|resolver| {
-                    let query = &query;
+        let pairs = candidates(&transport, excluded, crate::gota::over_stealth());
+        if pairs.is_empty() { return Err(NO_CANDIDATES.into()); }
+        let automatic = matches!(transport.resolver, ResolverChoice::Automatic(_));
+        let benchmark = pairs.len() > 1;
+        let runtime = crate::control_http::runtime()?;
+        let (sender, events) = std::sync::mpsc::channel();
+        let (installed, wait_installed) = std::sync::mpsc::channel::<Arc<Upstream>>();
+        let selection = Arc::clone(&self.selection);
+        let protocol_choice = transport.protocol;
+        // A single protocol with HTTP/2 fallback hedges its first query too.
+        let fixed_fallback = matches!(transport.protocol, ProtocolChoice::Fixed(_, true)).then_some(ProtocolKind::H2);
+        std::thread::spawn(move || {
+            let deadline = tokio::time::Instant::now() + if benchmark { BENCHMARK_BUDGET } else { Duration::from_secs(10) };
+            let mut measured: Vec<(Arc<Upstream>, f64)> = Vec::new();
+            runtime.block_on(async {
+                let mut pending: FuturesUnordered<_> = pairs.into_iter().map(|(resolver, protocol)| {
+                    let sender = sender.clone();
                     async move {
-                        let upstream = Upstream::new(device, resolver, ipv6, protocol, fallback);
-                        let result = upstream.probe(query).await;
-                        (resolver.id, upstream, result)
+                        let upstream = Arc::new(Upstream::new(device, resolver, ipv6, protocol, fixed_fallback));
+                        let query = example_query();
+                        let start = Instant::now();
+                        if let Err(error) = upstream.probe(&query).await {
+                            let _ = sender.send(Event::Failed(format!("{} over {}: {error}", resolver.id, protocol.id())));
+                            return None;
+                        }
+                        let setup = start.elapsed();
+                        let _ = sender.send(Event::Answered(Arc::clone(&upstream)));
+                        if !benchmark { return None; }
+                        let mut warm = Vec::new();
+                        for _ in 0..WARM_QUERIES {
+                            let start = Instant::now();
+                            if matches!(tokio::time::timeout(WARM_LIMIT, upstream.probe(&query)).await, Ok(Ok(()))) { warm.push(start.elapsed()); }
+                        }
+                        score(setup, &mut warm).map(|score| (upstream, score))
                     }
                 }).collect();
-
-            let mut errors = Vec::new();
-            while let Some((resolver, upstream, result)) = pending.next().await {
-                match result {
-                    Ok(()) => return Ok((resolver, upstream)),
-                    Err(error) => errors.push(format!("{resolver}: {error}")),
-                }
+                drop(sender);
+                let _ = tokio::time::timeout_at(deadline, async {
+                    while let Some(result) = pending.next().await { measured.extend(result); }
+                }).await;
+            });
+            // Unfinished pairs were dropped with their connections.
+            let Ok(first) = wait_installed.recv() else { return };
+            measured.sort_by(|a, b| a.1.total_cmp(&b.1));
+            let Some((best, _)) = measured.first() else { return };
+            let summary = measured.iter().map(|(upstream, score)| format!("{} {} {score:.0} ms",
+                upstream.resolver().id, upstream.primary().id())).collect::<Vec<_>>().join(", ");
+            let mut current = selection.write().unwrap();
+            let unchanged = current.as_ref().is_some_and(|current| current.generation == generation && Arc::ptr_eq(&current.upstream, &first));
+            if !unchanged { return; }
+            if !Arc::ptr_eq(best, &first) {
+                if protocol_choice == ProtocolChoice::Automatic { best.set_alternate(alternate_for(best, &measured)); }
+                *current = Some(Selection {
+                    upstream: Arc::clone(best),
+                    device,
+                    generation,
+                    automatic_resolver: automatic.then_some(best.resolver().id),
+                    health: Arc::new(Health::new()),
+                });
             }
-            Err(format!("Encrypted DNS probe on {device} failed: {}", errors.join("; ")))
-        })?;
+            drop(current);
+            eprintln!("Mustela VPN DNS benchmark on {device}: {summary}; using {} over {}", best.resolver().id, best.primary().id());
+        });
+        let mut errors = Vec::new();
+        let first = loop {
+            match events.recv() {
+                Ok(Event::Answered(upstream)) => break upstream,
+                Ok(Event::Failed(error)) => errors.push(error),
+                Err(_) => return Err(format!("Encrypted DNS probe on {device} failed: {}", errors.join("; "))),
+            }
+        };
+        let alternate = match transport.protocol {
+            ProtocolChoice::Automatic => alternate_for(&first, &[]),
+            ProtocolChoice::Fixed(_, fallback) => fallback.then_some(ProtocolKind::H2),
+        };
+        first.set_alternate(alternate);
         let selected = Selection {
-            upstream: Arc::new(upstream),
+            upstream: Arc::clone(&first),
             device,
             generation,
-            automatic_resolver: matches!(transport.resolver, ResolverChoice::Automatic(_)).then_some(resolver),
+            automatic_resolver: automatic.then_some(first.resolver().id),
             health: Arc::new(Health::new()),
         };
         let status = selected.status();
         *self.selection.write().unwrap() = Some(selected);
+        let _ = installed.send(first);
         Ok(status)
     }
 
@@ -455,7 +576,9 @@ impl Forwarder {
                         let count = match protocol {
                             ProtocolKind::H3 => &stats.h3,
                             ProtocolKind::H2 => &stats.h2,
+                            ProtocolKind::Dot => &stats.dot,
                             ProtocolKind::Doq => &stats.doq,
+                            ProtocolKind::DnsCrypt => &stats.dnscrypt,
                         };
                         count.fetch_add(1, Ordering::Relaxed);
                         chosen.health.answered();
@@ -536,10 +659,9 @@ mod tests {
     #[test] fn fallback_is_explicit_and_provider_scoped() {
         let doq=transport("adguard-doq").unwrap();
         assert!(matches!(doq.resolver, ResolverChoice::Fixed("adguard")));
-        assert!(matches!(doq.protocol, ProtocolKind::Doq));
-        assert!(!doq.fallback);
-        assert!(transport("adguard-doq-fallback").unwrap().fallback);
-        assert!(transport("quad9-h3-fallback").unwrap().fallback);
+        assert_eq!(doq.protocol, ProtocolChoice::Fixed(ProtocolKind::Doq, false));
+        assert_eq!(transport("adguard-doq-fallback").unwrap().protocol, ProtocolChoice::Fixed(ProtocolKind::Doq, true));
+        assert_eq!(transport("quad9-h3-fallback").unwrap().protocol, ProtocolChoice::Automatic);
         assert!(!valid_mode("quad9-udp"));
     }
     #[test]
@@ -591,6 +713,46 @@ mod tests {
         assert!(!valid_status_resolver("auto-auto", Some("quad9_ecs")));
         assert!(valid_status_resolver("controld_ads-auto", None));
         assert!(valid_status_resolver("quad9-h3", None));
+        // DoT everywhere, DNSCrypt only where the provider runs it.
+        for resolver in RESOLVERS { assert!(valid_mode(&format!("{}-dot", resolver.id)) && valid_mode(&format!("{}-h2", resolver.id))); }
+        assert!(valid_mode("quad9_ecs-dnscrypt") && valid_mode("adguard_family-dnscrypt"));
+        assert!(!valid_mode("controld-dnscrypt") && !valid_mode("cloudflare-dnscrypt"));
+        assert_eq!(eligible("auto-dnscrypt"), ["quad9", "quad9_unfiltered", "adguard", "adguard_unfiltered"]);
+        assert!(!valid_mode("quad9-doh"));
+    }
+
+    #[test]
+    fn automatic_protocol_benchmarks_each_provider_once_per_protocol() {
+        let pairs = |mode, excluded: &[&str], stealth| candidates(&transport(mode).unwrap(), excluded, stealth).into_iter()
+            .map(|(resolver, protocol)| format!("{} {}", resolver.id, protocol.id())).collect::<Vec<_>>();
+        assert_eq!(pairs("auto-auto", &[], false), [
+            "quad9 h3", "quad9 h2", "quad9 dot", "quad9 doq", "quad9 dnscrypt",
+            "adguard h3", "adguard h2", "adguard dot", "adguard doq", "adguard dnscrypt",
+            "controld h3", "controld h2", "controld dot", "controld doq",
+            "cloudflare h3", "cloudflare h2", "cloudflare dot",
+        ]);
+        assert_eq!(pairs("auto_ads-doq", &[], false), ["adguard doq", "controld_ads doq"]);
+        assert_eq!(pairs("cloudflare-auto", &[], false), ["cloudflare h3", "cloudflare h2", "cloudflare dot"]);
+        assert_eq!(pairs("quad9-auto", &[], true), ["quad9 h2", "quad9 dot"], "TCP protocols only over Stealth");
+        assert_eq!(pairs("quad9-h3", &[], true), ["quad9 h3"], "a chosen protocol is kept");
+        // A refusing resolver takes its provider's other configurations with it.
+        assert_eq!(pairs("auto_unfiltered-h2", &["controld"], false), ["quad9_unfiltered h2", "adguard_unfiltered h2", "cloudflare h2"]);
+        assert_eq!(pairs("auto_ads-h2", &["controld_ads"], false), ["adguard h2"]);
+    }
+
+    #[test]
+    fn benchmark_scores_the_warm_round_trip() {
+        let ms = Duration::from_millis;
+        assert_eq!(score(ms(100), &mut [ms(30), ms(10), ms(20)]), Some(30.0));
+        assert_eq!(score(ms(300), &mut []), None);
+        let upstream = |protocol| Arc::new(Upstream::new("lo", RESOLVERS[0], false, protocol, None));
+        let doq = upstream(ProtocolKind::Doq);
+        assert_eq!(alternate_for(&doq, &[]), Some(ProtocolKind::H2));
+        let measured = [(upstream(ProtocolKind::H2), 40.0), (upstream(ProtocolKind::Dot), 25.0), (upstream(ProtocolKind::H3), 20.0)];
+        assert_eq!(alternate_for(&doq, &measured), Some(ProtocolKind::Dot), "fastest TCP protocol");
+        assert_eq!(alternate_for(&upstream(ProtocolKind::Dot), &measured), Some(ProtocolKind::H3), "fastest UDP protocol");
+        assert_eq!(alternate_for(&upstream(ProtocolKind::H2), &[]), Some(ProtocolKind::Dot));
+        assert_eq!(alternate_for(&upstream(ProtocolKind::Dot), &[]), Some(ProtocolKind::H2));
     }
 
     #[test] fn only_repeated_failures_without_answers_count_as_stalled() {
@@ -621,7 +783,7 @@ mod tests {
     #[test] fn a_refused_query_moves_to_the_replacement_resolver() {
         let selection = |resolver: &'static str, generation| Selection {
             upstream: Arc::new(Upstream::new("lo", *RESOLVERS.iter().find(|entry| entry.id == resolver).unwrap(),
-                false, ProtocolKind::H3, true)),
+                false, ProtocolKind::H3, Some(ProtocolKind::H2))),
             device: "lo", generation, automatic_resolver: Some(resolver), health: Arc::new(Health::new()),
         };
         // The resolver refuses a burst and the service swaps in another on the same connection.
@@ -650,6 +812,48 @@ mod tests {
         for _ in 0..REFUSAL_LIMIT { chosen.health.refused(); }
         let shared = RwLock::new(Some(selection("adguard_unfiltered", 2)));
         assert!(replacement(&shared, &chosen).is_none());
+    }
+
+    /// Live check of every resolver and protocol, and of the Automatic
+    /// benchmark, on a real interface (no root needed):
+    /// `MUSTELA_DNS_DEVICE=wlan0 cargo test -p mustela-core --lib live_dns -- --ignored --nocapture`
+    #[test] #[ignore] fn live_dns_protocols_and_benchmark() {
+        let device: &'static str = std::env::var("MUSTELA_DNS_DEVICE").expect("MUSTELA_DNS_DEVICE").leak();
+        // Set MUSTELA_DNS_IPV6=1 on a link with IPv6.
+        let ipv6 = std::env::var("MUSTELA_DNS_IPV6").is_ok_and(|value| value == "1");
+        let runtime = crate::control_http::runtime().unwrap();
+        let mut failures = Vec::new();
+        // MUSTELA_DNS_ONLY=cloudflare limits the run to one provider.
+        let only = std::env::var("MUSTELA_DNS_ONLY").ok();
+        for resolver in RESOLVERS.iter().filter(|resolver| only.as_deref().is_none_or(|only| resolver.provider() == only)) {
+            for protocol in ProtocolKind::ALL.into_iter().filter(|protocol| resolver.supports(*protocol)) {
+                let upstream = Upstream::new(device, *resolver, ipv6, protocol, None);
+                let start = Instant::now();
+                let cold = runtime.block_on(upstream.probe(&example_query()));
+                let setup = start.elapsed();
+                let start = Instant::now();
+                let warm = runtime.block_on(upstream.probe(&example_query()));
+                let big = upstream.query(&[0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 6, b'g', b'o', b'o', b'g', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 16, 0, 1]);
+                println!("{:22} {:9} cold {:>5} ms  warm {:>4} ms  TXT {}", resolver.id, protocol.id(), setup.as_millis(), start.elapsed().as_millis(),
+                    big.as_ref().map_or_else(|error| format!("ERR {error}"), |(reply, _)| format!("{} bytes", reply.len())));
+                if let Err(error) = cold.and(warm) { failures.push(format!("{} {}: {error}", resolver.id, protocol.id())); }
+            }
+        }
+        let forwarder = Forwarder { selection: Arc::default(), excluded: Mutex::new(Vec::new()), generation: AtomicU64::new(0), stats: Arc::default() };
+        let modes: &[&str] = if only.is_some() { &[] } else { &["auto-auto", "quad9-auto", "adguard-auto", "auto_ads-dnscrypt"] };
+        for mode in modes.iter().copied() {
+            let start = Instant::now();
+            let first = match forwarder.select_from(device, mode, &[], 1, ipv6) {
+                Ok(first) => first,
+                Err(error) => { failures.push(format!("{mode}: {error}")); continue; }
+            };
+            println!("{mode}: first answer {:?} over {} after {} ms", first.resolver, first.protocol, start.elapsed().as_millis());
+            std::thread::sleep(BENCHMARK_BUDGET + Duration::from_millis(500));
+            let best = forwarder.status().unwrap();
+            let selection = forwarder.selection.read().unwrap().clone().unwrap();
+            println!("{mode}: benchmark chose {:?} over {} (fallback {:?})", best.resolver, best.protocol, selection.upstream.alternate());
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 
     #[test] fn edns_udp_budget_is_bounded() {
