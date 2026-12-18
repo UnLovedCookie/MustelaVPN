@@ -82,6 +82,78 @@ pub(crate) async fn send(
     Ok(Reply { status, body })
 }
 
+/// A setup connection, direct or through Tor.
+trait Io: AsyncRead + AsyncWrite + Unpin + Send + 'static {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Io for T {}
+
+/// One request for `request_like_app`.
+struct AppCall { host: String, path: String, method: Method, headers: Vec<(String, String)>, body: String }
+
+/// TLS for `request_like_app`: offers HTTP/2 and HTTP/1.1 as OkHttp does, and
+/// never resumes a session (see `oneshot_tls`).
+fn app_tls() -> Arc<rustls::ClientConfig> {
+    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    TLS.get_or_init(|| {
+        let mut config = (*oneshot_tls()).clone();
+        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        Arc::new(config)
+    }).clone()
+}
+
+/// The request `call` describes, for HTTP/2 (`:authority` from the URI, no
+/// connection headers) or HTTP/1.1 (a Host header and a closed connection).
+fn app_request(call: &AppCall, http2: bool) -> Result<Request<Full<Bytes>>, String> {
+    let mut builder = Request::builder().method(call.method.clone());
+    builder = if http2 {
+        builder.version(http::Version::HTTP_2).uri(format!("https://{}{}", call.host, call.path))
+    } else {
+        builder.uri(&call.path).header(header::HOST, &call.host)
+    };
+    for (name, value) in &call.headers { builder = builder.header(name, value); }
+    builder = builder.header(header::ACCEPT_ENCODING, "gzip");
+    if !http2 { builder = builder.header(header::CONNECTION, "close"); }
+    builder.body(Full::new(Bytes::copy_from_slice(call.body.as_bytes())))
+        .map_err(|_| "Invalid HTTPS setup request headers.".to_owned())
+}
+
+async fn app_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Reply, String> {
+    let name = rustls::pki_types::ServerName::try_from(call.host.clone()).map_err(|_| "Invalid setup host")?;
+    let stream = TlsConnector::from(app_tls()).connect(name, stream).await
+        .map_err(|error| format!("TLS handshake failed: {error}"))?;
+    let http2 = stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
+    let request = app_request(&call, http2)?;
+    let (response, _driver) = if http2 {
+        let (mut sender, connection) = hyper::client::conn::http2::handshake(
+            hyper_util::rt::TokioExecutor::new(), TokioIo::new(stream)).await
+            .map_err(|error| format!("HTTPS setup failed: {error}"))?;
+        let driver = Driver(tokio::spawn(connection).abort_handle());
+        (sender.send_request(request).await.map_err(|_| "HTTPS request failed")?, driver)
+    } else {
+        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
+            .map_err(|error| format!("HTTPS setup failed: {error}"))?;
+        let driver = Driver(tokio::spawn(connection).abort_handle());
+        (sender.send_request(request).await.map_err(|_| "HTTPS request failed")?, driver)
+    };
+    let status = response.status().as_u16();
+    let gzipped = response.headers().get(header::CONTENT_ENCODING)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let bytes = Limited::new(response.into_body(), limit).collect().await
+        .map_err(|_| "Invalid or oversized HTTPS response")?.to_bytes();
+    let bytes = if gzipped { gunzip(&bytes, limit)? } else { bytes.to_vec() };
+    let body = String::from_utf8(bytes).map_err(|_| "HTTPS response was not UTF-8")?;
+    Ok(Reply { status, body })
+}
+
+/// Unpack a gzipped body of up to `limit` bytes once unpacked.
+fn gunzip(packed: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    flate2::read::GzDecoder::new(packed).take(limit as u64 + 1).read_to_end(&mut body)
+        .map_err(|_| "Invalid gzipped HTTPS response")?;
+    if body.len() > limit { return Err("Invalid or oversized HTTPS response".into()); }
+    Ok(body)
+}
+
 pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, String>>) -> Result<T, String> {
     crate::attempt::check()?;
     runtime()?.block_on(async {
@@ -180,6 +252,34 @@ pub(crate) fn request_limited(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
+    routed(host, |stream| send(stream, host, request, limit))
+}
+
+/// As `request_limited`, shaped the way a phone app's HTTP client (OkHttp)
+/// sends it rather than as a bare setup request: HTTP/2 when the server offers
+/// it (ALPN h2, falling back to HTTP/1.1), the headers in the order given and
+/// nothing else but the gzip `accept-encoding` OkHttp adds, and a gzipped
+/// reply unpacked here. Used for an API whose own app Mustela speaks like
+/// (Proton), so its requests do not stand out from that app's.
+pub(crate) fn request_like_app(
+    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
+) -> Result<Reply, String> {
+    if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || body.len() > LIMIT {
+        return Err("Invalid HTTPS setup request.".into());
+    }
+    let headers: Vec<(String, String)> = headers.iter().filter(|(_, value)| !value.is_empty())
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+    let call = AppCall { host: host.to_owned(), path: path.to_owned(), method, headers, body: body.to_owned() };
+    routed(host, |stream| app_send(stream, call, limit))
+}
+
+/// Runs one setup exchange on a connection to `host`, over Tor or direct as
+/// the kill switch and the Tor setting decide.
+fn routed<S, F>(host: &str, send: S) -> Result<Reply, String>
+where
+    S: FnOnce(Box<dyn Io>) -> F,
+    F: Future<Output = Result<Reply, String>>,
+{
     crate::kill_switch::with_control_https(host, |route| {
         let use_tor = uses_tor(route, host);
         let deadline = if use_tor {
@@ -187,14 +287,13 @@ pub(crate) fn request_limited(
             40
         } else { 10 };
         wait(Duration::from_secs(deadline), async {
-            if use_tor {
-                let stream = crate::tor_setup::connect(host).await?;
-                send(stream, host, request, limit).await
+            let stream: Box<dyn Io> = if use_tor {
+                Box::new(crate::tor_setup::connect(host).await?)
             } else {
-                let stream = direct_connect(host, matches!(route, SetupRoute::Direct)).await
-                    .map_err(|error| format!("Could not reach {host}: {error}"))?;
-                send(stream, host, request, limit).await
-            }
+                Box::new(direct_connect(host, matches!(route, SetupRoute::Direct)).await
+                    .map_err(|error| format!("Could not reach {host}: {error}"))?)
+            };
+            send(stream).await
         }).map_err(|error| {
             if use_tor && error != crate::attempt::CANCELLED {
                 format!("Tor setup for {host}: {error}")

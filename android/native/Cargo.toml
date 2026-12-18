@@ -4,7 +4,7 @@
 # Android's VpnService. It builds on Linux too, so its tests run in CI.
 [package]
 name = "mustela-android"
-version = "1.6.0"
+version = "1.7.0"
 edition = "2021"
 rust-version = "1.95"
 license = "MIT"
@@ -33,6 +33,7 @@ h3 = "0.0.9"
 h3-quinn = "0.0.12"
 http = "1"
 http-body-util = "0.1"
+flate2 = "1"
 h2 = "0.4"
 hyper = { version = "1", features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio"] }

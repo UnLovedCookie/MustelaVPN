@@ -346,10 +346,6 @@ pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result
     Ok((pinned,endpoint))
 }
 
-pub(crate) fn prime<R:Runner>(r:&R, provider:Provider)->Result<(),String>{
-    if matches!(provider,Provider::Warp){enroll_warp(r)?;}
-    prepare_endpoint(provider,false)
-}
 /// The addresses and ports the service may try for `provider`'s server.
 pub(crate) fn service_endpoints(provider: Provider) -> Result<Vec<std::net::SocketAddr>,String> {
     service_peer(provider).map(|(endpoints, _)| endpoints)

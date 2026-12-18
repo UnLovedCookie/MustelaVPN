@@ -20,7 +20,7 @@ download_tool AppImage/type2-runtime 657374641 runtime-x86_64 \
 appdir=$tools/AppDir
 share=$appdir/usr/share/mustela
 install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib"
-install -m 0755 uninstall.sh "$share/"
+install -m 0755 install.sh "$share/"
 install -m 0755 packaging/dns-routing-install.sh "$share/packaging/"
 install -m 0644 packaging/mustela.service "$share/packaging/"
 install -m 0644 packaging/mustela.desktop "$share/"

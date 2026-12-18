@@ -40,6 +40,7 @@ mod masque;
 mod openvpn;
 mod packet;
 mod riseup;
+mod routing_service;
 mod sys;
 mod tcp_dns;
 mod tun;

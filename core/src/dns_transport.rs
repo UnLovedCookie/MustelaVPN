@@ -27,6 +27,15 @@ const HEDGE: Duration = Duration::from_millis(600);
 /// one round trip can reach 300 ms, so HTTPS/2 gets most of its budget.
 const ATTEMPT_H2: Duration = Duration::from_millis(2000);
 
+/// Start of the error for a query the resolver answered with a refusal
+/// (HTTP 403 or 429, or DNS REFUSED). The connection itself works, so it is
+/// kept: dropping it and reconnecting for every refused query in a burst
+/// multiplied the handshakes a rate-limiting resolver saw, and it refused
+/// even more (30 of 50 lookups failed from a busy Riseup exit).
+const REFUSED: &str = "Resolver refused the query";
+
+pub(crate) fn is_refusal(error: &str) -> bool { error.starts_with(REFUSED) }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProtocolKind { H3, H2, Doq }
 
@@ -173,6 +182,8 @@ where
     };
     match first_result {
         Ok(reply) => Ok(reply),
+        // The resolver refuses this exit; its other protocol would be refused too.
+        Err(error) if is_refusal(&error) => Err(error),
         Err(_) => {
             let reply = attempt(second).await?;
             prefer_h2.store(!using_h2, Ordering::Relaxed);
@@ -245,6 +256,7 @@ impl Upstream {
         tokio::pin!(reused);
         match tokio::time::timeout(HEDGE, &mut reused).await {
             Ok(Ok(Ok(reply))) => return Ok(reply),
+            Ok(Ok(Err(error))) if is_refusal(&error) => return Err(error),
             Ok(_) => {
                 // A different worker might already have replaced this connection.
                 let mut pooled = pool.lock().await;
@@ -389,7 +401,7 @@ fn check_reply(reply: &[u8], query: &[u8]) -> Result<(), String> {
     if reply.len() < 12 || query.len() < 2 || reply[..2] != query[..2] || reply[2] & 0x80 == 0 {
         return Err("Invalid encrypted DNS reply.".into());
     }
-    if reply[3] & 15 == 5 { return Err("Encrypted resolver returned DNS rcode 5.".into()); }
+    if reply[3] & 15 == 5 { return Err(format!("{REFUSED} (DNS rcode 5).")); }
     Ok(())
 }
 
@@ -411,6 +423,9 @@ fn doq_reply(mut frame: Vec<u8>, id: [u8; 2]) -> Result<Vec<u8>, String> {
 }
 
 fn check_doh(status: StatusCode, headers: &http::HeaderMap) -> Result<(), String> {
+    if matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS) {
+        return Err(format!("{REFUSED} (HTTP {status})."));
+    }
     if status != StatusCode::OK { return Err(format!("DoH resolver returned HTTP {status}.")); }
     if !headers.get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case(DNS_TYPE))) {
@@ -444,6 +459,20 @@ mod tests {
             assert_eq!(reply.unwrap(), working);
             assert_eq!(attempts.into_inner().unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn a_refusal_does_not_switch_protocols() {
+        let prefer_h2 = AtomicBool::new(false);
+        let attempts = std::sync::Mutex::new(Vec::new());
+        let runtime = crate::control_http::runtime().unwrap();
+        let reply = runtime.block_on(query_with_fallback(ProtocolKind::H3, &prefer_h2, None, |protocol| {
+            attempts.lock().unwrap().push(protocol);
+            std::future::ready(Err::<ProtocolKind, _>(format!("{REFUSED} (HTTP 403 Forbidden).")))
+        }));
+        assert!(is_refusal(&reply.unwrap_err()));
+        assert_eq!(attempts.into_inner().unwrap(), [ProtocolKind::H3]);
+        assert!(!prefer_h2.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -488,7 +517,10 @@ mod tests {
         assert!(check_reply(&reply(0), &query).is_ok());
         assert!(check_reply(&reply(2), &query).is_ok());
         assert!(check_reply(&reply(3), &query).is_ok());
-        assert!(check_reply(&reply(5), &query).unwrap_err().contains("rcode 5"));
+        assert!(is_refusal(&check_reply(&reply(5), &query).unwrap_err()));
+        assert!(is_refusal(&check_doh(StatusCode::FORBIDDEN, &http::HeaderMap::new()).unwrap_err()));
+        assert!(is_refusal(&check_doh(StatusCode::TOO_MANY_REQUESTS, &http::HeaderMap::new()).unwrap_err()));
+        assert!(!is_refusal(&check_doh(StatusCode::BAD_GATEWAY, &http::HeaderMap::new()).unwrap_err()));
         assert!(check_reply(&query, &query).is_err());
         let mut other = reply(0); other[1] = 0;
         assert!(check_reply(&other, &query).is_err());

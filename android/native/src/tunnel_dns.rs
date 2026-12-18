@@ -43,6 +43,19 @@ pub(crate) struct Resolver {
     stopped: Arc<AtomicBool>,
 }
 
+/// Set when Automatic DNS should look at its resolver now rather than at the
+/// next check: dns.rs asks when a resolver starts refusing queries.
+static CHANGED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
+
+pub(crate) fn notify_change() {
+    if let Ok(mut changed) = CHANGED.0.lock() { *changed = true; CHANGED.1.notify_all(); }
+}
+
+fn wait_for_change(limit: Duration) {
+    let Ok(guard) = CHANGED.0.lock() else { std::thread::sleep(limit); return; };
+    if let Ok((mut guard, _)) = CHANGED.1.wait_timeout_while(guard, limit, |changed| !*changed) { *guard = false; }
+}
+
 impl Resolver {
     /// Starts the workers for `mode`, such as "auto-auto" or
     /// "quad9-h3-fallback". No resolver answers until `select` has run.
@@ -79,15 +92,18 @@ impl Resolver {
         let resolver = Arc::downgrade(self);
         let stopped = Arc::clone(&self.stopped);
         let _ = std::thread::Builder::new().name("mustela-dns-health".into()).spawn(move || {
-            let mut compared = Instant::now();
+            let mut compared: Option<Instant> = None;
             while !stopped.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_secs(2));
+                wait_for_change(Duration::from_secs(2));
                 let Some(resolver) = resolver.upgrade() else { break };
-                if !resolver.forwarder.stalled() || compared.elapsed() < crate::dns::RESELECT_INTERVAL { continue; }
-                compared = Instant::now();
-                match resolver.forwarder.select(DEVICE, &resolver.mode) {
-                    Ok(status) => crate::log::info(&format!("Automatic DNS switched to {}.",
-                        status.resolver.unwrap_or("another resolver"))),
+                if !resolver.forwarder.stalled() || compared.is_some_and(|time| time.elapsed() < crate::dns::RESELECT_INTERVAL) { continue; }
+                compared = Some(Instant::now());
+                let name = |status: UpstreamStatus| status.resolver.unwrap_or("the same resolver");
+                match resolver.forwarder.reselect(DEVICE, &resolver.mode) {
+                    Ok((Some(refusing), status)) => crate::log::info(&format!(
+                        "Automatic DNS: {refusing} kept refusing queries, now using {}.", name(status))),
+                    Ok((None, status)) => crate::log::info(&format!(
+                        "Automatic DNS: the resolver stopped answering, now using {}.", name(status))),
                     Err(error) => crate::log::warn(&format!("Automatic DNS found no resolver that answers: {error}")),
                 }
             }

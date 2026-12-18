@@ -20,9 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod agent;
+mod device;
 mod guest;
 mod servers;
 use agent::*;
+use device::*;
 use guest::*;
 use servers::*;
 pub(crate) use agent::{agent_signin, start_refresh, AGENT_CONNECT};
@@ -31,29 +33,9 @@ pub(crate) use servers::{service_fastest, FASTEST};
 pub(crate) const HOST: &str = "vpn-api.proton.me";
 /// The service request that lists the free-tier regions.
 pub(crate) const REGIONS: &str = "proton-regions";
-/// Proton's Android VPN client identifier and a client version the API
-/// accepts. Proton validates this against a server-side range, so it may need
-/// bumping over time; the guest login returns HTTP 400 if it falls out of range.
-const APP_VERSION: &str = "android-vpn@5.22.3.0";
-const USER_AGENT: &str = "ProtonVPN/5.22.3.0 (Android 14)";
-/// The anti-abuse challenge frame name for the VPN Android credentialless flow.
-const FRAME: &str = "vpn-android-v4-0";
 const ERR: &str = "Proton returned an invalid guest session or profile.";
-/// WireGuard certificate lifetime requested from the API, in minutes (7 days).
-const DURATION_MIN: u32 = 7 * 24 * 60;
 /// Largest free-tier server list accepted, in bytes.
 const LOGICALS_LIMIT: usize = 2 << 20;
-
-/// A fixed, device-agnostic challenge frame. Like the WARP registration, it
-/// carries no install, device or locale identifiers that could link separate
-/// guest sessions from one computer.
-fn challenge_frame() -> String {
-    concat!(
-        r#"{"v":"4","appLang":"en","timezone":"UTC","deviceName":0,"regionCode":"US","#,
-        r#""timezoneOffset":0,"isJailbreak":false,"preferredContentSize":"","#,
-        r#""storageCapacity":0,"isDarkmodeOn":false,"keyboards":[]}"#
-    ).to_string()
-}
 
 /// Generate an Ed25519 identity. Returns the WireGuard private key (the
 /// clamped X25519 scalar, base64) and the matching Ed25519 public key in PEM,
@@ -113,19 +95,24 @@ fn is_timeout(error: &str) -> bool {
 /// on a fresh circuit when a request times out; a cancelled attempt or an API
 /// error is returned at once. `uid` and `bearer` are empty for the
 /// unauthenticated guest login and set for the calls that follow it.
+///
+/// The request carries the headers Proton's Android app sends, in its order
+/// (`ProtonApiBackend.prepareHeaders`, then OkHttp's own), for `device`.
 fn exchange(
-    path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str, limit: usize,
+    device: &Device, path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str, limit: usize,
 ) -> Result<String, String> {
     let authorization = if bearer.is_empty() { String::new() } else { format!("Bearer {bearer}") };
-    let content = if payload.is_empty() { "" } else { "application/json" };
+    let content = if payload.is_empty() { "" } else { "application/json; charset=UTF-8" };
+    let (app_version, user_agent) = (device.app_version(), device.user_agent());
     let mut last = ERR.to_owned();
     for _ in 0..ATTEMPTS {
-        match crate::control_http::request_limited(HOST, path, method.clone(), &[
-            ("user-agent", USER_AGENT),
-            ("x-pm-appversion", APP_VERSION),
+        match crate::control_http::request_like_app(HOST, path, method.clone(), &[
+            ("x-pm-appversion", &app_version),
+            ("x-pm-locale", "en"),
+            ("user-agent", &user_agent),
+            ("accept", "application/vnd.protonmail.v1+json"),
             ("x-pm-uid", uid),
             ("authorization", &authorization),
-            ("accept", "application/vnd.protonmail.v1+json"),
             ("content-type", content),
         ], payload, limit) {
             Ok(reply) => return check(reply, limit),
@@ -159,29 +146,23 @@ fn check(reply: crate::control_http::Reply, limit: usize) -> Result<String, Stri
 
 /// One Proton API exchange over Tor, parsing the JSON reply.
 fn request(
-    path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str,
+    device: &Device, path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str,
 ) -> Result<Json, String> {
-    request_limited(path, method, uid, bearer, payload, crate::control_http::LIMIT)
+    let body = exchange(device, path, method, uid, bearer, payload, crate::control_http::LIMIT)?;
+    json::parse_bounded(&body, crate::control_http::LIMIT).map_err(|_| ERR.to_owned())
 }
 
-/// As `request`, for a reply of up to `limit` bytes.
-fn request_limited(
-    path: &str, method: http::Method, uid: &str, bearer: &str, payload: &str, limit: usize,
-) -> Result<Json, String> {
-    let body = exchange(path, method, uid, bearer, payload, limit)?;
-    json::parse_bounded(&body, limit).map_err(|_| ERR.to_owned())
-}
-
-/// Open a credentialless (guest) session. Returns the session id and access
-/// token used to authenticate the certificate and server-list calls.
-fn guest_session() -> Result<(String, String, String), String> {
+/// Open a credentialless (guest) session for `device`. Returns the session id
+/// and access token used to authenticate the certificate and server-list calls.
+fn guest_session(device: &Device) -> Result<(String, String, String), String> {
+    // The app sends its device challenge frame with both calls.
+    let payload = format!(r#"{{"Payload":{{{}:{}}}}}"#, quote(FRAME), device.frame(SystemTime::now()));
     // The credentialless login needs an anonymous session first; called
     // without one, Proton answers HTTP 401 "Invalid access token".
-    let anonymous = request("/auth/v4/sessions", http::Method::POST, "", "", "{}")?;
+    let anonymous = request(device, "/auth/v4/sessions", http::Method::POST, "", "", &payload)?;
     let anonymous_uid = text(&anonymous, "UID")?;
     let anonymous_access = text(&anonymous, "AccessToken")?;
-    let payload = format!(r#"{{"Payload":{{{}:{}}}}}"#, quote(FRAME), challenge_frame());
-    let session = request("/auth/v4/credentialless", http::Method::POST, anonymous_uid, anonymous_access, &payload)?;
+    let session = request(device, "/auth/v4/credentialless", http::Method::POST, anonymous_uid, anonymous_access, &payload)?;
     let uid = text(&session, "UID").or_else(|_| text(&session, "Uid"))?;
     let access = text(&session, "AccessToken")?;
     // The refresh token renews the session if it expires before the cert does.
@@ -189,16 +170,38 @@ fn guest_session() -> Result<(String, String, String), String> {
     Ok((uid.to_owned(), access.to_owned(), refresh.to_owned()))
 }
 
+/// A certificate Proton signed for the WireGuard key, and when Proton says to
+/// renew it.
+pub(super) struct Signed { pub(super) cert: String, pub(super) renew: SystemTime }
+
 /// Register the WireGuard key with Proton by requesting a certificate for it.
 /// The call authorises the key on the servers, and the returned certificate is
 /// the client credential for the per-server local agent (see `agent_signin`),
 /// so it is kept rather than discarded.
-fn register_key(uid: &str, access: &str, public_pem: &str) -> Result<String, String> {
-    let payload = format!(r#"{{"ClientPublicKey":{},"Duration":{}}}"#,
-        quote(public_pem), quote(&format!("{DURATION_MIN} min")));
-    let response = request("/vpn/v1/certificate", http::Method::POST, uid, access, &payload)?;
+///
+/// The request body is the Android app's (`ProtonApiRetroFit.getCertificate`):
+/// a session certificate, no features, the phone model as the device name, and
+/// no lifetime, which Proton then chooses and reports as `RefreshTime`.
+fn register_key(device: &Device, uid: &str, access: &str, public_pem: &str) -> Result<Signed, String> {
+    let payload = crate::object(&[
+        ("ClientPublicKey", quote(public_pem)), ("ClientPublicKeyMode", quote("EC")),
+        ("DeviceName", quote(device.model())), ("Mode", quote("session")), ("Features", "[]".into()),
+    ]);
+    let response = request(device, "/vpn/v1/certificate", http::Method::POST, uid, access, &payload)?;
     // A signed certificate confirms the key is registered.
-    Ok(text(&response, "Certificate")?.to_owned())
+    let cert = text(&response, "Certificate")?.to_owned();
+    Ok(Signed { cert, renew: renew_time(&response, SystemTime::now()) })
+}
+
+/// When to renew a certificate: Proton's `RefreshTime` (Unix seconds), kept
+/// between 5 minutes and `REFRESH_AFTER` from `now`, or `REFRESH_AFTER` when
+/// the reply has none.
+fn renew_time(response: &Json, now: SystemTime) -> SystemTime {
+    let latest = now + REFRESH_AFTER;
+    match number(response, "RefreshTime").filter(|time| time.is_finite() && *time > 0.0) {
+        Some(time) => (UNIX_EPOCH + Duration::from_secs(time as u64)).clamp(now + Duration::from_secs(300), latest),
+        None => latest,
+    }
 }
 
 /// A free WireGuard server to connect to: its entry IP, X25519 public key,
@@ -238,17 +241,24 @@ fn exit_country(logical: &Json) -> Option<String> {
 /// is over 1 MB; the free tier alone is about 330 KB, so this reply is allowed
 /// up to 2 MB. The body is cached and reparsed on use rather than kept as a
 /// parsed tree, which is not cheap to clone.
-fn free_logicals(uid: &str, access: &str) -> Result<String, String> {
-    exchange("/vpn/v1/logicals?Tier=0", http::Method::GET, uid, access, "", LOGICALS_LIMIT)
+fn free_logicals(device: &Device, uid: &str, access: &str) -> Result<String, String> {
+    exchange(device, "/vpn/v1/logicals?Tier=0", http::Method::GET, uid, access, "", LOGICALS_LIMIT)
 }
 
-/// A warmed guest session: its credentials, the signed WireGuard key and the
-/// free-server list, kept so a connect does not repeat the sign-up. Signing up
-/// costs four API round trips, 12 to 16 s over Tor, so the session is reused
-/// for as long as its certificate is (see `GUEST_FOR`) and kept on disk across
-/// service restarts.
+/// A guest identity: its session, the signed WireGuard key and the
+/// free-server list. Signing up costs four API round trips, 12 to 16 s over
+/// Tor, so one is signed up ahead of time and kept, on disk too, until a
+/// connect uses it. Each connect then takes a new one (see `connect_guest`),
+/// so Proton cannot link one connection to the next by its key or session.
 #[derive(Clone)]
 struct Guest {
+    /// The phone this identity presents itself as to Proton's API.
+    device: Device,
+    /// Whether a connect has used this identity. A used one still serves the
+    /// server list and its own tunnel's renewals, but never another connect.
+    used: bool,
+    /// When Proton asked for the certificate to be renewed.
+    renew: SystemTime,
     /// The WireGuard private key whose public half is registered with Proton.
     secret: String,
     /// The certificate Proton signed for this key, the client credential for
@@ -278,6 +288,8 @@ pub(crate) fn regions() -> Result<String, String> {
     let start = Instant::now();
     let guest = cached_guest()?;
     crate::timing("Proton guest sign-up (cached when quick)", start);
+    // Have the next connect's identity ready while the region list is shown.
+    if guest.used { prepare_next_later(); }
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
     let mut countries: Vec<(String, u32)> = Vec::new();
@@ -331,10 +343,10 @@ fn config_profile(secret: &str, server: &Server, stealth: bool) -> String {
 /// DNS failed on it), so it is skipped for a while.
 pub(crate) fn enroll(region: &str, stealth: bool, another: bool) -> Result<String, String> {
     if !valid_region(region) { return Err("Choose a Proton region.".into()); }
-    // Reuse the session, key and server list warmed by the region list when it
-    // is still fresh, so a connect normally needs no Tor round trips at all.
-    // The key is already registered; only a server has to be chosen.
-    let guest = cached_guest()?;
+    // A new connect takes an identity no earlier connection used, normally the
+    // one signed up ahead of time, so it needs no Tor round trips at all. A
+    // retry on another server is the same connect, so it keeps its identity.
+    let guest = if another { tunnel_guest()? } else { connect_guest()? };
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     if another { skip_last_pick(); }
     let start = Instant::now();
@@ -471,14 +483,32 @@ mod tests {
         let (secret, public_pem, seed) = super::key_pair().unwrap();
         let at = super::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
         let guest = super::Guest {
+            device: super::Device::random(), used: false, renew: at + std::time::Duration::from_secs(3600),
             secret, cert: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".into(), seed,
             logicals: "{}".into(), uid: "u".into(), access: "a\"b".into(), refresh: String::new(), public_pem,
             at, listed: at + std::time::Duration::from_secs(60),
         };
-        let back = super::guest_from(&super::guest_text(&guest), "{}".into()).unwrap();
+        let saved = super::guest_text(&guest);
+        let back = super::guest_from(&saved, "{}".into()).unwrap();
         assert_eq!((back.secret, back.cert, back.seed, back.access, back.public_pem, back.at, back.listed),
             (guest.secret, guest.cert, guest.seed, guest.access, guest.public_pem, guest.at, guest.listed));
+        assert_eq!((back.device, back.used, back.renew), (guest.device, false, guest.renew));
         assert!(super::guest_from("{}", "{}".into()).is_none());
+        // A session saved by an older Mustela, without a device, was used by
+        // earlier connects, so no new connect takes it.
+        let old = saved.replace(r#","used":false"#, "").replace(&format!(r#","device":"{}""#, back.device.text()), "");
+        assert!(super::guest_from(&old, "{}".into()).unwrap().used);
+    }
+
+    #[test]
+    fn renewal_follows_protons_refresh_time_within_bounds() {
+        let now = super::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
+        let reply = |time: u64| json::parse(&format!(r#"{{"RefreshTime":{time}}}"#)).unwrap();
+        assert_eq!(renew_time(&reply(1_800_003_600), now), now + std::time::Duration::from_secs(3600));
+        // Too soon or too late is held to 5 minutes and REFRESH_AFTER.
+        assert_eq!(renew_time(&reply(1_800_000_010), now), now + std::time::Duration::from_secs(300));
+        assert_eq!(renew_time(&reply(1_900_000_000), now), now + REFRESH_AFTER);
+        assert_eq!(renew_time(&json::parse("{}").unwrap(), now), now + REFRESH_AFTER);
     }
 
     #[test]

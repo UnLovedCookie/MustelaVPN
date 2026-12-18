@@ -45,7 +45,7 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), check it against the release's SHA-256 checksums, and stop without installing anything if a checksum does not match. On Linux, the script asks for your password once to install the system service, saves the AppImage to `~/Applications/MustelaVPN.AppImage` and adds Mustela VPN to your application menu. On Windows, the script runs Setup, which asks for administrator approval, installs the service for your account and opens Mustela VPN.
 
-To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.6.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.6.0'` before the PowerShell command. Running the command again updates or repairs an existing installation.
+To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.7.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.7.0'` before the PowerShell command. Running the command again updates or repairs an existing installation.
 
 ## Install on Linux
 
@@ -54,8 +54,8 @@ To install a specific version, pass it to the script: `curl -fsSL https://raw.gi
 Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.6.0-x86_64.AppImage
-./MustelaVPN-v1.6.0-x86_64.AppImage
+chmod +x MustelaVPN-v1.7.0-x86_64.AppImage
+./MustelaVPN-v1.7.0-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
@@ -127,7 +127,23 @@ Update checks and downloads use the VPN when connected, and never Tor, because G
 
 On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
 
-Run the AppImage with `--uninstall` (for a quick install, `~/Applications/MustelaVPN.AppImage --uninstall --remove-appimage`), or run `bash uninstall.sh` from the source tree. Uninstallation closes Mustela VPN, stops the service, restores system DNS and firewall settings, and removes app data. Add `--audit` to audit its installation paths. For a package-managed AppImage, remove the AppImage and its desktop entry using that same package manager. For a standalone download, pass `--uninstall --remove-appimage` to delete the original file too.
+**Linux** (run as your desktop user):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --uninstall
+```
+
+From a source checkout, run `./install.sh --uninstall`. Both commands close Mustela VPN, stop the service, restore DNS and firewall settings, and remove app data. The quick-installed AppImage is removed along with its launcher entry. Add `--audit` after `--uninstall` to list the installed paths without removing them.
+
+For a standalone AppImage, run it with `--uninstall --remove-appimage` to remove the downloaded file too. If a package manager manages your AppImage and desktop entry, remove those through that package manager.
+
+**Windows** (in PowerShell):
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1))) -Uninstall
+```
+
+If you downloaded the script, run `.\install.ps1 -Uninstall`. Both commands open the uninstaller registered by Mustela VPN Setup.
 
 ### Linux storage
 
@@ -140,7 +156,7 @@ systemd links to the service unit. Sockets, status and the active DNS configurat
 
 ## DNS and traffic protection
 
-- **Automatic DNS** is the default for new installations. Its **DNS filtering** picker offers **Automatic**, **Ad Blocking**, **Malware Filtering**, and **Unfiltered**. Mustela probes compatible presets through the VPN and uses the first successful one for the connection. If that resolver stops answering during the session, Automatic compares the presets again and switches without a reconnect. The Automatic configuration compares presets across all three filtering choices. Select a provider manually for its specialized presets, such as family filtering or ECS.
+- **Automatic** is the default DNS provider for new installations. Its **DNS filtering** picker offers **Automatic**, **Ad Blocking**, **Malware Filtering**, and **Unfiltered**. Mustela probes compatible presets through the VPN and uses the first successful one for the connection. If that resolver stops answering during the session, or keeps refusing queries (as rate limiting on a busy shared VPN exit does), Automatic compares the presets again, leaving out a refusing resolver, and switches without a reconnect. The Automatic configuration compares presets across all three filtering choices. Select a provider manually for its specialized presets, such as family filtering or ECS.
 - **Quad9** offers malware blocking and unfiltered configurations, each with an optional ECS variant. **AdGuard DNS** offers ads and tracker blocking, unfiltered DNS, and family protection. **Control D** offers its built-in Free DNS presets, including Unfiltered and Ads & Tracking. **Cloudflare 1.1.1.1** offers unfiltered DNS and two Families configurations. **VPN Default** uses the VPN’s resolver.
 - The **Automatic** DNS protocol starts with DoH3 and can fall back to encrypted DoH2 on the same configuration. During setup, DoH2 joins the race if DoH3 has not answered within 0.9 s, so a network that blocks UDP no longer delays the connection by the full DoH3 timeout. It keeps using the working protocol for that VPN session and retries the other if the working one fails. Over Proton Stealth, Automatic uses DoH2. You can also select DoH3 or DoQ explicitly where supported. Encrypted DNS sockets are bound to the VPN tunnel, and Linux uses systemd-resolved for local caching.
 - **Kill switch** blocks ordinary traffic when disconnected, during connection, and after tunnel failure. It also covers LAN and Tailscale traffic. Loopback, DHCP, and the required tunnel endpoints have scoped allowances. While the kill switch is blocking traffic offline, provider registration, server lists and Riseup certificate requests use embedded Arti by default. With **Use Tor in app** off, the service makes those requests directly over HTTPS, including the DNS bootstrap. Each mode opens a temporary firewall exception for its own marked sockets. A failed Tor request is reported without a direct retry. VPN handshake traffic still uses the provider endpoint.

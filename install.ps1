@@ -1,4 +1,4 @@
-# Installs Mustela VPN on Windows from GitHub Releases.
+# Installs or removes Mustela VPN on Windows.
 #
 #   irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 | iex
 #
@@ -11,11 +11,12 @@
 # that runs this script, and starts the app.
 param(
     [string]$Version = $env:MUSTELA_VERSION,
-    [switch]$Interactive
+    [switch]$Interactive,
+    [switch]$Uninstall
 )
 
 & {
-    param([string]$Version, [bool]$Interactive)
+    param([string]$Version, [bool]$Interactive, [bool]$Uninstall)
     $ErrorActionPreference = 'Stop'
     # Invoke-WebRequest is very slow in Windows PowerShell 5.1 while it draws progress.
     $ProgressPreference = 'SilentlyContinue'
@@ -32,6 +33,39 @@ param(
     }
     if ([Environment]::OSVersion.Version.Build -lt 19041) {
         throw 'Mustela VPN requires Windows 10 version 2004 or later.'
+    }
+
+    if ($Uninstall) {
+        # Inno Setup appends _is1 to the AppId in packaging/windows/mustela.iss.
+        $keyPath = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{6F1E1A4E-5B0C-4C2E-9A51-52757374564E}_is1'
+        $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64')
+        try {
+            $entry = $registry.OpenSubKey($keyPath)
+            if (-not $entry) {
+                Write-Host 'Mustela VPN is not installed through Setup.'
+                return
+            }
+            try {
+                $command = [string]$entry.GetValue('UninstallString')
+            } finally {
+                $entry.Dispose()
+            }
+        } finally {
+            $registry.Dispose()
+        }
+        if ($command -match '^"([A-Za-z]:\\[^"]+\\unins\d{3}\.exe)"$') {
+            $uninstaller = $Matches[1]
+        } else {
+            throw 'Cannot identify the registered Mustela VPN uninstaller.'
+        }
+        if (-not (Test-Path -LiteralPath $uninstaller -PathType Leaf)) {
+            throw 'The registered Mustela VPN uninstaller is missing.'
+        }
+        $process = Start-Process -FilePath $uninstaller -ArgumentList '/NORESTART' -Wait -PassThru
+        if ($process.ExitCode -ne 0) {
+            throw "Mustela VPN uninstaller exited with code $($process.ExitCode)."
+        }
+        return
     }
 
     if ($Version) {
@@ -75,4 +109,4 @@ param(
     } finally {
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
-} $Version $Interactive.IsPresent
+} $Version $Interactive.IsPresent $Uninstall.IsPresent
