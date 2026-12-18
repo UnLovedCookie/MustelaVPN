@@ -3648,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "mustela-core"
-version = "1.7.1"
+version = "1.8.0"
 dependencies = [
  "arti-client",
  "async-trait",
