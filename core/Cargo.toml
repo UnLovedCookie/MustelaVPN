@@ -1,6 +1,6 @@
 [package]
 name = "mustela-core"
-version = "1.7.0"
+version = "1.7.1"
 edition = "2021"
 autobins = false
 rust-version = "1.95"
