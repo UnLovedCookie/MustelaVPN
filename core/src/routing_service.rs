@@ -5,10 +5,20 @@ use crate::{dns, ipv6, kill_switch, System};
 use std::{fs, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
 pub const STATUS: &str = "/run/mustela-dns-status";
+/// The global override that earlier versions wrote. It is only removed now,
+/// when a crash or an upgrade left it behind.
 #[cfg(unix)]
-const OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-service.conf";
+const LEGACY_OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-service.conf";
 #[cfg(unix)]
-const CONFIG: &str = "# Mustela VPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
+const LEGACY_CONFIG: &str = "# Mustela VPN DNS service\n[Resolve]\nDNS=\nDNS=127.0.0.2:5053\nDomains=\nDomains=~.\nDNSOverTLS=no\nCache=yes\nCacheFromLocalhost=yes\n";
+/// systemd-resolved skips caching answers from a loopback server unless told
+/// otherwise, and only resolved.conf can tell it. This is the one global
+/// setting Mustela VPN changes: it has no effect while no link uses a
+/// loopback server, so a copy left behind cannot break DNS.
+#[cfg(unix)]
+const CACHE_OVERRIDE: &str = "/run/systemd/resolved.conf.d/zzzz-mustela-cache.conf";
+#[cfg(unix)]
+const CACHE_CONFIG: &str = "# Mustela VPN DNS cache\n[Resolve]\nCacheFromLocalhost=yes\n";
 pub const VERSION: &str = "/run/mustela-dns-version";
 /// The last DNS setup failure: connection id, mode, message.
 pub const DNS_ERROR: &str = "/run/mustela-dns-error";
@@ -56,26 +66,43 @@ fn reload(r:&System) -> Result<(),String> {
 pub fn cleanup() -> Result<(),String> {
     let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
     let _ = fs::remove_file(crate::sys::path(STATUS));
-    let removed = match fs::read_to_string(OVERRIDE) {
-        Ok(config) if config == CONFIG => {
-            fs::remove_file(OVERRIDE).map_err(|error| error.to_string())?;
+    // The tunnel's DNS settings live on its link, so resolved drops them when
+    // the link goes away. Revert any link that is still up and points at the
+    // forwarder, so lookups return to the network's own DNS at once.
+    let servers = checked(&System, "resolvectl", &["dns"], 4)?;
+    for link in forwarder_links(&servers) {
+        if let Err(error) = checked(&System, "resolvectl", &["revert", link], 4) {
+            if crate::sys::interface_exists(link) { return Err(error); }
+        }
+    }
+    let servers = checked(&System, "resolvectl", &["dns"], 4)?;
+    if !forwarder_links(&servers).is_empty() {
+        return Err("A network link still points to the Mustela VPN DNS listener after cleanup.".into());
+    }
+    legacy_cleanup()
+}
+/// Removes the global override of earlier versions and anything it left in
+/// resolved. A HUP drops its DNS= line but can keep its Domains=~., which
+/// sends every lookup to the fallback servers alone and hides captive portals.
+#[cfg(unix)]
+fn legacy_cleanup() -> Result<(),String> {
+    static REPAIRED: AtomicBool = AtomicBool::new(false);
+    let removed = match fs::read_to_string(LEGACY_OVERRIDE) {
+        Ok(config) if config == LEGACY_CONFIG => {
+            fs::remove_file(LEGACY_OVERRIDE).map_err(|error| error.to_string())?;
             true
         }
         Ok(_) => return Err("The Mustela VPN runtime DNS override differs from the service configuration.".into()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.to_string()),
     };
-    // Wait for the asynchronous HUP to reach resolved before shutting down
-    // the local listener or starting a provider registration.
-    let restored = || -> Result<bool, String> {
-        let servers = checked(&System, "resolvectl", &["dns"], 4)?;
-        let domains = checked(&System, "resolvectl", &["domain"], 4)?;
-        Ok(global_restored(&servers, &domains))
+    let global = || -> Result<(String, String), String> {
+        Ok((checked(&System, "resolvectl", &["dns"], 4)?, checked(&System, "resolvectl", &["domain"], 4)?))
     };
-    if !removed {
-        // The file may be gone after a crash but still applied in resolved.
-        if restored().unwrap_or(true) { return Ok(()); }
-    }
+    let restored = || global().map(|(servers, domains)| global_restored(&servers, &domains));
+    // A catch-all with no server may also be the user's own configuration:
+    // repair it once per run, not on every tunnel change.
+    if !removed && (restored().unwrap_or(true) || REPAIRED.swap(true, Ordering::Relaxed)) { return Ok(()); }
     if reload(&System).is_ok() {
         // resolved applies a HUP within tens of milliseconds, so check often.
         for _ in 0..36 {
@@ -88,8 +115,50 @@ pub fn cleanup() -> Result<(),String> {
         }
     }
     checked(&System, "systemctl", &["restart", "systemd-resolved"], 20)?;
-    if restored()? { Ok(()) }
-    else { Err("systemd-resolved still points to the Mustela VPN listener after cleanup.".into()) }
+    let (servers, _) = global()?;
+    if global_servers(&servers).contains(&dns::ADDRESS) {
+        Err("systemd-resolved still points to the Mustela VPN listener after cleanup.".into())
+    } else { Ok(()) }
+}
+/// Writes the cache setting, reloading resolved only when it changed.
+#[cfg(unix)]
+fn install_cache_override(r: &System) -> Result<(), String> {
+    if fs::read_to_string(CACHE_OVERRIDE).is_ok_and(|config| config == CACHE_CONFIG) { return Ok(()); }
+    fs::create_dir_all("/run/systemd/resolved.conf.d").map_err(|e| e.to_string())?;
+    let temporary = format!("{CACHE_OVERRIDE}.tmp");
+    fs::write(&temporary, CACHE_CONFIG).and_then(|()| fs::rename(&temporary, CACHE_OVERRIDE))
+        .map_err(|e| e.to_string())?;
+    reload(r)
+}
+/// Removed when the service stops. resolved keeps the setting until its next
+/// reload, which is harmless.
+#[cfg(unix)]
+fn remove_cache_override() {
+    let _ = fs::remove_file(CACHE_OVERRIDE);
+}
+#[cfg(any(unix, test))]
+fn global_servers(servers: &str) -> Vec<&str> {
+    servers.lines().find_map(|line| line.strip_prefix("Global:"))
+        .map(|value| value.split_whitespace().collect()).unwrap_or_default()
+}
+/// The values resolvectl lists for one link, from lines like
+/// `Link 24 (mustela0): 127.0.0.2:5053`.
+#[cfg(any(unix, test))]
+pub(crate) fn link_values<'a>(output: &'a str, device: &str) -> Vec<&'a str> {
+    output.lines().filter_map(|line| {
+        let (link, values) = line.split_once(':')?;
+        let name = link.strip_prefix("Link ")?.rsplit_once(" (")?.1.strip_suffix(')')?;
+        (name == device).then(|| values.split_whitespace().collect::<Vec<_>>())
+    }).flatten().collect()
+}
+/// Links whose DNS servers include the forwarder.
+#[cfg(any(unix, test))]
+pub(crate) fn forwarder_links(servers: &str) -> Vec<&str> {
+    servers.lines().filter_map(|line| {
+        let (link, values) = line.split_once(':')?;
+        let name = link.strip_prefix("Link ")?.rsplit_once(" (")?.1.strip_suffix(')')?;
+        values.split_whitespace().any(|server| server == dns::ADDRESS).then_some(name)
+    }).collect()
 }
 /// Whether resolved's global scope no longer carries the override: neither
 /// the forwarder as a server nor a catch-all domain left with no server.
@@ -97,13 +166,9 @@ pub fn cleanup() -> Result<(),String> {
 /// every lookup to the fallback servers alone and hides captive portals.
 #[cfg(any(unix, test))]
 fn global_restored(servers: &str, domains: &str) -> bool {
-    let global = |output: &str| output.lines()
-        .find_map(|line| line.strip_prefix("Global:"))
-        .map(|value| value.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let servers = global(servers);
-    if servers.iter().any(|server| server == dns::ADDRESS) { return false; }
-    !(servers.is_empty() && global(domains).iter().any(|domain| domain == "~."))
+    let servers = global_servers(servers);
+    if servers.contains(&dns::ADDRESS) { return false; }
+    !(servers.is_empty() && global_servers(domains).contains(&"~."))
 }
 #[cfg(any(unix, test))]
 fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
@@ -152,21 +217,31 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dn
                 return Err("The tunnel's automatic DNS routing domain could not be cleared.".into());
             }
         }
-        fs::create_dir_all("/run/systemd/resolved.conf.d").map_err(|e|e.to_string())?;
-        if let Ok(existing)=fs::read_to_string(OVERRIDE) {
-            if existing!=CONFIG {return Err("The runtime DNS override already exists with different contents.".into());}
+        install_cache_override(r)?;
+        // Everything else lives on the tunnel's link: resolved drops it when
+        // the link goes away, even if this service has crashed.
+        let device = choice.device;
+        for args in [
+            ["dns", device, dns::ADDRESS],
+            ["domain", device, "~."],
+            ["default-route", device, "yes"],
+            ["llmnr", device, "no"],
+            ["mdns", device, "no"],
+            // The forwarder is on the loopback; it encrypts upstream itself.
+            ["dnsovertls", device, "no"],
+        ] {
+            checked(r, "resolvectl", &args, 5)?;
         }
-        fs::write(OVERRIDE,CONFIG).map_err(|e|e.to_string())?;
-        reload(r)?;
         for _ in 0..50 {
-            let current=checked(r,"resolvectl",&["dns"],5)?;
-            if current.lines().any(|line|line.strip_prefix("Global:").is_some_and(|v|v.trim()==dns::ADDRESS)) {
+            let servers=checked(r,"resolvectl",&["dns"],5)?;
+            let domains=checked(r,"resolvectl",&["domain"],5)?;
+            if link_values(&servers, device) == [dns::ADDRESS] && link_values(&domains, device).contains(&"~.") {
                 publish_status(choice, upstream)?;
                 return Ok(upstream);
             }
             thread::sleep(Duration::from_millis(20));
         }
-        Err("systemd-resolved did not apply the service DNS listener.".into())
+        Err("systemd-resolved did not apply the service DNS listener to the tunnel.".into())
     })();
     if result.is_err() {
         let _=cleanup();
@@ -370,6 +445,8 @@ pub fn serve() -> Result<(),String> {
     let stopping=STOP.swap(true,Ordering::Relaxed);
     if let Some(handle)=firewall { crate::control::stop(handle); }
     let restored = cleanup();
+    #[cfg(unix)]
+    remove_cache_override();
     if let Some(resolver) = &resolver { resolver.clear(); }
     let _ = fs::remove_file(crate::sys::path(VERSION));
     let _ = fs::remove_file(crate::sys::path(crate::wireguard::PROFILES));
@@ -399,12 +476,20 @@ mod tests {
     }
     #[cfg(unix)]
     #[test]
-    fn encrypted_dns_keeps_the_systemd_resolved_cache() {
-        // systemd-resolved skips caching answers from a loopback server unless told otherwise,
-        // so the override must keep both settings for lookups to use the system DNS cache.
-        let lines: Vec<_> = CONFIG.lines().collect();
-        assert!(lines.contains(&"Cache=yes"));
-        assert!(lines.contains(&"CacheFromLocalhost=yes"));
-        assert!(lines.contains(&format!("DNS={}", dns::ADDRESS).as_str()));
+    fn encrypted_dns_keeps_the_systemd_resolved_cache_and_nothing_else_global() {
+        // systemd-resolved skips caching answers from a loopback server unless told otherwise.
+        // Servers and routing stay on the tunnel's link, so the global file sets only this.
+        let settings: Vec<_> = CACHE_CONFIG.lines().filter(|line| line.contains('=')).collect();
+        assert_eq!(settings, ["CacheFromLocalhost=yes"]);
+    }
+    #[test]
+    fn finds_the_forwarder_on_the_tunnel_link() {
+        let servers = format!("Global:\nLink 24 (mustela0): {}\nLink 2 (wlan0): 10.101.5.1", dns::ADDRESS);
+        assert_eq!(link_values(&servers, "mustela0"), [dns::ADDRESS]);
+        assert_eq!(link_values(&servers, "wlan0"), ["10.101.5.1"]);
+        assert!(link_values(&servers, "mustela1").is_empty());
+        assert_eq!(forwarder_links(&servers), ["mustela0"]);
+        assert!(forwarder_links("Global:\nLink 24 (mustela0):\nLink 2 (wlan0): 10.101.5.1").is_empty());
+        assert_eq!(link_values("Global: ~.\nLink 24 (mustela0): ~.\nLink 2 (wlan0):", "mustela0"), ["~."]);
     }
 }
