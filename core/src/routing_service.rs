@@ -64,12 +64,28 @@ fn reload(r:&System) -> Result<(),String> {
 }
 #[cfg(unix)]
 pub fn cleanup() -> Result<(),String> {
+    cleanup_resolved(false)
+}
+
+#[cfg(unix)]
+fn cleanup_resolved(recovering: bool) -> Result<(), String> {
     let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
-    let _ = fs::remove_file(crate::sys::path(STATUS));
+    let status = crate::sys::path(STATUS);
+    if !recovering { let _ = fs::remove_file(&status); }
     // The tunnel's DNS settings live on its link, so resolved drops them when
     // the link goes away. Revert any link that is still up and points at the
     // forwarder, so lookups return to the network's own DNS at once.
-    let servers = checked(&System, "resolvectl", &["dns"], 4)?;
+    let servers = match checked(&System, "resolvectl", &["dns"], 4) {
+        Ok(servers) => servers,
+        // Recovery can run without a system bus. If there is evidence of a
+        // Mustela DNS configuration, leave it in place for a retry and
+        // report the resolver error. The cache-only drop-in is harmless.
+        Err(_) if recovering && [status.as_path(), std::path::Path::new(LEGACY_OVERRIDE)].iter().all(|path| {
+            fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        }) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if recovering { let _ = fs::remove_file(&status); }
     for link in forwarder_links(&servers) {
         if let Err(error) = checked(&System, "resolvectl", &["revert", link], 4) {
             if crate::sys::interface_exists(link) { return Err(error); }
@@ -320,6 +336,9 @@ pub fn recover_network() -> Result<(), String> {
     if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
     let links = remove_orphan_link(crate::TUNNEL).and(remove_orphan_link(crate::LAYER_TUNNEL));
     let tunnels = stop_tunnels();
+    #[cfg(unix)]
+    let dns = cleanup_resolved(true);
+    #[cfg(windows)]
     let dns = cleanup();
     let firewall = kill_switch::restore();
     links.and(tunnels).and(dns).and(firewall)
