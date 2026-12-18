@@ -102,7 +102,15 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.vpn_state = "needs_setup".into();
     h.app.active_provider.clear();
     h.app.dns_setup = DnsSetup::Pending;
-    h.app.dns_mode_index = 2;
+    h.app.dns_mode_index = 5;
+    h.app.dns_provider = "controld".into();
+    check(h.app.dns_selection() == "controld-auto", "Control D uses Automatic protocol with DNSCrypt saved")?;
+    h.app.dns_provider = "quad9".into();
+    check(h.app.dns_selection() == "quad9-dnscrypt", "Quad9 offers DNSCrypt")?;
+    h.app.dns_mode_index = 3;
+    h.app.dns_provider = "cloudflare".into();
+    check(h.app.dns_selection() == "cloudflare-dot", "Cloudflare offers DoT")?;
+    h.app.dns_mode_index = 4;
     h.app.dns_provider = "cloudflare".into();
     check(h.app.dns_selection() == "cloudflare-auto", "Cloudflare uses Automatic protocol with DoQ saved")?;
     h.app.dns_provider = "adguard".into();

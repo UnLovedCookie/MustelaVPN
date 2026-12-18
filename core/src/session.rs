@@ -53,7 +53,7 @@ fn parse_status(data: &str) -> Option<DnsStatus> {
     };
     let protocol = if let Some(field) = fields.next() {
         let id = field.strip_prefix("protocol=")?;
-        if !matches!(id, "h3" | "h2" | "doq") { return None; }
+        if !matches!(id, "h3" | "h2" | "dot" | "doq" | "dnscrypt") { return None; }
         Some(id.into())
     } else {
         None

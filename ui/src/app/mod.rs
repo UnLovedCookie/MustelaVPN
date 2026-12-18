@@ -259,7 +259,9 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
 
 const DEFAULT_DNS_PROVIDER: &str = "auto";
 const DNS_PROVIDERS: [&str; 6] = [DEFAULT_DNS_PROVIDER, "quad9", "adguard", "controld", "cloudflare", "default"];
-const DNS_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("h3", "DoH3"), ("doq", "DoQ")];
+const DNS_PROTOCOLS: [(&str, &str); 6] = [
+    ("auto", "Automatic"), ("h3", "DoH3"), ("h2", "DoH2"), ("dot", "DoT"), ("doq", "DoQ"), ("dnscrypt", "DNSCrypt"),
+];
 
 /// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
 /// (on unless turned off). DoH3 with fallbacks is what the Automatic protocol
@@ -339,7 +341,7 @@ fn route_summary_with_dns(provider: &str, options: &str, active_dns: Option<(&st
         match key {
             "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
             "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth",
-            "h3" => "DoH3", "h2" => "DoH2", "doq" => "DoQ", _ => "",
+            "h3" => "DoH3", "h2" => "DoH2", "dot" => "DoT", "doq" => "DoQ", "dnscrypt" => "DNSCrypt", _ => "",
         }.to_owned()
     };
     let (entry, options) = options.split_once('>').map_or(("", options), |(entry, rest)| (entry, rest));

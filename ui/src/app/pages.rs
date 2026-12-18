@@ -313,9 +313,9 @@ impl App {
         let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         let modes = DNS_PROTOCOLS.map(|(_, label)| label.to_owned());
-        let unavailable: &[usize] = if self.dns_provider == "cloudflare" { &[2] } else { &[] };
+        let unavailable: Vec<usize> = (0..DNS_PROTOCOLS.len()).filter(|index| !self.dns_protocol_available(*index)).collect();
         if let Some(index) = self.combo_row_with(ui, panel, &mut y, "DNS protocol", &modes, self.dns_protocol_index(), view.dns_editable,
-            "Automatic uses DoH3, switches to encrypted DoH2 when UDP is blocked or slow, and uses DoH2 over Proton Stealth. DoQ is unavailable for Cloudflare.", unavailable) {
+            "Automatic times every protocol the resolver offers on each connection and keeps the fastest, falling back to a TCP protocol if UDP stops working. Over Proton Stealth it only uses DoH2 and DoT. DoQ is unavailable for Cloudflare, and DNSCrypt is only offered by Quad9 and AdGuard.", &unavailable) {
             self.set_dns_mode(index);
         }
 

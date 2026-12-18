@@ -53,12 +53,13 @@ impl App {
             _ => false,
         }
     }
+    /// The saved protocol, or Automatic where this provider and filtering
+    /// choice do not offer it (DoQ on Cloudflare, DNSCrypt on Control D).
     pub(super) fn dns_protocol_index(&self) -> usize {
-        if DNS_PROTOCOLS[self.dns_mode_index].0 == "doq" && self.dns_provider == "cloudflare" {
-            0
-        } else {
-            self.dns_mode_index
-        }
+        if self.dns_protocol_available(self.dns_mode_index) { self.dns_mode_index } else { 0 }
+    }
+    pub(super) fn dns_protocol_available(&self, index: usize) -> bool {
+        mustela_core::valid_dns_mode(&format!("{}-{}", self.dns_configuration(), DNS_PROTOCOLS[index].0))
     }
     pub(super) fn dns_configuration_key(&self) -> String {
         format!("dnsConfiguration.{}", self.dns_provider)
