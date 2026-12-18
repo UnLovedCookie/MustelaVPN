@@ -23,6 +23,8 @@
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
 #[path = "../../../core/src/riseup_pem.rs"] mod riseup_pem;
+#[path = "../../../core/src/riseup_state.rs"] mod riseup_state;
+#[path = "../../../core/src/openvpn_profile.rs"] mod openvpn_profile;
 #[path = "../../../core/src/tor_setup.rs"] mod tor_setup;
 #[allow(dead_code)] #[path = "../../../core/src/user.rs"] mod user;
 #[allow(dead_code)] #[path = "../../../core/src/warp.rs"] mod warp;
