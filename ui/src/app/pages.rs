@@ -151,6 +151,7 @@ impl App {
             let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
                 "riseup" => Some(&self.images.riseup), "warp" => Some(&self.images.warp), "proton" => Some(&self.images.proton),
+                "vpngate" => Some(&self.images.vpngate),
                 "quad9" => Some(&self.images.quad9), "adguard" => Some(&self.images.adguard),
                 "controld" => Some(&self.images.controld), "cloudflare" => Some(&self.images.cloudflare),
                 _ => None,
