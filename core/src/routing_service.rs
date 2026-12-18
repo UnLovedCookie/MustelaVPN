@@ -69,8 +69,8 @@ pub fn cleanup() -> Result<(),String> {
     // the local listener or starting a provider registration.
     let restored = || -> Result<bool, String> {
         let servers = checked(&System, "resolvectl", &["dns"], 4)?;
-        Ok(!servers.lines().any(|line| line.strip_prefix("Global:")
-            .is_some_and(|value| value.split_whitespace().any(|server| server == dns::ADDRESS))))
+        let domains = checked(&System, "resolvectl", &["domain"], 4)?;
+        Ok(global_restored(&servers, &domains))
     };
     if !removed {
         // The file may be gone after a crash but still applied in resolved.
@@ -90,6 +90,20 @@ pub fn cleanup() -> Result<(),String> {
     checked(&System, "systemctl", &["restart", "systemd-resolved"], 20)?;
     if restored()? { Ok(()) }
     else { Err("systemd-resolved still points to the Mustela VPN listener after cleanup.".into()) }
+}
+/// Whether resolved's global scope no longer carries the override: neither
+/// the forwarder as a server nor a catch-all domain left with no server.
+/// A HUP can drop the override's DNS= but keep its Domains=~., which sends
+/// every lookup to the fallback servers alone and hides captive portals.
+#[cfg(any(unix, test))]
+fn global_restored(servers: &str, domains: &str) -> bool {
+    let global = |output: &str| output.lines()
+        .find_map(|line| line.strip_prefix("Global:"))
+        .map(|value| value.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let servers = global(servers);
+    if servers.iter().any(|server| server == dns::ADDRESS) { return false; }
+    !(servers.is_empty() && global(domains).iter().any(|domain| domain == "~."))
 }
 #[cfg(any(unix, test))]
 fn catch_all_links(domains: &str, owned_device: &str) -> Result<bool, String> {
@@ -372,6 +386,16 @@ mod tests {
         assert_eq!(catch_all_links("Global: ~.\nLink 10 (mustela0): ~.", "mustela0"), Ok(true));
         assert_eq!(catch_all_links("Global: ~.\nLink 2 (wlan0): lan", "mustela0"), Ok(false));
         assert!(catch_all_links("Link 10 (mustela0): ~.\nLink 2 (wlan0): ~.", "mustela0").is_err());
+    }
+    #[test]
+    fn cleanup_waits_for_the_catch_all_domain_to_go() {
+        let forwarder = format!("Global: {}\nLink 2 (wlan0): 10.0.0.1", dns::ADDRESS);
+        assert!(!global_restored(&forwarder, "Global: ~.\nLink 2 (wlan0):"));
+        // The state a HUP left behind: no server, but still the catch-all.
+        assert!(!global_restored("Global:\nLink 2 (wlan0): 10.0.0.1", "Global: ~.\nLink 2 (wlan0):"));
+        assert!(global_restored("Global:\nLink 2 (wlan0): 10.0.0.1", "Global:\nLink 2 (wlan0):"));
+        // A catch-all the user set up with their own server is not ours.
+        assert!(global_restored("Global: 9.9.9.9\nLink 2 (wlan0): 10.0.0.1", "Global: ~.\nLink 2 (wlan0):"));
     }
     #[cfg(unix)]
     #[test]
