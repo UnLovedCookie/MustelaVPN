@@ -38,13 +38,9 @@ pub(crate) fn trace() -> Result<String, String> {
     })
 }
 
-/// The exit's country code and Cloudflare data center, when the trace has them.
-pub(crate) fn location(trace: &str) -> (String, String) {
-    let field = |key: &str| trace.lines().find_map(|line| line.strip_prefix(key)).map(str::trim)
-        .filter(|value| (2..=4).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or("").to_owned();
-    (field("loc="), field("colo="))
-}
+/// The exit's country code and Cloudflare data center, read as the desktop
+/// reads them (wireguard_profile.rs).
+pub(crate) use crate::wireguard_profile::trace_location as location;
 
 /// Retries a probe that timed out once, as the desktop does: the first
 /// packets through a new tunnel can be slow on mobile networks.

@@ -1,5 +1,9 @@
-//! WireGuard profile checks and endpoint choices. Shared by the desktop core
-//! (wireguard.rs) and the Android app, so it uses no system commands.
+//! WireGuard profile checks, parsing and endpoint choices. Shared by the
+//! desktop core (wireguard.rs, gota.rs) and the Android app, so it uses no
+//! system commands.
+use base64::Engine as _;
+use ipnetwork::IpNetwork;
+use std::net::SocketAddr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Provider {
@@ -60,6 +64,68 @@ pub(crate) fn validate(config: &str) -> Result<String, String> {
         return Err(invalid.into());
     }
     Ok(result)
+}
+
+/// One field of a profile, such as "Endpoint".
+pub(crate) fn field<'a>(profile: &'a str, name: &str) -> Option<&'a str> {
+    profile.lines().filter_map(|line| line.split_once('='))
+        .find_map(|(key, value)| (key.trim() == name).then(|| value.trim()))
+}
+
+fn key(encoded: &str) -> Result<[u8; 32], String> {
+    base64::engine::general_purpose::STANDARD.decode(encoded).ok()
+        .and_then(|bytes| bytes.try_into().ok()).ok_or("Invalid WireGuard key".into())
+}
+
+/// The profile's DNS servers: empty when it names none.
+#[cfg_attr(not(windows), allow(dead_code))] // read on Windows and Android
+pub(crate) fn dns(profile: &str) -> Result<Vec<std::net::IpAddr>, String> {
+    field(profile, "DNS").map_or(Ok(Vec::new()), |servers| servers.split(',').map(|ip| ip.trim().parse())
+        .collect::<Result<_, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.".into()))
+}
+
+/// What starts a tunnel from a profile that `validate` accepted.
+pub(crate) struct Tunnel {
+    pub private_key: [u8; 32],
+    pub public_key: [u8; 32],
+    pub preshared_key: Option<[u8; 32]>,
+    pub keepalive: Option<u16>,
+    pub addresses: Vec<IpNetwork>,
+    pub mtu: u16,
+}
+
+/// Reads a validated profile. `endpoint` is its Endpoint as an address,
+/// resolved by the caller when the profile names a host.
+pub(crate) fn parse(profile: &str, endpoint: SocketAddr) -> Result<Tunnel, String> {
+    let get = |name| field(profile, name);
+    if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_loopback() ||
+        endpoint.ip().is_multicast() || matches!(endpoint, SocketAddr::V6(address) if address.scope_id() != 0) {
+        return Err("Invalid WireGuard endpoint.".into());
+    }
+    let addresses: Vec<IpNetwork> = get("Address").ok_or("Missing tunnel addresses")?.split(',')
+        .map(|value| value.trim().parse().map_err(|_| "Invalid WireGuard interface address"))
+        .collect::<Result<_, _>>()?;
+    if !addresses.iter().any(IpNetwork::is_ipv4) || !addresses.iter().any(IpNetwork::is_ipv6) {
+        return Err("WireGuard requires IPv4 and IPv6 tunnel addresses.".into());
+    }
+    let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
+    if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
+    Ok(Tunnel {
+        private_key: key(get("PrivateKey").ok_or("Missing private key")?)?,
+        public_key: key(get("PublicKey").ok_or("Missing peer key")?)?,
+        preshared_key: get("PresharedKey").map(key).transpose()?,
+        keepalive: get("PersistentKeepalive").map(|value| value.parse().map_err(|_| "Invalid keepalive interval".to_owned())).transpose()?,
+        addresses, mtu,
+    })
+}
+
+/// The exit's country code and the Cloudflare data center that answered,
+/// from Cloudflare's trace page: empty when the trace lacks one or it looks wrong.
+pub(crate) fn trace_location(trace: &str) -> (String, String) {
+    let field = |key: &str| trace.lines().find_map(|line| line.strip_prefix(key)).map(str::trim)
+        .filter(|value| (2..=4).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("").to_owned();
+    (field("loc="), field("colo="))
 }
 
 pub(crate) fn confirms_egress(provider: Provider, trace: &str) -> bool {

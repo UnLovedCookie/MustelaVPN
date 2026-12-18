@@ -301,10 +301,9 @@ fn curl_interface(device: &str) -> Result<String, String> {
 /// exit address and the Cloudflare data center that answered.
 const EXIT: &str = "/run/mustela-exit";
 fn record_exit(device: &str, trace: &str) {
-    let field = |key: &str| trace.lines().find_map(|line| line.strip_prefix(key)).map(str::trim)
-        .filter(|value| (2..=4).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or("-");
-    let _ = fs::write(crate::sys::path(EXIT), format!("{device} {} {}", field("loc="), field("colo=")));
+    let (country, center) = crate::wireguard_profile::trace_location(trace);
+    let saved = |value: String| if value.is_empty() { "-".to_owned() } else { value };
+    let _ = fs::write(crate::sys::path(EXIT), format!("{device} {} {}", saved(country), saved(center)));
 }
 /// The country code and data center recorded for `device`'s current tunnel.
 pub(crate) fn exit_location(device: &str) -> Option<(String, String)> {

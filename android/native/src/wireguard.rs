@@ -2,7 +2,6 @@
 //! same userspace WireGuard the desktop service runs.
 use crate::tunnel_dns::Resolver;
 use crate::tun::{Config, FdSink, Interface, Tun};
-use base64::Engine as _;
 use gotatun::device::{Device, Peer};
 use gotatun::udp::socket::{UdpSocket, UdpSocketFactory};
 use gotatun::udp::{UdpTransportFactory, UdpTransportFactoryParams};
@@ -54,16 +53,6 @@ impl Session {
     }
 }
 
-fn key(encoded: &str) -> Result<[u8; 32], String> {
-    base64::engine::general_purpose::STANDARD.decode(encoded).ok()
-        .and_then(|bytes| bytes.try_into().ok()).ok_or("Invalid WireGuard key".into())
-}
-
-fn field<'a>(profile: &'a str, name: &str) -> Option<&'a str> {
-    profile.lines().filter_map(|line| line.split_once('='))
-        .find_map(|(key, value)| (key.trim() == name).then(|| value.trim()))
-}
-
 /// The parts of a validated profile that start a tunnel.
 pub(crate) struct Profile {
     private_key: StaticSecret,
@@ -79,32 +68,17 @@ pub(crate) struct Profile {
 /// Reads a profile that wireguard_profile::validate accepted. `endpoint` is
 /// its Endpoint, already resolved to an address.
 pub(crate) fn parse(profile: &str, endpoint: SocketAddr) -> Result<Profile, String> {
-    let get = |name| field(profile, name);
-    if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_loopback() || endpoint.ip().is_multicast() {
-        return Err("Invalid WireGuard endpoint.".into());
-    }
-    let addresses: Vec<IpNetwork> = get("Address").ok_or("Missing tunnel addresses")?.split(',')
-        .map(|value| value.trim().parse().map_err(|_| "Invalid WireGuard interface address"))
-        .collect::<Result<_, _>>()?;
-    if !addresses.iter().any(IpNetwork::is_ipv4) || !addresses.iter().any(IpNetwork::is_ipv6) {
-        return Err("WireGuard requires IPv4 and IPv6 tunnel addresses.".into());
-    }
-    let dns = match get("DNS") {
-        Some(servers) => servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
-            .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?,
-        None => Vec::new(),
-    };
-    let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
-    if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
+    let tunnel = crate::wireguard_profile::parse(profile, endpoint)?;
     Ok(Profile {
-        private_key: StaticSecret::from(key(get("PrivateKey").ok_or("Missing private key")?)?),
-        public_key: PublicKey::from(key(get("PublicKey").ok_or("Missing peer key")?)?),
-        preshared_key: get("PresharedKey").map(key).transpose()?,
-        keepalive: get("PersistentKeepalive").map(|value| value.parse().map_err(|_| "Invalid keepalive interval")).transpose()?,
-        endpoint, addresses, dns,
+        private_key: StaticSecret::from(tunnel.private_key),
+        public_key: PublicKey::from(tunnel.public_key),
+        preshared_key: tunnel.preshared_key,
+        keepalive: tunnel.keepalive,
+        endpoint, addresses: tunnel.addresses,
+        dns: crate::wireguard_profile::dns(profile)?,
         // Mobile networks rarely carry more, and GotaTun's packet buffers
         // hold 4 KiB: a larger interface MTU could truncate reads.
-        mtu: mtu.min(1500),
+        mtu: tunnel.mtu.min(1500),
     })
 }
 
