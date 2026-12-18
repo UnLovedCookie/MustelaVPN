@@ -151,6 +151,7 @@ impl App {
             let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
                 "riseup" => Some(&self.images.riseup), "warp" => Some(&self.images.warp), "proton" => Some(&self.images.proton),
+                "windscribe" => Some(&self.images.windscribe),
                 "vpngate" => Some(&self.images.vpngate),
                 "quad9" => Some(&self.images.quad9), "adguard" => Some(&self.images.adguard),
                 "controld" => Some(&self.images.controld), "cloudflare" => Some(&self.images.cloudflare),
@@ -239,11 +240,13 @@ impl App {
         let (list_top, settings_gap) = self.provider_spacing();
         let mut y = page.min.y + list_top;
         let selected = self.selected_provider.clone();
-        let cards: [(&'static str, &'static str, &[&'static str], &str); 5] = [
+        let cards: [(&'static str, &'static str, &[&'static str], &str); 6] = [
             ("auto", "Automatic", &["Fastest Provider"], "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol."),
             ("riseup", "Riseup VPN", &["Open Source", "No Logs"], ""),
             ("warp", "Cloudflare WARP", &["Closed Source", "Minimal Logs"], ""),
             ("proton", "Proton VPN", &["Open Source", "No Logs"], ""),
+            ("windscribe", "Windscribe", &["Open Source", "No Logs", "2 GB Free"],
+                "Windscribe with an anonymous hashed account: Mustela VPN creates it for you, and you solve one captcha. The free plan includes 2 GB a month."),
             ("vpngate", "VPN Gate", &["Keeps logs for 3 Months"], VPNGATE_WARNING),
         ];
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
@@ -298,6 +301,15 @@ impl App {
                 }
                 self.route_row(ui, panel, &mut y, view, "WARP already is Cloudflare, and runs on the same WireGuard engine as Proton Stealth, so neither is offered here.");
             }
+            "windscribe" => {
+                let regions: Vec<String> = self.windscribe_regions.iter().map(|r| r.0.clone()).collect();
+                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.windscribe_region_index,
+                    view.providers_enabled && regions.len() > 1, "Countries your Windscribe account's servers are in. Automatic picks the fastest server anywhere.") {
+                    self.set_windscribe_region(index);
+                }
+                self.windscribe_row(ui, panel, &mut y, view);
+                self.route_row(ui, panel, &mut y, view, "Through Warp MASQUE, Windscribe sees Cloudflare's address instead of yours.");
+            }
             _ => {
                 let regions: Vec<String> = self.proton_regions.iter().map(|r| r.0.clone()).collect();
                 if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.proton_region_index,
@@ -311,6 +323,40 @@ impl App {
                 self.route_row(ui, panel, &mut y, view, "Through Warp MASQUE, Proton sees Cloudflare's address instead of yours. For Proton Stealth, choose Stealth as the VPN protocol.");
             }
         }
+    }
+
+    /// Windscribe's "Account" row: data use on the left of a button that
+    /// creates the account, signs in again, or (right-click) uses another
+    /// hash or removes the account.
+    pub(super) fn windscribe_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View) {
+        let palette = self.palette;
+        let tip = self.windscribe_tip();
+        self.row_label(ui, panel.min.x, *y + 16.0, "Account", &tip);
+        let account = flag(&self.windscribe, "account");
+        let signed_in = flag(&self.windscribe, "signed_in");
+        let label = if !account { "Create" } else if !signed_in { "Sign in" } else { "Remove" };
+        let width = widgets::button_width(ui, label);
+        let rect = self.place(Rect::from_min_size(pos2(panel.max.x - width, *y + 1.0), vec2(width, 30.0)), "button");
+        let enabled = view.providers_enabled && !self.windscribe_busy && !self.windscribe.is_empty();
+        let response = widgets::button(ui, rect.min, Id::unique("windscribe-account"), label, enabled, &palette).on_hover_text(&tip);
+        if response.clicked() && enabled {
+            match label {
+                "Create" => { self.windscribe_offered = true; self.create_windscribe_account(false); }
+                "Sign in" => self.windscribe_sign_in(String::new(), false),
+                _ => self.forget_windscribe(),
+            }
+        }
+        let mut use_hash = false;
+        response.context_menu(|ui| {
+            if ui.add_enabled(enabled, egui::Button::new("Use an existing account hash…")).clicked() { use_hash = true; ui.close(); }
+        });
+        if use_hash { self.ask_windscribe_hash(); }
+        let summary = self.windscribe_summary();
+        let color = if flag(&self.windscribe, "out_of_data") { theme::PROFILE_NOTICE } else { palette.muted };
+        let text = widgets::label(ui, pos2(rect.min.x - 10.0, *y + 16.0), Align2::RIGHT_CENTER, &summary, theme::regular(theme::REGULAR), color, 1.0);
+        self.place(text, "label");
+        widgets::tip(ui, text, Id::unique("windscribe-summary"), &tip);
+        *y += 32.0 + 6.0;
     }
 
     pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
@@ -408,6 +454,8 @@ impl App {
         let Some(modal) = self.modals.front() else { return };
         let (id, progress) = (modal.id, modal.progress);
         let (title, body, action, decline) = (modal.title.clone(), modal.body.clone(), modal.action.clone(), modal.decline.clone());
+        let art = modal.art.clone();
+        let mut input = modal.input.clone();
         let mut answer = None;
         let frame = egui::Frame::NONE.fill(palette.window).stroke(Stroke::new(1.0, palette.card_border))
             .corner_radius(12.0).inner_margin(egui::Margin::symmetric(18, 16));
@@ -416,6 +464,16 @@ impl App {
             ui.spacing_mut().item_spacing.y = 12.0;
             ui.label(egui::RichText::new(&title).font(theme::semibold(17.0)).color(palette.text));
             ui.add(egui::Label::new(egui::RichText::new(&body).font(theme::regular(theme::REGULAR)).color(palette.text)).wrap());
+            if let Some(art) = &art {
+                egui::ScrollArea::both().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(art).monospace().size(9.0).color(palette.text)).extend());
+                });
+            }
+            if let Some(value) = input.as_mut() {
+                let field = ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { answer = Some(true); }
+                else if !field.has_focus() && art.is_some() && value.is_empty() { field.request_focus(); }
+            }
             if progress {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                 ui.painter().rect_filled(rect, 4.0, palette.alternate);
@@ -435,7 +493,9 @@ impl App {
             });
         });
         if !progress && answer.is_none() && response.should_close() { answer = Some(false); }
+        if let (Some(value), Some(modal)) = (input, self.modals.front_mut()) { modal.input = Some(value); }
         if let Some(accepted) = answer {
+            self.modal_text = self.modals.front().and_then(|modal| modal.input.clone());
             if let Some(mut modal) = self.modals.pop_front() {
                 if let Some(callback) = modal.answer.take() { callback(self, accepted); }
             }

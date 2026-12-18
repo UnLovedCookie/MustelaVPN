@@ -463,7 +463,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     }
     *active = Some(Session {runtime, device, routes, #[cfg(windows)] adapter});
     #[cfg(unix)]
-    if provider == Provider::Proton && layer.is_none() {
+    if matches!(provider, Provider::Proton | Provider::Windscribe) && layer.is_none() {
         if let Some((_, uuid, _)) = active_status() { refuse_dead_ipv6(uuid, iface); }
     }
     #[cfg(unix)]

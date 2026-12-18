@@ -24,6 +24,8 @@ impl App {
             "riseup" => RISEUP_PROTOCOLS[self.protocol_index].0,
             "warp" => WARP_PROTOCOLS[self.warp_protocol_index].0,
             "proton" => PROTON_PROTOCOLS[self.proton_protocol_index].0,
+            // Windscribe connects over WireGuard only.
+            "windscribe" => "wireguard",
             "vpngate" => VPNGATE_PROTOCOLS[self.vpngate_protocol_index].0,
             _ => "auto",
         }
@@ -142,7 +144,7 @@ impl App {
         let engaged = active(&self.vpn_state) || self.intent != Intent::None;
         let changing = self.active_transition() || self.intent != Intent::None || self.enrolling_warp || self.restart_after_disconnect;
         let ready = self.initialized && self.vpn_state != "unknown" && self.vpn_state != "unavailable";
-        let mut text = if self.picking { "Finding the fastest VPN…" } else if self.enrolling_warp { if self.provider() == "proton" { "Connecting to Proton…" } else { "Registering WARP…" } } else { match display {
+        let mut text = if self.picking { "Finding the fastest VPN…" } else if self.windscribe_busy { "Setting up Windscribe…" } else if self.enrolling_warp { match self.provider() { "proton" => "Connecting to Proton…", "windscribe" => "Connecting to Windscribe…", _ => "Registering WARP…" } } else { match display {
             "connected" => match self.dns_setup { DnsSetup::Failed => "VPN active", DnsSetup::Confirmed => "Connected", DnsSetup::Pending => "Applying DNS…" },
             "connecting" => "Connecting…",
             "disconnecting" => "Disconnecting…",
@@ -156,7 +158,7 @@ impl App {
         let connecting = self.picking || self.enrolling_warp || display == "connecting";
         let phase = if online { Phase::Online } else if connecting { Phase::Connecting } else if profile_missing { Phase::Missing } else { Phase::Idle };
         let can_cancel = self.operation_busy && (self.intent == Intent::Connect || self.enrolling_warp || self.picking) && !self.cancelling;
-        let power_enabled = can_cancel || (!self.operation_busy && ready && display != "disconnecting");
+        let power_enabled = can_cancel || (!self.operation_busy && !self.windscribe_busy && ready && display != "disconnecting");
         let power_name = if can_cancel { "Cancel connection" } else if engaged { "Disconnect VPN" } else { "Connect VPN" };
         let system_route = self.system_owns_dns();
         let dns_on = !system_route && flag(&self.dns_state, "running") && flag(&self.dns_state, "selected");
@@ -230,7 +232,8 @@ impl App {
         let state = child(&self.latest, provider);
         let city = text(&state, "city");
         let via = match text(&state, "via").as_str() {
-            "masque" => " · via Warp MASQUE", "stealth" => " · via Proton Stealth", "warp" => " · via Cloudflare WARP", "proton" => " · via Proton VPN", _ => "",
+            "masque" => " · via Warp MASQUE", "stealth" => " · via Proton Stealth", "warp" => " · via Cloudflare WARP", "proton" => " · via Proton VPN",
+            "windscribe" => " · via Windscribe", _ => "",
         };
         if !city.is_empty() { return format!("Location: {city}{via}"); }
         let code = text(&state, "country");

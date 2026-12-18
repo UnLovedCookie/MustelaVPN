@@ -137,7 +137,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
     // Every fixed-size page fits with each provider's options and the error banner.
-    for provider in ["auto", "riseup", "warp", "proton", "vpngate"] {
+    for provider in ["auto", "riseup", "warp", "proton", "windscribe", "vpngate"] {
         for warning in [false, true] {
             h.app.select_provider(provider);
             h.app.notice = warning.then(|| ("A connection error appears here. Full details are available in the log.".into(), String::new()));
@@ -154,15 +154,30 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.notice = None;
 
     // Every provider shows the same rows: its regions, VPN protocol and Route through, and no fallback switches.
-    for (provider, rows) in [("auto", 2), ("riseup", 3), ("warp", 2), ("proton", 3), ("vpngate", 3)] {
+    for (provider, rows) in [("auto", 2), ("riseup", 3), ("warp", 2), ("proton", 3), ("windscribe", 2), ("vpngate", 3)] {
         h.app.select_provider(provider);
         h.app.tab = 1;
         h.frames(2);
         let labels = h.placed("combo").len();
         check(labels == rows && h.placed("switch").is_empty(), &format!("{provider} shows {labels} option rows"))?;
     }
+    // Windscribe's page has an Account row: its button and the data use beside it.
+    h.app.select_provider("windscribe");
+    h.app.tab = 1;
+    for (summary, button, expected) in [
+        (serde_json::json!({"ok": true, "account": false}), "Create", "No account yet"),
+        (serde_json::json!({"ok": true, "account": true, "signed_in": false, "hint": "0x0123…cdef"}), "Sign in", "Signed out"),
+        (serde_json::json!({"ok": true, "account": true, "signed_in": true, "used": "536870912", "max": "2147483648"}), "Remove", "512 MB of 2 GB used"),
+        (serde_json::json!({"ok": true, "account": true, "signed_in": true, "out_of_data": true, "reset": "2027-01-04"}), "Remove", "Data used up · resets 2027-01-04"),
+    ] {
+        h.app.windscribe = summary.as_object().cloned().unwrap_or_default();
+        h.frames(2);
+        let shown = h.app.windscribe_summary();
+        check(shown == expected && h.placed("button").len() == 1, &format!("Windscribe account row {button}: {shown}"))?;
+    }
+    h.app.windscribe.clear();
     // Automatic and Direct are the defaults, except that VPN Gate routes through Warp MASQUE over UDP.
-    for (provider, options) in [("riseup", "auto/udp/"), ("warp", "endpoint/wireguard/"), ("proton", "endpoint/wireguard/"), ("vpngate", "masque>auto/udp/")] {
+    for (provider, options) in [("riseup", "auto/udp/"), ("warp", "endpoint/wireguard/"), ("proton", "endpoint/wireguard/"), ("windscribe", "endpoint/wireguard/"), ("vpngate", "masque>auto/udp/")] {
         h.app.select_provider(provider);
         let chosen = h.app.connection_options();
         check(chosen.starts_with(options), &format!("{provider} default options: {chosen}"))?;

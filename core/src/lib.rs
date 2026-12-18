@@ -25,6 +25,7 @@ mod wireguard;
 mod update;
 mod warp;
 mod proton;
+mod windscribe;
 mod stealth;
 mod chrome_tls;
 mod gota;
@@ -234,6 +235,14 @@ fn quote(value: &str) -> String {
 fn object(fields: &[(&str, String)]) -> String {
     format!("{{{}}}", fields.iter().map(|(k, v)| format!("{}:{v}", quote(k)))
         .collect::<Vec<_>>().join(","))
+}
+/// A service JSON object reply with `"ok":true` added in front.
+fn with_ok(data: &str) -> String {
+    match data.trim().strip_prefix('{') {
+        Some(rest) if rest.trim_start().starts_with('}') => object(&[("ok", "true".into())]),
+        Some(rest) => format!("{{\"ok\":true,{rest}"),
+        None => failure("Mustela VPN service returned invalid data."),
+    }
 }
 fn failure(message: &str) -> String {
     object(&[("ok", "false".into()), ("message", quote(message))])
@@ -526,12 +535,14 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
         let vpngate=scope.spawn(||status(r,"vpngate").unwrap_or_else(|e|failure(&e)));
         let warp=scope.spawn(||status(r,"warp").unwrap_or_else(|e|failure(&e)));
         let proton=scope.spawn(||status(r,"proton").unwrap_or_else(|e|failure(&e)));
+        let windscribe=scope.spawn(||status(r,"windscribe").unwrap_or_else(|e|failure(&e)));
         let dns=scope.spawn(||session::status(r));
         object(&[("ok","true".into()),
             ("riseup",riseup.join().unwrap_or_else(|_|failure("Riseup status unavailable"))),
             ("vpngate",vpngate.join().unwrap_or_else(|_|failure("VPN Gate status unavailable"))),
             ("warp",warp.join().unwrap_or_else(|_|failure("WARP status unavailable"))),
             ("proton",proton.join().unwrap_or_else(|_|failure("Proton VPN status unavailable"))),
+            ("windscribe",windscribe.join().unwrap_or_else(|_|failure("Windscribe status unavailable"))),
             ("firewall_armed",kill_switch::armed().to_string()), ("offline_lock",kill_switch::locked().to_string()),
             ("tor_setup",kill_switch::tor_setup_enabled().to_string()),
             ("dns",dns.join().unwrap_or_else(|_|failure("DNS status unavailable")))])
@@ -605,6 +616,14 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
         "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner, arg1, arg2).map(|s|success(&s))),
+        "windscribe_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_windscribe(runner, arg1, arg2).map(|s|success(&s))),
+        // The hashed account and its session live in the service's state.
+        "windscribe_account" => crate::control::read_service_data(windscribe::ACCOUNT).map(|data| with_ok(&data)),
+        "windscribe_regions" => crate::control::read_service_data(windscribe::REGIONS),
+        "windscribe_signup" => crate::control::read_service_data(windscribe::SIGNUP).map(|data| with_ok(&data)),
+        "windscribe_login" => crate::control::read_service_data(&format!("{}{}", windscribe::LOGIN, arg1.trim())).map(|data| with_ok(&data)),
+        "windscribe_captcha" => crate::control::read_service_data(&format!("{}{}", windscribe::CAPTCHA, arg1.trim())).map(|data| with_ok(&data)),
+        "windscribe_forget" => crate::control::read_service_data(windscribe::FORGET).map(|data| with_ok(&data)),
         // The service holds the Tor state, so it fetches the list.
         "proton_regions" => crate::control::read_service_data(proton::REGIONS),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())

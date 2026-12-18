@@ -37,11 +37,11 @@ use std::{
 /// 2026-12-18): its volunteer servers take seconds to connect and often fail,
 /// which stalls Automatic's connects and speed comparisons. It stays
 /// available on its own page.
-const PAIRS: [(&str, &str); 6] = [
-    ("proton", "wireguard"), ("proton", "stealth"), ("warp", "wireguard"), ("warp", "masque"),
+const PAIRS: [(&str, &str); 7] = [
+    ("proton", "wireguard"), ("proton", "stealth"), ("warp", "wireguard"), ("warp", "masque"), ("windscribe", "wireguard"),
     ("riseup", "udp"), ("riseup", "tcp"),
 ];
-const PROVIDERS: [&str; 3] = ["proton", "warp", "riseup"];
+const PROVIDERS: [&str; 4] = ["proton", "warp", "windscribe", "riseup"];
 
 /// Automatic's VPN protocol choices. "stealth" covers both protocols made to
 /// get through blocking networks, Proton Stealth and WARP MASQUE; "masque" is
@@ -94,8 +94,13 @@ const WARP_UNTIMED_MS: f64 = 15.0;
 ///   and they keep connection logs. Its own hint already counts the listed line
 ///   speed, and its round trip counts half again on top of that, so it wins
 ///   only when it is clearly the closest, or is the only one in the region.
+/// - Windscribe runs WireGuard too, but a free account has a small monthly
+///   data allowance, so it counts a tenth more: on a tie, the providers
+///   without a cap carry the traffic. Its speed is never measured with a
+///   download (see `protocol_history::valid`), which would spend that data.
+///   It is compared only with a signed-in account that has data left.
 fn weight(provider: &str) -> f64 {
-    match provider { "riseup" => 1.25, _ => 1.0 }
+    match provider { "riseup" => 1.25, "windscribe" => 1.1, _ => 1.0 }
 }
 
 /// What a protocol costs before this network has shown its speed: tunnels
@@ -141,12 +146,12 @@ fn covers(chosen: &str, protocol: &str) -> bool {
     }
 }
 
-fn valid_region(region: &str) -> bool {
+pub(crate) fn valid_region(region: &str) -> bool {
     region == "auto" || (region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
 /// The ISO code for a provider's country code ("uk" is "gb").
-fn iso(code: &str) -> String {
+pub(crate) fn iso(code: &str) -> String {
     let code = code.to_ascii_lowercase();
     if code == "uk" { "gb".into() } else { code }
 }
@@ -354,6 +359,7 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
                 out.push(Offer { protocol, needs_udp: protocol == "wireguard", ..base.clone() });
             }
         },
+        "windscribe" => if let Some(offer) = windscribe(region, probe)? { out.push(offer); },
         "riseup" => for &protocol in protocols {
             if let Some((best, location, detail, endpoint)) = crate::riseup::fastest(&crate::System, region, protocol, probe)? {
                 let region = if region == "auto" { "auto".into() } else { location };
@@ -379,6 +385,23 @@ fn proton(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     Ok(Some(Offer {
         provider: "proton", protocol: "stealth", region: if region == "auto" { "auto".into() } else { country },
         cost: cost.map(|cost| cost * weight("proton")), measured, needs_udp: false, udp_answer: None, detail,
+    }))
+}
+
+/// Windscribe's WireGuard offer, from the service, which holds the account.
+/// None without a signed-in account with data left (see `windscribe::service_fastest`).
+fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
+    let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::windscribe::FASTEST, u8::from(probe)))?;
+    let reply = crate::json::parse(&reply)?;
+    if reply.get("none").is_some() { return Ok(None); }
+    let cost = match reply.get("cost") { Some(crate::json::Json::Number(cost)) if cost.is_finite() && *cost >= 0.0 => Some(*cost), _ => None };
+    let measured = matches!(reply.get("measured"), Some(crate::json::Json::Bool(true)));
+    let country = reply.get("country").and_then(crate::json::Json::text).unwrap_or("").to_owned();
+    if !valid_region(&country) || country == "auto" { return Err("Windscribe named an invalid country.".into()); }
+    let detail: String = reply.get("detail").and_then(crate::json::Json::text).unwrap_or("").chars().take(80).collect();
+    Ok(Some(Offer {
+        provider: "windscribe", protocol: "wireguard", region: if region == "auto" { "auto".into() } else { country },
+        cost: cost.map(|cost| cost * weight("windscribe")), measured, needs_udp: true, udp_answer: None, detail,
     }))
 }
 
@@ -462,7 +485,7 @@ mod tests {
         let covered = |chosen: &str| PAIRS.iter().filter(|(_, q)| covers(chosen, q)).copied().collect::<Vec<_>>();
         assert_eq!(covered("stealth"), vec![("proton", "stealth"), ("warp", "masque")]);
         assert_eq!(covered("masque"), covered("stealth"));
-        assert_eq!(covered("wireguard"), vec![("proton", "wireguard"), ("warp", "wireguard")]);
+        assert_eq!(covered("wireguard"), vec![("proton", "wireguard"), ("warp", "wireguard"), ("windscribe", "wireguard")]);
         assert_eq!(covered("tcp"), vec![("riseup", "tcp")]);
         assert!(!PAIRS.iter().any(|(provider, _)| *provider == "vpngate"), "VPN Gate is not part of Automatic");
         assert_eq!(covered("auto").len(), PAIRS.len());
