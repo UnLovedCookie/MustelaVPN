@@ -79,6 +79,8 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     }
     let reply = String::from_utf8_lossy(&output);
     match reply.as_ref() {
+        "ok" if expect_data && message.starts_with(crate::wireguard::WINDSCRIBE_ENROLL) =>
+            Ok(crate::object(&[("message", crate::quote("Windscribe profile ready."))])),
         "ok" if !expect_data => Ok(String::new()),
         data if expect_data && data.starts_with("data\n") => Ok(data[5..].into()),
         "" => Err("No response from the Mustela VPN firewall service.".into()),
@@ -95,7 +97,7 @@ fn is_download(message: &str) -> bool {
 /// change no tunnel state, so they run beside other requests like downloads.
 fn windscribe_account_request(message: &str) -> bool {
     use crate::windscribe::*;
-    [ACCOUNT, REGIONS, SIGNUP, FORGET].contains(&message) || message.starts_with(LOGIN) || message.starts_with(CAPTCHA)
+    [ACCOUNT, REGIONS, SIGNUP, FORGET, DAILY, KEEP].contains(&message) || message.starts_with(LOGIN) || message.starts_with(CAPTCHA)
 }
 
 /// The reply to a Windscribe account request (see `windscribe_account_request`).
@@ -103,6 +105,7 @@ fn windscribe_account(message: &str) -> Result<String, String> {
     use crate::windscribe::*;
     let reply = if message == ACCOUNT { account_summary() }
         else if message == REGIONS { regions() }
+        else if message == DAILY || message == KEEP { set_daily(message == DAILY) }
         else if message == SIGNUP { signup() }
         else if message == FORGET { forget() }
         else if let Some(hash) = message.strip_prefix(LOGIN) { login(hash.trim()) }
@@ -204,7 +207,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 return crate::wireguard::service_enroll_proton(request.trim()).map(|()| String::from("ok"));
                             }
                             if let Some(request) = message.strip_prefix(crate::wireguard::WINDSCRIBE_ENROLL) {
-                                return crate::wireguard::service_enroll_windscribe(request.trim()).map(|()| String::from("ok"));
+                                return crate::wireguard::service_enroll_windscribe(request.trim());
                             }
                             if message == crate::masque::ENDPOINT_REQUEST {
                                 return crate::masque::endpoint().map(|endpoint| format!("data\n{endpoint}"));

@@ -32,8 +32,9 @@ impl App {
     pub(crate) fn windscribe_tip(&self) -> String {
         let hint = text(&self.windscribe, "hint");
         let mut tip = String::from("A hashed Windscribe account: a random hash is the whole login, with no email or username. \
-            Mustela VPN keeps it in the system service. Windscribe sees one account across your connections. \
+            Mustela VPN keeps it in the system service. Daily rotation changes the saved free account on the first connection after 24 hours. \
             Right-click the button for more.");
+        tip.push_str(if flag(&self.windscribe, "daily") { " Daily rotation enabled." } else { " Daily rotation off." });
         if !hint.is_empty() { tip.push_str(&format!(" Account {hint}.")); }
         let blocked = text(&self.windscribe, "blocked");
         if !blocked.is_empty() { tip = format!("{blocked} {tip}"); }
@@ -117,6 +118,17 @@ impl App {
             });
     }
 
+    pub(super) fn set_windscribe_daily(&mut self, enabled: bool) {
+        if self.windscribe_busy || self.smoke { return; }
+        self.windscribe_busy = true;
+        self.background(move || invoke(if enabled { "windscribe_daily" } else { "windscribe_keep" }, "", ""),
+            |app, reply| {
+                app.windscribe_busy = false;
+                if !flag(&reply, "ok") { app.error(&text(&reply, "message")); }
+                app.refresh_windscribe(true);
+            });
+    }
+
     /// Removes the saved account after the user confirms.
     pub(crate) fn forget_windscribe(&mut self) {
         self.prompt("Remove the Windscribe account?",
@@ -136,7 +148,7 @@ impl App {
 
     /// Handles a sign-up, sign-in or captcha reply: asks for the captcha, or
     /// shows the new hash, then connects when that was asked for.
-    fn windscribe_answer(&mut self, signup: bool, reply: Object) {
+    pub(super) fn windscribe_answer(&mut self, signup: bool, reply: Object) {
         if !flag(&reply, "ok") {
             self.windscribe_busy = false;
             self.windscribe_connect_after = false;
@@ -147,7 +159,7 @@ impl App {
         let captcha = text(&reply, "captcha");
         if !captcha.is_empty() {
             let body = if signup {
-                "Mustela VPN is creating an anonymous Windscribe account for you. Windscribe asks for this once: type the characters you see."
+                "Mustela VPN is creating an anonymous Windscribe account for you. Type the characters you see to continue."
             } else { "Windscribe asks you to type the characters you see to sign in." };
             self.ask("Windscribe captcha", body, Some(&captcha), "", "Continue", move |app, solution| {
                 match solution.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()) {
@@ -164,12 +176,20 @@ impl App {
             info("Windscribe hashed account created.");
             self.ask("Windscribe account created",
                 "This hash is your whole Windscribe login. Mustela VPN saved it, and it is the only way back into this account, \
-                so keep a copy somewhere safe to use the account on another device. The free plan includes 2 GB a month.",
+                so keep a copy somewhere safe. Mustela replaces this free account after 24 hours on your next connection. Right-click the account button to turn rotation off.",
                 None, &hash, "Done", |_, _| {});
         }
+        // Do not inspect a stale pre-signup summary here. The service
+        // already saved the new session, so request its profile directly.
+        let connect = std::mem::take(&mut self.windscribe_connect_after);
         self.windscribe_checked = None;
+        self.windscribe_regions_refreshed = None;
         self.refresh_windscribe(true);
-        if std::mem::take(&mut self.windscribe_connect_after) && self.provider() == "windscribe" { self.start_windscribe(false); }
+        if connect && self.provider() == "windscribe" {
+            self.enrolling_warp = true;
+            let region = self.windscribe_region();
+            self.run("windscribe_enroll", &region, "");
+        }
     }
 
     /// Connects to Windscribe: first the account when there is none (with the

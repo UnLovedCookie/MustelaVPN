@@ -147,6 +147,13 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
+            if action == "windscribe_enroll" && (reply.contains_key("captcha") || flag(&reply, "rotated")) {
+                self.intent = Intent::None;
+                self.windscribe_busy = true;
+                self.windscribe_connect_after = true;
+                self.windscribe_answer(true, reply);
+                return;
+            }
             if action.ends_with("_enroll") || (action == "wireguard_import" && a == "warp") {
                 self.toggle_vpn(true);
                 return;

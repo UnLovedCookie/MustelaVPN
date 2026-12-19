@@ -190,15 +190,14 @@ pub(crate) fn enroll_windscribe<R: Runner>(r: &R, region: &str, another: &str) -
     let _lock=user::lock()?;
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::control::request(&format!("{}{region}{}", WINDSCRIBE_ENROLL, suffix))?;
-    Ok("Windscribe profile ready.".into())
+    crate::control::read_service_data(&format!("{}{region}{}", WINDSCRIBE_ENROLL, suffix))
 }
 
 /// The service request behind `enroll_windscribe`: "windscribe-enroll <region> [another|replace-oldest]".
 pub(crate) const WINDSCRIBE_ENROLL: &str = "windscribe-enroll ";
 
 /// Service side of `enroll_windscribe`.
-pub(crate) fn service_enroll_windscribe(request: &str) -> Result<(), String> {
+pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String> {
     let mut fields = request.split_ascii_whitespace();
     let region = fields.next().unwrap_or("auto");
     let (another, replace) = match fields.next() {
@@ -210,9 +209,15 @@ pub(crate) fn service_enroll_windscribe(request: &str) -> Result<(), String> {
     if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
         return Err("Disconnect the current VPN before connecting to Windscribe.".into());
     }
-    let config = crate::windscribe::enroll(region, another, replace)?;
-    service_import(Provider::Windscribe, &config)?;
-    refresh_profile_status()
+    match crate::windscribe::enroll(region, another, replace)? {
+        crate::windscribe::Enrollment::Profile(config) => {
+            service_import(Provider::Windscribe, &config)?;
+            Ok("ok".into())
+        }
+        // No tunnel can start until the desktop processes this response
+        // and requests a profile under the new identity.
+        crate::windscribe::Enrollment::Rotation(reply) => Ok(format!("data\n{reply}")),
+    }
 }
 
 /// Marks, beside the profile, that `provider` connects through Proton Stealth.

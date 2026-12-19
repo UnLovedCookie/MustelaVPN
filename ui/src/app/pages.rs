@@ -246,7 +246,7 @@ impl App {
             ("warp", "Cloudflare WARP", &["Closed Source", "Minimal Logs"], ""),
             ("proton", "Proton VPN", &["Open Source", "No Logs"], ""),
             ("windscribe", "Windscribe", &["Open Source", "No Logs", "2 GB Free"],
-                "Windscribe with an anonymous hashed account: Mustela VPN creates it for you, and you solve one captcha. The free plan includes 2 GB a month."),
+                "Mustela creates a free hashed account and rotates it after 24 hours on the next connection. Windscribe may request a captcha. Right-click the account button for options."),
             ("vpngate", "VPN Gate", &["Keeps logs for 3 Months"], VPNGATE_WARNING),
         ];
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
@@ -346,11 +346,25 @@ impl App {
                 _ => self.forget_windscribe(),
             }
         }
+        let daily = flag(&self.windscribe, "daily");
+        let mut change_daily = false;
         let mut use_hash = false;
         response.context_menu(|ui| {
+            if signed_in && (daily || !flag(&self.windscribe, "premium")) {
+                let label = if daily { "Keep this account" } else { "Rotate account every 24 hours…" };
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() { change_daily = true; ui.close(); }
+            }
             if ui.add_enabled(enabled, egui::Button::new("Use an existing account hash…")).clicked() { use_hash = true; ui.close(); }
         });
         if use_hash { self.ask_windscribe_hash(); }
+        if change_daily {
+            if daily { self.set_windscribe_daily(false); }
+            else {
+                self.prompt("Rotate Windscribe accounts?",
+                    "Save your current hash first. After 24 hours, the next connection will replace the saved login with a new free account. Windscribe may request a captcha each time.",
+                    Some("Enable rotation"), "Cancel", |app, yes| { if yes { app.set_windscribe_daily(true); } });
+            }
+        }
         let summary = self.windscribe_summary();
         let color = if flag(&self.windscribe, "out_of_data") { theme::PROFILE_NOTICE } else { palette.muted };
         let text = widgets::label(ui, pos2(rect.min.x - 10.0, *y + 16.0), Align2::RIGHT_CENTER, &summary, theme::regular(theme::REGULAR), color, 1.0);
