@@ -4,9 +4,9 @@
 //! numbers for this network, and every later Automatic comparison weighs them.
 use super::*;
 
-/// Every pair Automatic compares (VPN Gate is not one of them).
-pub(crate) const BENCHMARK_PAIRS: [(&str, &str); 6] = [
-    ("proton", "wireguard"), ("proton", "stealth"), ("warp", "wireguard"), ("warp", "masque"), ("riseup", "udp"), ("riseup", "tcp"),
+/// Every pair Automatic compares (VPN Gate is not one of them; Windscribe only runs a small transfer sample for its 2 GB free cap).
+pub(crate) const BENCHMARK_PAIRS: [(&str, &str); 7] = [
+    ("proton", "wireguard"), ("proton", "stealth"), ("warp", "wireguard"), ("warp", "masque"), ("windscribe", "wireguard"), ("riseup", "udp"), ("riseup", "tcp"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -22,7 +22,7 @@ pub(crate) struct Benchmark {
 
 pub(super) fn pair_title(provider: &str, protocol: &str) -> String {
     let protocol = match protocol { "wireguard" => "WireGuard", "stealth" => "Stealth", "masque" => "MASQUE", "udp" => "UDP", "tcp" => "TCP", other => other };
-    let provider = match provider { "warp" => "WARP", "proton" => "Proton", "riseup" => "Riseup", other => other };
+    let provider = match provider { "warp" => "WARP", "proton" => "Proton", "riseup" => "Riseup", "windscribe" => "Windscribe", other => other };
     format!("{provider} {protocol}")
 }
 
@@ -75,6 +75,11 @@ impl App {
             return;
         }
         let (provider, protocol) = bench.pending.remove(0);
+        // The benchmark never signs up for Windscribe or spends its last free data.
+        if provider == "windscribe" && (!flag(&self.windscribe, "account") || flag(&self.windscribe, "out_of_data")) {
+            bench.results.push(format!("{}: skipped (no Windscribe account with free data left)", pair_title(provider, protocol)));
+            return self.benchmark_next();
+        }
         bench.current = Some((provider, protocol));
         bench.step = BenchStep::Connecting;
         // Connect exactly as Automatic would after choosing this pair.

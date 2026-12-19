@@ -43,6 +43,10 @@ const BENCH_DOWN_URL: &str = "https://speed.cloudflare.com/__down?bytes=50000000
 /// The benchmark's upload goes to Cloudflare's speed test too, which discards it.
 const BENCH_UP_URL: &str = "https://speed.cloudflare.com/__up";
 const BENCH_UP_BYTES: usize = 25_000_000;
+/// Windscribe's free account has a 2 GB data cap, so its benchmark moves a
+/// small sample (about 7 MB in all) and not up to 75 MB like the others.
+const BENCH_SMALL_DOWN_URL: &str = "https://speed.cloudflare.com/__down?bytes=5000000";
+const BENCH_SMALL_UP_BYTES: usize = 2_000_000;
 /// The benchmark's time limit for each transfer. Over a slow moment the
 /// first byte can take 2-3 s, so this leaves a few seconds of transfer.
 const BENCH_TIME: u64 = 8;
@@ -250,13 +254,16 @@ pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str)
     };
     let ping = curl(&[], BENCH_TIMINGS, PING_URL, BENCH_PING_TIME).ok().and_then(|out| handshake_ms(&out));
     let down_format = format!("%{{size_download}} %{{time_total}} %{{time_starttransfer}}\n{BENCH_TIMINGS}");
-    let (down, down_ping) = curl(&[], &down_format, BENCH_DOWN_URL, BENCH_TIME).ok()
+    let metered = provider == "windscribe";
+    let down_url = if metered { BENCH_SMALL_DOWN_URL } else { BENCH_DOWN_URL };
+    let up_bytes = if metered { BENCH_SMALL_UP_BYTES } else { BENCH_UP_BYTES };
+    let (down, down_ping) = curl(&[], &down_format, down_url, BENCH_TIME).ok()
         .map_or((None, None), |out| benchmark_transfer(&out));
     let (upload, up_ping) = (|| {
         let dir = crate::user::data_dir().ok()?;
         crate::user::private_dir(&dir).ok()?;
         let path = dir.join("benchmark-upload");
-        fs::write(&path, vec![0u8; BENCH_UP_BYTES]).ok()?;
+        fs::write(&path, vec![0u8; up_bytes]).ok()?;
         let body = format!("@{}", path.display());
         let up_format = format!("%{{size_upload}} %{{time_total}} %{{time_pretransfer}}\n{BENCH_TIMINGS}");
         let out = curl(&["--request", "POST", "--header", "Content-Type: application/octet-stream", "--data-binary", &body],
@@ -310,7 +317,7 @@ fn benchmark_transfer(out: &str) -> (Option<f64>, Option<f64>) {
 }
 
 fn valid(provider: &str, protocol: &str) -> bool {
-    matches!((provider, protocol), ("proton", "wireguard" | "stealth") | ("warp", "wireguard" | "masque")
+    matches!((provider, protocol), ("proton", "wireguard" | "stealth") | ("warp", "wireguard" | "masque") | ("windscribe", "wireguard")
         | ("riseup" | "vpngate", "udp" | "tcp"))
 }
 
@@ -427,5 +434,6 @@ mod tests {
         assert!((speed_from("900000 5.0 1.7", BENCH_MIN_BYTES).unwrap() - 900000.0 * 8.0 / 3.3 / 1e6).abs() < 0.01);
         assert!(speed("").is_none());
         assert!(valid("warp", "masque") && !valid("warp", "stealth"));
+        assert!(valid("windscribe", "wireguard") && !valid("windscribe", "stealth"));
     }
 }
