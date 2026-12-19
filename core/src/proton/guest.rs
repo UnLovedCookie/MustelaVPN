@@ -204,14 +204,18 @@ fn sign_up() -> Result<Guest, String> {
 /// it no longer waits 12 to 60 s for a sign-up over Tor.
 pub(super) fn connect_guest() -> Result<Guest, String> {
     let network = crate::sys::network_id();
+    let ready = || current().filter(|guest| !guest.used && fresh(guest));
+    let again = || same_network(network.as_deref(), TAKEN_ON.lock().ok()?.clone())
+        .then(|| tunnel().clone()).flatten().filter(fresh);
     let guest = {
-        let _signup = signup_lock();
-        let ready = current().filter(|guest| !guest.used && fresh(guest));
-        let again = || same_network(network.as_deref(), TAKEN_ON.lock().ok()?.clone())
-            .then(|| tunnel().clone()).flatten().filter(fresh);
-        let mut guest = match ready.or_else(again) {
+        // Neither waits for a sign-up already running in the background (the
+        // next identity after the latest connect), which takes as long as one.
+        let mut guest = match ready().or_else(again) {
             Some(guest) => guest,
-            None => sign_up()?,
+            None => {
+                let _signup = signup_lock();
+                match ready() { Some(guest) => guest, None => sign_up()? }
+            }
         };
         guest.used = true;
         let mut cache = cache();
