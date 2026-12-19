@@ -10,37 +10,6 @@ impl App {
     /// Whether a hashed account is saved and signed in.
     pub(crate) fn windscribe_ready(&self) -> bool { flag(&self.windscribe, "account") && flag(&self.windscribe, "signed_in") }
 
-    /// The account row's text: data use, or what is missing.
-    pub(crate) fn windscribe_summary(&self) -> String {
-        if self.windscribe_busy { return "Setting up…".into(); }
-        if self.windscribe.is_empty() { return "Checking…".into(); }
-        if !flag(&self.windscribe, "account") { return "No account yet".into(); }
-        if !flag(&self.windscribe, "signed_in") { return "Signed out".into(); }
-        if flag(&self.windscribe, "out_of_data") {
-            let reset = text(&self.windscribe, "reset");
-            return if reset.is_empty() { "Free data used up".into() } else { format!("Data used up · resets {reset}") };
-        }
-        if flag(&self.windscribe, "premium") { return "Pro account".into(); }
-        let number = |key: &str| text(&self.windscribe, key).parse::<f64>().ok();
-        match (number("used"), number("max")) {
-            (Some(used), Some(max)) if max > 0.0 => format!("{} of {} used", gigabytes(used), gigabytes(max)),
-            _ => "Signed in".into(),
-        }
-    }
-
-    /// The tooltip of the account row.
-    pub(crate) fn windscribe_tip(&self) -> String {
-        let hint = text(&self.windscribe, "hint");
-        let mut tip = String::from("A hashed Windscribe account: a random hash is the whole login, with no email or username. \
-            Mustela VPN keeps it in the system service. Daily rotation changes the saved free account on the first connection after 24 hours. \
-            Right-click the button for more.");
-        tip.push_str(if flag(&self.windscribe, "daily") { " Daily rotation enabled." } else { " Daily rotation off." });
-        if !hint.is_empty() { tip.push_str(&format!(" Account {hint}.")); }
-        let blocked = text(&self.windscribe, "blocked");
-        if !blocked.is_empty() { tip = format!("{blocked} {tip}"); }
-        tip
-    }
-
     /// Asks the service for the account's summary, at most every minute
     /// unless `now`.
     pub(crate) fn refresh_windscribe(&mut self, now: bool) {
@@ -76,12 +45,17 @@ impl App {
         });
     }
 
-    /// While Windscribe is connected and the free data runs out, its servers
-    /// stop carrying traffic. Disconnect and say why; Automatic connects to
-    /// the next fastest provider instead.
+    /// Renew through normal enrollment after teardown so the replacement
+    /// key, routes and firewall rules are installed together.
     fn windscribe_data_check(&mut self) {
-        if self.active_provider != "windscribe" || !flag(&self.windscribe, "out_of_data")
-            || self.operation_busy || self.intent != Intent::None { return; }
+        if self.active_provider != "windscribe" || self.operation_busy || self.windscribe_busy
+            || self.intent != Intent::None || self.vpn_state != "connected" { return; }
+        if flag(&self.windscribe, "replace") && self.provider() == "windscribe" {
+            self.restart_after_disconnect = true;
+            self.request_vpn(true);
+            return;
+        }
+        if !flag(&self.windscribe, "out_of_data") { return; }
         let reason = text(&self.windscribe, "blocked");
         info(&format!("Windscribe data is used up; disconnecting: {reason}"));
         self.error(if reason.is_empty() { WINDSCRIBE_OUT_OF_DATA } else { &reason });
@@ -102,52 +76,6 @@ impl App {
         self.background(|| invoke("windscribe_signup", "", ""), |app, reply| app.windscribe_answer(true, reply));
     }
 
-    /// Signs in with `hash`, or with the saved hash when it is empty.
-    pub(crate) fn windscribe_sign_in(&mut self, hash: String, connect: bool) {
-        if self.windscribe_busy || self.smoke { return; }
-        self.windscribe_busy = true;
-        self.windscribe_connect_after = connect;
-        self.background(move || invoke("windscribe_login", &hash, ""), |app, reply| app.windscribe_answer(false, reply));
-    }
-
-    /// Asks for an existing account hash and signs in with it.
-    pub(crate) fn ask_windscribe_hash(&mut self) {
-        self.ask("Use a Windscribe account", "Paste the account hash of a hashed Windscribe account (0x followed by 32 characters).",
-            None, "", "Sign in", |app, hash| {
-                if let Some(hash) = hash.map(|hash| hash.trim().to_owned()).filter(|hash| !hash.is_empty()) { app.windscribe_sign_in(hash, false); }
-            });
-    }
-
-    pub(super) fn set_windscribe_daily(&mut self, enabled: bool) {
-        if self.windscribe_busy || self.smoke { return; }
-        self.windscribe_busy = true;
-        self.background(move || invoke(if enabled { "windscribe_daily" } else { "windscribe_keep" }, "", ""),
-            |app, reply| {
-                app.windscribe_busy = false;
-                if !flag(&reply, "ok") { app.error(&text(&reply, "message")); }
-                app.refresh_windscribe(true);
-            });
-    }
-
-    /// Removes the saved account after the user confirms.
-    pub(crate) fn forget_windscribe(&mut self) {
-        self.prompt("Remove the Windscribe account?",
-            "Mustela VPN signs out and deletes the saved account hash. Without a copy of the hash, you cannot sign in to this account again.",
-            Some("Remove"), "Keep", |app, remove| {
-                if !remove || app.windscribe_busy { return; }
-                app.windscribe_busy = true;
-                app.background(|| invoke("windscribe_forget", "", ""), |app, reply| {
-                    app.windscribe_busy = false;
-                    if !flag(&reply, "ok") { app.error(&format!("Windscribe: {}", text(&reply, "message"))); }
-                    app.windscribe_regions = vec![("Automatic".into(), "auto".into())];
-                    app.windscribe_region_index = 0;
-                    app.refresh_windscribe(true);
-                });
-            });
-    }
-
-    /// Handles a sign-up, sign-in or captcha reply: asks for the captcha, or
-    /// shows the new hash, then connects when that was asked for.
     pub(super) fn windscribe_answer(&mut self, signup: bool, reply: Object) {
         if !flag(&reply, "ok") {
             self.windscribe_busy = false;
@@ -158,6 +86,7 @@ impl App {
         }
         let captcha = text(&reply, "captcha");
         if !captcha.is_empty() {
+            let signup = flag(&reply, "signup") || signup;
             let body = if signup {
                 "Mustela VPN is creating an anonymous Windscribe account for you. Type the characters you see to continue."
             } else { "Windscribe asks you to type the characters you see to sign in." };
@@ -171,14 +100,6 @@ impl App {
             return;
         }
         self.windscribe_busy = false;
-        let hash = text(&reply, "hash");
-        if !hash.is_empty() {
-            info("Windscribe hashed account created.");
-            self.ask("Windscribe account created",
-                "This hash is your whole Windscribe login. Mustela VPN saved it, and it is the only way back into this account, \
-                so keep a copy somewhere safe. Mustela replaces this free account after 24 hours on your next connection. Right-click the account button to turn rotation off.",
-                None, &hash, "Done", |_, _| {});
-        }
         // Do not inspect a stale pre-signup summary here. The service
         // already saved the new session, so request its profile directly.
         let connect = std::mem::take(&mut self.windscribe_connect_after);
@@ -188,7 +109,7 @@ impl App {
         if connect && self.provider() == "windscribe" {
             self.enrolling_warp = true;
             let region = self.windscribe_region();
-            self.run("windscribe_enroll", &region, "");
+            self.run("windscribe_enroll", &region, if flag(&reply, "rotated") { "resume" } else { "reauth" });
         }
     }
 
@@ -204,10 +125,6 @@ impl App {
         }
         if !flag(&self.windscribe, "account") {
             self.create_windscribe_account(true);
-            return;
-        }
-        if flag(&self.windscribe, "account") && !flag(&self.windscribe, "signed_in") {
-            self.windscribe_sign_in(String::new(), true);
             return;
         }
         self.enrolling_warp = true;
@@ -252,21 +169,5 @@ impl App {
                 if id == previous { app.windscribe_region_index = app.windscribe_regions.len() - 1; }
             }
         });
-    }
-}
-
-/// Bytes as Windscribe's apps show them: "1.4 GB", "350 MB".
-fn gigabytes(bytes: f64) -> String {
-    let gb = bytes / 1_073_741_824.0;
-    if gb >= 1.0 { format!("{:.1} GB", gb).replace(".0 GB", " GB") } else { format!("{:.0} MB", bytes / 1_048_576.0) }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn data_use_reads_like_windscribe() {
-        assert_eq!(super::gigabytes(2_147_483_648.0), "2 GB");
-        assert_eq!(super::gigabytes(1_610_612_736.0), "1.5 GB");
-        assert_eq!(super::gigabytes(367_001_600.0), "350 MB");
     }
 }

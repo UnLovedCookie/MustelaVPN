@@ -147,11 +147,11 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
-            if action == "windscribe_enroll" && (reply.contains_key("captcha") || flag(&reply, "rotated")) {
+            if action == "windscribe_enroll" && (reply.contains_key("captcha") || flag(&reply, "done")) {
                 self.intent = Intent::None;
                 self.windscribe_busy = true;
                 self.windscribe_connect_after = true;
-                self.windscribe_answer(true, reply);
+                self.windscribe_answer(flag(&reply, "signup"), reply);
                 return;
             }
             if action.ends_with("_enroll") || (action == "wireguard_import" && a == "warp") {

@@ -184,7 +184,7 @@ pub(crate) fn enroll_windscribe<R: Runner>(r: &R, region: &str, another: &str) -
     let region = if region.is_empty() { "auto" } else { region };
     if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let suffix = match another {
-        "" => "", "another" => " another", "replace-oldest" => " replace-oldest",
+        "" => "", "another" => " another", "resume" => " resume", "reauth" => " reauth", "replace-oldest" => " replace-oldest",
         _ => return Err("Invalid Windscribe request.".into()),
     };
     let _lock=user::lock()?;
@@ -193,15 +193,17 @@ pub(crate) fn enroll_windscribe<R: Runner>(r: &R, region: &str, another: &str) -
     crate::control::read_service_data(&format!("{}{region}{}", WINDSCRIBE_ENROLL, suffix))
 }
 
-/// The service request behind `enroll_windscribe`: "windscribe-enroll <region> [another|replace-oldest]".
+/// The service request behind `enroll_windscribe`: "windscribe-enroll <region> [another|resume|reauth|replace-oldest]".
 pub(crate) const WINDSCRIBE_ENROLL: &str = "windscribe-enroll ";
 
 /// Service side of `enroll_windscribe`.
 pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String> {
     let mut fields = request.split_ascii_whitespace();
     let region = fields.next().unwrap_or("auto");
-    let (another, replace) = match fields.next() {
-        None => (false, false), Some("another") => (true, false), Some("replace-oldest") => (false, true),
+    let mode = fields.next();
+    let (another, replace, resume) = match mode {
+        None | Some("reauth") => (false, false, false), Some("another") => (true, false, false),
+        Some("resume") => (false, false, true), Some("replace-oldest") => (false, true, true),
         Some(_) => return Err("Invalid Windscribe request.".into()),
     };
     if fields.next().is_some() { return Err("Invalid Windscribe request.".into()); }
@@ -209,7 +211,7 @@ pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String>
     if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
         return Err("Disconnect the current VPN before connecting to Windscribe.".into());
     }
-    match crate::windscribe::enroll(region, another, replace)? {
+    match crate::windscribe::enroll(region, another, replace, resume, mode == Some("reauth"))? {
         crate::windscribe::Enrollment::Profile(config) => {
             service_import(Provider::Windscribe, &config)?;
             Ok("ok".into())

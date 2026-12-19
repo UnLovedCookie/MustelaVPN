@@ -97,7 +97,7 @@ fn is_download(message: &str) -> bool {
 /// change no tunnel state, so they run beside other requests like downloads.
 fn windscribe_account_request(message: &str) -> bool {
     use crate::windscribe::*;
-    [ACCOUNT, REGIONS, SIGNUP, FORGET, DAILY, KEEP].contains(&message) || message.starts_with(LOGIN) || message.starts_with(CAPTCHA)
+    [ACCOUNT, REGIONS, SIGNUP, FORGET].contains(&message) || message.starts_with(LOGIN) || message.starts_with(CAPTCHA)
 }
 
 /// The reply to a Windscribe account request (see `windscribe_account_request`).
@@ -105,7 +105,6 @@ fn windscribe_account(message: &str) -> Result<String, String> {
     use crate::windscribe::*;
     let reply = if message == ACCOUNT { account_summary() }
         else if message == REGIONS { regions() }
-        else if message == DAILY || message == KEEP { set_daily(message == DAILY) }
         else if message == SIGNUP { signup() }
         else if message == FORGET { forget() }
         else if let Some(hash) = message.strip_prefix(LOGIN) { login(hash.trim()) }

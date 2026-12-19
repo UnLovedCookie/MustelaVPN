@@ -161,19 +161,18 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
         let labels = h.placed("combo").len();
         check(labels == rows && h.placed("switch").is_empty(), &format!("{provider} shows {labels} option rows"))?;
     }
-    // Windscribe's page has an Account row: its button and the data use beside it.
+    // No account control appears before signup, after login or at the cap.
     h.app.select_provider("windscribe");
     h.app.tab = 1;
-    for (summary, button, expected) in [
-        (serde_json::json!({"ok": true, "account": false}), "Create", "No account yet"),
-        (serde_json::json!({"ok": true, "account": true, "signed_in": false, "hint": "0x0123…cdef"}), "Sign in", "Signed out"),
-        (serde_json::json!({"ok": true, "account": true, "signed_in": true, "used": "536870912", "max": "2147483648"}), "Remove", "512 MB of 2 GB used"),
-        (serde_json::json!({"ok": true, "account": true, "signed_in": true, "out_of_data": true, "reset": "2027-01-04"}), "Remove", "Data used up · resets 2027-01-04"),
+    for summary in [
+        serde_json::json!({"ok": true, "account": false}),
+        serde_json::json!({"ok": true, "account": true, "signed_in": false}),
+        serde_json::json!({"ok": true, "account": true, "signed_in": true}),
+        serde_json::json!({"ok": true, "account": true, "signed_in": true, "out_of_data": true}),
     ] {
         h.app.windscribe = summary.as_object().cloned().unwrap_or_default();
         h.frames(2);
-        let shown = h.app.windscribe_summary();
-        check(shown == expected && h.placed("button").len() == 1, &format!("Windscribe account row {button}: {shown}"))?;
+        check(h.placed("button").is_empty() && h.placed("combo").len() == 2, "Windscribe only shows region and routing")?;
     }
     h.app.windscribe.clear();
     // Automatic and Direct are the defaults, except that VPN Gate routes through Warp MASQUE over UDP.
