@@ -7,7 +7,8 @@
 //! connection, so a key kept across connects would tie together connections
 //! made from different networks (home, then a café). The next identity is
 //! signed up in the background once one is taken, so a connect normally does
-//! not wait for a sign-up.
+//! not wait for a sign-up. When none is ready, a connect from the same network
+//! as the latest one takes that one again (see `connect_guest`).
 use super::*;
 
 /// How long a signed-up identity that no connect has used yet stays usable:
@@ -26,6 +27,11 @@ pub(super) static CACHE: Mutex<Option<Guest>> = Mutex::new(None);
 /// The identity the latest connect took, for its tunnel's local-agent sign-in
 /// and certificate renewals. Kept in memory only.
 pub(super) static TUNNEL: Mutex<Option<Guest>> = Mutex::new(None);
+/// The network the latest connect took its identity on, and when.
+static TAKEN_ON: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+/// How long a connect on the same network may take the identity the latest
+/// connect took, when no unused one is ready (see `connect_guest`).
+const SAME_NETWORK_FOR: Duration = Duration::from_secs(60 * 60);
 pub(super) static LISTING: AtomicBool = AtomicBool::new(false);
 static PREPARING: AtomicBool = AtomicBool::new(false);
 /// One sign-up at a time: the region list, a connect, Automatic's warm-up and
@@ -187,13 +193,26 @@ fn sign_up() -> Result<Guest, String> {
 }
 
 /// The identity for a new connect: the one signed up ahead of time when no
-/// connect has used it, otherwise a new sign-up now. It is marked used, and
-/// the next one is signed up in the background.
+/// connect has used it; else the one the latest connect took, when that was
+/// on this same network within `SAME_NETWORK_FOR`; otherwise a new sign-up
+/// now. It is marked used, and the next one is signed up in the background.
+///
+/// A new identity keeps connections from different networks apart. Proton
+/// already saw this network's address with the latest one, so a connect again
+/// from here (after a cancel, a failed connect, or a reconnect with the kill
+/// switch armed, which holds back the next sign-up) tells it nothing new, and
+/// it no longer waits 12 to 60 s for a sign-up over Tor.
 pub(super) fn connect_guest() -> Result<Guest, String> {
+    let network = crate::sys::network_id();
     let guest = {
         let _signup = signup_lock();
         let ready = current().filter(|guest| !guest.used && fresh(guest));
-        let mut guest = match ready { Some(guest) => guest, None => sign_up()? };
+        let again = || same_network(network.as_deref(), TAKEN_ON.lock().ok()?.clone())
+            .then(|| tunnel().clone()).flatten().filter(fresh);
+        let mut guest = match ready.or_else(again) {
+            Some(guest) => guest,
+            None => sign_up()?,
+        };
         guest.used = true;
         let mut cache = cache();
         if cache.as_ref().is_some_and(|cached| cached.uid == guest.uid) {
@@ -203,10 +222,17 @@ pub(super) fn connect_guest() -> Result<Guest, String> {
         guest
     };
     *tunnel() = Some(guest.clone());
+    if let Ok(mut taken) = TAKEN_ON.lock() { *taken = network.map(|network| (network, Instant::now())); }
     // A list too old to pick from is fetched before the connect goes on.
     let guest = if age(guest.listed) < LIST_USABLE { guest } else { cached_guest()?.clone_list_into(guest) };
     prepare_next_later();
     Ok(guest)
+}
+
+/// Whether the latest connect took its identity on `network` (known on both
+/// sides) within `SAME_NETWORK_FOR`.
+fn same_network(network: Option<&str>, taken: Option<(String, Instant)>) -> bool {
+    matches!((network, taken), (Some(network), Some((taken, at))) if taken == network && at.elapsed() < SAME_NETWORK_FOR)
 }
 
 /// The identity the latest connect took, for a retry of that connect on
@@ -276,4 +302,20 @@ pub(super) fn warm_guest() -> Option<Guest> {
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn takes_the_latest_identity_again_only_on_the_same_network() {
+        let taken = |network: &str, ago: Duration| Some((network.to_owned(), Instant::now().checked_sub(ago).unwrap()));
+        assert!(same_network(Some("a"), taken("a", Duration::from_secs(60))));
+        assert!(!same_network(Some("b"), taken("a", Duration::from_secs(60))));
+        assert!(!same_network(Some("a"), taken("a", SAME_NETWORK_FOR + Duration::from_secs(1))));
+        // An unknown network (Windows, or no default route) never matches.
+        assert!(!same_network(None, taken("a", Duration::from_secs(60))));
+        assert!(!same_network(Some("a"), None));
+    }
 }
