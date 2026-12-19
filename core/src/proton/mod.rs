@@ -282,6 +282,7 @@ pub(crate) fn regions() -> Result<String, String> {
     let start = Instant::now();
     let guest = cached_guest()?;
     crate::timing("Proton guest sign-up (cached when quick)", start);
+    prepare_later();
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
     let mut countries: Vec<(String, u32)> = Vec::new();

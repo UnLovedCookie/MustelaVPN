@@ -209,6 +209,53 @@ fn sign_up() -> Result<Guest, String> {
     Ok(guest)
 }
 
+/// A renewal or the next guest starts this long before it is due, so a
+/// connect seldom waits for one (a sign-up costs 12 to 16 s over Tor).
+const PREPARE_AHEAD: Duration = Duration::from_secs(60 * 60);
+
+/// Whether `guest` needs a renewal or a replacement within `PREPARE_AHEAD`.
+fn prepare_due(guest: &Guest, now: SystemTime) -> bool {
+    !reusable(guest.at, now + PREPARE_AHEAD) || now + PREPARE_AHEAD >= guest.renew
+}
+
+/// Renews the cached guest's certificate, or signs up its successor, in the
+/// background when either falls due within `PREPARE_AHEAD`. Skipped while
+/// the kill switch is armed (it never opens the setup exception behind a
+/// connect's back) and while a tunnel is up with the Tor setting off: the
+/// request would leave through that tunnel and tie the guest to it. A live
+/// Proton tunnel renews its own guest.
+pub(super) fn prepare_later() {
+    static PREPARING: AtomicBool = AtomicBool::new(false);
+    let blocked = || {
+        let tunnel_up = crate::gota::active().is_some() || crate::sys::interface_exists(crate::TUNNEL);
+        (crate::kill_switch::armed() && !crate::kill_switch::offline_armed())
+            || (tunnel_up && !crate::kill_switch::tor_setup_enabled())
+    };
+    if blocked() || !cache().as_ref().is_some_and(|g| prepare_due(g, SystemTime::now())) { return; }
+    if PREPARING.swap(true, Ordering::SeqCst) { return; }
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let result = (|| {
+            let _signup = signup_lock();
+            let Some(mut guest) = current() else { return Ok(false) };
+            let now = SystemTime::now();
+            if !prepare_due(&guest, now) || blocked() { return Ok(false); }
+            if !reusable(guest.at, now + PREPARE_AHEAD) { return sign_up().map(|_| true); }
+            if proton_tunnel_active() && tunnel().as_ref().is_some_and(|t| t.seed == guest.seed) { return Ok(false); }
+            match renew_guest(&mut guest) {
+                Err(error) if unauthorized(&error) => { invalidate(&guest); Err(error) }
+                result => result.map(|()| true),
+            }
+        })();
+        match result {
+            Ok(true) => crate::timing("Proton guest prepared ahead", start),
+            Ok(false) => {}
+            Err(error) => eprintln!("Mustela VPN Proton: preparing the guest ahead failed: {error}"),
+        }
+        PREPARING.store(false, Ordering::SeqCst);
+    });
+}
+
 /// Every enrollment, including a fallback, observes the same age limit.
 pub(super) fn connect_guest() -> Result<Guest, String> {
     let _signup = signup_lock();
@@ -228,6 +275,8 @@ pub(super) fn warm_guest() -> Option<Guest> {
         let _signup = SIGNUP.try_lock().ok()?;
         if let Some(guest) = current().filter(|g| reusable(g.at, SystemTime::now()) && age(g.listed) < LIST_USABLE) {
             if age(guest.listed) >= LIST_FRESH { refresh_list_later(&guest); }
+            drop(_signup);
+            prepare_later();
             return Some(guest);
         }
     }
@@ -255,6 +304,23 @@ mod tests {
         assert!(reusable(created, created + Duration::from_secs(86_399)));
         assert!(!reusable(created, created + Duration::from_secs(86_400)));
         assert!(!reusable(created, created - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn prepares_an_hour_before_renewal_or_rotation() {
+        let created = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (secret, public_pem, seed) = key_pair().unwrap();
+        let guest = Guest {
+            device: Device::random(), renew: created + Duration::from_secs(12 * 3600), secret, cert: String::new(), seed,
+            logicals: String::new(), uid: String::new(), access: String::new(), refresh: String::new(), public_pem,
+            at: created, listed: created,
+        };
+        assert!(!prepare_due(&guest, created));
+        assert!(!prepare_due(&guest, created + Duration::from_secs(11 * 3600 - 1)));
+        assert!(prepare_due(&guest, created + Duration::from_secs(11 * 3600)));
+        let renewed = Guest { renew: created + Duration::from_secs(30 * 3600), ..guest };
+        assert!(!prepare_due(&renewed, created + Duration::from_secs(23 * 3600 - 1)));
+        assert!(prepare_due(&renewed, created + Duration::from_secs(23 * 3600)));
     }
 
     #[test]
