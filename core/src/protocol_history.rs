@@ -17,7 +17,7 @@
 use std::{
     fs,
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const FILE: &str = "protocol-history";
@@ -54,6 +54,10 @@ const BENCH_MIN_BYTES: f64 = 200_000.0;
 const PING_URL: &str = "https://speed.cloudflare.com/__down?bytes=0";
 const BENCH_PING_TIME: u64 = 2;
 const BENCH_TIMINGS: &str = "%{time_namelookup} %{time_connect}";
+/// The host every benchmark request goes to, and how long to wait for the
+/// tunnel's DNS to answer for it before measuring anyway.
+const BENCH_HOST: &str = "speed.cloudflare.com";
+const DNS_WAIT: Duration = Duration::from_secs(2);
 /// How much each measurement counts in `factor` when it is known.
 const DOWN_WEIGHT: f64 = 0.6;
 const UP_WEIGHT: f64 = 0.2;
@@ -235,6 +239,7 @@ pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str)
     let network = compared_network();
     let up = || crate::sys::interface_exists(crate::TUNNEL) && !crate::layer::layered();
     if !up() { return Err("The VPN is not connected.".into()); }
+    wait_for_dns(BENCH_HOST, DNS_WAIT);
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let curl = |extra: &[&str], write_out: &str, url: &str, limit: u64| {
         let mut args = vec!["--disable", "--noproxy", "*", "--silent", "--proto", "=https", "--connect-timeout", "4", "--output", null];
@@ -277,6 +282,17 @@ fn handshake_ms(out: &str) -> Option<f64> {
     let values: Vec<f64> = out.split_whitespace().map(|value| value.parse().ok()).collect::<Option<_>>()?;
     let [lookup, connect] = values[..] else { return None };
     (connect > lookup).then(|| (connect - lookup) * 1000.0)
+}
+
+/// Returns as soon as `host` resolves, or after `limit`. A tunnel that just
+/// came up may not answer DNS yet, and a failed lookup would cost a whole
+/// transfer; this replaces a fixed pause, so a ready tunnel waits ~0 ms.
+fn wait_for_dns(host: &str, limit: Duration) {
+    use std::net::ToSocketAddrs;
+    let start = Instant::now();
+    while (host, 443).to_socket_addrs().map_or(true, |mut found| found.next().is_none()) && start.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// Reads the throughput and handshake independently from the same transfer.
