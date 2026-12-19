@@ -274,6 +274,14 @@ pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str)
     Ok(crate::object(&[("ok", "true".into()), ("down", json_number(result.down)), ("up", json_number(result.up)), ("ping", json_number(result.ping))]))
 }
 
+/// `protocol_failed <provider> <protocol>`: the benchmark could not connect
+/// with this pair, so Automatic counts it as failed on the benchmark's network.
+pub(crate) fn benchmark_failed(provider: &str, protocol: &str) -> Result<String, String> {
+    if !valid(provider, protocol) { return Err("Unknown provider or protocol.".into()); }
+    record_failure(provider, protocol);
+    Ok(crate::object(&[("ok", "true".into())]))
+}
+
 /// The TCP handshake in milliseconds from curl's "namelookup connect" write-out.
 fn handshake_ms(out: &str) -> Option<f64> {
     let values: Vec<f64> = out.split_whitespace().map(|value| value.parse().ok()).collect::<Option<_>>()?;
