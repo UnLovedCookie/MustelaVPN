@@ -96,11 +96,25 @@ pub(crate) fn service_enroll_warp() -> Result<(), String> {
     }
     let dir=service_directory(Provider::Warp);
     if !Provider::Warp.service_profile().is_file() {
-        let config=crate::warp::enroll(&dir)?;
-        service_import(Provider::Warp,&config)?;
-        let _=fs::remove_file(dir.join("wireguard-registration.json"));
+        save_warp(&dir)?;
     }
     refresh_profile_status()
+}
+
+fn save_warp(dir: &std::path::Path) -> Result<(), String> {
+    let config = crate::warp::enroll(dir)?;
+    crate::attempt::check()?;
+    user::write_private(&Provider::Warp.service_profile(), config.as_bytes())?;
+    let _ = fs::remove_file(dir.join("wireguard-registration.json"));
+    Ok(())
+}
+
+pub(crate) fn recover_warp() -> Result<bool, String> {
+    let profile = fs::read_to_string(Provider::Warp.service_profile()).map_err(|e| e.to_string())?;
+    if !crate::warp::revoked(&profile) { return Ok(false); }
+    crate::attempt::check()?;
+    save_warp(&service_directory(Provider::Warp))?;
+    Ok(true)
 }
 
 /// Enroll a Proton guest profile for `region` (a 2-letter country code, or
@@ -111,22 +125,19 @@ pub(crate) fn enroll_proton<R: Runner>(r: &R, region: &str, transport: &str) -> 
     if region != "auto" && !(region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase())) {
         return Err("Choose a Proton region.".into());
     }
-    // "<wireguard|stealth> [another]": "another" when the last server failed.
-    let (transport, another) = match transport.split_once(' ') {
-        Some((transport, "another")) => (transport, true),
-        Some(_) => return Err("Choose a Proton protocol.".into()),
-        None => (transport, false),
-    };
+    let (transport, retry) = transport.split_once(' ').unwrap_or((transport, ""));
+    if !matches!(retry, "" | "another" | "fallback") { return Err("Choose a Proton protocol.".into()); }
     let transport = if transport.is_empty() { "wireguard" } else { transport };
     if !matches!(transport, "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
     let _lock=user::lock()?;
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::control::request(&format!("proton-enroll {region} {transport}{}", if another { " another" } else { "" }))?;
+    let request = format!("proton-enroll {region} {transport} {retry}");
+    crate::control::request(request.trim_end())?;
     Ok("Connected to Proton as a guest.".into())
 }
 
-/// Service side of `enroll_proton`: `request` is "<region> [wireguard|stealth] [another]".
+/// Service side of `enroll_proton`: `request` is "<region> [wireguard|stealth] [another|fallback]".
 pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
     let region = fields.next().unwrap_or("auto");
@@ -135,9 +146,10 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
         "stealth" => true,
         _ => return Err("Invalid Proton protocol.".into()),
     };
-    let another = match fields.next() {
-        None => false,
-        Some("another") => true,
+    let retry = match fields.next() {
+        None => crate::proton::Retry::New,
+        Some("another") => crate::proton::Retry::Server,
+        Some("fallback") => crate::proton::Retry::Transport,
         Some(_) => return Err("Invalid Proton request.".into()),
     };
     if fields.next().is_some() { return Err("Invalid Proton request.".into()); }
@@ -146,7 +158,7 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
         return Err("Disconnect the current VPN before connecting to Proton.".into());
     }
     // A guest profile is short-lived, so each enrollment fetches a fresh one.
-    let config=crate::proton::enroll(region,stealth,another)?;
+    let config=crate::proton::enroll(region,stealth,retry)?;
     service_import(Provider::Proton,&config)?;
     set_stealth(Provider::Proton, stealth)?;
     refresh_profile_status()

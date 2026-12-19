@@ -127,6 +127,30 @@ fn credentials(device: &Json) -> Result<(&str, &str), String> {
     }
     Ok((id, token))
 }
+// Stored only in the service's private profile. Validation strips comments
+// on import and before GotaTun reads it, so imported profiles cannot opt in.
+const REGISTRATION: &str = "# mustela-warp ";
+
+fn managed_profile(config: String, device: &Json) -> Result<String, String> {
+    let config = crate::wireguard::validate(&config)?;
+    let (id, token) = credentials(device)?;
+    Ok(format!("{config}{REGISTRATION}{id} {token}\n"))
+}
+
+fn rejected(error: &str) -> bool {
+    matches!(error.strip_prefix("Cloudflare WARP API returned HTTP "), Some("401" | "404" | "410"))
+}
+
+// WireGuard deliberately gives no authentication error. A missed handshake
+// is only a reason to check the registered device, never to rotate on its own.
+pub(crate) fn revoked(profile: &str) -> bool {
+    let Some((id, token)) = profile.lines().find_map(|line| line.strip_prefix(REGISTRATION))
+        .and_then(|line| line.split_once(' ')) else { return false; };
+    let Ok(device) = json::parse(&format!(r#"{{"id":{},"token":{}}}"#, quote(id), quote(token))) else { return false; };
+    let Ok((id, token)) = credentials(&device) else { return false; };
+    request(&format!("{API}/{id}"), http::Method::GET, token, "", false).is_err_and(|e| rejected(&e))
+}
+
 pub(crate) fn enroll(dir: &Path) -> Result<String,String> {
     enroll_once(dir, true)
 }
@@ -141,7 +165,7 @@ fn enroll_once(dir: &Path, renew: bool) -> Result<String,String> {
             let (secret,public)=key_pair()?;
             let payload=registration(&public,&tos_timestamp()?,"","16.0.0");
             let device=request(API, http::Method::POST, "", &payload, false)?;
-            if let Ok(profile)=config_profile(&device,&secret) { return Ok(profile); }
+            if let Ok(profile)=config_profile(&device,&secret) { return managed_profile(profile, &device); }
             let stored=format!(r#"{{"private_key":{},"id":{},"token":{}}}"#,quote(&secret),quote(text(&device,"id")?),quote(text(&device,"token")?));
             user::write_private(&pending,stored.as_bytes())?;
             (secret,device)
@@ -151,14 +175,12 @@ fn enroll_once(dir: &Path, renew: bool) -> Result<String,String> {
     let (id, token) = credentials(&device)?;
     let result = request(&format!("{API}/{id}"), http::Method::GET, token, "", false);
     match result {
-        Err(error) if renew && ["401", "404", "410"].iter().any(|status| {
-            error.ends_with(&format!("returned HTTP {status}"))
-        }) => {
+        Err(error) if renew && rejected(&error) => {
             crate::diagnostic("INFO","Cloudflare invalidated the pending WARP registration. Registering a new identity.");
             std::fs::remove_file(&pending).map_err(|e| format!("Could not discard the stale registration: {e}"))?;
             enroll_once(dir, false)
         }
-        result => Ok(config_profile(&result?,&secret)?)
+        result => managed_profile(config_profile(&result?,&secret)?, &device)
     }
 }
 
@@ -183,7 +205,15 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     let path = crate::sys::path(MASQUE_IDENTITY);
     let path = path.as_path();
     if path.is_file() { return Ok(()); }
+    replace_masque()
+}
+
+fn replace_masque() -> Result<(), String> {
+    let path = crate::sys::path(MASQUE_IDENTITY);
+    let path = path.as_path();
     let identity = enroll_masque()?;
+    crate::connect_ip::Identity::parse(&identity)?;
+    crate::attempt::check()?;
     user::write_private_file(path, identity.as_bytes())?;
     crate::sys::restrict_file(path)
 }
@@ -231,9 +261,100 @@ pub(crate) fn masque_addresses() -> Result<(Ipv4Addr, Ipv6Addr), String> {
     Ok((identity.ipv4, identity.ipv6))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recovery { CheckWireGuard, ReplaceMasque }
+
+impl Recovery {
+    // Called by the service with the actual tunnel result, never a status
+    // supplied by the desktop. HTTP/3 and HTTP/2 can fail in either order.
+    pub(crate) fn from_failure(command: &str, error: &str) -> Option<Self> {
+        if command.starts_with("wireguard warp ") && (error.starts_with("WARP WireGuard could not handshake")
+            || error.starts_with("WireGuard handshake with ")) {
+            return Some(Self::CheckWireGuard);
+        }
+        if command.starts_with("masque ") || command.starts_with("masque-layer ") {
+            for reason in error.split(" (over HTTP/2: ") {
+                if ["WARP rejected CONNECT-IP (", "WARP rejected CONNECT-IP over HTTP/2 ("].iter()
+                    .any(|prefix| matches!(reason.strip_prefix(*prefix), Some("401)" | "403)" | "401))" | "403))"))) {
+                    return Some(Self::ReplaceMasque);
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn run(self) -> Result<bool, String> {
+        crate::attempt::check()?;
+        if crate::gota::active().is_some() || crate::masque::active().is_some()
+            || crate::openvpn::active().is_some() || crate::layer::layered() {
+            return Ok(false);
+        }
+        match self {
+            Self::CheckWireGuard => crate::wireguard::recover_warp(),
+            Self::ReplaceMasque => replace_masque().map(|_| true),
+        }
+    }
+}
+
+pub(crate) const RECOVER: &str = "warp-recover";
+pub(crate) const RETRY: &str = "WARP registration check required: ";
+
+// Retry through normal setup so a new endpoint gets the correct firewall
+// exceptions and entry-layer routes. Never recurse on a second rejection.
+pub(crate) fn connect(mut start: impl FnMut() -> Result<String, String>,
+                      recover: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    let error = match start() { Ok(reply) => return Ok(reply), Err(error) => error };
+    let Some((prefix, cause)) = error.split_once(RETRY) else { return Err(error); };
+    let original = format!("{prefix}{cause}");
+    crate::attempt::check()?;
+    match recover() {
+        Ok(status) if status == "renewed" => {
+            crate::attempt::check()?;
+            start().map_err(|e| e.replace(RETRY, ""))
+        }
+        Err(reason) => Err(format!("{original} WARP registration check failed: {reason}")),
+        _ => Err(original),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recover_only_on_the_expected_transport_failure() {
+        use Recovery::*;
+        let handshake = "WARP WireGuard could not handshake with 192.0.2.1 on any of 3 UDP ports.";
+        assert_eq!(Recovery::from_failure("wireguard warp default", handshake), Some(CheckWireGuard));
+        assert_eq!(Recovery::from_failure("wireguard proton default", handshake), None);
+        assert_eq!(Recovery::from_failure("masque default guard", "WARP rejected CONNECT-IP (403) (over HTTP/2: timeout)"), Some(ReplaceMasque));
+        assert_eq!(Recovery::from_failure("masque-layer 192.0.2.1", "timeout (over HTTP/2: WARP rejected CONNECT-IP over HTTP/2 (401))"), Some(ReplaceMasque));
+        for error in ["timeout", "bad pin", "WARP rejected CONNECT-IP (429)", "WARP rejected CONNECT-IP (500)"] {
+            assert_eq!(Recovery::from_failure("masque default open", error), None);
+        }
+        for status in [401, 404, 410] { assert!(rejected(&format!("Cloudflare WARP API returned HTTP {status}"))); }
+        for status in [403, 429, 503] { assert!(!rejected(&format!("Cloudflare WARP API returned HTTP {status}"))); }
+        assert!(!revoked("legacy or imported profile"));
+    }
+
+    #[test]
+    fn retry_only_once_and_only_after_replacement() {
+        let mut attempts = 0;
+        let result = connect(|| {
+            attempts += 1;
+            Err(format!("{RETRY}handshake failed"))
+        }, || Ok("renewed".into()));
+        assert_eq!(attempts, 2);
+        assert_eq!(result.unwrap_err(), "handshake failed");
+        let mut attempts = 0;
+        let result = connect(|| {
+            attempts += 1;
+            Err(format!("{RETRY}handshake failed"))
+        }, || Ok("unchanged".into()));
+        assert_eq!(attempts, 1);
+        assert_eq!(result.unwrap_err(), "handshake failed");
+        assert_eq!(connect(|| Ok("connected".into()), || panic!()).unwrap(), "connected");
+    }
+
     #[test]
     fn formats_enrollment_timestamps_like_date() {
         assert_eq!(format_utc(0), "1970-01-01T00:00:00.000Z");
@@ -279,6 +400,10 @@ mod tests {
         assert_ne!(secret,public);
         let response=json::parse(&format!(r#"{{"config":{{"interface":{{"addresses":{{"v4":"172.16.0.2","v6":"2606:4700::2"}}}},"peers":[{{"public_key":"{public}","endpoint":{{"host":"engage.cloudflareclient.com:2408","v4":"162.159.192.1:0","ports":[2408]}}}}]}}}}"#)).unwrap();
         let profile=config_profile(&response,&secret).unwrap();
+        let device = json::parse(r#"{"id":"test","token":"sample"}"#).unwrap();
+        let stored = managed_profile(profile.clone(), &device).unwrap();
+        assert!(stored.contains(REGISTRATION));
+        assert_eq!(crate::wireguard::validate(&stored).unwrap(), profile);
         assert!(profile.contains("Endpoint = 162.159.192.1:2408\n"));
         assert!(profile.contains("AllowedIPs = 0.0.0.0/0, ::/0\n"));
     }

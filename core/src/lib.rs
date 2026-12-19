@@ -630,7 +630,10 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
         "connect" => {
             let was_idle = openvpn::active().is_none() && gota::active().is_none() && masque::active().is_none() && !masque::layered();
-            let result = attempt::scoped(attempt::DESKTOP, || change(runner, true, arg1, arg2));
+            let result = attempt::scoped(attempt::DESKTOP, || warp::connect(
+                || change(runner, true, arg1, arg2),
+                || control::read_service_data(warp::RECOVER),
+            ));
             if was_idle && attempt::scoped(attempt::DESKTOP, attempt::cancelled) {
                 let started = match arg1 {
                     "riseup" | "vpngate" => openvpn::active().is_some() || openvpn::provider().is_some() || layer::layered(),

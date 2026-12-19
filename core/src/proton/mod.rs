@@ -335,20 +335,29 @@ fn config_profile(secret: &str, server: &Server, stealth: bool) -> String {
         server.public)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retry { New, Server, Transport }
+
+impl Retry {
+    fn guest<T>(self, new: impl FnOnce() -> T, current: impl FnOnce() -> T) -> T {
+        match self { Self::New => new(), Self::Server | Self::Transport => current() }
+    }
+}
+
 /// Run the whole guest flow and return a WireGuard profile for a server in
 /// `region` (a country code, or "" / "auto" for any), over UDP or, with
 /// `stealth`, through the server's Proton Stealth entry.
 ///
-/// With `another`, the server handed out last failed (no egress, or encrypted
+/// With `Retry::Server`, the server handed out last failed (no egress, or encrypted
 /// DNS failed on it), so it is skipped for a while.
-pub(crate) fn enroll(region: &str, stealth: bool, another: bool) -> Result<String, String> {
+pub(crate) fn enroll(region: &str, stealth: bool, retry: Retry) -> Result<String, String> {
     if !valid_region(region) { return Err("Choose a Proton region.".into()); }
     // A new connect takes an identity no earlier connection used, normally the
     // one signed up ahead of time, so it needs no Tor round trips at all. A
-    // retry on another server is the same connect, so it keeps its identity.
-    let guest = if another { tunnel_guest()? } else { connect_guest()? };
+    // retry on another server or transport is the same connect, so it keeps its identity.
+    let guest = retry.guest(connect_guest, tunnel_guest)?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
-    if another { skip_last_pick(); }
+    if retry == Retry::Server { skip_last_pick(); }
     let start = Instant::now();
     let server = pick_server(&list, region, crate::fastest::can_probe(false))?;
     crate::timing("Proton server choice", start);
@@ -376,6 +385,14 @@ fn country_name(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_new_connection_consumes_the_next_guest() {
+        for retry in [Retry::Server, Retry::Transport] {
+            assert_eq!(retry.guest(|| panic!("consumed a new guest"), || 42), 42);
+        }
+        assert_eq!(Retry::New.guest(|| 7, || panic!("reused a guest")), 7);
+    }
 
     #[test]
     fn key_pair_yields_a_wireguard_key_and_ed25519_pem() {

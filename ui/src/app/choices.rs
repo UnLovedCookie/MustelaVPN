@@ -153,7 +153,13 @@ impl App {
     /// their WireGuard profile, as a connect from their own page does.
     pub(super) fn begin_connect(&mut self) {
         if self.using_masque() { self.request_vpn(false); return; }
-        if self.provider() == "proton" { self.start_proton_guest(); return; }
+        if self.provider() == "proton" {
+            // Automatic can revisit Proton on the other transport after a comparison.
+            if self.benchmark.is_none() && self.auto_failed.iter().any(|s| s.starts_with("proton:")) {
+                self.enroll_proton(" fallback");
+            } else { self.start_proton_guest(); }
+            return;
+        }
         if self.provider() == "windscribe" { self.start_windscribe(false); return; }
         if self.provider() == "warp" && self.vpn_state == "needs_setup" {
             self.enrolling_warp = true;
@@ -187,16 +193,16 @@ impl App {
 
     /// Start a Proton guest enrollment for the selected region. Each connect
     /// re-enrolls, so the region takes effect without a saved profile.
-    pub(super) fn start_proton_guest(&mut self) { self.enroll_proton(false); }
+    pub(super) fn start_proton_guest(&mut self) { self.enroll_proton(""); }
 
     /// Enroll again on a different server, after the last one failed.
-    pub(super) fn start_proton_on_another_server(&mut self) { self.enroll_proton(true); }
+    pub(super) fn start_proton_on_another_server(&mut self) { self.enroll_proton(" another"); }
 
-    pub(super) fn enroll_proton(&mut self, another: bool) {
+    pub(super) fn enroll_proton(&mut self, retry: &str) {
         self.enrolling_warp = true;
         let region = self.proton_region();
         let transport = if self.using_stealth() { "stealth" } else { "wireguard" };
-        let transport = if another { format!("{transport} another") } else { transport.to_owned() };
+        let transport = format!("{transport}{retry}");
         self.run("proton_enroll", &region, &transport);
     }
 
