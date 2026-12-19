@@ -5,7 +5,7 @@ Details moved out of the README. Quick install commands are in the [README](../R
 
 ## Linux: AppImage
 
-Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
+Download the prebuilt x86-64 AppImage from [GitHub Releases](https://github.com/UnLovedCookie/MustelaVPN/releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
 chmod +x MustelaVPN-v1.9.1-x86_64.AppImage
@@ -31,7 +31,7 @@ For other distributions, use systemd 252 or newer with `systemd-resolved` runnin
 
 Windows 10 version 2004 or later and Windows 11, x64. The Windows build supports **Riseup** and **VPN Gate** (OpenVPN UDP or TCP), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN** over WireGuard or Stealth, with Route through, encrypted DNS and the kill switch. Riseup on Windows runs OpenVPN 3 Core over Wintun without the Linux kernel offload.
 
-Use the [quick install](../README.md#install) command, or download `MustelaVPN-<version>-windows-x64.exe` from [GitHub Releases](../../releases) and run it as the account that will use Mustela VPN. It installs Mustela VPN in `C:\Program Files\Mustela VPN`, registers the `Mustela VPN` Windows service, and authorizes the account that ran Setup. To authorize a different account, run `"C:\Program Files\Mustela VPN\mustela-service.exe" --install-service DOMAIN\user` from an administrator prompt. The CI installer is unsigned. Sign `mustela.exe` and `mustela-service.exe` with your certificate before building the installer for others.
+Use the [quick install](../README.md#install) command, or download `MustelaVPN-<version>-windows-x64.exe` from [GitHub Releases](https://github.com/UnLovedCookie/MustelaVPN/releases) and run it as the account that will use Mustela VPN. It installs Mustela VPN in `C:\Program Files\Mustela VPN`, registers the `Mustela VPN` Windows service, and authorizes the account that ran Setup. To authorize a different account, run `"C:\Program Files\Mustela VPN\mustela-service.exe" --install-service DOMAIN\user` from an administrator prompt. The CI installer is unsigned. Sign `mustela.exe` and `mustela-service.exe` with your certificate before building the installer for others.
 
 How the Windows build maps the Linux design:
 
