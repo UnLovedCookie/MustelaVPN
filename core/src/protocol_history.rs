@@ -17,7 +17,7 @@
 use std::{
     fs,
     sync::Mutex,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const FILE: &str = "protocol-history";
@@ -50,10 +50,14 @@ const BENCH_TIME: u64 = 8;
 /// rank, not a missing one (WARP MASQUE once moved 0.9 MB in 5 s on a busy
 /// Wi-Fi and was left unmeasured).
 const BENCH_MIN_BYTES: f64 = 200_000.0;
-/// An empty download, timed for its TCP handshake: one round trip through
-/// the tunnel to Cloudflare's nearest data center.
+/// One extra TCP handshake to complement those measured by the transfers.
 const PING_URL: &str = "https://speed.cloudflare.com/__down?bytes=0";
-const PINGS: usize = 5;
+const BENCH_PING_TIME: u64 = 2;
+const BENCH_TIMINGS: &str = "%{time_namelookup} %{time_connect}";
+/// The host every benchmark request goes to, and how long to wait for the
+/// tunnel's DNS to answer for it before measuring anyway.
+const BENCH_HOST: &str = "speed.cloudflare.com";
+const DNS_WAIT: Duration = Duration::from_secs(2);
 /// How much each measurement counts in `factor` when it is known.
 const DOWN_WEIGHT: f64 = 0.6;
 const UP_WEIGHT: f64 = 0.2;
@@ -224,8 +228,8 @@ fn json_number(value: Option<f64>) -> String { value.map_or_else(|| "null".to_ow
 /// `protocol_benchmark start`: notes the network before the first tunnel
 /// is up, so every result is filed under it.
 /// `protocol_benchmark <provider> <protocol>`: with that connection up,
-/// times the tunnel's round trip (median of five TCP handshakes), download
-/// (up to 8 s) and upload (up to 8 s), and remembers them for this network.
+/// times download and upload (up to 8 s each) and takes the median TCP
+/// handshake from both transfers and one empty request.
 pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str) -> Result<String, String> {
     if provider == "start" {
         current_network();
@@ -235,6 +239,7 @@ pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str)
     let network = compared_network();
     let up = || crate::sys::interface_exists(crate::TUNNEL) && !crate::layer::layered();
     if !up() { return Err("The VPN is not connected.".into()); }
+    wait_for_dns(BENCH_HOST, DNS_WAIT);
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let curl = |extra: &[&str], write_out: &str, url: &str, limit: u64| {
         let mut args = vec!["--disable", "--noproxy", "*", "--silent", "--proto", "=https", "--connect-timeout", "4", "--output", null];
@@ -243,28 +248,26 @@ pub(crate) fn benchmark<R: crate::Runner>(r: &R, provider: &str, protocol: &str)
         args.extend_from_slice(&["--max-time", &limit_text, "--write-out", write_out, url]);
         r.run("curl", &args, limit + 4).map(|reply| reply.out)
     };
-    let mut pings = Vec::new();
-    for _ in 0..PINGS {
-        if let Ok(out) = curl(&[], "%{time_namelookup} %{time_connect}", PING_URL, 4) {
-            if let Some(ping) = handshake_ms(&out) { pings.push(ping); }
-        }
-    }
-    pings.sort_by(f64::total_cmp);
-    let ping = pings.get(pings.len() / 2).copied();
-    let down = curl(&[], "%{size_download} %{time_total} %{time_starttransfer}", BENCH_DOWN_URL, BENCH_TIME).ok()
-        .and_then(|out| speed_from(&out, BENCH_MIN_BYTES));
-    let upload = (|| {
+    let ping = curl(&[], BENCH_TIMINGS, PING_URL, BENCH_PING_TIME).ok().and_then(|out| handshake_ms(&out));
+    let down_format = format!("%{{size_download}} %{{time_total}} %{{time_starttransfer}}\n{BENCH_TIMINGS}");
+    let (down, down_ping) = curl(&[], &down_format, BENCH_DOWN_URL, BENCH_TIME).ok()
+        .map_or((None, None), |out| benchmark_transfer(&out));
+    let (upload, up_ping) = (|| {
         let dir = crate::user::data_dir().ok()?;
         crate::user::private_dir(&dir).ok()?;
         let path = dir.join("benchmark-upload");
         fs::write(&path, vec![0u8; BENCH_UP_BYTES]).ok()?;
         let body = format!("@{}", path.display());
+        let up_format = format!("%{{size_upload}} %{{time_total}} %{{time_pretransfer}}\n{BENCH_TIMINGS}");
         let out = curl(&["--request", "POST", "--header", "Content-Type: application/octet-stream", "--data-binary", &body],
-            "%{size_upload} %{time_total} %{time_pretransfer}", BENCH_UP_URL, BENCH_TIME);
+            &up_format, BENCH_UP_URL, BENCH_TIME);
         let _ = fs::remove_file(&path);
-        speed_from(&out.ok()?, BENCH_MIN_BYTES)
-    })();
+        Some(benchmark_transfer(&out.ok()?))
+    })().unwrap_or((None, None));
     if !up() { return Err("The VPN disconnected during the benchmark.".into()); }
+    let mut pings: Vec<_> = [ping, down_ping, up_ping].into_iter().flatten().collect();
+    pings.sort_by(f64::total_cmp);
+    let ping = pings.get(pings.len() / 2).copied();
     let result = Benchmark { down, up: upload, ping };
     if result == Benchmark::default() { return Err("Nothing answered through the tunnel.".into()); }
     record_benchmark(&network, provider, protocol, &result);
@@ -279,6 +282,23 @@ fn handshake_ms(out: &str) -> Option<f64> {
     let values: Vec<f64> = out.split_whitespace().map(|value| value.parse().ok()).collect::<Option<_>>()?;
     let [lookup, connect] = values[..] else { return None };
     (connect > lookup).then(|| (connect - lookup) * 1000.0)
+}
+
+/// Returns as soon as `host` resolves, or after `limit`. A tunnel that just
+/// came up may not answer DNS yet, and a failed lookup would cost a whole
+/// transfer; this replaces a fixed pause, so a ready tunnel waits ~0 ms.
+fn wait_for_dns(host: &str, limit: Duration) {
+    use std::net::ToSocketAddrs;
+    let start = Instant::now();
+    while (host, 443).to_socket_addrs().map_or(true, |mut found| found.next().is_none()) && start.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Reads the throughput and handshake independently from the same transfer.
+fn benchmark_transfer(out: &str) -> (Option<f64>, Option<f64>) {
+    let Some((transfer, timing)) = out.split_once('\n') else { return (None, None) };
+    (speed_from(transfer, BENCH_MIN_BYTES), handshake_ms(timing))
 }
 
 fn valid(provider: &str, protocol: &str) -> bool {
@@ -377,6 +397,17 @@ mod tests {
         let entries = vec![entry("warp", "masque", Some(110.0), 0), entry("riseup", "udp", None, 1000)];
         assert_eq!(parse(&format(&entries)), entries);
         assert!(parse("junk\nn\twarp\tmasque\t-\tx\t0\n").is_empty());
+    }
+
+    #[test]
+    fn benchmark_transfer_keeps_handshakes_from_partial_transfers() {
+        let (speed, ping) = benchmark_transfer("900000 8.000 2.000\n0.010 0.510");
+        assert_eq!(speed, Some(1.2));
+        assert_eq!(ping, Some(500.0));
+        let (speed, ping) = benchmark_transfer("10000 8.000 2.000\n0.010 0.510");
+        assert_eq!(speed, None);
+        assert_eq!(ping, Some(500.0));
+        assert_eq!(benchmark_transfer("0 4.000 0.000\n0.010 0.000"), (None, None));
     }
 
     #[test]
