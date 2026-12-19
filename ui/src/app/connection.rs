@@ -109,6 +109,23 @@ impl App {
             warn(&format!("{action} failed after {} ms", started.elapsed().as_millis()));
             self.intent = Intent::None;
             self.restart_after_disconnect = false;
+            // A full key ring can include other devices. Automatic can
+            // choose another provider without removing any of their keys.
+            if action == "windscribe_enroll" && message == "Windscribe has no available WireGuard key slots."
+                && !self.auto() && b != "replace-oldest" && self.provider() == "windscribe" {
+                let region = a.to_owned();
+                self.choosing_profile = true;
+                self.prompt("Windscribe key limit",
+                    "Windscribe needs a free slot for a new WireGuard key. Replacing the oldest key could disconnect another device on this account.",
+                    Some("Replace oldest key"), "Cancel", move |app, replace| {
+                        app.choosing_profile = false;
+                        if replace && app.provider() == "windscribe" && !app.operation_busy {
+                            app.enrolling_warp = true;
+                            app.run("windscribe_enroll", &region, "replace-oldest");
+                        } else { app.poll(); }
+                    });
+                return;
+            }
             // The account's state changed (data used up, signed out): show it.
             if action == "windscribe_enroll" { self.refresh_windscribe(true); }
             if action == "connect" && self.fall_back(a, b, &message) { return; }

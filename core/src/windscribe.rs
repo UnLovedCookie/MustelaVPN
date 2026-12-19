@@ -148,6 +148,9 @@ fn api_error(reply: &Json) -> Option<String> {
     let code = number(reply, "errorCode")?;
     let detail: String = text(reply, "errorMessage").chars().filter(|c| !c.is_control()).take(200).collect();
     Some(match code as i64 {
+        1310 => PSK_FAILED.into(),
+        1313 => KEY_LIMIT.into(),
+        _ if key_error(&detail) && !matches!(code as i64, 502 | 701..=708 | 1340 | 1341) => KEY_REJECTED.into(),
         701 => {
             forget_session();
             "Windscribe signed this account out. Sign in again with your account hash on the VPN page.".into()
@@ -554,26 +557,41 @@ fn warm(account: Account) {
 
 // ----- WireGuard -----
 
-/// The account's WireGuard key, made once and kept: Windscribe limits how
-/// many keys an account registers.
-fn key_pair() -> Result<(String, String), String> {
+/// The account survives key rotation. Only commit a candidate key after
+/// Windscribe has registered it and the addresses form a usable profile.
+fn saved_key() -> Option<[u8; 32]> {
     let path = directory().join("wireguard-key");
-    let saved = fs::read_to_string(&path).ok().and_then(|text| STANDARD.decode(text.trim()).ok())
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-    let secret = match saved {
-        Some(secret) => secret,
-        None => {
-            let mut secret = [0u8; 32];
-            crate::sys::random(&mut secret).map_err(|error| format!("Could not make a WireGuard key: {error}"))?;
-            secret[0] &= 248;
-            secret[31] = (secret[31] & 127) | 64;
-            crate::user::write_private(&path, STANDARD.encode(secret).as_bytes())?;
-            let _ = fs::remove_file(directory().join("wireguard-config"));
-            secret
+    if !crate::wireguard::key_current(&path) { return None; }
+    STANDARD.decode(fs::read_to_string(path).ok()?.trim()).ok()?.try_into().ok()
+}
+
+fn new_key() -> Result<[u8; 32], String> {
+    let mut secret = [0u8; 32];
+    crate::sys::random(&mut secret).map_err(|error| format!("Could not make a WireGuard key: {error}"))?;
+    secret[0] &= 248;
+    secret[31] = (secret[31] & 127) | 64;
+    Ok(secret)
+}
+
+const KEY_LIMIT: &str = "Windscribe has no available WireGuard key slots.";
+const KEY_REJECTED: &str = "Windscribe rejected the WireGuard public key.";
+const PSK_FAILED: &str = "Windscribe could not generate the preshared key.";
+
+fn key_error(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    ["public key", "public_key", "pubkey"].iter().any(|field| detail.contains(*field))
+        && ["invalid", "revoked", "rejected", "not found", "expired"].iter().any(|word| detail.contains(*word))
+}
+
+fn with_key<T>(saved: Option<[u8; 32]>, mut setup: impl FnMut([u8; 32], bool) -> Result<T, String>) -> Result<T, String> {
+    if let Some(key) = saved {
+        match setup(key, false) {
+            Err(error) if error == KEY_REJECTED => {}
+            result => return result,
         }
-    };
-    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
-    Ok((STANDARD.encode(secret), STANDARD.encode(public)))
+    }
+    crate::attempt::check()?;
+    setup(new_key()?, true)
 }
 
 /// What `WgConfigs/init` gives a key: the preshared key and the client's
@@ -583,7 +601,7 @@ struct Registration { preshared: String, cidr4: String, cidr6: String }
 
 /// Registers the key with the account, or reuses the registration saved
 /// within the last day unless `fresh`.
-fn register(account: &Account, public: &str, fresh: bool) -> Result<Registration, String> {
+fn register(account: &Account, public: &str, fresh: bool, replace: bool) -> Result<Registration, String> {
     let path = directory().join("wireguard-config");
     let young = fs::metadata(&path).and_then(|meta| meta.modified()).ok()
         .and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86_400));
@@ -596,12 +614,13 @@ fn register(account: &Account, public: &str, fresh: bool) -> Result<Registration
     }
     let attempt = |force: bool| call(http::Method::POST, "WgConfigs/init", &account.session,
         &[("wg_pubkey", public), ("force_init", if force { "1" } else { "" })], crate::control_http::LIMIT);
-    let data = match attempt(false) {
-        Ok(data) => data,
-        // 1310: try again. 1313: the account has too many keys, so replace the oldest.
-        Err(error) if error.contains("1310") => attempt(false)?,
-        Err(error) if error.contains("1313") || error.to_ascii_lowercase().contains("key limit") => attempt(true)?,
-        Err(error) => return Err(error),
+    let first = match attempt(false) {
+        Err(error) if error == PSK_FAILED => attempt(false),
+        result => result,
+    };
+    let data = match first {
+        Err(error) if error == KEY_LIMIT && replace => attempt(true)?,
+        result => result?,
     };
     let config = data.get("config").ok_or(ERR)?;
     let preshared = text(config, "PresharedKey");
@@ -656,7 +675,7 @@ fn profile(secret: &str, public: &str, registration: &Registration, server: &Ser
 
 /// A WireGuard profile for the signed-in account on the fastest free server
 /// in `region` ("auto" for any). `another` skips the server handed out last.
-pub(crate) fn enroll(region: &str, another: bool) -> Result<String, String> {
+pub(crate) fn enroll(region: &str, another: bool, replace: bool) -> Result<String, String> {
     if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let account = signed_in()?;
     if another {
@@ -682,9 +701,17 @@ pub(crate) fn enroll(region: &str, another: bool) -> Result<String, String> {
     crate::diagnostic("INFO", &format!("Windscribe chose {} ({}, load {:.0}%{}).", server.host, server.country.to_ascii_uppercase(),
         server.load, time.map_or_else(|| ", not timed".to_owned(), |t| format!(", {} ms", t.as_millis()))));
     if let Ok(mut last) = LAST_PICK.lock() { *last = Some(server.host.clone()); }
-    let (secret, public) = key_pair()?;
-    let registration = register(&account, &public, another)?;
-    let config = profile(&secret, &public, &registration, &server)?;
+    let config = with_key(saved_key(), |key, new| {
+        let public = STANDARD.encode(MontgomeryPoint::mul_base_clamped(key).to_bytes());
+        let secret = STANDARD.encode(key);
+        let registration = register(&account, &public, new || another || replace, replace)?;
+        let config = profile(&secret, &public, &registration, &server)?;
+        if new {
+            crate::attempt::check()?;
+            crate::user::write_private(&directory().join("wireguard-key"), secret.as_bytes())?;
+        }
+        Ok(config)
+    })?;
     crate::timing("Windscribe setup", start);
     Ok(config)
 }
@@ -692,6 +719,26 @@ pub(crate) fn enroll(region: &str, another: bool) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_key_is_replaced_once_without_rotating_on_account_errors() {
+        assert!(key_error("WireGuard public key revoked"));
+        assert!(!key_error("Invalid session"));
+        let mut calls = Vec::new();
+        let result: Result<(), String> = with_key(Some([1; 32]), |_, new| {
+            calls.push(new);
+            Err(KEY_REJECTED.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, vec![false, true]);
+        for error in [KEY_LIMIT, PSK_FAILED, "timeout", "disabled account", OUT_OF_DATA] {
+            let result: Result<(), String> = with_key(Some([1; 32]), |_, new| {
+                assert!(!new);
+                Err(error.into())
+            });
+            assert_eq!(result.unwrap_err(), error);
+        }
+    }
 
     #[test]
     fn hashes_match_the_apps_format() {

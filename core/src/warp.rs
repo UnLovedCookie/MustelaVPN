@@ -137,6 +137,10 @@ fn managed_profile(config: String, device: &Json) -> Result<String, String> {
     Ok(format!("{config}{REGISTRATION}{id} {token}\n"))
 }
 
+pub(crate) fn managed(profile: &str) -> bool {
+    profile.lines().any(|line| line.starts_with(REGISTRATION))
+}
+
 fn rejected(error: &str) -> bool {
     matches!(error.strip_prefix("Cloudflare WARP API returned HTTP "), Some("401" | "404" | "410"))
 }
@@ -156,6 +160,9 @@ pub(crate) fn enroll(dir: &Path) -> Result<String,String> {
 }
 fn enroll_once(dir: &Path, renew: bool) -> Result<String,String> {
     let pending=dir.join("wireguard-registration.json");
+    if pending.is_file() && !crate::wireguard::key_current(&pending) {
+        std::fs::remove_file(&pending).map_err(|e| format!("Could not retire the pending registration: {e}"))?;
+    }
     let (secret,device)=match std::fs::read_to_string(&pending) {
         Ok(stored) => {
             let device=json::parse(&stored).map_err(|_|ERR)?;
@@ -204,7 +211,10 @@ const MASQUE_IDENTITY: &str = crate::connect_ip::IDENTITY;
 pub(crate) fn prepare_masque() -> Result<(), String> {
     let path = crate::sys::path(MASQUE_IDENTITY);
     let path = path.as_path();
-    if path.is_file() { return Ok(()); }
+    // The live kill-switch path also reads this endpoint. Never replace
+    // the key under a tunnel or after a layer has pinned the exit address.
+    if path.is_file() && (crate::wireguard::key_current(path) || crate::masque::active().is_some()
+        || crate::layer::layered()) { return Ok(()); }
     replace_masque()
 }
 
@@ -402,7 +412,8 @@ mod tests {
         let profile=config_profile(&response,&secret).unwrap();
         let device = json::parse(r#"{"id":"test","token":"sample"}"#).unwrap();
         let stored = managed_profile(profile.clone(), &device).unwrap();
-        assert!(stored.contains(REGISTRATION));
+        assert!(managed(&stored));
+        assert!(!managed(&crate::wireguard::validate(&stored).unwrap()));
         assert_eq!(crate::wireguard::validate(&stored).unwrap(), profile);
         assert!(profile.contains("Endpoint = 162.159.192.1:2408\n"));
         assert!(profile.contains("AllowedIPs = 0.0.0.0/0, ::/0\n"));
