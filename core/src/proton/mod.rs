@@ -246,17 +246,11 @@ fn free_logicals(device: &Device, uid: &str, access: &str) -> Result<String, Str
 }
 
 /// A guest identity: its session, the signed WireGuard key and the
-/// free-server list. Signing up costs four API round trips, 12 to 16 s over
-/// Tor, so one is signed up ahead of time and kept, on disk too, until a
-/// connect uses it. Each connect then takes a new one (see `connect_guest`),
-/// so Proton cannot link one connection to the next by its key or session.
+/// free-server list. Connections in the same 24-hour window are linkable.
 #[derive(Clone)]
 struct Guest {
     /// The phone this identity presents itself as to Proton's API.
     device: Device,
-    /// Whether a connect has used this identity. A used one still serves the
-    /// server list and its own tunnel's renewals, but never another connect.
-    used: bool,
     /// When Proton asked for the certificate to be renewed.
     renew: SystemTime,
     /// The WireGuard private key whose public half is registered with Proton.
@@ -275,7 +269,7 @@ struct Guest {
     access: String,
     refresh: String,
     public_pem: String,
-    /// When the certificate was signed, and when the server list was fetched.
+    /// When the identity was created, and when the server list was fetched.
     at: SystemTime,
     listed: SystemTime,
 }
@@ -288,8 +282,6 @@ pub(crate) fn regions() -> Result<String, String> {
     let start = Instant::now();
     let guest = cached_guest()?;
     crate::timing("Proton guest sign-up (cached when quick)", start);
-    // Have the next connect's identity ready while the region list is shown.
-    if guest.used { prepare_next_later(); }
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     let logicals = list.get("LogicalServers").and_then(Json::array).ok_or(ERR)?;
     let mut countries: Vec<(String, u32)> = Vec::new();
@@ -335,29 +327,17 @@ fn config_profile(secret: &str, server: &Server, stealth: bool) -> String {
         server.public)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Retry { New, Server, Transport }
-
-impl Retry {
-    fn guest<T>(self, new: impl FnOnce() -> T, current: impl FnOnce() -> T) -> T {
-        match self { Self::New => new(), Self::Server | Self::Transport => current() }
-    }
-}
-
 /// Run the whole guest flow and return a WireGuard profile for a server in
 /// `region` (a country code, or "" / "auto" for any), over UDP or, with
 /// `stealth`, through the server's Proton Stealth entry.
 ///
-/// With `Retry::Server`, the server handed out last failed (no egress, or encrypted
+/// With `another`, the server handed out last failed (no egress, or encrypted
 /// DNS failed on it), so it is skipped for a while.
-pub(crate) fn enroll(region: &str, stealth: bool, retry: Retry) -> Result<String, String> {
+pub(crate) fn enroll(region: &str, stealth: bool, another: bool) -> Result<String, String> {
     if !valid_region(region) { return Err("Choose a Proton region.".into()); }
-    // A new connect takes an identity no earlier connection used, normally the
-    // one signed up ahead of time, so it needs no Tor round trips at all. A
-    // retry on another server or transport is the same connect, so it keeps its identity.
-    let guest = retry.guest(connect_guest, tunnel_guest)?;
+    let guest = connect_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
-    if retry == Retry::Server { skip_last_pick(); }
+    if another { skip_last_pick(); }
     let start = Instant::now();
     let server = pick_server(&list, region, crate::fastest::can_probe(false))?;
     crate::timing("Proton server choice", start);
@@ -385,14 +365,6 @@ fn country_name(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_a_new_connection_consumes_the_next_guest() {
-        for retry in [Retry::Server, Retry::Transport] {
-            assert_eq!(retry.guest(|| panic!("consumed a new guest"), || 42), 42);
-        }
-        assert_eq!(Retry::New.guest(|| 7, || panic!("reused a guest")), 7);
-    }
 
     #[test]
     fn key_pair_yields_a_wireguard_key_and_ed25519_pem() {
@@ -500,7 +472,7 @@ mod tests {
         let (secret, public_pem, seed) = super::key_pair().unwrap();
         let at = super::UNIX_EPOCH + std::time::Duration::from_secs(1_800_000_000);
         let guest = super::Guest {
-            device: super::Device::random(), used: false, renew: at + std::time::Duration::from_secs(3600),
+            device: super::Device::random(), renew: at + std::time::Duration::from_secs(3600),
             secret, cert: "-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n".into(), seed,
             logicals: "{}".into(), uid: "u".into(), access: "a\"b".into(), refresh: String::new(), public_pem,
             at, listed: at + std::time::Duration::from_secs(60),
@@ -509,12 +481,12 @@ mod tests {
         let back = super::guest_from(&saved, "{}".into()).unwrap();
         assert_eq!((back.secret, back.cert, back.seed, back.access, back.public_pem, back.at, back.listed),
             (guest.secret, guest.cert, guest.seed, guest.access, guest.public_pem, guest.at, guest.listed));
-        assert_eq!((back.device, back.used, back.renew), (guest.device, false, guest.renew));
+        assert_eq!((back.device, back.renew), (guest.device, guest.renew));
         assert!(super::guest_from("{}", "{}".into()).is_none());
-        // A session saved by an older Mustela, without a device, was used by
-        // earlier connects, so no new connect takes it.
-        let old = saved.replace(r#","used":false"#, "").replace(&format!(r#","device":"{}""#, back.device.text()), "");
-        assert!(super::guest_from(&old, "{}".into()).unwrap().used);
+        let old = saved.replace(&format!(r#","device":"{}""#, back.device.text()), "");
+        assert!(super::guest_from(&old, "{}".into()).is_none());
+        let used = saved.replacen('{', r#"{"used":true,"#, 1);
+        assert!(super::guest_from(&used, "{}".into()).is_none());
     }
 
     #[test]

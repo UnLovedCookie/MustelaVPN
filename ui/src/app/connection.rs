@@ -229,7 +229,7 @@ impl App {
             if self.provider() != provider { return false; }
             info("Proton WireGuard failed; retrying over Stealth");
             self.stealth_fallback = true;
-            self.enroll_proton(" fallback");
+            self.start_proton_guest();
             return true;
         }
         // A Proton free server can be up but fail the egress check, or its
