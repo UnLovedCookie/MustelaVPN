@@ -88,11 +88,7 @@ impl App {
         let Some(bench) = &mut self.benchmark else { return };
         let Some((provider, protocol)) = bench.current else { return };
         bench.step = BenchStep::Measuring;
-        self.background(move || {
-            // Let the tunnel's DNS settle first.
-            std::thread::sleep(Duration::from_secs(2));
-            invoke("protocol_benchmark", provider, protocol)
-        }, |app, reply| app.benchmark_measured(reply));
+        self.background(move || invoke("protocol_benchmark", provider, protocol), |app, reply| app.benchmark_measured(reply));
     }
 
     fn benchmark_measured(&mut self, reply: Object) {
@@ -109,13 +105,19 @@ impl App {
         if active(&self.vpn_state) && !self.operation_busy { self.request_vpn(true); } else { self.benchmark_next(); }
     }
 
-    /// The pair did not connect: note it and move on.
+    /// The pair did not connect: note it, have Automatic count it as failed on
+    /// this network (else a pair that cannot connect here, having no speed,
+    /// would rank as fast as the best one), and move on.
     pub(super) fn benchmark_failed(&mut self, message: &str) {
         let Some(bench) = &mut self.benchmark else { return };
-        if let Some((provider, protocol)) = bench.current {
+        let current = bench.current;
+        if let Some((provider, protocol)) = current {
             bench.results.push(format!("{}: did not connect ({message})", pair_title(provider, protocol)));
         }
         bench.step = BenchStep::Disconnecting;
+        if let Some((provider, protocol)) = current {
+            self.background(move || invoke("protocol_failed", provider, protocol), |_, _| {});
+        }
         if active(&self.vpn_state) { self.request_vpn(true); } else { self.benchmark_next(); }
     }
 }

@@ -465,7 +465,7 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
         list
     })?;
     crate::attempt::check()?;
-    // Networks that block UDP usually also block 1194/tcp silently, so try web ports first.
+    // Web and DNS ports first (see `tcp_port_rank`).
     if protocol == "tcp" { for (gateway, _) in &mut ranked { gateway.ports.sort_by_key(|port| tcp_port_rank(*port)); } }
     let port_count = ranked.iter().map(|(gateway, _)| gateway.ports.len()).max().unwrap_or(0);
     let mut endpoints: Vec<_> = (0..port_count).flat_map(|index| ranked.iter()
@@ -501,7 +501,13 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
     };
     Ok((format!("VPN activated.{remote}"), uuid))
 }
-fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 80 => 1, 53 => 2, _ => 3 } }
+/// The order Riseup's TCP ports are tried in, and the port its gateways are
+/// timed on. Networks that block UDP usually drop 1194/tcp silently, so it
+/// goes last. Port 80 goes after 53: trains, hotels and captive portals often
+/// pass it through a transparent web proxy, which answers the handshake itself
+/// (Amtrak's in 6 to 13 ms, for a gateway 60 ms away) and then swallows
+/// OpenVPN until the 8 s server timeout.
+fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 53 => 1, 80 => 2, _ => 3 } }
 /// Stops the OpenVPN session, Riseup's or VPN Gate's, and any entry layer under it.
 pub fn disconnect() -> Result<String, String> {
     // A session lasts until its client stops, also while OpenVPN reconnects:
@@ -538,7 +544,7 @@ mod tests {
     #[test] fn udp_gateways_are_typed_and_port_ordered() {
         let mut ports = vec![53, 1194, 80, 443];
         ports.sort_by_key(|port| tcp_port_rank(*port));
-        assert_eq!(ports, [443, 80, 53, 1194]);
+        assert_eq!(ports, [443, 53, 80, 1194]);
         let list = gateways(&metadata("199.58.83.11", "udp"), "auto", "udp").unwrap();
         assert_eq!(list[0].ports, vec![1194, 53, 80]);
         assert!(gateways(&metadata("199.58.83.11", "tcp"), "auto", "udp").is_err());
