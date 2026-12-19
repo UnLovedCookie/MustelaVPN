@@ -10,9 +10,9 @@
 | Provider | Transport | Setup |
 | --- | --- | --- |
 | Riseup VPN | OpenVPN UDP or TCP | Connect with **Automatic**, or choose a region from Riseup’s live directory. Mustela VPN renews its own certificate when needed. |
-| Cloudflare WARP | WireGuard or MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. |
-| Proton VPN | WireGuard or Stealth | Connect as a Proton guest with no account, on Proton's free servers. **Stealth** carries WireGuard over TLS, so it looks like ordinary HTTPS to a network filter. You can also import a WireGuard profile from your own Proton account in **VPN Settings**. |
-| Windscribe | WireGuard | The first time you choose Windscribe, Mustela VPN creates an anonymous **hashed account** for you: a random hash is the whole login, with no email or username. Windscribe asks you to solve one short text captcha, and Mustela VPN shows the hash once so you can keep a copy. The free plan includes 2 GB a month. When it is used up, Mustela VPN says so and when it resets, and **Automatic** picks another provider. You can also sign in with a hash you already have (right-click the account button). |
+| Cloudflare WARP | WireGuard or MASQUE | Choose a transport and accept the enrollment prompt. Each transport uses its own credentials. Mustela rotates MASQUE and managed WireGuard registrations on the first connection after 24 hours, or earlier on confirmed rejection. Imported and older WireGuard profiles without registration metadata stay unchanged. |
+| Proton VPN | WireGuard or Stealth | Connect as a Proton guest with no account, on Proton's free servers. WireGuard, Stealth and speed benchmarks share one guest identity for up to 24 hours. Proton can link these connections, including across networks. Certificate renewal keeps the original rotation deadline. An active tunnel stays connected past the deadline and the next connection uses a new identity. **Stealth** carries WireGuard over TLS, so it looks like ordinary HTTPS to a network filter. You can also import a WireGuard profile from your own Proton account in **VPN Settings**. |
+| Windscribe | WireGuard | Mustela manages a hashed account and its WireGuard key. It requests a new free account on the first connection after 24 hours, when Windscribe reports the allowance is exhausted, or when it rejects the saved hash. Windscribe may require a CAPTCHA. A replacement interrupts the tunnel and reconnects it. Paid accounts, imported hashes and older accounts without rotation metadata stay in place. |
 | VPN Gate | OpenVPN UDP or TCP | Choose a region from VPN Gate's live server list. Servers are run by volunteers, not a company, so they are **not private**: the operator can see traffic that is not encrypted end to end, and the VPN Gate project keeps connection logs for 3 months. |
 
 Every provider has the same options: **VPN region**, **VPN protocol** and **Route through**, all **Automatic** or **Direct** by default.
@@ -46,7 +46,7 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), check it against the release's SHA-256 checksums, and stop without installing anything if a checksum does not match. On Linux, the script asks for your password once to install the system service, saves the AppImage to `~/Applications/MustelaVPN.AppImage` and adds Mustela VPN to your application menu. On Windows, the script runs Setup, which asks for administrator approval, installs the service for your account and opens Mustela VPN.
 
-To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.8.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.8.0'` before the PowerShell command. Running the command again updates or repairs an existing installation.
+To install a specific version, pass it to the script: `curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --version v1.9.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.9.0'` before the PowerShell command. Running the command again updates or repairs an existing installation.
 
 ## Install on Linux
 
@@ -55,8 +55,8 @@ To install a specific version, pass it to the script: `curl -fsSL https://raw.gi
 Download the prebuilt x86-64 AppImage from [GitHub Releases](../../releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.8.0-x86_64.AppImage
-./MustelaVPN-v1.8.0-x86_64.AppImage
+chmod +x MustelaVPN-v1.9.0-x86_64.AppImage
+./MustelaVPN-v1.9.0-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.

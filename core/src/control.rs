@@ -35,7 +35,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", "https ", "riseup-prepare", "wireguard-endpoint ",
+        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", crate::warp::RECOVER, "https ", "riseup-prepare", "wireguard-endpoint ",
             "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
@@ -79,6 +79,8 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     }
     let reply = String::from_utf8_lossy(&output);
     match reply.as_ref() {
+        "ok" if expect_data && message.starts_with(crate::wireguard::WINDSCRIBE_ENROLL) =>
+            Ok(crate::object(&[("message", crate::quote("Windscribe profile ready."))])),
         "ok" if !expect_data => Ok(String::new()),
         data if expect_data && data.starts_with("data\n") => Ok(data[5..].into()),
         "" => Err("No response from the Mustela VPN firewall service.".into()),
@@ -128,6 +130,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
     let Some(uid) = owner() else { return Ok(None); };
     let listener = ipc::Listener::bind()?;
     Ok(Some(thread::spawn(move || {
+        let mut recovery = None;
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok(mut stream) => {
@@ -189,6 +192,13 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     }
                     let response = if let Some(message) = request {
                         let result = crate::attempt::scoped(stream.source(), || {
+                            if message == crate::warp::RECOVER {
+                                let renewed = match recovery.take() {
+                                    Some(action) => crate::warp::Recovery::run(action)?,
+                                    None => false,
+                                };
+                                return Ok(if renewed { "data\nrenewed" } else { "data\nunchanged" }.to_owned());
+                            }
                             if message == "warp-enroll" {
                                 return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
                             }
@@ -196,7 +206,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 return crate::wireguard::service_enroll_proton(request.trim()).map(|()| String::from("ok"));
                             }
                             if let Some(request) = message.strip_prefix(crate::wireguard::WINDSCRIBE_ENROLL) {
-                                return crate::wireguard::service_enroll_windscribe(request.trim()).map(|()| String::from("ok"));
+                                return crate::wireguard::service_enroll_windscribe(request.trim());
                             }
                             if message == crate::masque::ENDPOINT_REQUEST {
                                 return crate::masque::endpoint().map(|endpoint| format!("data\n{endpoint}"));
@@ -216,7 +226,14 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                             if message=="riseup-prepare" {
                                 return crate::riseup::service_credentials().map(|()| String::from("ok"));
                             }
-                            tunnel_request(&message).unwrap_or_else(|| crate::kill_switch::apply(&System, &message)).map(|()| String::from("ok"))
+                            if let Some(result) = tunnel_request(&message) {
+                                if message.starts_with("wireguard ") || message.starts_with("masque ") || message.starts_with("masque-layer ") {
+                                    recovery = result.as_ref().err().and_then(|e| crate::warp::Recovery::from_failure(&message, e));
+                                    if recovery.is_some() { return result.map(|_| String::from("ok")).map_err(|e| format!("{}{e}", crate::warp::RETRY)); }
+                                }
+                                return result.map(|_| String::from("ok"));
+                            }
+                            crate::kill_switch::apply(&System, &message).map(|()| String::from("ok"))
                         });
                         let result = result.and_then(|reply| {
                             if matches!(message.as_str(),"lock"|"unlock"|"tor-setup-on"|"tor-setup-off") ||

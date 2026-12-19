@@ -10,9 +10,9 @@
 //!
 //! Creating the account needs one captcha, which the user solves in the
 //! desktop: Mustela asks for Windscribe's text (ASCII art) captcha. A free
-//! account has a monthly data allowance. When it is used up, connecting fails
-//! with `OUT_OF_DATA` and Automatic leaves Windscribe out until it resets.
-//! Mustela never creates another account to get around the allowance.
+//! account's allowance and status come from Windscribe. Managed accounts
+//! can be replaced once during connection setup. Never replace a disabled
+//! account, or interpret a network error as a credential rejection.
 //!
 //! The requests follow Windscribe's open-source clients
 //! (github.com/Windscribe/Desktop-App, github.com/Windscribe/wsnet): the same
@@ -57,6 +57,8 @@ pub(crate) const OUT_OF_DATA: &str = "Windscribe free data is used up";
 pub(crate) const ACCOUNT: &str = "windscribe-account";
 pub(crate) const REGIONS: &str = "windscribe-regions";
 pub(crate) const FASTEST: &str = "windscribe-fastest ";
+const HASH_REJECTED: &str = "Windscribe did not accept this account hash.";
+const SIGNED_OUT: &str = "Windscribe signed this account out.";
 pub(crate) const SIGNUP: &str = "windscribe-signup";
 pub(crate) const LOGIN: &str = "windscribe-login ";
 pub(crate) const CAPTCHA: &str = "windscribe-captcha ";
@@ -131,7 +133,10 @@ fn call(method: http::Method, endpoint: &str, bearer: &str, fields: &[(&str, &st
     ], &body, limit)?;
     let parsed = json::parse_bounded(&reply.body, limit)
         .map_err(|_| format!("Windscribe API returned HTTP {} without a readable reply.", reply.status))?;
-    if let Some(error) = api_error(&parsed) { return Err(error); }
+    if let Some(error) = api_error(&parsed) {
+        if number(&parsed, "errorCode") == Some(701.0) { forget_session(bearer); }
+        return Err(error);
+    }
     match parsed {
         Json::Object(mut map) => map.remove("data").ok_or_else(|| ERR.to_owned()),
         _ => Err(ERR.into()),
@@ -148,11 +153,11 @@ fn api_error(reply: &Json) -> Option<String> {
     let code = number(reply, "errorCode")?;
     let detail: String = text(reply, "errorMessage").chars().filter(|c| !c.is_control()).take(200).collect();
     Some(match code as i64 {
-        701 => {
-            forget_session();
-            "Windscribe signed this account out. Sign in again with your account hash on the VPN page.".into()
-        }
-        702 | 502 => "Windscribe did not accept this account hash. Check it and try again.".into(),
+        1310 => PSK_FAILED.into(),
+        1313 => KEY_LIMIT.into(),
+        _ if key_error(&detail) && !matches!(code as i64, 502 | 701..=708 | 1340 | 1341) => KEY_REJECTED.into(),
+        701 => SIGNED_OUT.into(),
+        702 | 502 => HASH_REJECTED.into(),
         703 | 706 => format!("Windscribe disabled this account: {detail}"),
         707 => "Windscribe is limiting sign-ins from this address. Try again in a few minutes.".into(),
         708 => "The captcha expired. Try again.".into(),
@@ -177,47 +182,93 @@ fn new_hash() -> Result<String, String> {
 }
 
 /// The saved account: its hash and, while signed in, the session token.
-struct Account { hash: String, session: String }
+#[derive(PartialEq)]
+struct Account { hash: String, session: String, daily_since: Option<u64> }
+
+// Serialize account changes with enrollment. Background comparisons only
+// read the cache and never initiate a signup.
+static AUTH: Mutex<()> = Mutex::new(());
+
+fn now() -> Result<u64, String> {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs()).map_err(|_| "Check the system clock before using Windscribe.".into())
+}
+
+fn due(account: &Account, status: &Status, time: u64) -> bool {
+    matches!(status.state, 1 | 2) && !status.premium && status.max > 0.0
+        && account.daily_since.is_some_and(|start| status.out_of_data() || time.saturating_sub(start) >= 86_400)
+}
+
+fn rejected_hash(account: &Account, error: &str) -> bool {
+    account.daily_since.is_some() && error == HASH_REJECTED
+}
 
 fn load_account() -> Option<Account> {
     let text = fs::read_to_string(directory().join("account")).ok()?;
+    parse_account(&text)
+}
+
+fn parse_account(text: &str) -> Option<Account> {
     let mut lines = text.lines();
     let hash = lines.next()?.trim().to_owned();
     let session = lines.next().unwrap_or("").trim().to_owned();
     let session_ok = session.bytes().all(|b| b.is_ascii_graphic()) && session.len() <= 512;
-    (valid_hash(&hash) && session_ok).then_some(Account { hash, session })
+    // Legacy and manually imported hashes are persistent by default.
+    let daily_since = lines.next().and_then(|line| line.strip_prefix("daily ")).and_then(|s| s.parse().ok());
+    (valid_hash(&hash) && session_ok).then_some(Account { hash, session, daily_since })
 }
 
 fn save_account(account: &Account) -> Result<(), String> {
-    crate::user::write_private(&directory().join("account"), format!("{}\n{}\n", account.hash, account.session).as_bytes())
+    let daily = account.daily_since.map(|t| format!("daily {t}\n")).unwrap_or_default();
+    crate::user::write_private(&directory().join("account"), format!("{}\n{}\n{daily}", account.hash, account.session).as_bytes())
 }
 
 /// Drops the session but keeps the hash, so signing in again needs no typing.
-fn forget_session() {
-    if let Some(account) = load_account() {
-        let _ = save_account(&Account { hash: account.hash, session: String::new() });
-    }
+fn forget_session(bearer: &str) {
+    let Some(mut account) = load_account().filter(|a| !bearer.is_empty() && a.session == bearer) else { return };
+    account.session.clear();
+    let _ = save_account(&account);
     if let Ok(mut status) = STATUS.lock() { *status = None; }
 }
 
 /// A sign-in or sign-up waiting for the user to solve its captcha.
-struct Pending { signup: bool, hash: String, token: String, at: Instant }
+struct Pending { rejected: bool, previous: Option<Account>, signup: bool, hash: String, token: String, at: Instant }
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 /// `windscribe-signup`: makes a new hashed account. Replies with the captcha
 /// to solve, or, when Windscribe asks for none, with the finished account.
-pub(crate) fn signup() -> Result<String, String> { begin(true, &new_hash()?) }
+pub(crate) fn signup() -> Result<String, String> {
+    let _lock = AUTH.lock().map_err(|_| ERR)?;
+    if load_account().is_some() { return Err("A Windscribe account is already saved.".into()); }
+    begin(true, &new_hash()?, false)
+}
 
 /// `windscribe-login <hash>`: signs in with an existing account hash, or with
 /// the saved one when `hash` is empty.
 pub(crate) fn login(hash: &str) -> Result<String, String> {
+    let _lock = AUTH.lock().map_err(|_| ERR)?;
     let hash = if hash.is_empty() { load_account().map(|account| account.hash).ok_or("Enter your Windscribe account hash.")? }
         else { hash.to_ascii_lowercase() };
     if !valid_hash(&hash) { return Err("A Windscribe account hash is 0x followed by 32 letters and digits (0-9, a-f).".into()); }
-    begin(false, &hash)
+    authenticate(&hash)
 }
 
-fn begin(signup: bool, hash: &str) -> Result<String, String> {
+fn authenticate(hash: &str) -> Result<String, String> {
+    let result = begin(false, hash, false);
+    recover_login(hash, result)
+}
+
+fn recover_login(hash: &str, result: Result<String, String>) -> Result<String, String> {
+    match result {
+        Err(error) if load_account().is_some_and(|a| a.hash == hash && rejected_hash(&a, &error)) =>
+            begin(true, &new_hash()?, true),
+        other => other,
+    }
+}
+
+fn begin(signup: bool, hash: &str, rejected: bool) -> Result<String, String> {
+    *PENDING.lock().map_err(|_| ERR)? = None;
+    let previous = load_account();
     let endpoint = if signup { "AuthToken/signup" } else { "AuthToken/login" };
     let data = call(http::Method::POST, endpoint, "", &[("username", hash), ("captcha_type", "ascii")], crate::control_http::LIMIT)?;
     let token = text(&data, "token");
@@ -228,9 +279,9 @@ fn begin(signup: bool, hash: &str) -> Result<String, String> {
         return Err("Windscribe asked for a picture captcha, which Mustela VPN cannot show. Try again in a few minutes.".into());
     }
     if let Ok(mut pending) = PENDING.lock() {
-        *pending = Some(Pending { signup, hash: hash.to_owned(), token: token.to_owned(), at: Instant::now() });
+        *pending = Some(Pending { rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned(), at: Instant::now() });
     }
-    Ok(object(&[("captcha", quote(art))]))
+    Ok(object(&[("captcha", quote(art)), ("signup", signup.to_string())]))
 }
 
 /// `windscribe-captcha <solution>`: finishes the waiting sign-in or sign-up.
@@ -239,10 +290,19 @@ pub(crate) fn solve(solution: &str) -> Result<String, String> {
     if solution.is_empty() || solution.len() > 64 || solution.chars().any(char::is_control) {
         return Err("Type the characters shown in the captcha.".into());
     }
+    let _lock = AUTH.lock().map_err(|_| ERR)?;
     let pending = PENDING.lock().ok().and_then(|mut pending| pending.take())
         .filter(|pending| pending.at.elapsed() < Duration::from_secs(600))
         .ok_or("The captcha expired. Try again.")?;
-    finish(pending.signup, &pending.hash, &pending.token, solution)
+    if pending.previous != load_account() { return Err("The Windscribe account changed. Connect again.".into()); }
+    if pending.signup && !pending.rejected && pending.previous.is_some() {
+        let account = signed_in()?;
+        if !due(&account, &status(&account, true)?, now()?) {
+            return Err("Windscribe account rotation is no longer due.".into());
+        }
+    }
+    let result = finish(pending.signup, &pending.hash, &pending.token, solution);
+    if pending.signup { result } else { recover_login(&pending.hash, result) }
 }
 
 /// Sends the account and the signed captcha token, and saves the session.
@@ -258,16 +318,26 @@ fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<Strin
     let data = call(http::Method::POST, if signup { "Users" } else { "Session" }, "", &fields, crate::control_http::LIMIT)?;
     let session = text(&data, "session_auth_hash");
     if session.is_empty() || session.len() > 512 || !session.bytes().all(|b| b.is_ascii_graphic()) { return Err(ERR.into()); }
-    save_account(&Account { hash: hash.to_owned(), session: session.to_owned() })?;
+    let previous = load_account();
+    let same = previous.as_ref().filter(|a| a.hash == hash);
+    let daily_since = if number(&data, "is_premium") == Some(1.0) { None }
+        else if signup { Some(now()?) } else { same.and_then(|a| a.daily_since) };
+    save_account(&Account { hash: hash.to_owned(), session: session.to_owned(), daily_since })?;
+    if same.is_none() {
+        // No previous key, registration or server cache follows a new hash.
+        for file in ["wireguard-key", "wireguard-config"] { let _ = fs::remove_file(directory().join(file)); }
+        if let Ok(mut list) = LIST.lock() { *list = None; }
+        if let Ok(mut last) = LAST_PICK.lock() { *last = None; }
+        if let Ok(mut failed) = FAILED.lock() { failed.clear(); }
+    }
     if let Ok(mut status) = STATUS.lock() { *status = parse_status(&data).map(|status| (status, Instant::now())); }
-    let mut reply = vec![("done", "true".to_owned())];
-    // The new hash is shown once, so the user can keep it for other devices.
-    if signup { reply.push(("hash", quote(hash))); }
-    Ok(object(&reply))
+    Ok(object(&[("done", "true".into()), ("rotated", signup.to_string())]))
 }
 
 /// `windscribe-forget`: signs out and removes the saved account and key.
 pub(crate) fn forget() -> Result<String, String> {
+    let _lock = AUTH.lock().map_err(|_| ERR)?;
+    *PENDING.lock().map_err(|_| ERR)? = None;
     if let Some(account) = load_account().filter(|account| !account.session.is_empty()) {
         // Best effort: the session ends on Windscribe's side too.
         let _ = call(http::Method::DELETE, "Session", &account.session, &[], crate::control_http::LIMIT);
@@ -304,7 +374,7 @@ fn parse_status(data: &Json) -> Option<Status> {
     let last_reset: String = text(data, "last_reset").chars().take(10).collect();
     Some(Status {
         state: number(data, "status")? as i64,
-        premium: number(data, "is_premium") == Some(1.0),
+        premium: number(data, "is_premium")? != 0.0,
         used: number(data, "traffic_used")?.max(0.0),
         max: number(data, "traffic_max")?,
         last_reset: if last_reset.len() == 10 && last_reset.bytes().all(|b| b.is_ascii_digit() || b == b'-') { last_reset } else { String::new() },
@@ -322,6 +392,10 @@ fn status(account: &Account, fresh: bool) -> Result<Status, String> {
     }
     let data = call(http::Method::GET, "Session", &account.session, &[], crate::control_http::LIMIT)?;
     let status = parse_status(&data).ok_or(ERR)?;
+    // Preserve an upgraded account even if a later sign-in fails.
+    if status.premium && account.daily_since.is_some() {
+        save_account(&Account { hash: account.hash.clone(), session: account.session.clone(), daily_since: None })?;
+    }
     if let Ok(mut cached) = STATUS.lock() { *cached = Some((status.clone(), Instant::now())); }
     Ok(status)
 }
@@ -353,9 +427,10 @@ fn blocked(status: &Status) -> Option<String> {
 /// `windscribe-account`: whether an account is saved, whether it is signed
 /// in, and its data use, as JSON for the desktop.
 pub(crate) fn account_summary() -> Result<String, String> {
+    let _lock = AUTH.lock().map_err(|_| ERR)?;
     let Some(account) = load_account() else { return Ok(object(&[("account", "false".into())])) };
     let hint = format!("{}…{}", &account.hash[..6], &account.hash[30..]);
-    let mut fields = vec![("account", "true".to_owned()), ("hint", quote(&hint))];
+    let mut fields = vec![("account", "true".to_owned()), ("hint", quote(&hint)), ("daily", account.daily_since.is_some().to_string())];
     if account.session.is_empty() {
         fields.push(("signed_in", "false".into()));
         return Ok(object(&fields));
@@ -366,9 +441,14 @@ pub(crate) fn account_summary() -> Result<String, String> {
                 ("signed_in", "true".to_owned()), ("premium", status.premium.to_string()),
                 ("used", format!("{:.0}", status.used)), ("max", format!("{:.0}", status.max)),
                 ("out_of_data", status.out_of_data().to_string()),
+                ("replace", (status.out_of_data() && due(&account, &status, now()?)).to_string()),
                 ("reset", quote(&reset_date(&status.last_reset).unwrap_or_default())),
             ]);
             if let Some(reason) = blocked(&status) { fields.push(("blocked", quote(&reason))); }
+        }
+        Err(error) if rejected_hash(&account, &error) => {
+            fields.push(("signed_in", "true".into()));
+            fields.push(("replace", "true".into()));
         }
         // Signed out on Windscribe's side: `api_error` already dropped the session.
         Err(_) if load_account().is_some_and(|account| account.session.is_empty()) => fields.push(("signed_in", "false".into())),
@@ -379,8 +459,8 @@ pub(crate) fn account_summary() -> Result<String, String> {
 
 /// The signed-in account, or why there is none.
 fn signed_in() -> Result<Account, String> {
-    let account = load_account().ok_or("Create a Windscribe account, or add your account hash, on the VPN page first.")?;
-    if account.session.is_empty() { return Err("Sign in to Windscribe again on the VPN page.".into()); }
+    let account = load_account().ok_or("Connect to Windscribe to set up an account.")?;
+    if account.session.is_empty() { return Err("Reconnect to Windscribe to sign in again.".into()); }
     Ok(account)
 }
 
@@ -505,6 +585,7 @@ fn timing(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
 
 /// `windscribe-regions`: the countries the account's servers are in.
 pub(crate) fn regions() -> Result<String, String> {
+    let _lock = AUTH.lock().map_err(|_| ERR)?;
     let Ok(account) = signed_in() else { return Ok(object(&[("ok", "true".into()), ("regions", "[]".into())])) };
     let list = server_list(&account, false)?;
     let mut countries: Vec<String> = list.iter().map(|server| server.country.clone()).collect();
@@ -528,7 +609,7 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     // Data use and the list come from the last connect or page visit; without
     // them, fetch both in the background for the next comparison.
     let (Some(status), Some(list)) = (cached_status(), cached_list()) else { warm(account); return none() };
-    if blocked(&status).is_some() { return none(); }
+    if blocked(&status).is_some() && !due(&account, &status, now()?) { return none(); }
     let servers = candidates(&list, region);
     let Some(best) = crate::fastest::best(&timing(&servers), probe) else { return none() };
     let server = &servers[best.index];
@@ -545,8 +626,12 @@ fn warm(account: Account) {
     static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if crate::kill_switch::armed() || WARMING.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
     std::thread::spawn(move || {
-        if let Err(error) = status(&account, false).and_then(|_| server_list(&account, false)) {
-            eprintln!("Mustela VPN Windscribe: background refresh failed: {error}");
+        if let Ok(_lock) = AUTH.lock() {
+            if load_account().as_ref() == Some(&account) {
+                if let Err(error) = status(&account, false).and_then(|_| server_list(&account, false)) {
+                    eprintln!("Mustela VPN Windscribe: background refresh failed: {error}");
+                }
+            }
         }
         WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
@@ -554,26 +639,50 @@ fn warm(account: Account) {
 
 // ----- WireGuard -----
 
-/// The account's WireGuard key, made once and kept: Windscribe limits how
-/// many keys an account registers.
-fn key_pair() -> Result<(String, String), String> {
+/// The account survives key rotation. Only commit a candidate key after
+/// Windscribe has registered it and the addresses form a usable profile.
+fn saved_key(account: &Account) -> Option<[u8; 32]> {
     let path = directory().join("wireguard-key");
-    let saved = fs::read_to_string(&path).ok().and_then(|text| STANDARD.decode(text.trim()).ok())
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
-    let secret = match saved {
-        Some(secret) => secret,
-        None => {
-            let mut secret = [0u8; 32];
-            crate::sys::random(&mut secret).map_err(|error| format!("Could not make a WireGuard key: {error}"))?;
-            secret[0] &= 248;
-            secret[31] = (secret[31] & 127) | 64;
-            crate::user::write_private(&path, STANDARD.encode(secret).as_bytes())?;
-            let _ = fs::remove_file(directory().join("wireguard-config"));
-            secret
+    if !crate::wireguard::key_current(&path) { return None; }
+    let stored = fs::read_to_string(path).ok()?;
+    let mut lines = stored.lines();
+    let key = lines.next()?;
+    // Bind the key to its owner even across a crash between file writes.
+    match lines.next() {
+        Some(owner) if owner != STANDARD.encode(Sha256::digest(account.hash.as_bytes())) => return None,
+        None if account.daily_since.is_some() => return None,
+        _ => {}
+    }
+    STANDARD.decode(key).ok()?.try_into().ok()
+}
+
+fn new_key() -> Result<[u8; 32], String> {
+    let mut secret = [0u8; 32];
+    crate::sys::random(&mut secret).map_err(|error| format!("Could not make a WireGuard key: {error}"))?;
+    secret[0] &= 248;
+    secret[31] = (secret[31] & 127) | 64;
+    Ok(secret)
+}
+
+const KEY_LIMIT: &str = "Windscribe has no available WireGuard key slots.";
+const KEY_REJECTED: &str = "Windscribe rejected the WireGuard public key.";
+const PSK_FAILED: &str = "Windscribe could not generate the preshared key.";
+
+fn key_error(detail: &str) -> bool {
+    let detail = detail.to_ascii_lowercase();
+    ["public key", "public_key", "pubkey"].iter().any(|field| detail.contains(*field))
+        && ["invalid", "revoked", "rejected", "not found", "expired"].iter().any(|word| detail.contains(*word))
+}
+
+fn with_key<T>(saved: Option<[u8; 32]>, mut setup: impl FnMut([u8; 32], bool) -> Result<T, String>) -> Result<T, String> {
+    if let Some(key) = saved {
+        match setup(key, false) {
+            Err(error) if error == KEY_REJECTED => {}
+            result => return result,
         }
-    };
-    let public = MontgomeryPoint::mul_base_clamped(secret).to_bytes();
-    Ok((STANDARD.encode(secret), STANDARD.encode(public)))
+    }
+    crate::attempt::check()?;
+    setup(new_key()?, true)
 }
 
 /// What `WgConfigs/init` gives a key: the preshared key and the client's
@@ -583,7 +692,7 @@ struct Registration { preshared: String, cidr4: String, cidr6: String }
 
 /// Registers the key with the account, or reuses the registration saved
 /// within the last day unless `fresh`.
-fn register(account: &Account, public: &str, fresh: bool) -> Result<Registration, String> {
+fn register(account: &Account, public: &str, fresh: bool, replace: bool) -> Result<Registration, String> {
     let path = directory().join("wireguard-config");
     let young = fs::metadata(&path).and_then(|meta| meta.modified()).ok()
         .and_then(|at| at.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86_400));
@@ -596,12 +705,13 @@ fn register(account: &Account, public: &str, fresh: bool) -> Result<Registration
     }
     let attempt = |force: bool| call(http::Method::POST, "WgConfigs/init", &account.session,
         &[("wg_pubkey", public), ("force_init", if force { "1" } else { "" })], crate::control_http::LIMIT);
-    let data = match attempt(false) {
-        Ok(data) => data,
-        // 1310: try again. 1313: the account has too many keys, so replace the oldest.
-        Err(error) if error.contains("1310") => attempt(false)?,
-        Err(error) if error.contains("1313") || error.to_ascii_lowercase().contains("key limit") => attempt(true)?,
-        Err(error) => return Err(error),
+    let first = match attempt(false) {
+        Err(error) if error == PSK_FAILED => attempt(false),
+        result => result,
+    };
+    let data = match first {
+        Err(error) if error == KEY_LIMIT && replace => attempt(true)?,
+        result => result?,
     };
     let config = data.get("config").ok_or(ERR)?;
     let preshared = text(config, "PresharedKey");
@@ -654,11 +764,18 @@ fn profile(secret: &str, public: &str, registration: &Registration, server: &Ser
         server.public, registration.preshared, server.endpoint))
 }
 
+pub(crate) enum Enrollment { Profile(String), Rotation(String) }
+
 /// A WireGuard profile for the signed-in account on the fastest free server
 /// in `region` ("auto" for any). `another` skips the server handed out last.
-pub(crate) fn enroll(region: &str, another: bool) -> Result<String, String> {
+pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, reauthenticated: bool) -> Result<Enrollment, String> {
+    let _lock = AUTH.lock().map_err(|_| ERR)?;
     if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
-    let account = signed_in()?;
+    let account = load_account().ok_or("No Windscribe account is saved.")?;
+    if account.session.is_empty() && !resume && !reauthenticated {
+        return authenticate(&account.hash).map(Enrollment::Rotation);
+    }
+    if account.session.is_empty() { return Err(SIGNED_OUT.into()); }
     if another {
         if let Some(last) = LAST_PICK.lock().ok().and_then(|mut last| last.take()) {
             if let Ok(mut failed) = FAILED.lock() {
@@ -668,7 +785,17 @@ pub(crate) fn enroll(region: &str, another: bool) -> Result<String, String> {
         }
     }
     let start = Instant::now();
-    let status = status(&account, true)?;
+    let status = match status(&account, true) {
+        Err(error) if !resume && rejected_hash(&account, &error) =>
+            return begin(true, &new_hash()?, true).map(Enrollment::Rotation),
+        Err(error) if !resume && !reauthenticated && error == SIGNED_OUT =>
+            return authenticate(&account.hash).map(Enrollment::Rotation),
+        result => result?,
+    };
+    if !resume && due(&account, &status, now()?) {
+        crate::attempt::check()?;
+        return begin(true, &new_hash()?, false).map(Enrollment::Rotation);
+    }
     if let Some(reason) = blocked(&status) { return Err(reason); }
     let list = server_list(&account, false)?;
     let mut servers = candidates(&list, region);
@@ -682,16 +809,66 @@ pub(crate) fn enroll(region: &str, another: bool) -> Result<String, String> {
     crate::diagnostic("INFO", &format!("Windscribe chose {} ({}, load {:.0}%{}).", server.host, server.country.to_ascii_uppercase(),
         server.load, time.map_or_else(|| ", not timed".to_owned(), |t| format!(", {} ms", t.as_millis()))));
     if let Ok(mut last) = LAST_PICK.lock() { *last = Some(server.host.clone()); }
-    let (secret, public) = key_pair()?;
-    let registration = register(&account, &public, another)?;
-    let config = profile(&secret, &public, &registration, &server)?;
+    let config = with_key(saved_key(&account), |key, new| {
+        let public = STANDARD.encode(MontgomeryPoint::mul_base_clamped(key).to_bytes());
+        let secret = STANDARD.encode(key);
+        let registration = register(&account, &public, new || another || replace, replace)?;
+        let config = profile(&secret, &public, &registration, &server)?;
+        if new {
+            crate::attempt::check()?;
+            let owner = STANDARD.encode(Sha256::digest(account.hash.as_bytes()));
+            crate::user::write_private(&directory().join("wireguard-key"), format!("{secret}\n{owner}\n").as_bytes())?;
+        }
+        Ok(config)
+    })?;
     crate::timing("Windscribe setup", start);
-    Ok(config)
+    Ok(Enrollment::Profile(config))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_key_is_replaced_once_without_rotating_on_account_errors() {
+        assert!(key_error("WireGuard public key revoked"));
+        assert!(!key_error("Invalid session"));
+        let mut calls = Vec::new();
+        let result: Result<(), String> = with_key(Some([1; 32]), |_, new| {
+            calls.push(new);
+            Err(KEY_REJECTED.into())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, vec![false, true]);
+        for error in [KEY_LIMIT, PSK_FAILED, "timeout", "disabled account", OUT_OF_DATA] {
+            let result: Result<(), String> = with_key(Some([1; 32]), |_, new| {
+                assert!(!new);
+                Err(error.into())
+            });
+            assert_eq!(result.unwrap_err(), error);
+        }
+    }
+
+    #[test]
+    fn rotation_requires_a_managed_free_account_and_a_specific_trigger() {
+        let legacy = "0x0123456789abcdef0123456789abcdef\nsession\n";
+        let free = Status { state: 1, premium: false, used: 1.0, max: 2.0, last_reset: String::new() };
+        assert!(!due(&parse_account(legacy).unwrap(), &free, 100_000));
+        let account = parse_account(&format!("{legacy}daily 100\n")).unwrap();
+        assert!(!due(&account, &free, 99));
+        assert!(!due(&account, &free, 86_499));
+        assert!(due(&account, &free, 86_500));
+        assert!(!due(&account, &Status { premium: true, ..free.clone() }, 90_000));
+        assert!(!due(&account, &Status { state: 3, ..free.clone() }, 90_000));
+        assert!(due(&account, &Status { used: 2.0, ..free.clone() }, 101));
+        assert!(due(&account, &Status { state: 2, ..free.clone() }, 101));
+        assert!(!due(&parse_account(legacy).unwrap(), &Status { state: 2, ..free }, 101));
+        assert!(rejected_hash(&account, HASH_REJECTED));
+        assert!(!rejected_hash(&parse_account(legacy).unwrap(), HASH_REJECTED));
+        for error in [SIGNED_OUT, "timeout", "disabled", "rate limited", KEY_REJECTED] {
+            assert!(!rejected_hash(&account, error));
+        }
+    }
 
     #[test]
     fn hashes_match_the_apps_format() {

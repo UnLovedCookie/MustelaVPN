@@ -617,7 +617,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
         "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner, arg1, arg2).map(|s|success(&s))),
-        "windscribe_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_windscribe(runner, arg1, arg2).map(|s|success(&s))),
+        "windscribe_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_windscribe(runner, arg1, arg2).map(|s|with_ok(&s))),
         // The hashed account and its session live in the service's state.
         "windscribe_account" => crate::control::read_service_data(windscribe::ACCOUNT).map(|data| with_ok(&data)),
         "windscribe_regions" => crate::control::read_service_data(windscribe::REGIONS),
@@ -631,7 +631,10 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
             .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
         "connect" => {
             let was_idle = openvpn::active().is_none() && gota::active().is_none() && masque::active().is_none() && !masque::layered();
-            let result = attempt::scoped(attempt::DESKTOP, || change(runner, true, arg1, arg2));
+            let result = attempt::scoped(attempt::DESKTOP, || warp::connect(
+                || change(runner, true, arg1, arg2),
+                || control::read_service_data(warp::RECOVER),
+            ));
             if was_idle && attempt::scoped(attempt::DESKTOP, attempt::cancelled) {
                 let started = match arg1 {
                     "riseup" | "vpngate" => openvpn::active().is_some() || openvpn::provider().is_some() || layer::layered(),

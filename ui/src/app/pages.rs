@@ -245,8 +245,8 @@ impl App {
             ("riseup", "Riseup VPN", &["Open Source", "No Logs"], ""),
             ("warp", "Cloudflare WARP", &["Closed Source", "Minimal Logs"], ""),
             ("proton", "Proton VPN", &["Open Source", "No Logs"], ""),
-            ("windscribe", "Windscribe", &["Open Source", "No Logs", "2 GB Free"],
-                "Windscribe with an anonymous hashed account: Mustela VPN creates it for you, and you solve one captcha. The free plan includes 2 GB a month."),
+            ("windscribe", "Windscribe", &["Open Source", "No Logs"],
+                "Mustela manages a free hashed account and replaces it after 24 hours, when the data allowance runs out, or if Windscribe rejects the hash. Windscribe may request a captcha."),
             ("vpngate", "VPN Gate", &["Keeps logs for 3 Months"], VPNGATE_WARNING),
         ];
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
@@ -307,7 +307,6 @@ impl App {
                     view.providers_enabled && regions.len() > 1, "Countries your Windscribe account's servers are in. Automatic picks the fastest server anywhere.") {
                     self.set_windscribe_region(index);
                 }
-                self.windscribe_row(ui, panel, &mut y, view);
                 self.route_row(ui, panel, &mut y, view, "Through Warp MASQUE, Windscribe sees Cloudflare's address instead of yours.");
             }
             _ => {
@@ -323,40 +322,6 @@ impl App {
                 self.route_row(ui, panel, &mut y, view, "Through Warp MASQUE, Proton sees Cloudflare's address instead of yours. For Proton Stealth, choose Stealth as the VPN protocol.");
             }
         }
-    }
-
-    /// Windscribe's "Account" row: data use on the left of a button that
-    /// creates the account, signs in again, or (right-click) uses another
-    /// hash or removes the account.
-    pub(super) fn windscribe_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View) {
-        let palette = self.palette;
-        let tip = self.windscribe_tip();
-        self.row_label(ui, panel.min.x, *y + 16.0, "Account", &tip);
-        let account = flag(&self.windscribe, "account");
-        let signed_in = flag(&self.windscribe, "signed_in");
-        let label = if !account { "Create" } else if !signed_in { "Sign in" } else { "Remove" };
-        let width = widgets::button_width(ui, label);
-        let rect = self.place(Rect::from_min_size(pos2(panel.max.x - width, *y + 1.0), vec2(width, 30.0)), "button");
-        let enabled = view.providers_enabled && !self.windscribe_busy && !self.windscribe.is_empty();
-        let response = widgets::button(ui, rect.min, Id::unique("windscribe-account"), label, enabled, &palette).on_hover_text(&tip);
-        if response.clicked() && enabled {
-            match label {
-                "Create" => { self.windscribe_offered = true; self.create_windscribe_account(false); }
-                "Sign in" => self.windscribe_sign_in(String::new(), false),
-                _ => self.forget_windscribe(),
-            }
-        }
-        let mut use_hash = false;
-        response.context_menu(|ui| {
-            if ui.add_enabled(enabled, egui::Button::new("Use an existing account hash…")).clicked() { use_hash = true; ui.close(); }
-        });
-        if use_hash { self.ask_windscribe_hash(); }
-        let summary = self.windscribe_summary();
-        let color = if flag(&self.windscribe, "out_of_data") { theme::PROFILE_NOTICE } else { palette.muted };
-        let text = widgets::label(ui, pos2(rect.min.x - 10.0, *y + 16.0), Align2::RIGHT_CENTER, &summary, theme::regular(theme::REGULAR), color, 1.0);
-        self.place(text, "label");
-        widgets::tip(ui, text, Id::unique("windscribe-summary"), &tip);
-        *y += 32.0 + 6.0;
     }
 
     pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
