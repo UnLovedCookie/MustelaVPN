@@ -88,11 +88,7 @@ impl App {
         let Some(bench) = &mut self.benchmark else { return };
         let Some((provider, protocol)) = bench.current else { return };
         bench.step = BenchStep::Measuring;
-        self.background(move || {
-            // Let the tunnel's DNS settle first.
-            std::thread::sleep(Duration::from_secs(2));
-            invoke("protocol_benchmark", provider, protocol)
-        }, |app, reply| app.benchmark_measured(reply));
+        self.background(move || invoke("protocol_benchmark", provider, protocol), |app, reply| app.benchmark_measured(reply));
     }
 
     fn benchmark_measured(&mut self, reply: Object) {
