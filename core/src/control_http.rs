@@ -204,6 +204,18 @@ async fn connect_ipv4(address: std::net::Ipv4Addr, port: u16, guarded: bool) -> 
     socket.connect((address, port).into()).await
 }
 
+async fn connect_pinned(host: &str, addresses: &[std::net::Ipv4Addr]) -> Result<TcpStream, String> {
+    let mut last = format!("No address to reach {host}.");
+    for address in addresses {
+        match tokio::time::timeout(Duration::from_secs(4), connect_ipv4(*address, 443, false)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => last = format!("Could not reach {host}: {error}"),
+            Err(_) => last = format!("Could not reach {host}: timed out"),
+        }
+    }
+    Err(last)
+}
+
 async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> {
     direct_connect_port(host, 443, guarded).await
 }
@@ -254,10 +266,61 @@ pub(crate) fn github_host(host: &str) -> bool {
 /// Hosts that refuse Tor exit relays, which always connect directly, even
 /// with the Tor setting on: GitHub (update checks and release downloads) and
 /// Windscribe's API, whose edge closes connections from Tor exits during the
-/// TLS handshake. Windscribe learns nothing new from this: the tunnel it is
-/// setting up connects from the same address moments later.
+/// TLS handshake. Windscribe's account calls go through an entry layer
+/// instead (`windscribe::routed`).
 pub(crate) fn refuses_tor(host: &str) -> bool {
     github_host(host) || host == crate::windscribe::HOST
+}
+
+thread_local! {
+    /// Addresses the current thread's setup requests must connect to instead of
+    /// looking their host up (see `pinned`).
+    static PIN: std::cell::RefCell<Option<(String, Vec<std::net::Ipv4Addr>)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `work` with every setup request to `host` made on this thread
+/// connecting only to `addresses`. A route into an entry layer is by address,
+/// so a request that looked its host up again could be given another address
+/// and go around the layer.
+pub(crate) fn pinned<T>(host: &str, addresses: &[std::net::Ipv4Addr], work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(String, Vec<std::net::Ipv4Addr>)>);
+    impl Drop for Restore { fn drop(&mut self) { PIN.with(|pin| *pin.borrow_mut() = self.0.take()); } }
+    let _restore = Restore(PIN.with(|pin| pin.borrow_mut().replace((host.to_owned(), addresses.to_vec()))));
+    work()
+}
+
+fn pin_for(host: &str) -> Option<Vec<std::net::Ipv4Addr>> {
+    PIN.with(|pin| pin.borrow().as_ref().filter(|(pinned, _)| pinned == host).map(|(_, addresses)| addresses.clone()))
+}
+
+/// The IPv4 addresses of `host`, asked of Cloudflare's DNS over HTTPS through
+/// the usual setup route (Tor when the setting is on), so the lookup does not
+/// go to the network's own resolver.
+pub(crate) fn resolve_ipv4(host: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
+    if host.is_empty() || !host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-') {
+        return Err("Invalid host name.".into());
+    }
+    let reply = request("cloudflare-dns.com", &format!("/dns-query?name={host}&type=A"), Method::GET,
+        &[("accept", "application/dns-json")], "")?;
+    if reply.status != 200 { return Err(format!("The setup resolver returned HTTP {}.", reply.status)); }
+    let addresses = answers(&reply.body)?;
+    if addresses.is_empty() { return Err(format!("The setup resolver found no address for {host}.")); }
+    Ok(addresses)
+}
+
+fn answers(body: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
+    let data = crate::json::parse(body)?;
+    if !matches!(data.get("Status"), Some(crate::json::Json::Number(code)) if *code == 0.0) {
+        return Err("The setup resolver could not resolve the host.".into());
+    }
+    let mut found = Vec::new();
+    for answer in data.get("Answer").and_then(crate::json::Json::array).unwrap_or_default() {
+        if !matches!(answer.get("type"), Some(crate::json::Json::Number(kind)) if *kind == 1.0) { continue; }
+        let Some(address) = answer.get("data").and_then(crate::json::Json::text)
+            .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
+        if crate::riseup::public_ipv4(address) && !found.contains(&address) { found.push(address); }
+    }
+    Ok(found)
 }
 
 /// With the Tor setting on, everything the app fetches itself (provider
@@ -334,14 +397,18 @@ where
     S: FnOnce(Box<dyn Io>) -> F,
     F: Future<Output = Result<Reply, String>>,
 {
+    let pinned = pin_for(host);
     crate::kill_switch::with_control_https(host, |route| {
-        let use_tor = uses_tor(route, host);
+        // A pinned address is never reached over Tor: it is an entry layer's.
+        let use_tor = pinned.is_none() && uses_tor(route, host);
         let deadline = if use_tor {
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             40
         } else { 10 };
         wait(Duration::from_secs(deadline), async {
-            let stream: Box<dyn Io> = if use_tor {
+            let stream: Box<dyn Io> = if let Some(addresses) = &pinned {
+                Box::new(connect_pinned(host, addresses).await?)
+            } else if use_tor {
                 Box::new(crate::tor_setup::connect(host).await?)
             } else {
                 Box::new(direct_connect(host, matches!(route, SetupRoute::Direct)).await
@@ -475,6 +542,25 @@ pub(crate) fn control_get(resource: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn resolver_answers_keep_public_ipv4_addresses_once() {
+        let body = r#"{"Status":0,"Answer":[{"type":5,"data":"alias."},{"type":1,"data":"104.18.1.1"},{"type":1,"data":"104.18.1.1"},{"type":1,"data":"10.0.0.1"},{"type":1,"data":"104.18.1.2"}]}"#;
+        assert_eq!(super::answers(body).unwrap(), vec!["104.18.1.1".parse::<std::net::Ipv4Addr>().unwrap(), "104.18.1.2".parse().unwrap()]);
+        assert!(super::answers(r#"{"Status":3}"#).is_err());
+    }
+
+    #[test]
+    fn a_pin_applies_to_its_host_on_its_thread_only_and_is_restored() {
+        let address: std::net::Ipv4Addr = "104.18.1.1".parse().unwrap();
+        assert!(super::pin_for("api.windscribe.com").is_none());
+        super::pinned("api.windscribe.com", &[address], || {
+            assert_eq!(super::pin_for("api.windscribe.com"), Some(vec![address]));
+            assert!(super::pin_for("example.com").is_none());
+            assert!(std::thread::spawn(|| super::pin_for("api.windscribe.com")).join().unwrap().is_none());
+        });
+        assert!(super::pin_for("api.windscribe.com").is_none());
+    }
+
     #[test]
     fn github_requests_never_use_tor() {
         for host in ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"] {
