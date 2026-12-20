@@ -25,6 +25,13 @@ fn fetch_directory() -> Result<String, String> { crate::control_http::control_ge
 /// Riseup's gateway directory, cached as on the desktop (riseup_state.rs).
 fn directory() -> Result<String, String> { riseup_state::directory(&fetch_directory, fetch_directory) }
 
+/// Automatic's view of Riseup (core/src/auto.rs): its fastest gateway and its countries.
+pub(crate) fn fastest(country: &str, protocol: &str, probe: bool)
+    -> Result<Option<(crate::fastest::Best, String, String, SocketAddr)>, String> {
+    riseup_state::fastest(&directory()?, country, protocol, probe)
+}
+pub(crate) fn countries() -> Result<Vec<String>, String> { riseup_state::countries(&directory()?) }
+
 pub(crate) fn regions(protocol: &str) -> Result<String, String> {
     if !matches!(protocol, "udp" | "tcp") { return Err("Unknown Riseup protocol.".into()); }
     riseup_state::regions(&directory()?, protocol)

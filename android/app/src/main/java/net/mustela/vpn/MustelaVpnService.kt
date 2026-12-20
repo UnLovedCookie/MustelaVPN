@@ -427,6 +427,12 @@ class MustelaVpnService : VpnService() {
     private var underlying: Network? = null
     private var watching = false
 
+    private fun networkId(network: Network): String {
+        val properties = getSystemService(ConnectivityManager::class.java).getLinkProperties(network)
+        val gateway = properties?.routes?.firstOrNull { it.isDefaultRoute }?.gateway?.hostAddress ?: ""
+        return "$gateway ${properties?.interfaceName ?: ""}"
+    }
+
     private fun rank(capabilities: NetworkCapabilities): Int = when {
         !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> 10
         capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
@@ -440,6 +446,8 @@ class MustelaVpnService : VpnService() {
         val best = networks.entries.minByOrNull { rank(it.value) }?.key
         if (best == underlying) return
         underlying = best
+        // Automatic keeps what it learned per network (a gateway and an interface name).
+        best?.let { Native.request("network", networkId(it), "") }
         // The first network seen is the one the service started on.
         if (!watching) { watching = true; return }
         // Networks come and go in bursts (Wi-Fi and mobile data both return

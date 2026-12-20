@@ -21,11 +21,12 @@
 #[allow(dead_code)] #[path = "../../../core/src/dns.rs"] mod dns;
 #[path = "../../../core/src/dns_transport.rs"] mod dns_transport;
 #[allow(dead_code)] #[path = "../../../core/src/dnscrypt.rs"] mod dnscrypt;
-// Automatic (best) is the desktop's alone so far.
+#[path = "../../../core/src/auto.rs"] mod auto;
 #[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
 #[path = "../../../core/src/fallback.rs"] mod fallback;
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
+#[allow(dead_code)] #[path = "../../../core/src/protocol_history.rs"] mod protocol_history;
 #[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
 #[path = "../../../core/src/md5.rs"] mod md5;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
@@ -85,9 +86,9 @@ mod chrome_tls {
 #[path = "../../../core/src/windscribe.rs"] mod windscribe;
 #[path = "../../../core/src/proton/mod.rs"] mod proton;
 #[path = "../../../core/src/vpngate.rs"] mod vpngate;
-#[allow(dead_code)] #[path = "../../../core/src/udp_probe.rs"] mod udp_probe;
+#[path = "../../../core/src/udp_probe.rs"] mod udp_probe;
 /// Proton Stealth is desktop-only so far; the shared Proton code needs its default port.
-mod stealth { pub(crate) const DEFAULT_PORT: u16 = 443; }
+mod stealth { pub(crate) const DEFAULT_PORT: u16 = 443; pub(crate) const AVAILABLE: bool = false; }
 /// Android has no layered connections.
 mod layer { pub(crate) fn layered() -> bool { false } }
 

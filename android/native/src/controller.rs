@@ -157,14 +157,15 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
     start_once("proton", &pinned_options).map(|mut active| { active.options = value.to_owned(); active })
 }
 
-/// A new Windscribe profile on a server other than the one that just failed.
-fn windscribe_another_server() -> Result<(), String> {
-    let region = lock(&WINDSCRIBE_REGION).clone();
-    match crate::windscribe::enroll(if region.is_empty() { "auto" } else { &region }, true, false, false, false)? {
+/// A new Windscribe profile for `region`, on another server when `another`.
+fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
+    match crate::windscribe::enroll(if region.is_empty() { "auto" } else { region }, another, false, false, false)? {
         crate::windscribe::Enrollment::Profile(config) => save_profile("windscribe", &config),
         crate::windscribe::Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
     }
 }
+fn windscribe_profile(region: &str) -> Result<(), String> { windscribe_enroll(region, false) }
+fn windscribe_another_server() -> Result<(), String> { windscribe_enroll(&lock(&WINDSCRIBE_REGION).clone(), true) }
 
 /// Connects, and moves to what the shared fallback rules (core/src/fallback.rs)
 /// name when an attempt fails: another transport, or another server.
@@ -198,6 +199,47 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
         }
         crate::log::warn(&format!("{error} Trying again ({step:?})."));
     }
+}
+
+/// Automatic: asks the shared comparison (core/src/auto.rs) for a provider,
+/// region and protocol, and connects with it. A provider or protocol that
+/// fails is skipped and the comparison runs again, up to four times, as the
+/// desktop's Automatic does. The value is "region/protocol/dns[/guard]" with
+/// Automatic's region and protocol choices.
+fn start_auto(value: &str) -> Result<Active, String> {
+    let Options { region, protocol, mode, guard } = options(value)?;
+    // WARP needs its terms accepted first; Automatic never creates the profile.
+    let mut skip: Vec<String> = if read_profile("warp").is_ok() { Vec::new() } else { vec!["warp".into()] };
+    let mut last = String::new();
+    for _ in 0..4 {
+        crate::attempt::check()?;
+        let request = if skip.is_empty() { protocol.to_owned() } else { format!("{protocol} skip={}", skip.join(",")) };
+        let pick = match crate::auto::pick(region, &request) {
+            Ok(pick) => crate::json::parse(&pick)?,
+            Err(error) => return Err(if last.is_empty() { error } else { last }),
+        };
+        let text = |key: &str| pick.get(key).and_then(crate::json::Json::text).unwrap_or("").to_owned();
+        let (provider, chosen_region, chosen) = (text("provider"), text("region"), text("protocol"));
+        // Riseup and Proton take the region in the options; WARP and Windscribe use their saved profile.
+        let target = if matches!(provider.as_str(), "riseup" | "proton") { chosen_region.as_str() } else { "endpoint" };
+        let value = format!("{target}/{chosen}/{mode}{}", if guard { "/guard" } else { "" });
+        crate::log::info(&format!("Automatic: connecting {provider} ({value})."));
+        let attempt = match provider.as_str() {
+            "windscribe" => windscribe_profile(&chosen_region).and_then(|()| start_once(&provider, &value)),
+            "proton" => proton_attempt(&value, false),
+            _ => start_once(&provider, &value),
+        };
+        match attempt {
+            Ok(active) => return Ok(active),
+            Err(error) => {
+                if crate::attempt::cancelled() { return Err(error); }
+                crate::log::warn(&format!("{error} Automatic tries the next best."));
+                skip.push(format!("{provider}:{chosen}"));
+                last = error;
+            }
+        }
+    }
+    Err(last)
 }
 
 fn start_once(provider: &str, value: &str) -> Result<Active, String> {
@@ -326,7 +368,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
     // A connect that succeeds had a network, whatever was reported before.
     OFFLINE.store(false, std::sync::atomic::Ordering::Release);
     crate::log::info(&format!("Connecting {provider} ({value})."));
-    let result = crate::attempt::scoped(crate::attempt::DESKTOP, || start(provider, value));
+    let result = crate::attempt::scoped(crate::attempt::DESKTOP, || if provider == "auto" { start_auto(value) } else { start(provider, value) });
     *lock(&CONNECTING) = None;
     match result {
         Ok(active) => {
@@ -491,6 +533,9 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
         // What both apps show: provider and DNS cards, and a route's summary line.
         "providers" => return crate::providers::table(),
         "route_summary" => return object(&[("ok", "true".into()), ("route", quote(&crate::providers::route_summary(first, second)))]),
+        // Automatic's region menu, and the network the phone is on (a gateway and an interface), which Automatic keeps its history by.
+        "auto_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::auto::regions() }),
+        "network" => { crate::sys::set_network_id(first); Ok(success("Network noted.")) }
         "settings" => flag(first).and_then(|guard| flag(second).map(|tor| {
             if lock(&ACTIVE).is_none() { crate::kill_switch::set(guard, tor); }
             else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }

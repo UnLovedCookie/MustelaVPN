@@ -174,6 +174,7 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
     let probe = fastest::can_probe(false);
     let eligible: Vec<(&'static str, &'static str)> = PAIRS.iter().copied().filter(|(provider, protocol)| covers(chosen, protocol)
         && !skipped(&skip, provider, protocol)
+        && (*protocol != "stealth" || crate::stealth::AVAILABLE)
         // WARP has no regions: anycast picks the nearest data center.
         && !(*provider == "warp" && region != "auto")).collect();
     if eligible.is_empty() {
@@ -353,7 +354,7 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
         },
         "windscribe" => if let Some(offer) = windscribe(region, probe)? { out.push(offer); },
         "riseup" => for &protocol in protocols {
-            if let Some((best, location, detail, endpoint)) = crate::riseup::fastest(&crate::System, region, protocol, probe)? {
+            if let Some((best, location, detail, endpoint)) = crate::riseup::fastest(region, protocol, probe)? {
                 let region = if region == "auto" { "auto".into() } else { location };
                 out.push(openvpn_offer(provider, protocol, best, region, detail, endpoint, probe));
             }
@@ -434,7 +435,7 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
 pub(crate) fn regions() -> Result<String, String> {
     let (riseup, proton) = std::thread::scope(|scope| {
         let proton = scope.spawn(proton_countries);
-        (crate::riseup::countries(&crate::System), proton.join().unwrap_or_default())
+        (crate::riseup::countries(), proton.join().unwrap_or_default())
     });
     let mut countries: Vec<(String, String)> = Vec::new();
     let mut add = |code: &str, name: Option<&str>| {

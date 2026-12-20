@@ -46,6 +46,8 @@ const SILENCE: Duration = Duration::from_secs(20);
 
 /// Stealth's default port when the server list names none.
 pub(crate) const DEFAULT_PORT: u16 = 443;
+/// Whether this platform can connect over Stealth (the Android app cannot yet).
+pub(crate) const AVAILABLE: bool = true;
 
 /// Encodes outgoing WireGuard packets as TunSafe frames.
 #[derive(Default)]

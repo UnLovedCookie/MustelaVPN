@@ -9,8 +9,15 @@ class Settings(context: Context) {
         context.applicationContext.getSharedPreferences("mustela", Context.MODE_PRIVATE)
 
     var provider: String
-        get() = prefs.getString("provider", "riseup")!!.takeIf { it in PROVIDERS } ?: "riseup"
+        get() = prefs.getString("provider", "auto")!!.takeIf { it in PROVIDERS } ?: "auto"
         set(value) = prefs.edit().putString("provider", value).apply()
+    var autoRegion: String
+        get() = prefs.getString("autoRegion", "auto")!!
+        set(value) = prefs.edit().putString("autoRegion", value).apply()
+    /** Automatic's protocol: "auto", "wireguard", "stealth" (WARP MASQUE here), "udp" or "tcp". */
+    var autoProtocol: String
+        get() = prefs.getString("autoProtocol", "auto")!!.takeIf { it in AUTO_PROTOCOLS } ?: "auto"
+        set(value) = prefs.edit().putString("autoProtocol", value).apply()
     var riseupRegion: String
         get() = prefs.getString("region", "auto")!!
         set(value) = prefs.edit().putString("region", value).apply()
@@ -31,6 +38,7 @@ class Settings(context: Context) {
         set(value) = prefs.edit().putString("windscribeRegion", value).apply()
     /** The region chosen for [provider]; WARP has none. */
     fun region(provider: String): String = when (provider) {
+        "auto" -> autoRegion
         "riseup" -> riseupRegion
         "vpngate" -> vpngateRegion
         "proton" -> protonRegion
@@ -39,6 +47,7 @@ class Settings(context: Context) {
     }
     fun setRegion(provider: String, id: String) {
         when (provider) {
+            "auto" -> autoRegion = id
             "riseup" -> riseupRegion = id
             "vpngate" -> vpngateRegion = id
             "proton" -> protonRegion = id
@@ -125,6 +134,8 @@ class Settings(context: Context) {
     fun options(provider: String = this.provider, riseupProtocol: String = this.riseupProtocol,
                 masque: Boolean = warpMasque): String {
         val base = when (provider) {
+            // Automatic's comparison picks the provider and region in the library (core/src/auto.rs).
+            "auto" -> "$autoRegion/$autoProtocol"
             "riseup" -> "$riseupRegion/$riseupProtocol"
             "vpngate" -> "$vpngateRegion/$vpngateProtocol"
             "warp" -> if (masque) "endpoint/masque" else "endpoint/wireguard"
@@ -137,7 +148,8 @@ class Settings(context: Context) {
     }
 
     companion object {
-        val PROVIDERS = listOf("riseup", "vpngate", "warp", "proton", "windscribe")
+        val PROVIDERS = listOf("auto", "riseup", "vpngate", "warp", "proton", "windscribe")
+        val AUTO_PROTOCOLS = listOf("auto", "wireguard", "stealth", "udp", "tcp")
         val DNS_PROVIDERS = listOf("auto", "quad9", "adguard", "controld", "cloudflare", "default")
         val DNS_PROTOCOLS = listOf("auto", "h3", "doq")
     }

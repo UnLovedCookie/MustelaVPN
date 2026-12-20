@@ -114,6 +114,14 @@ pub(crate) fn probe_socket(socket: socket2::SockRef<'_>) -> io::Result<()> { pro
 /// time the tunnel's path; here they are protected, so never.
 pub(crate) fn interface_exists(_: &str) -> bool { false }
 
+/// The network the app is on, as the app reports it (a gateway and an
+/// interface name), so Automatic keeps what it learned per network.
+static NETWORK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+pub(crate) fn set_network_id(id: &str) {
+    *NETWORK.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(id.to_owned()).filter(|id| !id.is_empty());
+}
+pub(crate) fn network_id() -> Option<String> { NETWORK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone() }
+
 /// Android has no tz database zone table (zone.tab) to place the phone
 /// with, so server timing goes without distance estimates.
 pub(crate) fn time_zone() -> Option<String> { None }

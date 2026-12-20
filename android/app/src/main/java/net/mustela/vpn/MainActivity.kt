@@ -366,6 +366,11 @@ class MainActivity : Activity() {
 
     private fun setProtocol(index: Int) {
         when (settings.provider) {
+            "auto" -> {
+                val choice = Settings.AUTO_PROTOCOLS[index]
+                if (choice == settings.autoProtocol) return
+                settings.autoProtocol = choice
+            }
             "riseup" -> {
                 val choice = RISEUP_PROTOCOLS[index]
                 if (choice == settings.riseupChoice) return
@@ -453,11 +458,16 @@ class MainActivity : Activity() {
         val provider = settings.provider
         providerCards.forEach { it.chosen = it.id == provider }
         regionRow.visibility = if (provider == "warp") View.GONE else View.VISIBLE
-        val hasProtocol = provider in listOf("riseup", "warp", "vpngate")
+        val hasProtocol = provider in listOf("auto", "riseup", "warp", "vpngate")
         protocolRow.visibility = if (hasProtocol) View.VISIBLE else View.GONE
         protonRow.visibility = if (provider == "proton" || provider == "windscribe") View.VISIBLE else View.GONE
         protocolNote.visibility = protocolRow.visibility
         when (provider) {
+            "auto" -> {
+                protocols.set(listOf(R.string.automatic, R.string.transport_wireguard, R.string.transport_stealth,
+                    R.string.openvpn_udp, R.string.openvpn_tcp).map(::getString), Settings.AUTO_PROTOCOLS.indexOf(settings.autoProtocol))
+                protocolNote.setText(R.string.auto_protocol_note)
+            }
             "riseup" -> {
                 protocols.set(listOf(R.string.automatic, R.string.openvpn_udp, R.string.openvpn_tcp).map(::getString),
                     RISEUP_PROTOCOLS.indexOf(settings.riseupChoice))
@@ -592,6 +602,7 @@ class MainActivity : Activity() {
         val protocol = settings.riseupProtocol
         background.execute {
             val reply = JSONObject(when (provider) {
+                "auto" -> Native.request("auto_regions", "", "")
                 "riseup" -> Native.request("riseup_regions", protocol, "")
                 "vpngate" -> Native.request("vpngate_regions", "", "")
                 "proton" -> Native.request("proton_regions", "", "")

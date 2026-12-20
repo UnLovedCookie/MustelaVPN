@@ -22,8 +22,10 @@ pub const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a
 const WINDSCRIBE_NOTE: &str = "Mustela manages a free hashed account and replaces it after 24 hours, when the data allowance \
     runs out, or if Windscribe rejects the hash. Windscribe may request a captcha.";
 
-/// The VPN providers, in display order (the desktop adds its Automatic card first).
-pub const VPN: [Card; 5] = [
+/// The VPN providers, in display order, Automatic first.
+pub const VPN: [Card; 6] = [
+    Card { id: AUTO, title: "Automatic", tags: &["Fastest Provider"],
+        note: "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol.", policy: None },
     Card { id: "riseup", title: "Riseup VPN", tags: &["Open Source", "No Logs"], note: "",
         policy: Some("https://riseup.net/en/about-us/policy/privacy-policy") },
     Card { id: "warp", title: "Cloudflare WARP", tags: &["Closed Source", "Minimal Logs"], note: "",
@@ -128,6 +130,6 @@ mod tests {
         assert_eq!(provider_title("windscribe"), "Windscribe");
         assert_eq!(dns_title("nothing"), "Encrypted DNS");
         let json = table();
-        assert!(json.starts_with(r#"{"ok":true,"vpn":[{"id":"riseup""#) && json.contains(r#""dns":[{"id":"auto""#));
+        assert!(json.starts_with(r#"{"ok":true,"vpn":[{"id":"auto""#) && json.contains(r#""dns":[{"id":"auto""#));
     }
 }

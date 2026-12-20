@@ -240,10 +240,8 @@ impl App {
         let (list_top, settings_gap) = self.provider_spacing();
         let mut y = page.min.y + list_top;
         let selected = self.selected_provider.clone();
-        let mut cards: Vec<(&'static str, &'static str, &[&'static str], &str)> = vec![
-            ("auto", "Automatic", &["Fastest Provider"], "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol."),
-        ];
-        cards.extend(mustela_core::providers::VPN.iter().map(|card| (card.id, card.title, card.tags, card.note)));
+        let cards: Vec<(&'static str, &'static str, &[&'static str], &str)> =
+            mustela_core::providers::VPN.iter().map(|card| (card.id, card.title, card.tags, card.note)).collect();
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
             if view.providers_enabled { self.select_provider(id); }
         }

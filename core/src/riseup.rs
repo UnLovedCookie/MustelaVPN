@@ -76,32 +76,18 @@ fn offload<R:Runner>(r:&R)->String {
     }.to_string();
     remember(cache,key,text.clone()); text
 }
-use crate::riseup_state::{rank, timing_choices};
+use crate::riseup_state::rank;
 /// Riseup's fastest gateway for `protocol` (udp or tcp) in `country` (a
 /// lowercase ISO code, or "auto"), for Automatic: its cost (see
 /// `crate::fastest::best`), the region id to connect to and a description.
 /// Also returns the gateway's first OpenVPN address for `protocol`, which
 /// Automatic times over UDP (see `crate::udp_probe`).
-pub(crate) fn fastest<R:Runner>(r:&R, country:&str, protocol:&str, probe:bool)
+pub(crate) fn fastest(country:&str, protocol:&str, probe:bool)
     -> Result<Option<(crate::fastest::Best,String,String,std::net::SocketAddr)>,String> {
-    if !matches!(protocol,"udp"|"tcp") { return Err("Unknown Riseup protocol.".into()); }
-    let data=gateway_directory(r)?;
-    let list:Vec<Gateway>=gateways(&data,"auto",protocol)?.into_iter()
-        .filter(|gateway| country=="auto" || gateway.country==country).collect();
-    let tcp=if protocol=="tcp" { list.clone() } else { gateways(&data,"auto","tcp").unwrap_or_default() };
-    let Some(best)=crate::fastest::best(&timing_choices(&list,&tcp),probe) else { return Ok(None) };
-    let gateway=&list[best.index];
-    let endpoint=(gateway.ip, gateway.ports.first().copied().unwrap_or(1194)).into();
-    Ok(Some((best, gateway.region.clone(), format!("{} {}", gateway.ip, gateway.label), endpoint)))
+    crate::riseup_state::fastest(&gateway_directory(&crate::System)?, country, protocol, probe)
 }
 /// The countries Riseup has gateways in, as lowercase ISO codes.
-pub(crate) fn countries<R:Runner>(r:&R) -> Result<Vec<String>,String> {
-    let data=gateway_directory(r)?;
-    let mut codes:Vec<String>=gateways(&data,"auto","udp").or_else(|_| gateways(&data,"auto","tcp"))?
-        .into_iter().map(|gateway| gateway.country).filter(|code| !code.is_empty()).collect();
-    codes.sort_unstable(); codes.dedup();
-    Ok(codes)
-}
+pub(crate) fn countries() -> Result<Vec<String>,String> { crate::riseup_state::countries(&gateway_directory(&crate::System)?) }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
     let url = crate::control_http::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
     // The service fetches it while the kill switch blocks traffic, and over Tor

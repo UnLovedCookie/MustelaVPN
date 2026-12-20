@@ -141,6 +141,28 @@ pub(crate) fn timing_choices(list: &[Gateway], tcp: &[Gateway]) -> Vec<crate::fa
         }
     }).collect()
 }
+/// Riseup's fastest gateway for `protocol` (udp or tcp) in `country` (a
+/// lowercase ISO code, or "auto"), for Automatic: its cost (see
+/// `crate::fastest::best`), the region id to connect to, a description and the
+/// gateway's first OpenVPN address, which Automatic times over UDP.
+pub(crate) fn fastest(data: &str, country: &str, protocol: &str, probe: bool)
+    -> Result<Option<(crate::fastest::Best, String, String, SocketAddr)>, String> {
+    if !matches!(protocol, "udp" | "tcp") { return Err("Unknown Riseup protocol.".into()); }
+    let list: Vec<Gateway> = gateways(data, "auto", protocol)?.into_iter()
+        .filter(|gateway| country == "auto" || gateway.country == country).collect();
+    let tcp = if protocol == "tcp" { list.clone() } else { gateways(data, "auto", "tcp").unwrap_or_default() };
+    let Some(best) = crate::fastest::best(&timing_choices(&list, &tcp), probe) else { return Ok(None) };
+    let gateway = &list[best.index];
+    let endpoint = (gateway.ip, gateway.ports.first().copied().unwrap_or(1194)).into();
+    Ok(Some((best, gateway.region.clone(), format!("{} {}", gateway.ip, gateway.label), endpoint)))
+}
+/// The countries Riseup has gateways in, as lowercase ISO codes.
+pub(crate) fn countries(data: &str) -> Result<Vec<String>, String> {
+    let mut codes: Vec<String> = gateways(data, "auto", "udp").or_else(|_| gateways(data, "auto", "tcp"))?
+        .into_iter().map(|gateway| gateway.country).filter(|code| !code.is_empty()).collect();
+    codes.sort_unstable(); codes.dedup();
+    Ok(codes)
+}
 /// The regions in `text` for `protocol`, as the apps' JSON reply.
 pub(crate) fn regions(text: &str, protocol: &str) -> Result<String, String> {
     if !matches!(protocol, "udp" | "tcp") { return Err("Unknown Riseup protocol.".into()); }
