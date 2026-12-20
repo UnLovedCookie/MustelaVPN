@@ -68,7 +68,7 @@ async fn exchange(
     Ok((response, driver))
 }
 
-async fn send(
+pub(crate) async fn send(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     host: &str,
     request: Request<Full<Bytes>>,
@@ -318,7 +318,7 @@ fn answers(body: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
         if !matches!(answer.get("type"), Some(crate::json::Json::Number(kind)) if *kind == 1.0) { continue; }
         let Some(address) = answer.get("data").and_then(crate::json::Json::text)
             .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
-        if crate::riseup::public_ipv4(address) && !found.contains(&address) { found.push(address); }
+        if crate::riseup_directory::public_ipv4(address) && !found.contains(&address) { found.push(address); }
     }
     Ok(found)
 }

@@ -11,17 +11,28 @@ mod session;
 mod dns_setup;
 mod routing_service;
 mod ipv6;
+mod connect_options;
+mod md5;
+pub mod fallback;
+pub mod providers;
 mod control;
+mod service_api;
+use service_api::with_ok;
 mod kill_switch;
 mod masque;
+// Used by masque.rs outside tests.
+#[cfg_attr(test, allow(dead_code))]
+mod masque_open;
 #[cfg(unix)]
 mod mtu;
 mod connect_ip;
 mod connect_ip_h2;
 mod openvpn;
+mod openvpn_profile;
 pub mod openvpn3_client;
 mod user;
 mod wireguard;
+mod wireguard_profile;
 mod update;
 mod warp;
 mod proton;
@@ -34,9 +45,13 @@ mod setup_route;
 mod fastest;
 mod auto;
 mod udp_probe;
+mod protocol_bench;
 mod protocol_history;
 mod vpngate;
+mod vpngate_connect;
 mod riseup_pem;
+mod riseup_directory;
+mod riseup_state;
 mod sys;
 pub mod riseup;
 use std::io::Read;
@@ -208,6 +223,10 @@ pub(crate) fn timing(step: &str, since: Instant) {
 static LOGGER: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
 
 /// Sends the core's diagnostics to `logger` (the desktop's app.log) instead of standard error.
+/// Whether this computer has a network route (a default gateway; always true on
+/// Windows, which cannot tell). The desktop app uses it to connect when an internet connection comes up (Auto connect).
+pub fn online() -> bool { cfg!(windows) || sys::network_id().is_some() }
+
 pub fn set_logger(logger: fn(&str, &str)) { let _ = LOGGER.set(logger); }
 
 pub(crate) fn diagnostic(level: &str, message: &str) {
@@ -238,13 +257,6 @@ fn object(fields: &[(&str, String)]) -> String {
         .collect::<Vec<_>>().join(","))
 }
 /// A service JSON object reply with `"ok":true` added in front.
-fn with_ok(data: &str) -> String {
-    match data.trim().strip_prefix('{') {
-        Some(rest) if rest.trim_start().starts_with('}') => object(&[("ok", "true".into())]),
-        Some(rest) => format!("{{\"ok\":true,{rest}"),
-        None => failure("Mustela VPN service returned invalid data."),
-    }
-}
 fn failure(message: &str) -> String {
     object(&[("ok", "false".into()), ("message", quote(message))])
 }
@@ -315,7 +327,7 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
     let (state, detail) = match provider {
         "warp" if masque::active().is_some() => (State::Connected,"MASQUE · verified WARP egress".into()),
         "riseup" => riseup::status(runner)?,
-        "vpngate" => vpngate::status(),
+        "vpngate" => vpngate_connect::status(),
         id => wireguard::status(runner, wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
     };
     let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
@@ -329,7 +341,7 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
             fields.push(("connected_seconds", elapsed.as_secs().to_string()));
         }
         if openvpn {
-            let place = if provider == "riseup" { riseup::location() } else { vpngate::location() };
+            let place = if provider == "riseup" { riseup::location() } else { vpngate_connect::location() };
             if let Some(city) = place { fields.push(("city", quote(&city))); }
             if let Some(entry) = layer::active_entry() { fields.push(("via", quote(entry.id()))); }
         } else {
@@ -385,18 +397,12 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 else { "This provider cannot run inside that entry layer.".into() });
         }
         let openvpn = matches!(provider, "riseup" | "vpngate");
-        let (region, transport) = settings.split_once('/').unwrap_or((settings, "udp"));
-        let (protocol,dns)=transport.split_once('/').unwrap_or((transport,"default"));
-        let (mode, guard)=match dns.split_once('/') {
-            Some((mode, "guard")) => (mode, true),
-            Some(_) => return Err("Invalid firewall setting.".into()),
-            None => (dns, false),
-        };
+        let parsed = connect_options::parse(settings)?;
+        let custom = parsed.custom_dns();
+        let connect_options::Options { region, protocol, mode, guard } = parsed;
         if provider == "warp" && entry.is_some() && protocol != "masque" {
             return Err("Cloudflare WARP runs inside Proton Stealth over MASQUE only.".into());
         }
-        let custom=mode!="default";
-        if custom && !dns::valid_mode(mode) { return Err("Invalid VPN DNS mode.".into()); }
         let service_ready = (openvpn || custom) && dns_setup::ready(runner);
         if openvpn && !service_ready {
             return Err("Install or update the Mustela VPN service to block IPv6 during OpenVPN connections.".into());
@@ -446,7 +452,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 }
                 ensure_nm_clear(runner)?;
                 ensure_other_vpn_idle()?;
-                vpngate::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
+                vpngate_connect::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
             }
             // Proton Stealth is Proton's WireGuard profile over TLS: the guest
             // enrollment chose the transport, so it connects the same way.
@@ -601,6 +607,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "tor_setup_off" => crate::control::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
+        "providers" => return providers::table(),
         "check_updates" => return check_updates(runner),
         "download_update" => return match update::download(arg1, arg2) {
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
@@ -611,9 +618,9 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "vpngate_regions" => vpngate::regions(),
         "auto_regions" => auto::regions(),
         "auto_pick" => auto::pick(arg1, arg2),
-        "protocol_speed" => protocol_history::measure_speed(runner, arg1, arg2),
-        "protocol_benchmark" => protocol_history::benchmark(runner, arg1, arg2),
-        "protocol_failed" => protocol_history::benchmark_failed(arg1, arg2),
+        "protocol_speed" => protocol_bench::measure_speed(runner, arg1, arg2),
+        "protocol_benchmark" => protocol_bench::benchmark(runner, arg1, arg2),
+        "protocol_failed" => protocol_bench::benchmark_failed(arg1, arg2),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),

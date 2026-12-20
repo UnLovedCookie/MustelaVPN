@@ -197,8 +197,7 @@ impl Dot {
         let reading = {
             let (closed, pending) = (Arc::clone(&closed), Arc::clone(&pending));
             tokio::spawn(async move {
-                loop {
-                    let Ok(length) = reader.read_u16().await else { break };
+                while let Ok(length) = reader.read_u16().await {
                     let mut reply = vec![0; length as usize];
                     if length < 12 || reader.read_exact(&mut reply).await.is_err() { break; }
                     let waiting = pending.lock().unwrap().remove(&u16::from_be_bytes([reply[0], reply[1]]));

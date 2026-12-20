@@ -376,7 +376,7 @@ pub fn serve() -> Result<(),String> {
     }
     #[cfg(unix)]
     recover_network()?;
-    let mut resolver: Option<dns::Forwarder> = None;
+    let mut resolver: Option<std::sync::Arc<dns::Forwarder>> = None;
     crate::wireguard::refresh_profile_status()?;
     let firewall=crate::control::start(&STOP)?;
     fs::write(crate::sys::path(VERSION),env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
@@ -447,7 +447,7 @@ pub fn serve() -> Result<(),String> {
                     }
                 }
             }
-            if let (Some(choice), Some(upstream)) = (active.as_ref(), resolver.as_ref().and_then(dns::Forwarder::status)) {
+            if let (Some(choice), Some(upstream)) = (active.as_ref(), resolver.as_deref().and_then(dns::Forwarder::status)) {
                 if published != Some(upstream) && publish_status(choice, upstream).is_ok() {
                     published = Some(upstream);
                 }

@@ -84,7 +84,7 @@ curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/insta
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1))) -Uninstall
 ```
 
-Requirements, building from source, the Windows design, updates and where files are stored are in [docs/INSTALL.md](docs/INSTALL.md).
+Requirements, building from source, the Windows design, the Android app (built by CI, not released yet), updates and where files are stored are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Troubleshooting
 

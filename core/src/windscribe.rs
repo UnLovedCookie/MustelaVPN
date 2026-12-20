@@ -89,9 +89,7 @@ fn form(fields: &[(&str, &str)]) -> String {
 /// The hex MD5 of `SHARED_KEY` followed by the Unix time `time`.
 fn client_auth_hash(time: &str) -> String {
     let text = format!("{SHARED_KEY}{time}");
-    let mut digest = [0u8; 16];
-    // SAFETY: `text` is a valid buffer of its length and `digest` holds MD5's 16 bytes.
-    unsafe { aws_lc_sys::MD5(text.as_ptr(), text.len(), digest.as_mut_ptr()) };
+    let digest = crate::md5::digest(text.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -529,7 +527,7 @@ fn servers_from(locations: &Json, servers: &Json, portmap: &Json) -> Vec<Server>
     // Datacenter id → (country, WireGuard key).
     let mut datacenters: Vec<(f64, String, String)> = Vec::new();
     for location in locations.get("locations").and_then(Json::array).unwrap_or_default() {
-        let country = crate::auto::iso(text(location, "country_code"));
+        let country = crate::fastest::iso(text(location, "country_code"));
         if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_lowercase()) { continue; }
         for dc in location.get("datacenters").and_then(Json::array).unwrap_or_default() {
             let (Some(id), key) = (number(dc, "id"), text(dc, "wg_pubkey")) else { continue };
@@ -622,7 +620,7 @@ pub(crate) fn regions() -> Result<String, String> {
 /// server list is not in memory yet (it is then fetched in the background).
 pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     let (region, probe) = request.split_once(' ').ok_or("Invalid Windscribe comparison request.")?;
-    if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    if !crate::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Windscribe comparison request.".into()) };
     let none = || Ok(object(&[("none", "true".into())]));
     let Ok(account) = signed_in() else { return none() };
@@ -790,7 +788,7 @@ pub(crate) enum Enrollment { Profile(String), Rotation(String) }
 /// in `region` ("auto" for any). `another` skips the server handed out last.
 pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, reauthenticated: bool) -> Result<Enrollment, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
-    if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    if !crate::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let account = load_account().ok_or("No Windscribe account is saved.")?;
     if account.session.is_empty() && !resume && !reauthenticated {
         return authenticate(&account.hash).map(Enrollment::Rotation);

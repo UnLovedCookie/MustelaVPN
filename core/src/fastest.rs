@@ -23,7 +23,7 @@
 //! layer should hide that address or the kill switch blocks direct traffic,
 //! and the order then falls back to geography and the provider hint.
 use std::{
-    net::{SocketAddr, TcpStream},
+    net::SocketAddr,
     sync::{mpsc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
@@ -160,8 +160,8 @@ pub(crate) fn measure(targets: &[SocketAddr], budget: Duration, spread: f64, kno
         // ends by itself within the budget.
         let spawned = std::thread::Builder::new().name("mustela-probe".into()).spawn(move || {
             let began = Instant::now();
-            let answered = match TcpStream::connect_timeout(&target, budget) {
-                Ok(_) => true,
+            let answered = match handshake(target, budget) {
+                Ok(()) => true,
                 Err(error) => error.kind() == std::io::ErrorKind::ConnectionRefused,
             };
             let _ = sender.send((index, answered.then(|| began.elapsed())));
@@ -187,6 +187,21 @@ pub(crate) fn measure(targets: &[SocketAddr], budget: Duration, spread: f64, kno
         }
     }
     results
+}
+
+/// One TCP handshake to `target`, from a socket that reaches it directly
+/// (on Android, outside the app's own VPN: sys::probe_socket).
+fn handshake(target: SocketAddr, budget: Duration) -> std::io::Result<()> {
+    let socket = socket2::Socket::new(socket2::Domain::for_address(target), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    crate::sys::probe_socket(socket2::SockRef::from(&socket))?;
+    socket.connect_timeout(&target.into(), budget)
+}
+
+/// Forgets measured round trips, which belong to the network they were
+/// measured on.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn forget() {
+    if let Ok(mut cache) = CACHE.lock() { cache.clear(); }
 }
 
 /// Round trip estimated from distance: light in fiber covers about 100 km of
@@ -282,6 +297,17 @@ fn parse_iso6709(text: &str) -> Option<(f64, f64)> {
 /// measured 23 ms through WARP and 110 ms without it), and the result is cached.
 pub(crate) fn can_probe(layered: bool) -> bool {
     !layered && !crate::kill_switch::armed() && !crate::sys::interface_exists(crate::TUNNEL)
+}
+
+/// A region id: "auto" or a lowercase two-letter country code.
+pub(crate) fn valid_region(region: &str) -> bool {
+    region == "auto" || (region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// The ISO code for a provider's country code ("uk" is "gb").
+pub(crate) fn iso(code: &str) -> String {
+    let code = code.to_ascii_lowercase();
+    if code == "uk" { "gb".into() } else { code }
 }
 
 #[cfg(test)]

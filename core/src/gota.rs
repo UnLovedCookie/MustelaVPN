@@ -2,7 +2,6 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
-use base64::Engine as _;
 use gotatun::{device::{Device, Peer}, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
@@ -184,16 +183,6 @@ pub fn recover() {
     let _ = fs::remove_file(crate::sys::path(LAYER));
 }
 
-fn key(encoded: &str) -> Result<[u8; 32], String> {
-    base64::engine::general_purpose::STANDARD.decode(encoded).ok()
-        .and_then(|bytes| bytes.try_into().ok()).ok_or("Invalid WireGuard key".into())
-}
-
-fn profile_value<'a>(profile: &'a str, field: &str) -> Option<&'a str> {
-    profile.lines().filter_map(|line| line.split_once('='))
-        .find_map(|(name, value)| (name.trim() == field).then(|| value.trim()))
-}
-
 /// `wireguard <provider> <mode>`: a WireGuard tunnel for all traffic.
 pub fn start(request: &str) -> Result<(), String> {
     let mut fields = request.split_ascii_whitespace();
@@ -231,29 +220,17 @@ pub(crate) fn layer_addresses(list: &str) -> Result<Vec<std::net::Ipv4Addr>, Str
 fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>) -> Result<(), String> {
     let started = std::time::Instant::now();
     let (profile, _) = crate::wireguard::pinned_profile(provider, true)?;
-    let get = |field| profile_value(&profile, field);
-    let private_key = StaticSecret::from(key(get("PrivateKey").ok_or("Missing private key")?)?);
-    let public_key = PublicKey::from(key(get("PublicKey").ok_or("Missing peer key")?)?);
-    let endpoint: SocketAddr = get("Endpoint").ok_or("Missing endpoint")?.parse()
+    let endpoint: SocketAddr = crate::wireguard_profile::field(&profile, "Endpoint").ok_or("Missing endpoint")?.parse()
         .map_err(|_| "WireGuard requires a numeric endpoint.")?;
-    if endpoint.port() == 0 || endpoint.ip().is_unspecified() || endpoint.ip().is_loopback() ||
-        endpoint.ip().is_multicast() || matches!(endpoint, SocketAddr::V6(addr) if addr.scope_id() != 0) {
-        return Err("Invalid WireGuard endpoint.".into());
-    }
+    let parsed = crate::wireguard_profile::parse(&profile, endpoint)?;
+    let private_key = StaticSecret::from(parsed.private_key);
+    let public_key = PublicKey::from(parsed.public_key);
     let mut peer = Peer::new(public_key).with_endpoint(endpoint)
         .with_allowed_ips(["0.0.0.0/0".parse::<IpNetwork>().unwrap(), "::/0".parse().unwrap()]);
-    if let Some(psk) = get("PresharedKey") { peer = peer.with_preshared_key(key(psk)?); }
-    if let Some(seconds) = get("PersistentKeepalive") {
-        peer.keepalive = Some(seconds.parse().map_err(|_| "Invalid keepalive interval")?);
-    }
-    let addresses: Vec<IpNetwork> = get("Address").ok_or("Missing tunnel addresses")?.split(',')
-        .map(|value| value.trim().parse().map_err(|_| "Invalid WireGuard interface address"))
-        .collect::<Result<_, _>>()?;
-    if !addresses.iter().any(IpNetwork::is_ipv4) || !addresses.iter().any(IpNetwork::is_ipv6) {
-        return Err("WireGuard requires IPv4 and IPv6 tunnel addresses.".into());
-    }
-    let mtu = get("MTU").unwrap_or("1280").parse::<u16>().map_err(|_| "Invalid WireGuard MTU")?;
-    if !(1280..=9000).contains(&mtu) { return Err("Invalid WireGuard MTU".into()); }
+    if let Some(psk) = parsed.preshared_key { peer = peer.with_preshared_key(psk); }
+    peer.keepalive = parsed.keepalive;
+    let mtu = parsed.mtu;
+    let addresses = parsed.addresses;
     // As an entry layer, use the MASQUE layer's 1280. The exit VPN's own
     // packets then stay small: through Proton Stealth, OpenVPN over TCP kept
     // 1420-byte segments that never arrived, while UDP (mssfix 1200) worked.
@@ -342,11 +319,8 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
                 None => routes.tunnel_all(iface, &[endpoint.ip()])?,
             }
             if mode == "default" && layer.is_none() {
-                if let Some(servers) = get("DNS") {
-                    let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
-                        .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
-                    crate::sys::dns::route_all(&ips)?;
-                }
+                let ips = crate::wireguard_profile::dns(&profile)?;
+                if !ips.is_empty() { crate::sys::dns::route_all(&ips)?; }
             }
         }
         #[cfg(unix)]
@@ -379,7 +353,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             }
         }
         if mode == "default" && layer.is_none() {
-            if let Some(servers) = get("DNS") {
+            if let Some(servers) = crate::wireguard_profile::field(&profile, "DNS") {
                 let ips = servers.split(',').map(|ip| ip.trim().parse::<IpAddr>())
                     .collect::<Result<Vec<_>, _>>().map_err(|_| "WireGuard DNS entries must be IP addresses.")?;
                 let ips: Vec<_> = ips.into_iter().map(|ip| ip.to_string()).collect();

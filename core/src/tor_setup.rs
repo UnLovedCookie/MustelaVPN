@@ -125,7 +125,13 @@ async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
     } else {
         (crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"))
     };
-    let config = TorClientConfigBuilder::from_directories(state_dir, cache_dir).build().map_err(|error| error.to_string())?;
+    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+    let mut builder = TorClientConfigBuilder::from_directories(state_dir, cache_dir);
+    // Android keeps these in the app's private storage, which Arti cannot
+    // check the way it checks a desktop path: only this app can read it.
+    #[cfg(target_os = "android")]
+    builder.storage().permissions().dangerously_trust_everyone();
+    let config = builder.build().map_err(|error| error.to_string())?;
     let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
         .config(config).create_unbootstrapped().map_err(|error| error.to_string())?;
     *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now(), path});

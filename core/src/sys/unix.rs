@@ -91,6 +91,10 @@ pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) { let _ = socket.set_tcp_con
 /// dropped there is a lost tunnel packet. The service runs as root, so the
 /// FORCE options pass net.core.rmem_max; without root the plain options
 /// apply, capped by the kernel. Failure leaves the default.
+/// Server timing (fastest.rs) runs only while no tunnel is up, so its
+/// sockets need nothing to reach the server directly.
+pub(crate) fn probe_socket(_: socket2::SockRef<'_>) -> io::Result<()> { Ok(()) }
+
 pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
     extern "C" { fn setsockopt(fd: i32, level: i32, name: i32, value: *const std::ffi::c_void, length: u32) -> i32; }
     const SOL_SOCKET: i32 = 1;
@@ -253,6 +257,9 @@ pub(crate) mod ipc {
 
 /// The WARP MASQUE transport's tunnel device and outer socket.
 // Unit tests replace the live transport.
+/// Plain UDP for WireGuard: GotaTun's own sockets.
+pub(crate) mod udp { pub(crate) type Factory = gotatun::udp::socket::UdpSocketFactory; }
+
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) mod transport {
     use std::{io, net::Ipv4Addr};

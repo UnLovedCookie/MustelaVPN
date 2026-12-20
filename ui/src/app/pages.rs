@@ -240,15 +240,8 @@ impl App {
         let (list_top, settings_gap) = self.provider_spacing();
         let mut y = page.min.y + list_top;
         let selected = self.selected_provider.clone();
-        let cards: [(&'static str, &'static str, &[&'static str], &str); 6] = [
-            ("auto", "Automatic", &["Fastest Provider"], "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol."),
-            ("riseup", "Riseup VPN", &["Open Source", "No Logs"], ""),
-            ("warp", "Cloudflare WARP", &["Closed Source", "Minimal Logs"], ""),
-            ("proton", "Proton VPN", &["Open Source", "No Logs"], ""),
-            ("windscribe", "Windscribe", &["Open Source", "No Logs"],
-                "Mustela manages a free hashed account and replaces it after 24 hours, when the data allowance runs out, or if Windscribe rejects the hash. Windscribe may request a captcha."),
-            ("vpngate", "VPN Gate", &["Keeps logs for 3 Months"], VPNGATE_WARNING),
-        ];
+        let cards: Vec<(&'static str, &'static str, &[&'static str], &str)> =
+            mustela_core::providers::VPN.iter().map(|card| (card.id, card.title, card.tags, card.note)).collect();
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
             if view.providers_enabled { self.select_provider(id); }
         }
@@ -328,15 +321,7 @@ impl App {
         let (list_top, settings_gap) = self.provider_spacing();
         let mut y = page.min.y + list_top;
         let selected = self.dns_provider.clone();
-        let providers: [(&str, &[&str], &str); 6] = [
-            (DEFAULT_DNS_PROVIDER, &["Fastest Response"], "Choose the fastest compatible encrypted DNS configuration when connecting."),
-            ("quad9", &["No Logs"], "Use Quad9’s encrypted resolver on the Mustela VPN connection."),
-            ("adguard", &["Minimal Logs"], "Use AdGuard’s encrypted resolver on the Mustela VPN connection."),
-            ("controld", &["No Logs"], "Use one of Control D’s free encrypted DNS configurations."),
-            ("cloudflare", &["Minimal Logs"], "Use the standard or Families configuration of Cloudflare’s encrypted resolver."),
-            ("default", &[], "Use DNS from the VPN profile."),
-        ];
-        let cards = providers.map(|(id, tags, tip)| (id, super::dns_title(id), tags, tip));
+        let cards: Vec<_> = mustela_core::providers::DNS.iter().map(|card| (card.id, card.title, card.tags, card.note)).collect();
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.dns_editable, !view.changing && !view.dns_editable) {
             self.select_dns(id);
         }
@@ -378,16 +363,20 @@ impl App {
             "Send everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Update checks and downloads go directly to GitHub, which blocks Tor. Your VPN traffic does not use Tor.") {
             self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
         }
-        if self.switch_row(ui, panel, &mut y, "Auto-connect at login", self.auto_connect, true,
-            "Start Mustela VPN when you log in and connect to the selected VPN.") {
-            let enabled = !self.auto_connect;
-            // Auto-connect owns the login item: turning it on adds one and turning it off removes it.
+        if self.switch_row(ui, panel, &mut y, "Auto connect", self.auto_connect, true,
+            "Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection.") {
+            self.auto_connect = !self.auto_connect;
+            if !self.auto_connect { self.cancel_auto_connect(); }
+            self.settings.set_flag("autoConnect", self.auto_connect);
+        }
+        if self.switch_row(ui, panel, &mut y, "Start at login", self.start_at_login, true,
+            "Start Mustela VPN when you log in. With Auto connect it also connects.") {
+            let enabled = !self.start_at_login;
             if !self.smoke && !platform::set_start_at_login(enabled) {
                 self.error("Could not update the Mustela VPN login item.");
             } else {
-                if !enabled { self.cancel_auto_connect(); }
-                self.auto_connect = enabled;
-                self.settings.set_flag("autoConnect", enabled);
+                self.start_at_login = enabled;
+                self.settings.set_flag("startAtLogin", enabled);
             }
         }
         let update_tip = if cfg!(windows) {

@@ -15,7 +15,7 @@
 //! include directories and the prefix, so the whole service has one TLS library.
 use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
-fn main() {
+pub fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=MUSTELA_AWSLC_FLAGS");
     // aws-lc-sys (links = "aws_lc_<version>") exports its headers' directory.
