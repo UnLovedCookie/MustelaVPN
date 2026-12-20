@@ -57,10 +57,7 @@ fn profile(credentials: &std::path::Path, protocol: &str, endpoints: &[SocketAdd
         crate::openvpn_profile::riseup_credentials(credentials)?, crate::openvpn_profile::remotes(protocol, endpoints)))
 }
 
-pub(crate) struct Connected {
-    pub(crate) session: crate::openvpn::Session,
-    pub(crate) message: String,
-}
+pub(crate) use crate::openvpn::Connected;
 
 pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> Result<Connected, String> {
     if !valid_region(region) || !matches!(protocol, "udp" | "tcp") {

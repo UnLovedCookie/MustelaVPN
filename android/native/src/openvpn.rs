@@ -83,6 +83,12 @@ pub(crate) struct Session {
     pub(crate) server: Option<Ipv4Addr>,
 }
 
+/// A connected OpenVPN session and what to tell the user about it.
+pub(crate) struct Connected {
+    pub(crate) session: Session,
+    pub(crate) message: String,
+}
+
 /// Starts OpenVPN 3 with `profile` and waits until it is connected.
 /// `mode` is "default" for Riseup's resolver, or an encrypted DNS mode.
 pub(crate) fn start(profile: &str, mode: &str, guard: bool) -> Result<Session, String> {

@@ -6,10 +6,7 @@ use crate::vpngate::{candidates, parse_summary, remember_failure, servers, servi
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
-pub(crate) struct Connected {
-    pub(crate) session: crate::openvpn::Session,
-    pub(crate) message: String,
-}
+pub(crate) use crate::openvpn::Connected;
 
 /// The OpenVPN 3 profile for a listed server: the desktop's checked
 /// directives (`body`), Android's tun builder and no IPv6.

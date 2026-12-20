@@ -242,6 +242,49 @@ fn start_auto(value: &str) -> Result<Active, String> {
     Err(last)
 }
 
+/// Connects over OpenVPN and checks encrypted DNS, on up to three more
+/// servers when a resolver refuses one (`refused` says whether another server
+/// is worth trying). `worked` runs once DNS is verified and names the city.
+fn openvpn_rounds(
+    what: &str,
+    active: &impl Fn(Engine, Option<Interface>, Option<(String, String)>, Option<String>, String) -> Active,
+    connect: impl Fn() -> Result<crate::openvpn::Connected, String>,
+    worked: impl Fn(Option<Ipv4Addr>) -> Option<String>,
+    refused: impl Fn(Option<Ipv4Addr>) -> bool,
+) -> Result<Active, String> {
+    let mut last = String::new();
+    for round in 0..4 {
+        if round != 0 { crate::log::warn(&format!("{last} Retrying on another {what}.")); }
+        let connected = connect()?;
+        let server = connected.session.server;
+        let upstream = match &connected.session.resolver {
+            Some(resolver) => select_dns(resolver).map(Some),
+            None => Ok(None),
+        };
+        match upstream {
+            Ok(upstream) => {
+                let city = worked(server);
+                let message = match upstream { Some(upstream) => format!("{} Encrypted DNS is on ({upstream}).", connected.message), None => connected.message };
+                return Ok(active(Engine::OpenVpn, None, None, city, message));
+            }
+            Err(error) => {
+                let other = error.contains("rcode 5") && refused(server);
+                crate::openvpn::stop();
+                last = error;
+                if !other || crate::attempt::cancelled() { break; }
+            }
+        }
+    }
+    Err(format!("{last} {}", dns_advice(&last)))
+}
+
+/// Checks that an encrypted resolver answers through a new tunnel; the
+/// error says why the VPN disconnects instead of using unencrypted DNS.
+fn verify_dns(resolver: &Option<std::sync::Arc<crate::tunnel_dns::Resolver>>) -> Result<(), String> {
+    let Some(resolver) = resolver else { return Ok(()) };
+    select_dns(resolver).map(|_| ()).map_err(|error| format!("{error} {}", dns_advice(&error)))
+}
+
 fn start_once(provider: &str, value: &str) -> Result<Active, String> {
     let parsed = options(value)?;
     let encrypted = parsed.custom_dns();
@@ -258,80 +301,30 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
             struct ForgetTried;
             impl Drop for ForgetTried { fn drop(&mut self) { crate::riseup::forget_tried(); } }
             let _forget = ForgetTried;
-            let mut last = String::new();
-            // Up to three more gateways when encrypted DNS fails on one,
-            // each avoiding the gateways and cities that already failed.
-            for round in 0..4 {
-                if round != 0 { crate::log::warn(&format!("{last} Retrying on another Riseup gateway.")); }
-                let connected = crate::riseup::connect(region, protocol, mode, guard)?;
-                let server = connected.session.server;
-                let checked = match &connected.session.resolver {
-                    Some(resolver) => select_dns(resolver).map(Some),
-                    None => Ok(None),
-                };
-                match checked {
-                    Ok(upstream) => {
-                        if let Some(ip) = server {
-                            if encrypted { crate::riseup::record_dns(ip, true); }
-                            crate::riseup::remember_gateway(ip, region, protocol, mode);
-                        }
-                        let city = server.and_then(crate::riseup::location);
-                        let message = match upstream { Some(upstream) => format!("{} Encrypted DNS is on ({upstream}).", connected.message), None => connected.message };
-                        return Ok(active(Engine::OpenVpn, None, None, city, message));
+            openvpn_rounds("Riseup gateway", &active, || crate::riseup::connect(region, protocol, mode, guard),
+                |server| {
+                    if let Some(ip) = server {
+                        if encrypted { crate::riseup::record_dns(ip, true); }
+                        crate::riseup::remember_gateway(ip, region, protocol, mode);
                     }
-                    Err(error) => {
-                        // Only a refusal (rcode 5) says the resolver blocks this
-                        // gateway; a timeout says nothing about the gateway.
-                        let refused = error.contains("rcode 5");
-                        let other = refused && server.is_some_and(|ip: Ipv4Addr| crate::riseup::record_dns(ip, false));
-                        crate::openvpn::stop();
-                        last = error;
-                        if !other || crate::attempt::cancelled() { break; }
-                    }
-                }
-            }
-            Err(format!("{last} {}", dns_advice(&last)))
+                    server.and_then(crate::riseup::location)
+                },
+                // Only a refusal (rcode 5) says the resolver blocks this gateway; a timeout says nothing about it.
+                |server| server.is_some_and(|ip: Ipv4Addr| crate::riseup::record_dns(ip, false)))
         }
         "warp" if region == "endpoint" && protocol == "masque" => {
             crate::masque::prepare()?;
             crate::attempt::check()?;
             let interface = crate::masque::interface(encrypted)?.establish(guard)?;
             let session = crate::masque::start(mode, &interface)?;
-            if let Some(resolver) = &session.resolver {
-                if let Err(error) = select_dns(resolver) {
-                    session.stop();
-                    return Err(format!("{error} {}", dns_advice(&error)));
-                }
-            }
+            if let Err(error) = verify_dns(&session.resolver) { session.stop(); return Err(error); }
             let exit = Some(session.exit.clone());
             Ok(active(Engine::Masque(session), Some(interface), exit, None, "MASQUE tunnel egress verified.".into()))
         }
         "vpngate" => {
-            let mut last = String::new();
-            // Up to three more servers when encrypted DNS fails on one.
-            for round in 0..4 {
-                if round != 0 { crate::log::warn(&format!("{last} Retrying on another VPN Gate server.")); }
-                let connected = crate::vpngate_connect::connect(region, protocol, mode, guard)?;
-                let server = connected.session.server;
-                let checked = match &connected.session.resolver {
-                    Some(resolver) => select_dns(resolver).map(Some),
-                    None => Ok(None),
-                };
-                match checked {
-                    Ok(upstream) => {
-                        let city = server.and_then(crate::vpngate_connect::location);
-                        let message = match upstream { Some(upstream) => format!("{} Encrypted DNS is on ({upstream}).", connected.message), None => connected.message };
-                        return Ok(active(Engine::OpenVpn, None, None, city, message));
-                    }
-                    Err(error) => {
-                        let other = error.contains("rcode 5") && crate::vpngate::record_dns_failure("");
-                        crate::openvpn::stop();
-                        last = error;
-                        if !other || crate::attempt::cancelled() { break; }
-                    }
-                }
-            }
-            Err(format!("{last} {}", dns_advice(&last)))
+            openvpn_rounds("VPN Gate server", &active, || crate::vpngate_connect::connect(region, protocol, mode, guard),
+                |server| server.and_then(crate::vpngate_connect::location),
+                |_| crate::vpngate::record_dns_failure(""))
         }
         "warp" | "proton" | "windscribe" if region == "endpoint" && protocol == "wireguard" => {
             let (profile, endpoint) = pinned(provider)?;
@@ -340,12 +333,7 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
             crate::attempt::check()?;
             let interface = profile.interface(session_name, encrypted)?.establish(guard)?;
             let session = crate::wireguard::start(crate::wireguard::Provider::from_id(provider).ok_or("Unknown WireGuard provider")?, profile, mode, &interface)?;
-            if let Some(resolver) = &session.resolver {
-                if let Err(error) = select_dns(resolver) {
-                    session.stop();
-                    return Err(format!("{error} {}", dns_advice(&error)));
-                }
-            }
+            if let Err(error) = verify_dns(&session.resolver) { session.stop(); return Err(error); }
             let exit = Some(session.exit.clone());
             Ok(active(Engine::WireGuard(session), Some(interface), exit, None, "GotaTun WireGuard tunnel egress verified.".into()))
         }
