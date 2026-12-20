@@ -36,8 +36,10 @@ const STREAM_PACKET: usize = 1420;
 /// A keep-alive this often, and a connection silent for `IDLE` ends. With
 /// QUIC's default 30 s a dead path (a lost network the service did not see
 /// change) held the tunnel for half a minute before it reconnected.
-const KEEP_ALIVE: Duration = Duration::from_secs(5);
-const IDLE: Duration = Duration::from_secs(15);
+/// On Android every keep-alive wakes the radio, and the system reports a lost
+/// network itself, so it waits longer (25 s also keeps mobile NAT entries open).
+const KEEP_ALIVE: Duration = Duration::from_secs(if cfg!(target_os = "android") { 25 } else { 5 });
+const IDLE: Duration = Duration::from_secs(if cfg!(target_os = "android") { 75 } else { 15 });
 /// Sockets tried when moving a QUIC tunnel, and how long each waits for
 /// WARP to validate the path (it does within about 100 ms when it can).
 const MIGRATE_ATTEMPTS: usize = 2;
