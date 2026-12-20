@@ -17,6 +17,8 @@
 //! Offers are compared by
 //!
 //!   cost = round trip × provider hint × `weight(provider)` × `overhead(protocol)`
+//!          × how far a short in-process download through the tunnel fell short of
+//!            the fastest one timed now (`crate::tunnel_speed`; 1 when none ran)
 //!
 //! Nothing is remembered between connects: every comparison measures afresh.
 //! The desktop connects with exactly the protocol chosen; when it fails, it
@@ -108,6 +110,9 @@ fn overhead(protocol: &str) -> f64 {
     match protocol { "stealth" | "tcp" => 1.15, _ => 1.0 }
 }
 
+/// The most a slow burst multiplies a tunnel's cost.
+const MAX_SLOW: f64 = 3.0;
+
 /// One provider's protocol on its best server, as compared.
 #[derive(Clone, Debug)]
 struct Offer {
@@ -125,6 +130,8 @@ struct Offer {
     /// Whether this offer's own UDP probe answered: Some(false) when it was
     /// sent and nothing came back.
     udp_answer: Option<bool>,
+    /// The download speed of a short burst through the tunnel in Mbit/s, when one ran.
+    mbps: Option<f64>,
     detail: String,
 }
 
@@ -184,7 +191,7 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
         // own connect pick the server.
         None => {
             let (provider, protocol) = eligible.iter().copied().find(|(provider, _)| *provider == "warp").unwrap_or(eligible[0]);
-            Offer { provider, protocol, region: "auto".into(), cost: None, measured: false, needs_udp: false, udp_answer: None,
+            Offer { provider, protocol, region: "auto".into(), cost: None, measured: false, needs_udp: false, udp_answer: None, mbps: None,
                 detail: "no provider answered in time".into() }
         }
     };
@@ -208,16 +215,21 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
 
 /// Applies what is known once every offer is in: WireGuard counts as measured
 /// only if some UDP probe answered (and not at all if UDP probes were sent and
-/// none answered), and every cost takes the protocol's overhead.
+/// none answered), and every cost takes the protocol's overhead and how far its
+/// burst fell short of the fastest.
 fn settle(offers: &mut [Offer]) {
     let udp_answered = offers.iter().any(|offer| offer.udp_answer == Some(true));
     let udp_silent = !udp_answered && offers.iter().any(|offer| offer.udp_answer == Some(false));
+    // A burst that ran shows how far each tunnel falls short of the fastest one
+    // timed now, up to `MAX_SLOW`; one that did not run counts as the fastest.
+    let best = offers.iter().filter_map(|offer| offer.mbps).fold(0.0, f64::max);
     for offer in offers.iter_mut() {
+        let slow = offer.mbps.map_or(1.0, |mbps| (best / mbps).clamp(1.0, MAX_SLOW));
         if offer.needs_udp && offer.measured && !udp_answered {
             offer.measured = false;
             if udp_silent { offer.detail.push_str(", UDP did not answer"); }
         }
-        offer.cost = offer.cost.map(|cost| cost * overhead(offer.protocol));
+        offer.cost = offer.cost.map(|cost| cost * overhead(offer.protocol) * slow);
     }
 }
 
@@ -313,7 +325,7 @@ fn openvpn_offer(provider: &'static str, protocol: &'static str, best: Best, reg
         _ => 1.0,
     };
     let mut offer = Offer { provider, protocol, region, cost: best.cost_ms.map(|cost| cost * weight(provider)),
-        measured: best.time.is_some(), needs_udp: false, udp_answer: None, detail };
+        measured: best.time.is_some(), needs_udp: false, udp_answer: None, mbps: None, detail };
     if protocol == "udp" && probe {
         match udp_probe::openvpn(endpoint, udp_budget(best.time)) {
             Some(time) => {
@@ -360,7 +372,7 @@ fn proton(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     let detail: String = reply.get("detail").and_then(crate::json::Json::text).unwrap_or("").chars().take(80).collect();
     Ok(Some(Offer {
         provider: "proton", protocol: "stealth", region: if region == "auto" { "auto".into() } else { country },
-        cost: cost.map(|cost| cost * weight("proton")), measured, needs_udp: false, udp_answer: None, detail,
+        cost: cost.map(|cost| cost * weight("proton")), measured, needs_udp: false, udp_answer: None, mbps: None, detail,
     }))
 }
 
@@ -377,7 +389,7 @@ fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     let detail: String = reply.get("detail").and_then(crate::json::Json::text).unwrap_or("").chars().take(80).collect();
     Ok(Some(Offer {
         provider: "windscribe", protocol: "wireguard", region: if region == "auto" { "auto".into() } else { country },
-        cost: cost.map(|cost| cost * weight("windscribe")), measured, needs_udp: true, udp_answer: None, detail,
+        cost: cost.map(|cost| cost * weight("windscribe")), measured, needs_udp: true, udp_answer: None, mbps: None, detail,
     }))
 }
 
@@ -401,7 +413,7 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
             // when nothing else was timed.
             "masque" => (quic.flatten(), quic.map(|answer| answer.is_some()), false),
             // A completed handshake is the proof that UDP works to WARP.
-            _ if handshake.is_some() => (handshake, Some(true), true),
+            _ if handshake.is_some() => (handshake.map(|(time, _)| time), Some(true), true),
             _ => (tcp, quic.map(|answer| answer.is_some()), false),
         };
         Offer {
@@ -410,7 +422,9 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
             // Timing was possible and nothing answered: WARP is likely
             // blocked here, so it only wins when nothing else was timed.
             measured: time.is_some(), needs_udp: protocol == "wireguard" && !live, udp_answer,
-            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("{} {} ms", if live { "WireGuard handshake" } else { "anycast" }, time.as_millis())),
+            mbps: if live { handshake.and_then(|(_, mbps)| mbps) } else { None },
+            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("{} {} ms{}", if live { "WireGuard handshake" } else { "anycast" }, time.as_millis(),
+                if live { handshake.and_then(|(_, mbps)| mbps).map_or_else(String::new, |mbps| format!(", {mbps:.0} Mbit/s")) } else { String::new() })),
         }
     }).collect()
 }
@@ -420,13 +434,12 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
 /// service, so its comparison falls back to the TCP round trip.
 pub(crate) const HANDSHAKE_REQUEST: &str = "wireguard-handshake warp";
 
-/// WARP's live WireGuard handshake time, asked of the service (it holds the key).
-fn warp_handshake() -> Option<Duration> {
-    let reply = crate::control::read_service_data(HANDSHAKE_REQUEST).ok()?;
-    match crate::json::parse(&reply).ok()?.get("ms") {
-        Some(crate::json::Json::Number(ms)) if ms.is_finite() && *ms > 0.0 => Some(Duration::from_secs_f64(ms / 1000.0)),
-        _ => None,
-    }
+/// WARP's live WireGuard handshake time and a short download speed through it,
+/// asked of the service (it holds the key).
+fn warp_handshake() -> Option<(Duration, Option<f64>)> {
+    let reply = crate::json::parse(&crate::control::read_service_data(HANDSHAKE_REQUEST).ok()?).ok()?;
+    let number = |name| match reply.get(name) { Some(crate::json::Json::Number(n)) if n.is_finite() && *n > 0.0 => Some(*n), _ => None };
+    Some((Duration::from_secs_f64(number("ms")? / 1000.0), number("mbps")))
 }
 
 /// `auto_regions`: the countries any provider serves, for the Automatic
@@ -470,7 +483,7 @@ mod tests {
     use super::*;
 
     fn offer(provider: &'static str, protocol: &'static str, cost: Option<f64>, measured: bool) -> Offer {
-        Offer { provider, protocol, region: "auto".into(), cost, measured, needs_udp: false, udp_answer: None, detail: String::new() }
+        Offer { provider, protocol, region: "auto".into(), cost, measured, needs_udp: false, udp_answer: None, mbps: None, detail: String::new() }
     }
 
     #[test]
@@ -515,6 +528,18 @@ mod tests {
         let mut offers = vec![wireguard(), stealth(), Offer { udp_answer: Some(false), ..offer("warp", "masque", None, false) }];
         settle(&mut offers);
         assert_eq!(choose(&offers).unwrap().protocol, "stealth");
+    }
+
+    #[test]
+    fn a_slow_burst_costs_more_than_the_fastest_and_no_burst_costs_nothing_extra() {
+        let burst = |provider, mbps| Offer { mbps, ..offer(provider, "wireguard", Some(20.0), true) };
+        let mut offers = vec![burst("proton", Some(100.0)), burst("warp", Some(200.0)), burst("windscribe", None), burst("riseup", Some(10.0))];
+        settle(&mut offers);
+        let cost = |provider: &str| offers.iter().find(|o| o.provider == provider).and_then(|o| o.cost).unwrap();
+        assert!((cost("warp") - 20.0).abs() < 1e-9 && (cost("windscribe") - 20.0).abs() < 1e-9);
+        assert!((cost("proton") - 40.0).abs() < 1e-9);
+        // Capped at MAX_SLOW.
+        assert!((cost("riseup") - 60.0).abs() < 1e-9);
     }
 
     #[test]

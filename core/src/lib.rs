@@ -46,6 +46,7 @@ mod fastest;
 mod auto;
 mod udp_probe;
 mod handshake_probe;
+mod tunnel_speed;
 mod vpngate;
 mod vpngate_connect;
 mod riseup_pem;

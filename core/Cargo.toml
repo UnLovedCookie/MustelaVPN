@@ -42,6 +42,8 @@ tokio-util = { version = "0.7", features = ["compat"] }
 tun = { version = "0.8.17", default-features = false, features = ["async"] }
 tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio", "rustls"] }
 webpki-roots = "1"
+# The userspace TCP/IP stack that speed-tests a tunnel in process (`tunnel_speed`), with no adapter.
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "pem"] }
 x509-cert = { version = "0.3", default-features = false }
 

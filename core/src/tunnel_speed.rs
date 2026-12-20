@@ -1,0 +1,194 @@
+//! Measures a tunnel's download speed in process: a userspace TCP/IP stack
+//! (smoltcp) sits where the TUN adapter would, behind a GotaTun device, and
+//! downloads for a moment from Cloudflare's speed test through the tunnel.
+//! Nothing touches the system's routes, so several tunnels can be tested at
+//! once, on every connect, with nothing remembered.
+//!
+//! The service runs it (it holds the keys). `Link` is the stack's wire: packets
+//! the stack sends go to the tunnel's `IpRecv`, packets the tunnel decrypts come
+//! back through its `IpSend`.
+use gotatun::{packet::{Ip, Packet, PacketBufPool}, tun::{IpRecv, IpSend, MtuWatcher}};
+use smoltcp::{iface::{Config, Interface, SocketSet}, phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+    socket::tcp, time::Instant as StackTime, wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address}};
+use std::{collections::VecDeque, io::{Read, Write}, net::Ipv4Addr, sync::{mpsc, Arc}, time::{Duration, Instant}};
+use tokio::sync::mpsc as async_mpsc;
+
+/// The tunnel's packet size, and what the stack's segments are cut to.
+const MTU: usize = 1280;
+/// Cloudflare's speed test, which discards uploads and serves any size.
+pub(crate) const HOST: &str = "speed.cloudflare.com";
+/// Bytes asked for: more than a burst can move, so the server never ends it.
+const ASK_BYTES: u64 = 100_000_000;
+/// A burst counts from this many bytes: less shows a connection, not a speed.
+const MIN_BYTES: u64 = 50_000;
+const BUFFER: usize = 1 << 20;
+
+/// The stack's end of the tunnel: what arrives from it, and where its packets go.
+pub(crate) struct Link {
+    pub(crate) from_tunnel: mpsc::Receiver<Vec<u8>>,
+    pub(crate) to_tunnel: async_mpsc::UnboundedSender<Vec<u8>>,
+}
+
+/// The tunnel's end of the same wire, for GotaTun's builder (`with_ip_pair`).
+pub(crate) struct Deliver(mpsc::Sender<Vec<u8>>);
+pub(crate) struct Collect { packets: async_mpsc::UnboundedReceiver<Vec<u8>> }
+
+pub(crate) fn wire() -> (Link, Deliver, Collect) {
+    let (deliver, from_tunnel) = mpsc::channel();
+    let (to_tunnel, packets) = async_mpsc::unbounded_channel();
+    (Link { from_tunnel, to_tunnel }, Deliver(deliver), Collect { packets })
+}
+
+impl IpSend for Deliver {
+    async fn send(&mut self, packet: Packet<Ip>) -> std::io::Result<()> {
+        let bytes = packet.into_bytes();
+        let bytes: &[u8] = bytes.as_ref();
+        self.0.send(bytes.to_vec()).map_err(|_| std::io::ErrorKind::BrokenPipe.into())
+    }
+}
+
+impl IpRecv for Collect {
+    async fn recv<'a>(&'a mut self, pool: &mut PacketBufPool) -> std::io::Result<impl Iterator<Item = Packet<Ip>> + Send + 'a> {
+        let _ = pool;
+        let bytes = self.packets.recv().await.ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        let packet = Packet::from_bytes(bytes.as_slice().into()).try_into_ip().map_err(|_| std::io::ErrorKind::InvalidData)?;
+        Ok(std::iter::once(packet))
+    }
+    fn mtu(&self) -> MtuWatcher { MtuWatcher::new(MTU as u16) }
+}
+
+/// The stack's network device: packets in a queue, sent straight to the wire.
+struct Port { incoming: VecDeque<Vec<u8>>, out: async_mpsc::UnboundedSender<Vec<u8>> }
+struct Rx(Vec<u8>);
+struct Tx<'a>(&'a async_mpsc::UnboundedSender<Vec<u8>>);
+
+impl RxToken for Rx { fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) } }
+impl TxToken for Tx<'_> {
+    fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
+        let mut buffer = vec![0; len];
+        let result = f(&mut buffer);
+        let _ = self.0.send(buffer);
+        result
+    }
+}
+impl Device for Port {
+    type RxToken<'a> = Rx where Self: 'a;
+    type TxToken<'a> = Tx<'a> where Self: 'a;
+    fn receive(&mut self, _: StackTime) -> Option<(Rx, Tx<'_>)> { self.incoming.pop_front().map(|packet| (Rx(packet), Tx(&self.out))) }
+    fn transmit(&mut self, _: StackTime) -> Option<Tx<'_>> { Some(Tx(&self.out)) }
+    fn capabilities(&self) -> DeviceCapabilities {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = MTU;
+        caps
+    }
+}
+
+fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapsed().as_micros() as i64) }
+
+/// Mbit/s over `burst`, counting from the first body byte, downloading from
+/// `server` through the tunnel: TLS to `HOST`, then a GET. None when the
+/// connection or TLS fails, or the burst moved too little to show a speed.
+/// `local` is the tunnel's address; `deadline` bounds setup and the burst.
+pub(crate) fn download(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline: Duration) -> Option<f64> {
+    let start = Instant::now();
+    let mut port = Port { incoming: VecDeque::new(), out: link.to_tunnel };
+    let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
+    let [a, b, c, d] = local.octets();
+    iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::new(IpAddress::v4(a, b, c, d), 32)); });
+    // A gateway is not resolved on an IP medium, any address does.
+    iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(a, b, c, d)).ok()?;
+    let mut sockets = SocketSet::new(Vec::new());
+    let handle = sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0; BUFFER]), tcp::SocketBuffer::new(vec![0; BUFFER / 4])));
+    let mut port_number = [0u8; 2];
+    crate::sys::random(&mut port_number).ok()?;
+    let local_port = 49152 + u16::from_le_bytes(port_number) % 16000;
+    let [a, b, c, d] = server.octets();
+    sockets.get_mut::<tcp::Socket>(handle).connect(iface.context(), IpEndpoint::new(IpAddress::v4(a, b, c, d), 443), local_port).ok()?;
+
+    let mut tls = rustls::ClientConnection::new(tls_config(), rustls::pki_types::ServerName::try_from(HOST).ok()?).ok()?;
+    let mut sent_request = false;
+    let (mut body_start, mut body_bytes, mut header) = (None::<Instant>, 0u64, Vec::new());
+    let mut buffer = vec![0u8; 16 * 1024];
+    while start.elapsed() < deadline {
+        while let Ok(packet) = link.from_tunnel.try_recv() { port.incoming.push_back(packet); }
+        iface.poll(stack_time(start), &mut port, &mut sockets);
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        if !socket.is_active() && start.elapsed() > Duration::from_millis(50) { return None; }
+        if socket.may_recv() && socket.can_recv() {
+            // Ciphertext from the socket into rustls, plaintext out of it.
+            let Ok(read) = socket.recv_slice(&mut buffer) else { return None };
+            let mut cursor = &buffer[..read];
+            while !cursor.is_empty() { tls.read_tls(&mut cursor).ok()?; }
+            tls.process_new_packets().ok()?;
+            loop {
+                match tls.reader().read(&mut buffer) {
+                    Ok(0) => return finish(body_start, body_bytes),
+                    Ok(got) if body_start.is_some() => body_bytes += got as u64,
+                    Ok(got) => {
+                        // Skip the response header, counting from the body.
+                        header.extend_from_slice(&buffer[..got]);
+                        if let Some(end) = header.windows(4).position(|w| w == b"\r\n\r\n") {
+                            if !header.starts_with(b"HTTP/1.1 200") && !header.starts_with(b"HTTP/2 200") { return None; }
+                            body_start = Some(Instant::now());
+                            body_bytes = (header.len() - end - 4) as u64;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        if !tls.is_handshaking() && !sent_request {
+            let request = format!("GET /__down?bytes={ASK_BYTES} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
+            tls.writer().write_all(request.as_bytes()).ok()?;
+            sent_request = true;
+        }
+        while tls.wants_write() && socket.can_send() {
+            let mut out = Vec::new();
+            tls.write_tls(&mut out).ok()?;
+            if socket.send_slice(&out).ok()? < out.len() { return None; }
+        }
+        if body_start.is_some_and(|began| began.elapsed() >= burst) { return finish(body_start, body_bytes); }
+        // Sleep until the stack wants to run or a packet arrives.
+        let wait = iface.poll_delay(stack_time(start), &sockets).map_or(Duration::from_millis(5), |delay| Duration::from_micros(delay.total_micros()));
+        if let Ok(packet) = link.from_tunnel.recv_timeout(wait.min(Duration::from_millis(5))) { port.incoming.push_back(packet); }
+    }
+    finish(body_start, body_bytes)
+}
+
+fn finish(began: Option<Instant>, bytes: u64) -> Option<f64> {
+    let seconds = began?.elapsed().as_secs_f64();
+    (bytes >= MIN_BYTES && seconds > 0.05).then(|| bytes as f64 * 8.0 / seconds / 1_000_000.0)
+}
+
+fn tls_config() -> Arc<rustls::ClientConfig> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Arc::new(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions().expect("TLS versions").with_root_certificates(roots).with_no_client_auth())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tunnel_that_never_answers_gives_no_speed_and_returns_at_the_deadline() {
+        let (link, _deliver, mut collect) = wire();
+        let started = Instant::now();
+        assert!(download(link, Ipv4Addr::new(10, 2, 0, 2), Ipv4Addr::new(104, 18, 0, 1), Duration::from_millis(100), Duration::from_millis(300)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // The stack did send its SYN into the tunnel.
+        let syn = collect.packets.try_recv().unwrap();
+        assert_eq!(syn[0] >> 4, 4);
+        assert_eq!(syn[9], 6);
+    }
+
+    #[test]
+    fn speed_needs_enough_bytes_and_time() {
+        assert!(finish(None, 1_000_000).is_none());
+        let began = Instant::now() - Duration::from_secs(1);
+        assert!(finish(Some(began), 10_000).is_none());
+        let mbps = finish(Some(began), 12_500_000).unwrap();
+        assert!((mbps - 100.0).abs() < 5.0);
+    }
+}
