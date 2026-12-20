@@ -155,6 +155,9 @@ pub(crate) fn active() -> Option<()> {
 }
 
 /// True while the session is connected (or reconnecting after a pause).
+/// The server of the session that is up, which the shared code asks for by session id.
+pub(crate) fn connected_gateway(_session: &str) -> Option<Ipv4Addr> { state().server }
+
 pub(crate) fn alive() -> bool { state().phase == Phase::Connected }
 
 /// True while a session that had connected is reconnecting or paused.

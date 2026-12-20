@@ -52,3 +52,23 @@ pub(crate) fn proton_fastest(args: &str) -> Result<String, String> {
 pub(crate) fn windscribe_fastest(args: &str) -> Result<String, String> {
     crate::windscribe::service_fastest(args).map(|data| format!("data\n{data}"))
 }
+
+/// The reply to any request this module answers (`data\n...`), or None for
+/// a request it does not know. The Android app's `control` module calls this
+/// in place of the desktop's socket.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn handle(message: &str) -> Option<Result<String, String>> {
+    if let Some(args) = message.strip_prefix(crate::proton::FASTEST) { return Some(proton_fastest(args)); }
+    if let Some(args) = message.strip_prefix(crate::windscribe::FASTEST) { return Some(windscribe_fastest(args)); }
+    is_download(message).then(|| download(message))
+}
+
+/// A service reply (`{...}` fields) as a desktop reply: the same object with
+/// `"ok":true` first.
+pub(crate) fn with_ok(data: &str) -> String {
+    match data.trim().strip_prefix('{') {
+        Some(rest) if rest.trim_start().starts_with('}') => crate::object(&[("ok", "true".into())]),
+        Some(rest) => format!("{{\"ok\":true,{rest}"),
+        None => crate::failure("Mustela VPN service returned invalid data."),
+    }
+}

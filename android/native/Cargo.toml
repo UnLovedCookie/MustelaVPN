@@ -43,6 +43,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 sec1 = { version = "0.8", default-features = false, features = ["der"] }
 socket2 = { version = "0.6", features = ["all"] }
 ring = "0.17"
+aws-lc-sys = "0.48"
 chacha20 = { version = "0.10", features = ["xchacha"] }
 salsa20 = "0.11"
 poly1305 = "0.9"

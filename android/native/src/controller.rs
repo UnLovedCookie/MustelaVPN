@@ -62,14 +62,15 @@ use crate::connect_options::{dns_advice, parse as options, Options};
 
 /// Saved WireGuard profiles, in the app's private storage.
 fn profile_path(provider: &str) -> Option<std::path::PathBuf> {
-    matches!(provider, "warp" | "proton").then(|| crate::sys::path(&format!("/usr/local/mustela/state/{provider}/profile.conf")))
+    matches!(provider, "warp" | "proton" | "windscribe").then(|| crate::sys::path(&format!("/usr/local/mustela/state/{provider}/profile.conf")))
 }
 
 fn read_profile(provider: &str) -> Result<String, String> {
     let path = profile_path(provider).ok_or("Unknown WireGuard provider")?;
     let text = std::fs::read_to_string(&path).map_err(|_| match provider {
         "warp" => "Accept Cloudflare's terms to create a WARP profile first.",
-        _ => "Import a Proton VPN WireGuard profile first.",
+        "windscribe" => "Windscribe connects with your hashed account: choose a region and connect.",
+        _ => "Connect as a Proton guest first.",
     })?;
     crate::wireguard_profile::validate(&text)
 }
@@ -202,13 +203,40 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
             let exit = Some(session.exit.clone());
             Ok(active(Engine::Masque(session), Some(interface), exit, None, "MASQUE tunnel egress verified.".into()))
         }
-        "warp" | "proton" if region == "endpoint" && protocol == "wireguard" => {
+        "vpngate" => {
+            let mut last = String::new();
+            // Up to three more servers when encrypted DNS fails on one.
+            for round in 0..4 {
+                if round != 0 { crate::log::warn(&format!("{last} Retrying on another VPN Gate server.")); }
+                let connected = crate::vpngate_connect::connect(region, protocol, mode, guard)?;
+                let server = connected.session.server;
+                let checked = match &connected.session.resolver {
+                    Some(resolver) => select_dns(resolver).map(Some),
+                    None => Ok(None),
+                };
+                match checked {
+                    Ok(upstream) => {
+                        let city = server.and_then(crate::vpngate_connect::location);
+                        let message = match upstream { Some(upstream) => format!("{} Encrypted DNS is on ({upstream}).", connected.message), None => connected.message };
+                        return Ok(active(Engine::OpenVpn, None, None, city, message));
+                    }
+                    Err(error) => {
+                        let other = error.contains("rcode 5") && crate::vpngate::record_dns_failure("");
+                        crate::openvpn::stop();
+                        last = error;
+                        if !other || crate::attempt::cancelled() { break; }
+                    }
+                }
+            }
+            Err(format!("{last} {}", dns_advice(&last)))
+        }
+        "warp" | "proton" | "windscribe" if region == "endpoint" && protocol == "wireguard" => {
             let (profile, endpoint) = pinned(provider)?;
             let profile = crate::wireguard::parse(&profile, endpoint)?;
-            let session_name = if provider == "warp" { "Mustela VPN · WARP" } else { "Mustela VPN · Proton VPN" };
+            let session_name = match provider { "warp" => "Mustela VPN · WARP", "windscribe" => "Mustela VPN · Windscribe", _ => "Mustela VPN · Proton VPN" };
             crate::attempt::check()?;
             let interface = profile.interface(session_name, encrypted)?.establish(guard)?;
-            let session = crate::wireguard::start(provider == "warp", profile, mode, &interface)?;
+            let session = crate::wireguard::start(crate::wireguard::Provider::from_id(provider).ok_or("Unknown WireGuard provider")?, profile, mode, &interface)?;
             if let Some(resolver) = &session.resolver {
                 if let Err(error) = select_dns(resolver) {
                     session.stop();
@@ -261,6 +289,12 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
             failure(&error)
         }
     }
+}
+
+/// The provider of the active WireGuard tunnel, if that is what is up.
+pub(crate) fn wireguard_provider() -> Option<crate::wireguard_profile::Provider> {
+    lock(&ACTIVE).as_ref().filter(|active| matches!(active.engine, Engine::WireGuard(_)))
+        .and_then(|active| crate::wireguard_profile::Provider::from_id(&active.provider))
 }
 
 /// Whether a tunnel is up.
@@ -366,6 +400,7 @@ pub(crate) fn status() -> String {
     fields.push(("profiles", object(&[
         ("warp", profile_path("warp").is_some_and(|path| path.is_file()).to_string()),
         ("proton", profile_path("proton").is_some_and(|path| path.is_file()).to_string()),
+        ("windscribe", profile_path("windscribe").is_some_and(|path| path.is_file()).to_string()),
     ])));
     object(&fields)
 }
@@ -403,11 +438,56 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             let _ = std::fs::remove_file(directory.join("wireguard-registration.json"));
             Ok(success("Cloudflare WARP profile created."))
         }),
-        "wireguard_import" if first == "proton" => {
+        // The shared provider flows (core/src/proton, windscribe.rs): each
+        // fetches a fresh profile, which is saved like an imported one.
+        "proton_enroll" => crate::attempt::scoped(crate::attempt::DESKTOP, || {
+            crate::attempt::reset();
             let _busy = lock(&BUSY);
-            save_profile("proton", second).map(|()| success("Proton VPN profile saved."))
+            let (transport, another) = match second.split_once(' ') {
+                Some((transport, "another")) => (transport, true),
+                Some(_) => return Err("Choose a Proton protocol.".to_owned()),
+                None => (second, false),
+            };
+            if transport == "stealth" { return Err("Proton Stealth is not available on Android yet.".into()); }
+            if !matches!(transport, "" | "wireguard") { return Err("Choose a Proton protocol.".into()); }
+            let region = if first.is_empty() { "auto" } else { first };
+            save_profile("proton", &crate::proton::enroll(region, false, another)?)?;
+            Ok(success("Connected to Proton as a guest."))
+        }),
+        "proton_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::control::read_service_data(crate::proton::REGIONS) }),
+        "vpngate_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::vpngate::regions() }),
+        "windscribe_enroll" => crate::attempt::scoped(crate::attempt::DESKTOP, || {
+            crate::attempt::reset();
+            let _busy = lock(&BUSY);
+            let region = if first.is_empty() { "auto" } else { first };
+            let (another, replace, resume, reauth) = match second {
+                "" => (false, false, false, false), "another" => (true, false, false, false),
+                "resume" => (false, false, true, false), "reauth" => (false, false, false, true),
+                "replace-oldest" => (false, true, true, false),
+                _ => return Err("Invalid Windscribe request.".to_owned()),
+            };
+            match crate::windscribe::enroll(region, another, replace, resume, reauth)? {
+                crate::windscribe::Enrollment::Profile(config) => {
+                    save_profile("windscribe", &config)?;
+                    Ok(crate::object(&[("ok", "true".into()), ("message", quote("Windscribe profile ready."))]))
+                }
+                // The sign-in changed; the screen asks for a profile again.
+                crate::windscribe::Enrollment::Rotation(reply) => Ok(crate::service_api::with_ok(&reply)),
+            }
+        }),
+        "windscribe_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::control::read_service_data(crate::windscribe::REGIONS) }),
+        "windscribe_account" | "windscribe_signup" | "windscribe_forget" | "windscribe_login" | "windscribe_captcha" => {
+            let message = match action {
+                "windscribe_account" => crate::windscribe::ACCOUNT.to_owned(),
+                "windscribe_signup" => crate::windscribe::SIGNUP.to_owned(),
+                "windscribe_forget" => crate::windscribe::FORGET.to_owned(),
+                "windscribe_login" => format!("{}{}", crate::windscribe::LOGIN, first.trim()),
+                _ => format!("{}{}", crate::windscribe::CAPTCHA, first.trim()),
+            };
+            crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::control::read_service_data(&message) })
+                .map(|data| crate::service_api::with_ok(&data))
         }
-        "wireguard_import" => Err("Unknown WireGuard provider".into()),
+        "wireguard_import" => Err("Android connects Proton as a guest; there is nothing to import.".into()),
         "forget_profile" => match profile_path(first) {
             Some(path) => {
                 let _busy = lock(&BUSY);

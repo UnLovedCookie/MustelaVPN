@@ -22,6 +22,8 @@ pub(crate) fn set(guard: bool, tor: bool) {
     TOR.store(tor, Ordering::Release);
 }
 pub(crate) fn armed() -> bool { GUARD.load(Ordering::Acquire) }
+/// The kill switch holds traffic and no tunnel is up.
+pub(crate) fn offline_armed() -> bool { armed() && !crate::controller::tunnel_up() }
 pub(crate) fn tor_setup_enabled() -> bool { TOR.load(Ordering::Acquire) }
 
 /// How a setup request leaves: through Tor whenever the Tor setting is on,

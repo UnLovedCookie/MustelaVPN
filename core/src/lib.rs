@@ -14,6 +14,7 @@ mod ipv6;
 mod connect_options;
 mod control;
 mod service_api;
+use service_api::with_ok;
 mod kill_switch;
 mod masque;
 // Used by masque.rs outside tests.
@@ -42,6 +43,7 @@ mod auto;
 mod udp_probe;
 mod protocol_history;
 mod vpngate;
+mod vpngate_connect;
 mod riseup_pem;
 mod riseup_directory;
 mod riseup_state;
@@ -246,13 +248,6 @@ fn object(fields: &[(&str, String)]) -> String {
         .collect::<Vec<_>>().join(","))
 }
 /// A service JSON object reply with `"ok":true` added in front.
-fn with_ok(data: &str) -> String {
-    match data.trim().strip_prefix('{') {
-        Some(rest) if rest.trim_start().starts_with('}') => object(&[("ok", "true".into())]),
-        Some(rest) => format!("{{\"ok\":true,{rest}"),
-        None => failure("Mustela VPN service returned invalid data."),
-    }
-}
 fn failure(message: &str) -> String {
     object(&[("ok", "false".into()), ("message", quote(message))])
 }
@@ -323,7 +318,7 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
     let (state, detail) = match provider {
         "warp" if masque::active().is_some() => (State::Connected,"MASQUE · verified WARP egress".into()),
         "riseup" => riseup::status(runner)?,
-        "vpngate" => vpngate::status(),
+        "vpngate" => vpngate_connect::status(),
         id => wireguard::status(runner, wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
     };
     let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
@@ -337,7 +332,7 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
             fields.push(("connected_seconds", elapsed.as_secs().to_string()));
         }
         if openvpn {
-            let place = if provider == "riseup" { riseup::location() } else { vpngate::location() };
+            let place = if provider == "riseup" { riseup::location() } else { vpngate_connect::location() };
             if let Some(city) = place { fields.push(("city", quote(&city))); }
             if let Some(entry) = layer::active_entry() { fields.push(("via", quote(entry.id()))); }
         } else {
@@ -448,7 +443,7 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 }
                 ensure_nm_clear(runner)?;
                 ensure_other_vpn_idle()?;
-                vpngate::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
+                vpngate_connect::connect(runner, region, protocol, custom.then_some(mode), guard, entry)?
             }
             // Proton Stealth is Proton's WireGuard profile over TLS: the guest
             // enrollment chose the transport, so it connects the same way.

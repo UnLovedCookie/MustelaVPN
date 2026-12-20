@@ -164,7 +164,7 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
 /// asks for a server other than the one that just failed.
 pub(crate) fn enroll_windscribe<R: Runner>(r: &R, region: &str, another: &str) -> Result<String, String> {
     let region = if region.is_empty() { "auto" } else { region };
-    if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    if !crate::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let suffix = match another {
         "" => "", "another" => " another", "resume" => " resume", "reauth" => " reauth", "replace-oldest" => " replace-oldest",
         _ => return Err("Invalid Windscribe request.".into()),

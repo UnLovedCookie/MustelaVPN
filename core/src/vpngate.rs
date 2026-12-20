@@ -9,7 +9,7 @@
 //! The service downloads the list itself and builds each OpenVPN profile from
 //! a few checked fields of the server's published profile. The desktop only
 //! sees a short summary of each server and asks for one by address.
-use crate::{user, Runner, State};
+use crate::user;
 use base64::Engine as _;
 use std::{fs, net::{Ipv4Addr, SocketAddr, SocketAddrV4}, time::Duration};
 
@@ -61,7 +61,7 @@ fn parse_row(line: &str) -> Result<(Server, String), String> {
     let fields: Vec<&str> = head.splitn(13, ',').collect();
     if fields.len() < 12 { return Err("Incomplete VPN Gate server row".into()); }
     let ip: Ipv4Addr = fields[1].trim().parse().map_err(|_| "Invalid VPN Gate address")?;
-    if !crate::riseup::public_ipv4(ip) { return Err("VPN Gate listed a non-public address".into()); }
+    if !crate::riseup_directory::public_ipv4(ip) { return Err("VPN Gate listed a non-public address".into()); }
     let score = fields[2].trim().parse::<u64>().map_err(|_| "Invalid VPN Gate score")?;
     let speed = fields[4].trim().parse::<u64>().unwrap_or(0);
     let country_name = printable(fields[5], 48).ok_or("Invalid VPN Gate country")?.to_owned();
@@ -199,7 +199,7 @@ pub(crate) fn service_profile(ip: Ipv4Addr) -> Result<(SocketAddrV4, bool, Strin
     Ok((SocketAddrV4::new(server.ip, server.port), server.tcp, body))
 }
 
-fn parse_summary(text: &str) -> Vec<Server> {
+pub(crate) fn parse_summary(text: &str) -> Vec<Server> {
     text.lines().take(MAX_SERVERS).filter_map(|line| {
         // Older services send no speed column; names never hold tabs.
         let fields: Vec<&str> = line.split('\t').collect();
@@ -219,7 +219,7 @@ fn parse_summary(text: &str) -> Vec<Server> {
     }).collect()
 }
 
-fn servers() -> Result<Vec<Server>, String> {
+pub(crate) fn servers() -> Result<Vec<Server>, String> {
     let text = crate::control::read_service_data(RESOURCE)?;
     let list = parse_summary(&text);
     if list.is_empty() { return Err("VPN Gate listed no usable servers.".into()); }
@@ -250,7 +250,7 @@ pub(crate) fn regions() -> Result<String, String> {
 /// nothing: on the laptop three servers in a row failed in half the connects.
 /// So a connect tries up to this many, fastest first, until `BUDGET` is spent.
 const MAX_TRIES: usize = 8;
-const BUDGET: Duration = Duration::from_secs(40);
+pub(crate) const BUDGET: Duration = Duration::from_secs(40);
 
 /// Servers that failed recently: encrypted DNS did not work through them
 /// (some block the encrypted resolvers), or they did not connect or forward
@@ -261,7 +261,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 
 /// Remembers that `ip` failed. Returns true when it was not already known to
 /// fail, so another server is worth trying.
-fn remember_failure(ip: Ipv4Addr) -> bool {
+pub(crate) fn remember_failure(ip: Ipv4Addr) -> bool {
     let Ok(mut failed) = FAILED.lock() else { return false; };
     failed.retain(|(_, when)| when.elapsed() < RETRY_AFTER);
     if failed.iter().any(|(known, _)| *known == ip) { return false; }
@@ -290,7 +290,7 @@ fn recently_failed(ip: Ipv4Addr) -> bool {
 /// servers also listen); otherwise they are ordered by distance from this
 /// computer's time zone. A slow listed line speed counts against a server,
 /// and the list's own score breaks ties.
-fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> Vec<Server> {
+pub(crate) fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> Vec<Server> {
     let servers = working(list, region, protocol);
     crate::fastest::order(&timing_choices(&servers), probe).into_iter().take(MAX_TRIES).map(|(index, _)| servers[index].clone()).collect()
 }
@@ -317,62 +317,6 @@ fn timing_choices(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
 fn speed_factor(speed: u64) -> f64 {
     const FULL: f64 = 50_000_000.0;
     1.0 + 0.5 * (1.0 - (speed as f64).min(FULL) / FULL)
-}
-
-pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
-    entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
-    if !valid_region(region) { return Err("Choose a VPN Gate region.".into()); }
-    let _lock = user::lock()?;
-    let list = candidates(servers()?, region, protocol, crate::fastest::can_probe(entry.is_some()));
-    if list.is_empty() { return Err("VPN Gate lists no servers in that region right now. Choose another region.".into()); }
-    let mode = mode.unwrap_or("default");
-    let exits: Vec<SocketAddr> = list.iter().map(Server::endpoint).collect();
-    crate::layer::open(entry, "vpngate", &exits, guard)?;
-    let mut last = String::new();
-    let started = std::time::Instant::now();
-    for server in list {
-        if let Err(error) = crate::attempt::check() { crate::layer::close(); return Err(error); }
-        if started.elapsed() >= BUDGET { break; }
-        let attempt = crate::layer::firewall(entry, "vpngate", server.protocol(), &[server.endpoint()], guard)
-            .and_then(|()| crate::control::request(&format!("openvpn-vpngate {mode} {}", server.ip)));
-        match attempt {
-            Ok(()) => {
-                let (uuid, _) = crate::openvpn::active().ok_or("OpenVPN stopped during activation.")?;
-                let through = entry.map(|entry| format!(" through {}", entry.title())).unwrap_or_default();
-                return Ok((format!("VPN activated. Connected{through} to a community-run VPN Gate server in {} ({}). \
-                    Its operator can see traffic that is not encrypted end to end.", server.country_name, server.ip), uuid));
-            }
-            Err(error) => {
-                let cancelled = error == crate::attempt::CANCELLED;
-                if cancelled || entry.is_none() { crate::kill_switch::after_disconnect()?; }
-                if cancelled { crate::layer::close(); return Err(error); }
-                crate::diagnostic("WARN", &format!("VPN Gate server {} failed: {error}", server.ip));
-                remember_failure(server.ip);
-                last = error;
-            }
-        }
-    }
-    crate::layer::close();
-    crate::kill_switch::after_disconnect()?;
-    Err(format!("No VPN Gate server in that region answered. Last error: {last}"))
-}
-
-pub(crate) fn status() -> (State, String) {
-    if crate::openvpn::provider().as_deref() != Some("vpngate") { return (State::Disconnected, "Ready".into()); }
-    match crate::openvpn::active() {
-        Some((uuid, _)) if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(&crate::System, crate::TUNNEL) =>
-            (State::Connected, "OpenVPN · community-run server".into()),
-        Some(_) => (State::Connecting, "Waiting for the OpenVPN route.".into()),
-        None => (State::Disconnected, "Ready".into()),
-    }
-}
-
-/// The connected server's country, from the list the service last read.
-pub(crate) fn location() -> Option<String> {
-    let (uuid, _) = crate::openvpn::active()?;
-    let ip = crate::openvpn::connected_gateway(&uuid)?;
-    let text = crate::control::read_service_data(RESOURCE).ok()?;
-    parse_summary(&text).into_iter().find(|server| server.ip == ip).map(|server| server.country_name)
 }
 
 #[cfg(test)]

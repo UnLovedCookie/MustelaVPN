@@ -41,6 +41,7 @@
 pub(crate) const TUNNEL: &str = sys::TUNNEL_DEVICE;
 
 mod bridge;
+mod control;
 mod controller;
 mod egress;
 mod gota;
@@ -55,7 +56,7 @@ mod sys;
 mod tcp_dns;
 mod tun;
 mod tunnel_dns;
-mod vpngate;
+mod vpngate_connect;
 mod wireguard;
 
 /// Windscribe is desktop-only so far; the shared HTTPS code only needs its host name.
@@ -77,7 +78,13 @@ mod chrome_tls {
         Err(io::Error::new(io::ErrorKind::Unsupported, "Not available on Android."))
     }
 }
-mod windscribe { pub(crate) const HOST: &str = "api.windscribe.com"; }
+#[path = "../../../core/src/service_api.rs"] mod service_api;
+#[path = "../../../core/src/windscribe.rs"] mod windscribe;
+#[path = "../../../core/src/proton/mod.rs"] mod proton;
+#[path = "../../../core/src/vpngate.rs"] mod vpngate;
+#[allow(dead_code)] #[path = "../../../core/src/udp_probe.rs"] mod udp_probe;
+/// Proton Stealth is desktop-only so far; the shared Proton code needs its default port.
+mod stealth { pub(crate) const DEFAULT_PORT: u16 = 443; }
 /// Android has no layered connections.
 mod layer { pub(crate) fn layered() -> bool { false } }
 
@@ -107,6 +114,11 @@ pub mod api {
 pub trait Runner {}
 pub struct System;
 impl Runner for System {}
+
+/// Logs how long a connect step took.
+pub(crate) fn timing(step: &str, since: std::time::Instant) {
+    log::info(&format!("{step} took {} ms", since.elapsed().as_millis()));
+}
 
 pub(crate) fn diagnostic(level: &str, message: &str) { log::write(level, message); }
 

@@ -29,6 +29,8 @@ pub(crate) fn parse(value: &str) -> Result<Options<'_>, String> {
 }
 
 /// Why a connection ended after encrypted DNS failed, and what to try.
+// The Android app uses it; the desktop words its own message.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn dns_advice(error: &str) -> &'static str {
     if error.contains("rcode 5") {
         "Mustela VPN disconnected so your DNS lookups stay private. The DNS provider refuses this exit's address: choose Automatic DNS or another provider, or another region."

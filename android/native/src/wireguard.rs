@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Transports = (ProtectedUdp, Tun, Tun);
 
@@ -36,7 +36,7 @@ impl UdpTransportFactory for ProtectedUdp {
     }
 }
 
-pub(crate) use crate::wireguard_profile::validate;
+pub(crate) use crate::wireguard_profile::{validate, Provider};
 
 /// Whether a saved key is under a day old (as the desktop's wireguard.rs).
 pub(crate) fn key_current(path: &std::path::Path) -> bool {
@@ -107,11 +107,7 @@ impl Profile {
 
 /// Starts the tunnel, waits for a handshake and checks its egress.
 /// `mode` is "default" for the provider's resolvers, or an encrypted mode.
-fn provider(warp: bool) -> crate::wireguard_profile::Provider {
-    if warp { crate::wireguard_profile::Provider::Warp } else { crate::wireguard_profile::Provider::Proton }
-}
-
-pub(crate) fn start(warp: bool, profile: Profile, mode: &str, interface: &Interface) -> Result<Session, String> {
+pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface: &Interface) -> Result<Session, String> {
     let encrypted = mode != "default";
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).thread_name("mustela-wireguard")
@@ -140,9 +136,18 @@ pub(crate) fn start(warp: bool, profile: Profile, mode: &str, interface: &Interf
         }
     };
     let mut session = Session { runtime, device: Some(device), resolver, exit: Default::default() };
-    match handshake(&session, warp, &profile.public_key, &peer, profile.endpoint).and_then(|()| {
+    match handshake(&session, provider, &profile.public_key, &peer, profile.endpoint).and_then(|()| {
+        if provider == Provider::Proton {
+            // Proton jails a new guest until its local agent accepts the
+            // enrollment certificate (core/src/proton/agent.rs); the desktop
+            // does this before its egress check too.
+            let started = Instant::now();
+            crate::proton::agent_signin(crate::sys::TUNNEL_DEVICE, crate::proton::AGENT_CONNECT)?;
+            crate::timing("Proton local-agent sign-in", started);
+            crate::proton::start_refresh(crate::sys::TUNNEL_DEVICE);
+        }
         let trace = crate::egress::trace_with_retry()?;
-        if !crate::wireguard_profile::confirms_egress(provider(warp), &trace) {
+        if !crate::wireguard_profile::confirms_egress(provider, &trace) {
             return Err("Could not verify egress through the WireGuard tunnel.".into());
         }
         Ok(trace)
@@ -158,9 +163,9 @@ pub(crate) fn start(warp: bool, profile: Profile, mode: &str, interface: &Interf
 
 /// Tries the endpoint and, for WARP, the same address on Cloudflare's other
 /// ports, until one completes a handshake.
-fn handshake(session: &Session, warp: bool, key: &PublicKey, peer: &Peer, endpoint: SocketAddr) -> Result<(), String> {
+fn handshake(session: &Session, provider: Provider, key: &PublicKey, peer: &Peer, endpoint: SocketAddr) -> Result<(), String> {
     let device = session.device.as_ref().ok_or("WireGuard stopped.")?;
-    let endpoints = crate::wireguard_profile::endpoints(provider(warp), endpoint);
+    let endpoints = crate::wireguard_profile::endpoints(provider, endpoint);
     let count = endpoints.len();
     let timeout = Duration::from_millis(if count == 1 { 9000 } else { 2500 });
     for (index, candidate) in endpoints.into_iter().enumerate() {

@@ -299,6 +299,17 @@ pub(crate) fn can_probe(layered: bool) -> bool {
     !layered && !crate::kill_switch::armed() && !crate::sys::interface_exists(crate::TUNNEL)
 }
 
+/// A region id: "auto" or a lowercase two-letter country code.
+pub(crate) fn valid_region(region: &str) -> bool {
+    region == "auto" || (region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase()))
+}
+
+/// The ISO code for a provider's country code ("uk" is "gb").
+pub(crate) fn iso(code: &str) -> String {
+    let code = code.to_ascii_lowercase();
+    if code == "uk" { "gb".into() } else { code }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
