@@ -3,7 +3,7 @@
 </p>
 <h1 align="center">Mustela VPN</h1>
 <p align="center"><b>A free, open-source VPN client for Linux, Windows and Android.</b><br>
-Six providers, no account needed, encrypted DNS and a system-wide kill switch.</p>
+Five providers, no account needed, encrypted DNS and a system-wide kill switch.</p>
 <p align="center">
   <a href="https://mustelavpn.pages.dev/">Website</a> ·
   <a href="#install">Install</a> ·
