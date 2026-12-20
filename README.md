@@ -70,9 +70,9 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), verify its SHA-256 checksums, and install nothing if they don't match. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
 
-To pick a version, use `... | sh -s -- --version v1.9.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.9.1'` first on Windows.
+To pick a version, use `... | sh -s -- --version v1.10.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.10.0'` first on Windows.
 
-**Manual install:** download `MustelaVPN-v1.9.1-x86_64.AppImage` (Linux) or `MustelaVPN-v1.9.1-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
+**Manual install:** download `MustelaVPN-v1.10.0-x86_64.AppImage` (Linux) or `MustelaVPN-v1.10.0-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
 
 **Uninstall:**
 
