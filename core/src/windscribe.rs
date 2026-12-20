@@ -156,6 +156,13 @@ fn unreachable(error: &str) -> bool { error.starts_with(UNREACHABLE) }
 /// servers (see `setup_route`). The API refuses Tor exits, so this stands in
 /// for Tor; it never sends the calls straight from the user's address. An
 /// account is made or signed in only through here.
+#[cfg(target_os = "android")]
+pub(crate) fn routed<T>(mut exchange: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    // The Android app has no service and no entry layers; its own egress carries the call.
+    exchange()
+}
+
+#[cfg(not(target_os = "android"))]
 pub(crate) fn routed<T>(exchange: impl FnMut() -> Result<T, String>) -> Result<T, String> {
     crate::setup_route::run(&mut crate::setup_route::Service::new(), &crate::setup_route::PLAN, HOST,
         || crate::control_http::resolve_ipv4(HOST), unreachable, exchange)
