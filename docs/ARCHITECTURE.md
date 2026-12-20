@@ -39,6 +39,7 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 | `core/src/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |
 | `core/src/auto.rs` | The Automatic provider: compares every provider's protocols on its fastest server and picks the provider, region and protocol |
 | `core/src/udp_probe.rs` | Times UDP protocols with a packet the server answers without credentials: QUIC Version Negotiation (MASQUE), OpenVPN hard reset (OpenVPN UDP) |
+| `core/src/handshake_probe.rs` | The service times a real WireGuard handshake in process (a GotaTun device on a channel, no adapter) on every Automatic comparison, racing WARP's ports; nothing is cached |
 | `core/src/protocol_history.rs` | Per-network download speed and recent failures of each provider's protocols, which weigh Automatic's comparison |
 | `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP setup, WireGuard profiles, and the WireGuard and MASQUE tunnels |
 | `core/src/proton/`, `stealth.rs` | Proton: the API and profiles (`mod.rs`), the cached guest session (`guest.rs`), server choice (`servers.rs`), the local agent sign-in and certificate refresh (`agent.rs`), and Stealth (WireGuard over TLS, TunSafe framing) as GotaTun's outer transport |

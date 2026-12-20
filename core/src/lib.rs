@@ -45,6 +45,7 @@ mod setup_route;
 mod fastest;
 mod auto;
 mod udp_probe;
+mod handshake_probe;
 mod protocol_bench;
 mod protocol_history;
 mod vpngate;

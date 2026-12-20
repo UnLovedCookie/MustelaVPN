@@ -398,35 +398,52 @@ fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     }))
 }
 
-/// WARP's offers: WireGuard by the TCP round trip to its anycast entries,
-/// MASQUE by a QUIC packet to its endpoint. The QUIC answer is also what shows
-/// that UDP gets through to Cloudflare.
+/// WARP's offers: WireGuard by a real handshake (see `crate::handshake_probe`),
+/// run fresh on every comparison, or by the TCP round trip to its anycast
+/// entries when no handshake could be timed; MASQUE by a QUIC packet to its
+/// endpoint. The QUIC answer is also what shows that UDP gets through to Cloudflare.
 fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
-    let quic = std::thread::scope(|scope| {
+    let (tcp, quic, handshake) = std::thread::scope(|scope| {
         let quic = scope.spawn(|| probe.then(|| udp_probe::quic(SocketAddr::from(WARP_MASQUE), fastest::BUDGET)));
+        let handshake = scope.spawn(|| if probe && protocols.contains(&"wireguard") { warp_handshake() } else { None });
         let candidates: Vec<Candidate> = WARP_ENTRIES.iter()
             .map(|ip| Candidate::new(SocketAddr::from((*ip, 443)), "warp")).collect();
         let tcp = fastest::best(&candidates, probe).and_then(|best| best.time);
-        (tcp, quic.join().ok().flatten())
+        (tcp, quic.join().ok().flatten(), handshake.join().ok().flatten())
     });
-    let (tcp, quic) = quic;
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
     protocols.iter().map(|&protocol| {
-        let (time, udp_answer) = match protocol {
+        let (time, udp_answer, live) = match protocol {
             // No QUIC answer: MASQUE is likely blocked here, so it only wins
             // when nothing else was timed.
-            "masque" => (quic.flatten(), quic.map(|answer| answer.is_some())),
-            _ => (tcp, quic.map(|answer| answer.is_some())),
+            "masque" => (quic.flatten(), quic.map(|answer| answer.is_some()), false),
+            // A completed handshake is the proof that UDP works to WARP.
+            _ if handshake.is_some() => (handshake, Some(true), true),
+            _ => (tcp, quic.map(|answer| answer.is_some()), false),
         };
         Offer {
             provider: "warp", protocol, region: "auto".into(),
             cost: Some(time.map_or(WARP_UNTIMED_MS, ms) * weight("warp")),
             // Timing was possible and nothing answered: WARP is likely
             // blocked here, so it only wins when nothing else was timed.
-            measured: time.is_some(), needs_udp: protocol == "wireguard", udp_answer,
-            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("anycast {} ms", time.as_millis())),
+            measured: time.is_some(), needs_udp: protocol == "wireguard" && !live, udp_answer,
+            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("{} {} ms", if live { "WireGuard handshake" } else { "anycast" }, time.as_millis())),
         }
     }).collect()
+}
+
+/// The service request for WARP's handshake time (see `crate::handshake_probe`); the
+/// reply is `{"ms":..,"port":..}` or `{"none":true}`. The Android app has no such
+/// service, so its comparison falls back to the TCP round trip.
+pub(crate) const HANDSHAKE_REQUEST: &str = "wireguard-handshake warp";
+
+/// WARP's live WireGuard handshake time, asked of the service (it holds the key).
+fn warp_handshake() -> Option<Duration> {
+    let reply = crate::control::read_service_data(HANDSHAKE_REQUEST).ok()?;
+    match crate::json::parse(&reply).ok()?.get("ms") {
+        Some(crate::json::Json::Number(ms)) if ms.is_finite() && *ms > 0.0 => Some(Duration::from_secs_f64(ms / 1000.0)),
+        _ => None,
+    }
 }
 
 /// `auto_regions`: the countries any provider serves, for the Automatic
