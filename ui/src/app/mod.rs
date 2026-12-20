@@ -55,9 +55,6 @@ const WINDSCRIBE_OUT_OF_DATA: &str = "Windscribe free data is used up";
 /// blocking networks: Proton Stealth and Warp MASQUE.
 const AUTO_PROTOCOLS: [(&str, &str); 5] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth / MASQUE"),
     ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
-const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
-    the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
-
 pub type Object = Map<String, Value>;
 
 /// Runs one controller request and returns its JSON reply.
@@ -275,22 +272,9 @@ pub struct App {
     pub(crate) notice: Option<(String, String)>,
 }
 
-fn privacy_policy(provider: &str) -> Option<&'static str> {
-    Some(match provider {
-        "riseup" => "https://riseup.net/en/about-us/policy/privacy-policy",
-        "warp" => "https://developers.cloudflare.com/warp-client/privacy/",
-        "proton" => "https://protonvpn.com/privacy-policy",
-        "windscribe" => "https://windscribe.com/privacy",
-        "vpngate" => "https://www.vpngate.net/en/about_abuse.aspx",
-        "quad9" => "https://quad9.net/privacy/policy/",
-        "adguard" => "https://adguard-dns.io/en/privacy.html",
-        "controld" => "https://docs.controld.com/docs/free-dns",
-        "cloudflare" => "https://developers.cloudflare.com/1.1.1.1/privacy/public-dns-resolver/",
-        _ => return None,
-    })
-}
+use mustela_core::providers::{dns_title, privacy_policy, provider_title, route_summary_with_dns, DEFAULT_DNS_PROVIDER};
+pub use mustela_core::providers::route_summary;
 
-const DEFAULT_DNS_PROVIDER: &str = "auto";
 const DNS_PROVIDERS: [&str; 6] = [DEFAULT_DNS_PROVIDER, "quad9", "adguard", "controld", "cloudflare", "default"];
 const DNS_PROTOCOLS: [(&str, &str); 6] = [
     ("auto", "Automatic"), ("h3", "DoH3"), ("h2", "DoH2"), ("dot", "DoT"), ("doq", "DoQ"), ("dnscrypt", "DNSCrypt"),
@@ -307,22 +291,6 @@ fn migrate_dns_protocol(settings: &mut Settings) {
     }
     settings.remove("dnsFallback");
     settings.set("dnsSettings", "2");
-}
-
-fn dns_title(id: &str) -> &'static str {
-    match id {
-        "auto" => "Automatic",
-        "quad9" => "Quad9",
-        "adguard" => "AdGuard DNS",
-        "controld" => "Control D",
-        "cloudflare" => "Cloudflare 1.1.1.1",
-        "default" => "VPN Default",
-        _ => "Encrypted DNS",
-    }
-}
-
-fn provider_title(id: &str) -> &'static str {
-    match id { "riseup" => "Riseup VPN", "warp" => "Cloudflare WARP", "proton" => "Proton VPN", "windscribe" => "Windscribe", "vpngate" => "VPN Gate", _ => "" }
 }
 
 /// The index of a saved choice in a (setting, label) list; the first (Automatic) when unset.
@@ -362,46 +330,6 @@ fn parse_version(text: &str) -> Option<[u64; 3]> {
     let mut parts = text.split('.').map(|p| p.parse::<u64>().ok());
     let version = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(version)
-}
-
-/// "Warp Masque - Quad9 DoH3": provider and transport, then resolver and DNS protocol.
-/// A layered connection starts with its entry layer: "Warp → Riseup UDP - VPN Default".
-pub fn route_summary(provider: &str, options: &str) -> String {
-    route_summary_with_dns(provider, options, None)
-}
-
-fn route_summary_with_dns(provider: &str, options: &str, active_dns: Option<(&str, &str)>) -> String {
-    let name = |key: &str| -> String {
-        match key {
-            "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "windscribe" => "Windscribe", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
-            "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth",
-            "h3" => "DoH3", "h2" => "DoH2", "dot" => "DoT", "doq" => "DoQ", "dnscrypt" => "DNSCrypt", _ => "",
-        }.to_owned()
-    };
-    let (entry, options) = options.split_once('>').map_or(("", options), |(entry, rest)| (entry, rest));
-    let field = |index: usize| options.split('/').nth(index).unwrap_or("");
-    let (configuration, protocol) = active_dns.unwrap_or_else(|| {
-        let mode = field(2);
-        mode.split_once('-').unwrap_or((mode, ""))
-    });
-    let resolver = if configuration.is_empty() || configuration == "default" {
-        "VPN Default".to_owned()
-    } else if configuration == "system" {
-        "System DNS".to_owned()
-    } else {
-        let id = configuration.split_once('_').map_or(configuration, |(provider, _)| provider);
-        let title = if id == "adguard" { "AdGuard" } else { dns_title(id) };
-        let protocol = name(protocol);
-        if provider == AUTO && entry.is_empty() && field(1) == "auto" && id == DEFAULT_DNS_PROVIDER && protocol.is_empty() {
-            return "Automatic".to_owned();
-        }
-        if protocol.is_empty() { title.to_owned() } else { format!("{title} {protocol}") }
-    };
-    let provider_name = if provider == AUTO { "Automatic".to_owned() } else { let n = name(provider); if n.is_empty() { provider.to_owned() } else { n } };
-    let entry_name = match entry { "masque" => "Warp Masque".to_owned(), "stealth" => "Proton Stealth".to_owned(), other => name(other) };
-    let provider_name = if entry.is_empty() { provider_name } else { format!("{entry_name} → {provider_name}") };
-    let transport = name(field(1));
-    if transport.is_empty() { format!("{provider_name} - {resolver}") } else { format!("{provider_name} {transport} - {resolver}") }
 }
 
 fn country_name(code: &str) -> String {

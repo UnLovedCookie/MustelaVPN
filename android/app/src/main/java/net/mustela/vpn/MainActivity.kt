@@ -26,6 +26,7 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -45,16 +46,12 @@ class MainActivity : Activity() {
         val RISEUP_PROTOCOLS = listOf("auto", "udp", "tcp")
         val WARP_PROTOCOLS = listOf("auto", "wireguard", "masque")
         val VPNGATE_PROTOCOLS = listOf("auto", "udp", "tcp")
-        val PRIVACY = mapOf(
-            "riseup" to "https://riseup.net/en/about-us/policy/privacy-policy",
-            "warp" to "https://developers.cloudflare.com/warp-client/privacy/",
-            "proton" to "https://protonvpn.com/privacy-policy",
-            "vpngate" to "https://www.vpngate.net/en/",
-            "windscribe" to "https://windscribe.com/privacy",
-            "quad9" to "https://quad9.net/privacy/policy/",
-            "adguard" to "https://adguard-dns.io/en/privacy.html",
-            "controld" to "https://docs.controld.com/docs/free-dns",
-            "cloudflare" to "https://developers.cloudflare.com/1.1.1.1/privacy/public-dns-resolver/",
+        /** Provider logos, by the ids the library's table uses. */
+        val LOGOS = mapOf(
+            "riseup" to R.drawable.logo_riseup, "warp" to R.drawable.logo_warp, "proton" to R.drawable.logo_proton,
+            "windscribe" to R.drawable.logo_windscribe, "vpngate" to R.drawable.logo_vpngate,
+            "quad9" to R.drawable.logo_quad9, "adguard" to R.drawable.logo_adguard, "controld" to R.drawable.logo_controld,
+            "cloudflare" to R.drawable.logo_cloudflare,
         )
     }
 
@@ -320,26 +317,26 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openPolicy(id: String) {
-        PRIVACY[id]?.let { url ->
+    private fun openPolicy(url: String) {
+        if (url.isNotEmpty()) {
             try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) { showError(url) }
         }
     }
 
+    /** The provider and DNS cards, with the names, tags and privacy links the library holds for both apps. */
+    private val catalog: JSONObject by lazy { JSONObject(Native.request("providers", "", "")) }
+
+    private fun cardsFrom(list: JSONArray): List<ProviderCard> = (0 until list.length()).map { index ->
+        val entry = list.getJSONObject(index)
+        val tags = entry.getJSONArray("tags")
+        ProviderCard(this, palette, entry.getString("id"), entry.getString("title"),
+            (0 until tags.length()).joinToString(" · ") { tags.getString(it) }, LOGOS[entry.getString("id")],
+            entry.getString("policy").isNotEmpty()) { openPolicy(entry.getString("policy")) }
+    }
+
     private fun vpnPage(): View {
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(6f), 0, px(24f)) }
-        providerCards = listOf(
-            ProviderCard(this, palette, "riseup", getString(R.string.provider_riseup), getString(R.string.tags_open_no_logs),
-                R.drawable.logo_riseup, true) { openPolicy("riseup") },
-            ProviderCard(this, palette, "vpngate", getString(R.string.provider_vpngate), getString(R.string.tags_community),
-                R.drawable.logo_vpngate, true) { openPolicy("vpngate") },
-            ProviderCard(this, palette, "warp", getString(R.string.provider_warp), getString(R.string.tags_closed_minimal_logs),
-                R.drawable.logo_warp, true) { openPolicy("warp") },
-            ProviderCard(this, palette, "proton", getString(R.string.provider_proton), getString(R.string.tags_open_no_logs),
-                R.drawable.logo_proton, true) { openPolicy("proton") },
-            ProviderCard(this, palette, "windscribe", getString(R.string.provider_windscribe), getString(R.string.tags_closed_hashed),
-                R.drawable.logo_windscribe, true) { openPolicy("windscribe") },
-        )
+        providerCards = cardsFrom(catalog.getJSONArray("vpn"))
         providerCards.forEach { card ->
             card.setOnClickListener {
                 if (settings.provider == card.id) return@setOnClickListener
@@ -394,16 +391,7 @@ class MainActivity : Activity() {
 
     private fun dnsPage(): View {
         val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(6f), 0, px(24f)) }
-        fun card(id: String, title: Int, tags: Int?, logo: Int?) =
-            ProviderCard(this, palette, id, getString(title), tags?.let(::getString) ?: "", logo, id in PRIVACY) { openPolicy(id) }
-        dnsCards = listOf(
-            card("auto", R.string.dns_title_auto, R.string.tags_fastest_response, null),
-            card("quad9", R.string.dns_quad9, R.string.tags_no_logs, R.drawable.logo_quad9),
-            card("adguard", R.string.dns_title_adguard, R.string.tags_minimal_logs, R.drawable.logo_adguard),
-            card("controld", R.string.dns_controld, R.string.tags_no_logs, R.drawable.logo_controld),
-            card("cloudflare", R.string.dns_title_cloudflare, R.string.tags_minimal_logs, R.drawable.logo_cloudflare),
-            card("default", R.string.dns_provider, null, null),
-        )
+        dnsCards = cardsFrom(catalog.getJSONArray("dns"))
         dnsCards.forEach { card ->
             card.setOnClickListener {
                 if (settings.dnsProvider != card.id) { settings.dnsProvider = card.id; showDns(); changed() }
@@ -785,30 +773,10 @@ class MainActivity : Activity() {
         stateText.contentDescription = stateText.text
     }
 
-    /** "Riseup UDP - Quad9 DoH3": the desktop's route summary. */
-    private fun routeSummary(provider: String, options: String, status: JSONObject?): String {
-        val name = when (provider) {
-            "riseup" -> "Riseup"; "warp" -> "Warp"; "proton" -> "Proton"; "vpngate" -> "VPN Gate"
-            "windscribe" -> "Windscribe"; else -> provider
-        }
-        val fields = options.split('/')
-        val transport = when (fields.getOrNull(1)) {
-            "udp" -> "UDP"; "tcp" -> "TCP"; "masque" -> "Masque"; "wireguard" -> "WireGuard"; else -> ""
-        }
-        val mode = fields.getOrNull(2) ?: "default"
-        val resolver = if (mode == "default") getString(R.string.dns_provider) else {
-            val configuration = status?.optString("dns_resolver")?.ifEmpty { null } ?: mode.substringBefore('-')
-            val title = when (configuration.substringBefore('_')) {
-                "quad9" -> "Quad9"; "adguard" -> "AdGuard"; "controld" -> "Control D"
-                "cloudflare" -> "Cloudflare 1.1.1.1"; else -> getString(R.string.dns_title_auto)
-            }
-            val protocol = when (status?.optString("dns_protocol")?.ifEmpty { null } ?: mode.substringAfter('-', "")) {
-                "h3" -> "DoH3"; "h2" -> "DoH2"; "doq" -> "DoQ"; else -> ""
-            }
-            listOf(title, protocol).filter { it.isNotEmpty() }.joinToString(" ")
-        }
-        return listOf(name, transport).filter { it.isNotEmpty() }.joinToString(" ") + " - " + resolver
-    }
+    /** The route summary line, worded by the library as the desktop's is. */
+    private fun routeSummary(provider: String, options: String, status: JSONObject?): String =
+        status?.optString("route")?.ifEmpty { null }
+            ?: JSONObject(Native.request("route_summary", provider, options)).optString("route")
 
     /** "Location: Paris", or the country and Cloudflare data center for WARP. */
     private fun locationText(reply: JSONObject): String {

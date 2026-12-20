@@ -24,7 +24,9 @@
 // Automatic (best) is the desktop's alone so far.
 #[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
+#[path = "../../../core/src/fallback.rs"] mod fallback;
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
+#[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
 #[path = "../../../core/src/md5.rs"] mod md5;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
 #[path = "../../../core/src/riseup_pem.rs"] mod riseup_pem;

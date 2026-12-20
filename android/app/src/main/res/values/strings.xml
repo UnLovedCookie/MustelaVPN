@@ -25,13 +25,6 @@
     <string name="status_dns">DNS: %1$s</string>
 
     <string name="heading_provider">VPN</string>
-    <string name="provider_riseup">Riseup</string>
-    <string name="provider_warp">Cloudflare WARP</string>
-    <string name="provider_proton">Proton VPN</string>
-    <string name="provider_vpngate">VPN Gate</string>
-    <string name="provider_windscribe">Windscribe</string>
-    <string name="tags_community">Community-run · Not private</string>
-    <string name="tags_closed_hashed">Closed Source · Anonymous account</string>
     <string name="vpngate_protocol_note">VPN Gate servers are run by volunteers, who can see traffic that is not encrypted end to end. Automatic tries the fastest servers, UDP or TCP.</string>
     <string name="proton_guest_note">Mustela VPN signs in to Proton as a guest for each connection. No account is needed.</string>
     <string name="windscribe_note">Windscribe connects with an anonymous hashed account that Mustela VPN creates for you. You type one captcha the first time.</string>
@@ -60,12 +53,6 @@
     <string name="proton_note">Download a WireGuard configuration from account.protonvpn.com, then import it here. It stays in this app\'s private storage.</string>
 
     <string name="heading_dns">Encrypted DNS</string>
-    <string name="dns_auto">Automatic (fastest response)</string>
-    <string name="dns_quad9">Quad9</string>
-    <string name="dns_adguard">AdGuard</string>
-    <string name="dns_controld">Control D</string>
-    <string name="dns_cloudflare">Cloudflare</string>
-    <string name="dns_provider">VPN Default</string>
     <string name="dns_protocol">DNS protocol</string>
     <string name="dns_protocol_auto">Automatic</string>
     <string name="dns_filtering">DNS filtering</string>
@@ -103,11 +90,6 @@
     <string name="disconnect_vpn">Disconnect VPN</string>
     <string name="cancel_connection">Cancel connection</string>
     <string name="privacy_policy">Privacy Policy</string>
-    <string name="tags_open_no_logs">Open Source · No Logs</string>
-    <string name="tags_closed_minimal_logs">Closed Source · Minimal Logs</string>
-    <string name="tags_fastest_response">Fastest Response</string>
-    <string name="tags_no_logs">No Logs</string>
-    <string name="tags_minimal_logs">Minimal Logs</string>
     <string name="vpn_region">VPN region</string>
     <string name="vpn_protocol">VPN protocol</string>
     <string name="automatic">Automatic</string>
@@ -117,9 +99,6 @@
     <string name="warp_protocol_note">Automatic uses WireGuard and retries over MASQUE when this network blocks WireGuard. MASQUE carries WARP over HTTP/3 on port 443, or HTTP/2 when UDP is blocked.</string>
     <string name="proton_profile">WireGuard profile</string>
     <string name="proton_missing_short">WireGuard Profile Missing</string>
-    <string name="dns_title_auto">Automatic DNS</string>
-    <string name="dns_title_adguard">AdGuard DNS</string>
-    <string name="dns_title_cloudflare">Cloudflare 1.1.1.1</string>
     <string name="on">on</string>
     <string name="off">off</string>
     <string name="always_on">Always-on VPN</string>

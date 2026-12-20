@@ -13,6 +13,8 @@ mod routing_service;
 mod ipv6;
 mod connect_options;
 mod md5;
+pub mod fallback;
+pub mod providers;
 mod control;
 mod service_api;
 use service_api::with_ok;
@@ -599,6 +601,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "tor_setup_off" => crate::control::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
+        "providers" => return providers::table(),
         "check_updates" => return check_updates(runner),
         "download_update" => return match update::download(arg1, arg2) {
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),

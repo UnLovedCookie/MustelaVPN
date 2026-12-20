@@ -107,7 +107,7 @@ class MustelaVpnService : VpnService() {
             ACTION_SETTINGS -> background { if (!settings.wanted) stopTunnel() }
             // A restart after the system stopped the service: back to what
             // the user last chose.
-            null -> background { if (settings.wanted) connect(fallback = true) else stopTunnel() }
+            null -> background { if (settings.wanted) connect() else stopTunnel() }
             // ACTION_CONNECT, or an always-on start (SERVICE_INTERFACE).
             else -> {
                 settings.wanted = true
@@ -115,7 +115,7 @@ class MustelaVpnService : VpnService() {
                 retries = 0
                 cancelRetry()
                 Native.cancel()
-                background { connect(fallback = true) }
+                background { connect() }
             }
         }
         return START_STICKY
@@ -316,10 +316,11 @@ class MustelaVpnService : VpnService() {
 
     private fun applySettings() {
         Native.request("settings", if (settings.killSwitch) "on" else "off", if (settings.torSetup) "on" else "off")
+        Native.request("fallbacks", if (settings.riseupTcpFallback) "on" else "off", if (settings.warpMasqueFallback) "on" else "off")
     }
 
     /** Runs on [worker]. */
-    private fun connect(fallback: Boolean, provider: String = settings.provider, options: String = settings.options()) {
+    private fun connect(provider: String = settings.provider, options: String = settings.options()) {
         if (!settings.wanted) return
         // WARP registers a device with Cloudflare: never without the terms
         // accepted in the app, whatever started this connect (always-on too).
@@ -343,18 +344,7 @@ class MustelaVpnService : VpnService() {
         }
         val message = reply.optString("message")
         if (!settings.wanted || message == "Connection cancelled.") return
-        // The desktop app's fallbacks: Riseup over TCP when UDP is blocked,
-        // WARP over MASQUE when WireGuard cannot get through.
-        if (fallback && provider == "riseup" && options.contains("/udp/") && message.startsWith("OpenVPN") &&
-            settings.riseupTcpFallback) {
-            Log.i(TAG, "Riseup UDP failed; retrying over TCP")
-            return connect(false, provider, settings.options(riseupProtocol = "tcp"))
-        }
-        if (fallback && provider == "warp" && options.contains("/wireguard/") && settings.warpMasqueFallback &&
-            (message.contains("handshake") || message.contains("egress"))) {
-            Log.i(TAG, "WARP WireGuard failed; retrying over MASQUE")
-            return connect(false, provider, settings.options(masque = true))
-        }
+        // Fallbacks (Riseup over TCP, WARP over MASQUE, another server) are the library's: it already tried them.
         main.post { scheduleRetry(message) }
     }
 
@@ -376,7 +366,7 @@ class MustelaVpnService : VpnService() {
         val delay = (2_000L shl retries.coerceAtMost(5)).coerceAtMost(60_000L)
         retries++
         foreground(getString(R.string.notification_retrying, reason))
-        val retry = Runnable { retryPending = null; background { connect(fallback = true) } }
+        val retry = Runnable { retryPending = null; background { connect() } }
         retryPending = retry
         main.postDelayed(retry, delay)
     }
@@ -481,7 +471,7 @@ class MustelaVpnService : VpnService() {
             Thread({ Native.networkChanged() }, "mustela-network").start()
             if (retryPending != null) {
                 cancelRetry()
-                background { connect(fallback = true) }
+                background { connect() }
             }
             }
         }
@@ -552,13 +542,12 @@ class MustelaVpnService : VpnService() {
             else getString(R.string.notification_connected_at, name, place))
     }
 
-    private fun providerName(provider: String) = getString(when (provider) {
-        "warp" -> R.string.provider_warp
-        "proton" -> R.string.provider_proton
-        "vpngate" -> R.string.provider_vpngate
-        "windscribe" -> R.string.provider_windscribe
-        else -> R.string.provider_riseup
-    })
+    /** The provider's display name, from the library's provider table. */
+    private fun providerName(provider: String): String {
+        val list = JSONObject(Native.request("providers", "", "")).getJSONArray("vpn")
+        return (0 until list.length()).map { list.getJSONObject(it) }
+            .firstOrNull { it.getString("id") == provider }?.getString("title") ?: provider
+    }
 
     private inline fun forEach(config: JSONObject, key: String, add: (String, Int) -> Unit) {
         val list = config.getJSONArray(key)

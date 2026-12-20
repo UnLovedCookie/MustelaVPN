@@ -223,82 +223,81 @@ impl App {
 
     /// Retries a failed connect over the fallback transport. Returns true when it handled the failure.
     pub(super) fn fall_back(&mut self, provider: &str, options: &str, message: &str) -> bool {
+        use mustela_core::fallback::{next, Failure, Next};
         let transport = options.split('/').nth(1).unwrap_or("");
-        if provider == "riseup" && transport == "udp" && message.starts_with("OpenVPN") && self.automatic_fallback(provider) {
-            // Automatic already compared WARP, so it moves on to TCP without asking.
-            if !self.auto() && !self.settings.flag("riseupUdpAsked", false) {
-                self.settings.set_flag("riseupUdpAsked", true);
-                self.choosing_profile = true;
-                let message = message.to_owned();
-                self.prompt("UDP is blocked",
-                    "This network blocks the UDP connection to Riseup VPN. Use Cloudflare WARP with MASQUE instead? It's faster and more secure.",
-                    Some("Use Cloudflare MASQUE"), "Keep Riseup", move |app, masque| {
-                        app.choosing_profile = false;
-                        if masque {
-                            app.set_warp_protocol(WARP_PROTOCOLS.iter().position(|p| p.0 == "masque").unwrap_or(0));
-                            app.select_provider("warp");
-                            app.request_vpn(false);
-                        } else if !app.riseup_tcp_fallback() {
-                            app.error(&format!("connect: {message}"));
-                        }
-                    });
-                return true;
+        // The rules (which failure moves to what) are the core's, shared with Android.
+        let Some(step) = next(&Failure {
+            provider, transport, message,
+            fallback_allowed: self.automatic_fallback(provider),
+            automatic_provider: self.auto(),
+            stealth_available: !self.stealth_fallback,
+            proton_retries: self.proton_retries,
+            proton_dns_retried: self.proton_dns_retried,
+            windscribe_retries: self.windscribe_retries,
+        }) else {
+            // One other Proton server for a DNS failure; the next connect may try again.
+            if provider == "proton" && message.contains("so your DNS lookups stay private") { self.proton_dns_retried = false; }
+            return false;
+        };
+        match step {
+            Next::RiseupTcp => {
+                // Automatic already compared WARP, so it moves on to TCP without asking.
+                if !self.auto() && !self.settings.flag("riseupUdpAsked", false) {
+                    self.settings.set_flag("riseupUdpAsked", true);
+                    self.choosing_profile = true;
+                    let message = message.to_owned();
+                    self.prompt("UDP is blocked",
+                        "This network blocks the UDP connection to Riseup VPN. Use Cloudflare WARP with MASQUE instead? It's faster and more secure.",
+                        Some("Use Cloudflare MASQUE"), "Keep Riseup", move |app, masque| {
+                            app.choosing_profile = false;
+                            if masque {
+                                app.set_warp_protocol(WARP_PROTOCOLS.iter().position(|p| p.0 == "masque").unwrap_or(0));
+                                app.select_provider("warp");
+                                app.request_vpn(false);
+                            } else if !app.riseup_tcp_fallback() {
+                                app.error(&format!("connect: {message}"));
+                            }
+                        });
+                    return true;
+                }
+                self.riseup_tcp_fallback()
             }
-            return self.riseup_tcp_fallback();
+            Next::ProtonStealth => {
+                if self.provider() != provider { return false; }
+                info("Proton WireGuard failed; retrying over Stealth");
+                self.stealth_fallback = true;
+                self.start_proton_guest();
+                true
+            }
+            Next::ProtonAnotherServer { dns } => {
+                if self.provider() != provider { return false; }
+                if dns {
+                    self.proton_dns_retried = true;
+                    info("Encrypted DNS failed on this Proton server; trying another");
+                } else {
+                    self.proton_retries += 1;
+                    info(&format!("Proton server failed the connectivity check; trying another ({}/{})",
+                        self.proton_retries, mustela_core::fallback::PROTON_RETRIES));
+                }
+                self.start_proton_on_another_server();
+                true
+            }
+            Next::WindscribeAnotherServer => {
+                if self.provider() != provider { return false; }
+                self.windscribe_retries += 1;
+                info(&format!("Windscribe server failed the connectivity check; trying another ({}/{})",
+                    self.windscribe_retries, mustela_core::fallback::WINDSCRIBE_RETRIES));
+                self.start_windscribe(true);
+                true
+            }
+            Next::WarpMasque => {
+                info("WARP WireGuard failed; retrying over MASQUE");
+                self.masque_fallback = true;
+                if self.provider() != provider { return false; }
+                self.request_vpn(false);
+                true
+            }
         }
-        // Automatic retries Proton over Stealth when WireGuard does not get
-        // through this network, once, before trying other servers.
-        if provider == "proton" && transport == "wireguard" && !self.stealth_fallback && self.automatic_fallback(provider)
-            && (message.contains("egress") || message.contains("handshake")) {
-            if self.provider() != provider { return false; }
-            info("Proton WireGuard failed; retrying over Stealth");
-            self.stealth_fallback = true;
-            self.start_proton_guest();
-            return true;
-        }
-        // A Proton free server can be up but fail the egress check, or its
-        // local agent can stay silent in this tunnel. Re-enroll a few times,
-        // which picks another server, before giving up.
-        if provider == "proton" && (message.contains("egress") || message.contains("handshake")
-            || message.contains("local agent")) {
-            if self.provider() != provider || self.proton_retries >= 3 { return false; }
-            // Automatic moves on to the next fastest protocol instead, which is
-            // what a WireGuard handshake that never answers usually needs.
-            if self.auto() && transport == "wireguard" && message.contains("handshake") { return false; }
-            self.proton_retries += 1;
-            info(&format!("Proton server failed the connectivity check; trying another ({}/3)", self.proton_retries));
-            self.start_proton_on_another_server();
-            return true;
-        }
-        // Encrypted DNS can fail on one Proton server (a far or busy one) and
-        // work on the next, so try one other server before giving up.
-        if provider == "proton" && message.contains("so your DNS lookups stay private") {
-            if self.provider() != provider { return false; }
-            // Give up after one other server; the next connect may retry again.
-            if std::mem::take(&mut self.proton_dns_retried) { return false; }
-            self.proton_dns_retried = true;
-            info("Encrypted DNS failed on this Proton server; trying another");
-            self.start_proton_on_another_server();
-            return true;
-        }
-        // A Windscribe server that does not answer: try up to two others.
-        if provider == "windscribe" && (message.contains("egress") || message.contains("handshake")) {
-            if self.provider() != provider || self.windscribe_retries >= 2 { return false; }
-            if self.auto() && message.contains("handshake") { return false; }
-            self.windscribe_retries += 1;
-            info(&format!("Windscribe server failed the connectivity check; trying another ({}/2)", self.windscribe_retries));
-            self.start_windscribe(true);
-            return true;
-        }
-        if provider == "warp" && transport == "wireguard" && (message.contains("handshake") || message.contains("egress")) {
-            if !self.automatic_fallback(provider) { return false; }
-            info("WARP WireGuard failed; retrying over MASQUE");
-            self.masque_fallback = true;
-            if self.provider() != provider { return false; }
-            self.request_vpn(false);
-            return true;
-        }
-        false
     }
 
     /// Under Automatic, the protocol that failed to connect is left out (the

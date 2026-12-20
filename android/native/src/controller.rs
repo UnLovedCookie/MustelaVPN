@@ -139,35 +139,65 @@ fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<
     }
 }
 
-/// Proton guest profiles are short-lived, so each connect enrolls a fresh
-/// one for the chosen region (the options' first field), as the desktop
-/// does, and tries one other server when the first does not carry traffic.
-fn start_proton(value: &str) -> Result<Active, String> {
+/// The fallbacks the app allows: Riseup over TCP, WARP over MASQUE.
+static FALLBACKS: Mutex<(bool, bool)> = Mutex::new((true, true));
+/// The Windscribe region the app last enrolled for, for a retry on another server.
+static WINDSCRIBE_REGION: Mutex<String> = Mutex::new(String::new());
+
+/// Proton guest profiles are short-lived, so each attempt enrolls a fresh
+/// one for the chosen region (the options' first field), as the desktop does.
+fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
     let parsed = options(value)?;
     if parsed.protocol != "wireguard" { return Err("Proton VPN connects over WireGuard on Android.".into()); }
     let region = if parsed.region == "endpoint" { "auto" } else { parsed.region };
     let pinned_options = format!("endpoint/wireguard/{}{}", parsed.mode, if parsed.guard { "/guard" } else { "" });
-    let mut last = String::new();
-    for attempt in 0..2 {
-        crate::attempt::check()?;
-        crate::kill_switch::set(parsed.guard, crate::kill_switch::tor_setup_enabled());
-        save_profile("proton", &crate::proton::enroll(region, false, attempt > 0)?)?;
-        match start_once("proton", &pinned_options) {
-            Ok(mut active) => { active.options = value.to_owned(); return Ok(active); }
-            // The server did not carry traffic (or its agent stayed silent).
-            Err(error) if attempt == 0 && !crate::attempt::cancelled() && (error.contains("handshake") || error.contains("egress")
-                || error.contains("local agent") || error.contains("Could not verify")) => {
-                crate::log::warn(&format!("{error} Trying another Proton server."));
-                last = error;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Err(last)
+    crate::attempt::check()?;
+    crate::kill_switch::set(parsed.guard, crate::kill_switch::tor_setup_enabled());
+    save_profile("proton", &crate::proton::enroll(region, false, another)?)?;
+    start_once("proton", &pinned_options).map(|mut active| { active.options = value.to_owned(); active })
 }
 
+/// A new Windscribe profile on a server other than the one that just failed.
+fn windscribe_another_server() -> Result<(), String> {
+    let region = lock(&WINDSCRIBE_REGION).clone();
+    match crate::windscribe::enroll(if region.is_empty() { "auto" } else { &region }, true, false, false, false)? {
+        crate::windscribe::Enrollment::Profile(config) => save_profile("windscribe", &config),
+        crate::windscribe::Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
+    }
+}
+
+/// Connects, and moves to what the shared fallback rules (core/src/fallback.rs)
+/// name when an attempt fails: another transport, or another server.
 fn start(provider: &str, value: &str) -> Result<Active, String> {
-    if provider == "proton" { start_proton(value) } else { start_once(provider, value) }
+    use crate::fallback::{next, Failure, Next};
+    let mut value = value.to_owned();
+    let (mut proton_retries, mut proton_dns_retried, mut windscribe_retries) = (0, false, 0);
+    let mut another = false;
+    loop {
+        let attempt = match provider {
+            "proton" => proton_attempt(&value, another),
+            "windscribe" if another => windscribe_another_server().and_then(|()| start_once(provider, &value)),
+            _ => start_once(provider, &value),
+        };
+        let error = match attempt { Ok(active) => return Ok(active), Err(error) => error };
+        if crate::attempt::cancelled() { return Err(error); }
+        let (riseup_tcp, warp_masque) = *lock(&FALLBACKS);
+        let step = next(&Failure {
+            provider, transport: value.split('/').nth(1).unwrap_or(""), message: &error,
+            fallback_allowed: match provider { "riseup" => riseup_tcp, "warp" => warp_masque, _ => false },
+            automatic_provider: false, stealth_available: false,
+            proton_retries, proton_dns_retried, windscribe_retries,
+        });
+        another = false;
+        match step {
+            Some(Next::RiseupTcp) => value = value.replacen("/udp/", "/tcp/", 1),
+            Some(Next::WarpMasque) => value = value.replacen("/wireguard/", "/masque/", 1),
+            Some(Next::ProtonAnotherServer { dns }) => { another = true; if dns { proton_dns_retried = true } else { proton_retries += 1 } }
+            Some(Next::WindscribeAnotherServer) => { another = true; windscribe_retries += 1; }
+            Some(Next::ProtonStealth) | None => return Err(error),
+        }
+        crate::log::warn(&format!("{error} Trying again ({step:?})."));
+    }
 }
 
 fn start_once(provider: &str, value: &str) -> Result<Active, String> {
@@ -384,6 +414,20 @@ pub(crate) fn tunnel_failed(reason: &str) {
     });
 }
 
+/// The route summary for an active connection, naming the resolver Automatic DNS chose.
+fn route(active: &Active) -> String {
+    let resolver = match &active.engine {
+        Engine::WireGuard(session) => session.resolver.clone(),
+        Engine::Masque(session) => session.resolver.clone(),
+        Engine::OpenVpn => crate::openvpn::resolver(),
+    }.and_then(|resolver| resolver.status());
+    let (configuration, configured) = active.mode.split_once('-').unwrap_or((&active.mode, ""));
+    let reported = (active.mode != "default").then(|| (
+        resolver.as_ref().and_then(|status| status.resolver).unwrap_or(configuration),
+        resolver.as_ref().map_or(configured, |status| status.protocol)));
+    crate::providers::route_summary_with_dns(&active.provider, &active.options, reported)
+}
+
 pub(crate) fn status() -> String {
     // The app polls status, which is a cheap moment to free an idle Tor client.
     crate::tor_setup::release_idle();
@@ -399,6 +443,7 @@ pub(crate) fn status() -> String {
         fields.push(("message", quote(&active.message)));
         fields.push(("dns", quote(&active.mode)));
         fields.push(("connected_seconds", active.since.elapsed().as_secs().to_string()));
+        fields.push(("route", quote(&route(active))));
         if let Some((country, colo)) = &active.exit {
             if !country.is_empty() { fields.push(("country", quote(country))); }
             if !colo.is_empty() { fields.push(("colo", quote(colo))); }
@@ -441,6 +486,11 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
     let result = match action {
         // The app's settings, sent at start and whenever they change, so
         // setup requests made while disconnected take the right route.
+        // Which fallbacks the app's protocol choices allow (Riseup over TCP, WARP over MASQUE).
+        "fallbacks" => flag(first).and_then(|riseup| flag(second).map(|warp| { *lock(&FALLBACKS) = (riseup, warp); success("Fallbacks applied.") })),
+        // What both apps show: provider and DNS cards, and a route's summary line.
+        "providers" => return crate::providers::table(),
+        "route_summary" => return object(&[("ok", "true".into()), ("route", quote(&crate::providers::route_summary(first, second)))]),
         "settings" => flag(first).and_then(|guard| flag(second).map(|tor| {
             if lock(&ACTIVE).is_none() { crate::kill_switch::set(guard, tor); }
             else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }
@@ -491,6 +541,7 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             crate::attempt::reset();
             let _busy = lock(&BUSY);
             let region = if first.is_empty() { "auto" } else { first };
+            *lock(&WINDSCRIBE_REGION) = region.to_owned();
             let (another, replace, resume, reauth) = match second {
                 "" => (false, false, false, false), "another" => (true, false, false, false),
                 "resume" => (false, false, true, false), "reauth" => (false, false, false, true),
