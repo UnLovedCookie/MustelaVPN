@@ -12,6 +12,7 @@ mod dns_setup;
 mod routing_service;
 mod ipv6;
 mod connect_options;
+mod md5;
 mod control;
 mod service_api;
 use service_api::with_ok;

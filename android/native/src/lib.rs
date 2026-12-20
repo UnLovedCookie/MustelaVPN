@@ -25,6 +25,7 @@
 #[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
+#[path = "../../../core/src/md5.rs"] mod md5;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
 #[path = "../../../core/src/riseup_pem.rs"] mod riseup_pem;
 #[path = "../../../core/src/riseup_state.rs"] mod riseup_state;

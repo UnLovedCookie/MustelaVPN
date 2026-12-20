@@ -82,9 +82,7 @@ fn form(fields: &[(&str, &str)]) -> String {
 /// The hex MD5 of `SHARED_KEY` followed by the Unix time `time`.
 fn client_auth_hash(time: &str) -> String {
     let text = format!("{SHARED_KEY}{time}");
-    let mut digest = [0u8; 16];
-    // SAFETY: `text` is a valid buffer of its length and `digest` holds MD5's 16 bytes.
-    unsafe { aws_lc_sys::MD5(text.as_ptr(), text.len(), digest.as_mut_ptr()) };
+    let digest = crate::md5::digest(text.as_bytes());
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
