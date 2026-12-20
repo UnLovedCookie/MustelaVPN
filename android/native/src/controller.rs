@@ -139,7 +139,38 @@ fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<
     }
 }
 
+/// Proton guest profiles are short-lived, so each connect enrolls a fresh
+/// one for the chosen region (the options' first field), as the desktop
+/// does, and tries one other server when the first does not carry traffic.
+fn start_proton(value: &str) -> Result<Active, String> {
+    let parsed = options(value)?;
+    if parsed.protocol != "wireguard" { return Err("Proton VPN connects over WireGuard on Android.".into()); }
+    let region = if parsed.region == "endpoint" { "auto" } else { parsed.region };
+    let pinned_options = format!("endpoint/wireguard/{}{}", parsed.mode, if parsed.guard { "/guard" } else { "" });
+    let mut last = String::new();
+    for attempt in 0..2 {
+        crate::attempt::check()?;
+        crate::kill_switch::set(parsed.guard, crate::kill_switch::tor_setup_enabled());
+        save_profile("proton", &crate::proton::enroll(region, false, attempt > 0)?)?;
+        match start_once("proton", &pinned_options) {
+            Ok(mut active) => { active.options = value.to_owned(); return Ok(active); }
+            // The server did not carry traffic (or its agent stayed silent).
+            Err(error) if attempt == 0 && !crate::attempt::cancelled() && (error.contains("handshake") || error.contains("egress")
+                || error.contains("local agent") || error.contains("Could not verify")) => {
+                crate::log::warn(&format!("{error} Trying another Proton server."));
+                last = error;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last)
+}
+
 fn start(provider: &str, value: &str) -> Result<Active, String> {
+    if provider == "proton" { start_proton(value) } else { start_once(provider, value) }
+}
+
+fn start_once(provider: &str, value: &str) -> Result<Active, String> {
     let parsed = options(value)?;
     let encrypted = parsed.custom_dns();
     let Options { region, protocol, mode, guard } = parsed;

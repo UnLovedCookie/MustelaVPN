@@ -17,6 +17,34 @@ class Settings(context: Context) {
     var riseupProtocol: String
         get() = prefs.getString("riseupProtocol", "udp")!!.takeIf { it == "udp" || it == "tcp" } ?: "udp"
         set(value) = prefs.edit().putString("riseupProtocol", value).apply()
+    var vpngateRegion: String
+        get() = prefs.getString("vpngateRegion", "auto")!!
+        set(value) = prefs.edit().putString("vpngateRegion", value).apply()
+    var vpngateProtocol: String
+        get() = prefs.getString("vpngateProtocol", "auto")!!.takeIf { it in listOf("auto", "udp", "tcp") } ?: "auto"
+        set(value) = prefs.edit().putString("vpngateProtocol", value).apply()
+    var protonRegion: String
+        get() = prefs.getString("protonRegion", "auto")!!
+        set(value) = prefs.edit().putString("protonRegion", value).apply()
+    var windscribeRegion: String
+        get() = prefs.getString("windscribeRegion", "auto")!!
+        set(value) = prefs.edit().putString("windscribeRegion", value).apply()
+    /** The region chosen for [provider]; WARP has none. */
+    fun region(provider: String): String = when (provider) {
+        "riseup" -> riseupRegion
+        "vpngate" -> vpngateRegion
+        "proton" -> protonRegion
+        "windscribe" -> windscribeRegion
+        else -> "auto"
+    }
+    fun setRegion(provider: String, id: String) {
+        when (provider) {
+            "riseup" -> riseupRegion = id
+            "vpngate" -> vpngateRegion = id
+            "proton" -> protonRegion = id
+            "windscribe" -> windscribeRegion = id
+        }
+    }
     var warpMasque: Boolean
         get() = prefs.getBoolean("warpMasque", false)
         set(value) = prefs.edit().putBoolean("warpMasque", value).apply()
@@ -98,14 +126,18 @@ class Settings(context: Context) {
                 masque: Boolean = warpMasque): String {
         val base = when (provider) {
             "riseup" -> "$riseupRegion/$riseupProtocol"
+            "vpngate" -> "$vpngateRegion/$vpngateProtocol"
             "warp" -> if (masque) "endpoint/masque" else "endpoint/wireguard"
+            // Proton enrolls a guest for its region on every connect; Windscribe's profile
+            // was made for its region when the app signed in (see MainActivity.prepare).
+            "proton" -> "$protonRegion/wireguard"
             else -> "endpoint/wireguard"
         }
         return "$base/$dnsMode" + if (killSwitch) "/guard" else ""
     }
 
     companion object {
-        val PROVIDERS = listOf("riseup", "warp", "proton")
+        val PROVIDERS = listOf("riseup", "vpngate", "warp", "proton", "windscribe")
         val DNS_PROVIDERS = listOf("auto", "quad9", "adguard", "controld", "cloudflare", "default")
         val DNS_PROTOCOLS = listOf("auto", "h3", "doq")
     }

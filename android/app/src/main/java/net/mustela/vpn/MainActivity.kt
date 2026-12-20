@@ -39,17 +39,18 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private companion object {
         const val REQUEST_VPN = 1
-        const val REQUEST_PROFILE = 2
         const val REQUEST_NOTIFICATIONS = 3
-        const val MAX_PROFILE = 16 * 1024
         /** States in which a tunnel is up or on its way up. */
         val ACTIVE_STATES = setOf("connected", "connecting", "reconnecting")
         val RISEUP_PROTOCOLS = listOf("auto", "udp", "tcp")
         val WARP_PROTOCOLS = listOf("auto", "wireguard", "masque")
+        val VPNGATE_PROTOCOLS = listOf("auto", "udp", "tcp")
         val PRIVACY = mapOf(
             "riseup" to "https://riseup.net/en/about-us/policy/privacy-policy",
             "warp" to "https://developers.cloudflare.com/warp-client/privacy/",
             "proton" to "https://protonvpn.com/privacy-policy",
+            "vpngate" to "https://www.vpngate.net/en/",
+            "windscribe" to "https://windscribe.com/privacy",
             "quad9" to "https://quad9.net/privacy/policy/",
             "adguard" to "https://adguard-dns.io/en/privacy.html",
             "controld" to "https://docs.controld.com/docs/free-dns",
@@ -77,7 +78,6 @@ class MainActivity : Activity() {
     private lateinit var endpoint: TextView
     private lateinit var location: TextView
     private lateinit var duration: TextView
-    private lateinit var profileNotice: TextView
 
     private lateinit var providerCards: List<ProviderCard>
     private lateinit var regionRow: View
@@ -85,8 +85,7 @@ class MainActivity : Activity() {
     private lateinit var protocolRow: View
     private lateinit var protocols: ComboBox
     private lateinit var protocolNote: TextView
-    private lateinit var protonRow: View
-    private lateinit var protonState: TextView
+    private lateinit var protonRow: TextView
 
     private lateinit var dnsCards: List<ProviderCard>
     private lateinit var dnsOptions: LinearLayout
@@ -278,8 +277,7 @@ class MainActivity : Activity() {
         endpoint = line()
         location = line()
         duration = line()
-        profileNotice = line(Palette.lighter(Brand.MISSING_BORDER, 100)).apply { setText(R.string.proton_missing_short); visibility = View.GONE }
-        listOf(endpoint, location, duration, profileNotice).forEach(column::addView)
+        listOf(endpoint, location, duration).forEach(column::addView)
         return column
     }
 
@@ -333,10 +331,14 @@ class MainActivity : Activity() {
         providerCards = listOf(
             ProviderCard(this, palette, "riseup", getString(R.string.provider_riseup), getString(R.string.tags_open_no_logs),
                 R.drawable.logo_riseup, true) { openPolicy("riseup") },
+            ProviderCard(this, palette, "vpngate", getString(R.string.provider_vpngate), getString(R.string.tags_community),
+                R.drawable.logo_vpngate, true) { openPolicy("vpngate") },
             ProviderCard(this, palette, "warp", getString(R.string.provider_warp), getString(R.string.tags_closed_minimal_logs),
                 R.drawable.logo_warp, true) { openPolicy("warp") },
             ProviderCard(this, palette, "proton", getString(R.string.provider_proton), getString(R.string.tags_open_no_logs),
                 R.drawable.logo_proton, true) { openPolicy("proton") },
+            ProviderCard(this, palette, "windscribe", getString(R.string.provider_windscribe), getString(R.string.tags_closed_hashed),
+                R.drawable.logo_windscribe, true) { openPolicy("windscribe") },
         )
         providerCards.forEach { card ->
             card.setOnClickListener {
@@ -351,7 +353,7 @@ class MainActivity : Activity() {
         column.addView(View(this), LinearLayout.LayoutParams(1, px(10f)))
         regions = ComboBox(this, palette) { index ->
             val region = regionIds.getOrElse(index) { "auto" }
-            if (region != settings.riseupRegion) { settings.riseupRegion = region; changed() }
+            if (region != settings.region(settings.provider)) { settings.setRegion(settings.provider, region); changed() }
         }.apply { set(listOf(getString(R.string.region_auto)), 0) }
         regionRow = row(R.string.vpn_region, regions)
         column.addView(regionRow)
@@ -360,20 +362,7 @@ class MainActivity : Activity() {
         column.addView(protocolRow)
         protocolNote = note(R.string.riseup_protocol_note)
         column.addView(protocolNote)
-        protonState = Text.muted(this, palette, "", 13f)
-        val importButton = PillButton(this, palette, getString(R.string.proton_import)).apply {
-            setOnClickListener {
-                @Suppress("DEPRECATION")
-                startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                    .setType("*/*"), REQUEST_PROFILE)
-            }
-        }
-        protonRow = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(row(R.string.proton_profile, importButton, ViewGroup.LayoutParams.WRAP_CONTENT))
-            addView(protonState.apply { setPadding(px(4f), 0, px(4f), px(4f)) })
-            addView(note(R.string.proton_note))
-        }
+        protonRow = note(R.string.proton_guest_note)
         column.addView(protonRow)
         return column
     }
@@ -391,6 +380,12 @@ class MainActivity : Activity() {
                 val choice = WARP_PROTOCOLS[index]
                 if (choice == settings.warpChoice) return
                 settings.warpChoice = choice
+            }
+            "vpngate" -> {
+                val choice = VPNGATE_PROTOCOLS[index]
+                if (choice == settings.vpngateProtocol) return
+                settings.vpngateProtocol = choice
+                loadRegions()
             }
             else -> return
         }
@@ -469,9 +464,10 @@ class MainActivity : Activity() {
     private fun showProvider() {
         val provider = settings.provider
         providerCards.forEach { it.chosen = it.id == provider }
-        regionRow.visibility = if (provider == "riseup") View.VISIBLE else View.GONE
-        protocolRow.visibility = if (provider == "proton") View.GONE else View.VISIBLE
-        protonRow.visibility = if (provider == "proton") View.VISIBLE else View.GONE
+        regionRow.visibility = if (provider == "warp") View.GONE else View.VISIBLE
+        val hasProtocol = provider in listOf("riseup", "warp", "vpngate")
+        protocolRow.visibility = if (hasProtocol) View.VISIBLE else View.GONE
+        protonRow.visibility = if (provider == "proton" || provider == "windscribe") View.VISIBLE else View.GONE
         protocolNote.visibility = protocolRow.visibility
         when (provider) {
             "riseup" -> {
@@ -479,12 +475,20 @@ class MainActivity : Activity() {
                     RISEUP_PROTOCOLS.indexOf(settings.riseupChoice))
                 protocolNote.setText(R.string.riseup_protocol_note)
             }
+            "vpngate" -> {
+                protocols.set(listOf(R.string.automatic, R.string.openvpn_udp, R.string.openvpn_tcp).map(::getString),
+                    VPNGATE_PROTOCOLS.indexOf(settings.vpngateProtocol))
+                protocolNote.setText(R.string.vpngate_protocol_note)
+            }
             "warp" -> {
                 protocols.set(listOf(R.string.automatic, R.string.transport_wireguard, R.string.transport_masque).map(::getString),
                     WARP_PROTOCOLS.indexOf(settings.warpChoice))
                 protocolNote.setText(R.string.warp_protocol_note)
             }
+            "proton" -> protonRow.setText(R.string.proton_guest_note)
+            "windscribe" -> protonRow.setText(R.string.windscribe_note)
         }
+        if (provider != "warp") loadRegions()
     }
 
     private fun showDns() {
@@ -552,9 +556,9 @@ class MainActivity : Activity() {
             }
             return
         }
-        if (settings.provider == "proton" && !profileSaved("proton")) {
-            tabs.select(1); showTab(1)
-            showNotice(getString(R.string.proton_missing))
+        if (settings.provider == "windscribe") {
+            // The hashed account, its captcha and a profile for the chosen region.
+            windscribeEnroll("", then)
             return
         }
         then()
@@ -591,42 +595,21 @@ class MainActivity : Activity() {
                 afterPermission = null
                 if (resultCode == RESULT_OK) then?.invoke() else showNotice(getString(R.string.vpn_permission_denied))
             }
-            REQUEST_PROFILE -> data?.data?.takeIf { resultCode == RESULT_OK }?.let(::importProfile)
         }
     }
 
-    private fun importProfile(uri: Uri) {
-        setBusy(R.string.proton_importing)
-        background.execute {
-            val text = try {
-                contentResolver.openInputStream(uri)?.use { input ->
-                    val buffer = ByteArray(MAX_PROFILE + 1)
-                    var size = 0
-                    while (size < buffer.size) {
-                        val read = input.read(buffer, size, buffer.size - size)
-                        if (read < 0) break
-                        size += read
-                    }
-                    if (size > MAX_PROFILE) null else String(buffer, 0, size, Charsets.UTF_8)
-                }
-            } catch (_: Exception) { null }
-            val reply = if (text == null) null else JSONObject(Native.request("wireguard_import", "proton", text))
-            main.post {
-                busy = null
-                when {
-                    reply == null -> showNotice(getString(R.string.proton_unreadable))
-                    reply.optBoolean("ok") -> { hideNotice(); changed() }
-                    else -> showNotice(reply.optString("message"))
-                }
-                refresh()
-            }
-        }
-    }
-
+    /** Fills the region list from the library, as the desktop does for each provider. */
     private fun loadRegions() {
+        val provider = settings.provider
         val protocol = settings.riseupProtocol
         background.execute {
-            val reply = JSONObject(Native.request("riseup_regions", protocol, ""))
+            val reply = JSONObject(when (provider) {
+                "riseup" -> Native.request("riseup_regions", protocol, "")
+                "vpngate" -> Native.request("vpngate_regions", "", "")
+                "proton" -> Native.request("proton_regions", "", "")
+                "windscribe" -> Native.request("windscribe_regions", "", "")
+                else -> return@execute
+            })
             val list = reply.optJSONArray("regions") ?: return@execute
             val ids = mutableListOf("auto")
             val names = mutableListOf(getString(R.string.region_auto))
@@ -636,11 +619,73 @@ class MainActivity : Activity() {
                 names += entry.getString("name")
             }
             main.post {
-                if (isDestroyed) return@post
+                if (isDestroyed || settings.provider != provider) return@post
                 regionIds = ids
-                regions.set(names, ids.indexOf(settings.riseupRegion).coerceAtLeast(0))
+                regions.set(names, ids.indexOf(settings.region(provider)).coerceAtLeast(0))
             }
         }
+    }
+
+    /**
+     * Windscribe: makes the anonymous account when there is none, asks for
+     * its captcha, and gets a WireGuard profile for the chosen region. The
+     * library does the work (core/src/windscribe.rs); this shows what it asks.
+     */
+    private fun windscribeEnroll(mode: String, then: () -> Unit) {
+        if (busy != null) return
+        setBusy(R.string.windscribe_setting_up)
+        background.execute {
+            val account = JSONObject(Native.request("windscribe_account", "", ""))
+            val reply = if (account.optBoolean("ok") && !account.optBoolean("account"))
+                JSONObject(Native.request("windscribe_signup", "", ""))
+            else JSONObject(Native.request("windscribe_enroll", settings.windscribeRegion, mode))
+            main.post { busy = null; windscribeAnswer(reply, then); refresh() }
+        }
+    }
+
+    private fun windscribeAnswer(reply: JSONObject, then: () -> Unit) {
+        if (!reply.optBoolean("ok")) { showNotice(reply.optString("message")); return }
+        val captcha = reply.optString("captcha")
+        if (captcha.isNotEmpty()) {
+            askCaptcha(captcha, reply.optBoolean("signup")) { solution ->
+                setBusy(R.string.windscribe_setting_up)
+                background.execute {
+                    val next = JSONObject(Native.request("windscribe_captcha", solution, ""))
+                    main.post { busy = null; windscribeAnswer(next, then); refresh() }
+                }
+            }
+            return
+        }
+        // Signed in: ask for the profile now (a new account resumes, an old one re-authenticated).
+        if (reply.has("done")) {
+            windscribeEnroll(if (reply.optBoolean("rotated")) "resume" else "reauth", then)
+            return
+        }
+        loadRegions()
+        then()
+    }
+
+    private fun askCaptcha(art: String, signup: Boolean, solved: (String) -> Unit) {
+        val input = android.widget.EditText(this).apply { setSingleLine(); setHint(R.string.windscribe_captcha_title) }
+        val picture = TextView(this).apply {
+            text = art; typeface = Typeface.MONOSPACE; textSize = 6f; setTextIsSelectable(false)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(px(16f), px(8f), px(16f), px(8f))
+            addView(android.widget.HorizontalScrollView(context).apply { addView(picture) })
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.windscribe_captcha_title)
+            .setMessage(if (signup) R.string.windscribe_captcha_signup else R.string.windscribe_captcha_signin)
+            .setView(box)
+            .setPositiveButton(R.string.continue_button) { _, _ ->
+                val text = input.text.toString().trim()
+                if (text.isNotEmpty()) solved(text)
+            }
+            .setNegativeButton(android.R.string.cancel, null)
+            .show()
     }
 
     private fun profileSaved(provider: String): Boolean =
@@ -692,9 +737,7 @@ class MainActivity : Activity() {
         val reply = JSONObject(Native.status())
         state = reply.optString("state", "disconnected")
         val profiles = reply.optJSONObject("profiles")
-        protonState.setText(if (profiles?.optBoolean("proton") == true) R.string.proton_saved else R.string.proton_missing)
         val blocking = reply.optBoolean("kill_switch") && settings.killSwitch
-        val protonMissing = settings.provider == "proton" && profiles?.optBoolean("proton") != true
         var place = ""
         var time = ""
         when (state) {
@@ -725,7 +768,7 @@ class MainActivity : Activity() {
             else -> {
                 stateText.setText(if (settings.wanted) R.string.state_reconnecting
                     else if (blocking) R.string.state_blocked else R.string.state_disconnected)
-                power.phase = if (settings.wanted) Phase.CONNECTING else if (protonMissing) Phase.MISSING else Phase.IDLE
+                power.phase = if (settings.wanted) Phase.CONNECTING else Phase.IDLE
                 endpoint.text = routeSummary(settings.provider, settings.options(), null)
                 power.contentDescription = getString(if (settings.wanted) R.string.cancel_connection else R.string.connect_vpn)
                 // The last failure, until the next connect clears it.
@@ -739,13 +782,15 @@ class MainActivity : Activity() {
         location.visibility = if (place.isEmpty()) View.GONE else View.VISIBLE
         duration.text = time
         duration.visibility = if (time.isEmpty()) View.GONE else View.VISIBLE
-        profileNotice.visibility = if (protonMissing && state !in ACTIVE_STATES) View.VISIBLE else View.GONE
         stateText.contentDescription = stateText.text
     }
 
     /** "Riseup UDP - Quad9 DoH3": the desktop's route summary. */
     private fun routeSummary(provider: String, options: String, status: JSONObject?): String {
-        val name = when (provider) { "riseup" -> "Riseup"; "warp" -> "Warp"; "proton" -> "Proton"; else -> provider }
+        val name = when (provider) {
+            "riseup" -> "Riseup"; "warp" -> "Warp"; "proton" -> "Proton"; "vpngate" -> "VPN Gate"
+            "windscribe" -> "Windscribe"; else -> provider
+        }
         val fields = options.split('/')
         val transport = when (fields.getOrNull(1)) {
             "udp" -> "UDP"; "tcp" -> "TCP"; "masque" -> "Masque"; "wireguard" -> "WireGuard"; else -> ""

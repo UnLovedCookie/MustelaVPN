@@ -555,6 +555,8 @@ class MustelaVpnService : VpnService() {
     private fun providerName(provider: String) = getString(when (provider) {
         "warp" -> R.string.provider_warp
         "proton" -> R.string.provider_proton
+        "vpngate" -> R.string.provider_vpngate
+        "windscribe" -> R.string.provider_windscribe
         else -> R.string.provider_riseup
     })
 
