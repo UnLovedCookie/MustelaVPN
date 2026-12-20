@@ -14,7 +14,6 @@
     <string name="connect">Connect</string>
     <string name="disconnect">Disconnect</string>
     <string name="cancel">Cancel</string>
-    <string name="accept">Accept</string>
     <string name="copy">Copy</string>
 
     <string name="status_connected">Connected to %1$s</string>
@@ -46,8 +45,6 @@
     <string name="auto_protocol_note">Automatic times every provider and protocol on this network and connects with the fastest. Stealth is Cloudflare WARP over MASQUE here.</string>
     <string name="warp_masque_fallback">Retry over MASQUE when WireGuard is blocked</string>
     <string name="warp_note">MASQUE carries WARP over HTTP/3 on port 443, which networks rarely block.</string>
-    <string name="warp_terms_title">Cloudflare WARP</string>
-    <string name="warp_terms">Mustela VPN registers a free WARP device with Cloudflare for you. Using WARP means you accept Cloudflare\'s terms of service and privacy policy (cloudflare.com/application/terms and cloudflare.com/application/privacypolicy).</string>
     <string name="warp_enrolling">Registering with Cloudflare…</string>
     <string name="proton_import">Import WireGuard profile</string>
     <string name="proton_importing">Saving profile…</string>
@@ -113,6 +110,5 @@
     <string name="open">Open</string>
     <string name="diagnostic_log">Diagnostic log</string>
     <string name="version">Mustela VPN %1$s</string>
-    <string name="warp_terms_needed">Open Mustela VPN and accept Cloudflare\'s WARP terms to use WARP.</string>
     <string name="tab_position">%1$s, tab %2$d of %3$d</string>
 </resources>

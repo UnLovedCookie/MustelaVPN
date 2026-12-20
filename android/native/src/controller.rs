@@ -68,7 +68,7 @@ fn profile_path(provider: &str) -> Option<std::path::PathBuf> {
 fn read_profile(provider: &str) -> Result<String, String> {
     let path = profile_path(provider).ok_or("Unknown WireGuard provider")?;
     let text = std::fs::read_to_string(&path).map_err(|_| match provider {
-        "warp" => "Accept Cloudflare's terms to create a WARP profile first.",
+        "warp" => "Connect to WARP first to create its profile.",
         "windscribe" => "Windscribe connects with your hashed account: choose a region and connect.",
         _ => "Connect as a Proton guest first.",
     })?;
@@ -164,6 +164,17 @@ fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
         crate::windscribe::Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
     }
 }
+/// Registers the free WARP device when none is saved, as the desktop does on first use.
+/// The caller holds BUSY.
+fn warp_profile() -> Result<(), String> {
+    if read_profile("warp").is_ok() { return Ok(()); }
+    let directory = crate::sys::path("/usr/local/mustela/state/warp");
+    crate::user::private_dir(&directory)?;
+    let profile = crate::warp::enroll(&directory)?;
+    save_profile("warp", &profile)?;
+    let _ = std::fs::remove_file(directory.join("wireguard-registration.json"));
+    Ok(())
+}
 fn windscribe_profile(region: &str) -> Result<(), String> { windscribe_enroll(region, false) }
 fn windscribe_another_server() -> Result<(), String> { windscribe_enroll(&lock(&WINDSCRIBE_REGION).clone(), true) }
 
@@ -209,8 +220,7 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
 /// Automatic's region and protocol choices.
 fn start_auto(value: &str) -> Result<Active, String> {
     let Options { region, protocol, mode, guard } = options(value)?;
-    // WARP needs its terms accepted first; Automatic never creates the profile.
-    let mut skip: Vec<String> = if read_profile("warp").is_ok() { Vec::new() } else { vec!["warp".into()] };
+    let mut skip: Vec<String> = Vec::new();
     let mut last = String::new();
     for _ in 0..4 {
         crate::attempt::check()?;
@@ -228,6 +238,7 @@ fn start_auto(value: &str) -> Result<Active, String> {
         let attempt = match provider.as_str() {
             "windscribe" => windscribe_profile(&chosen_region).and_then(|()| start_once(&provider, &value)),
             "proton" => proton_attempt(&value, false),
+            "warp" if chosen == "wireguard" => warp_profile().and_then(|()| start_once(&provider, &value)),
             _ => start_once(&provider, &value),
         };
         match attempt {
@@ -328,6 +339,7 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
                 |_| crate::vpngate::record_dns_failure(""))
         }
         "warp" | "proton" | "windscribe" if region == "endpoint" && (protocol == "wireguard" || (provider == "proton" && protocol == "stealth")) => {
+            if provider == "warp" { warp_profile()?; }
             let (profile, endpoint) = pinned(provider)?;
             let profile = crate::wireguard::parse(&profile, endpoint)?;
             let session_name = match provider { "warp" => "Mustela VPN · WARP", "windscribe" => "Mustela VPN · Windscribe", _ => "Mustela VPN · Proton VPN" };
@@ -549,13 +561,8 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
         "warp_enroll" => crate::attempt::scoped(crate::attempt::DESKTOP, || {
             crate::attempt::reset();
             let _busy = lock(&BUSY);
-            if read_profile("warp").is_ok() { return Ok(success("Saved WARP profile is ready.")); }
-            let directory = crate::sys::path("/usr/local/mustela/state/warp");
-            crate::user::private_dir(&directory)?;
-            let profile = crate::warp::enroll(&directory)?;
-            save_profile("warp", &profile)?;
-            let _ = std::fs::remove_file(directory.join("wireguard-registration.json"));
-            Ok(success("Cloudflare WARP profile created."))
+            warp_profile()?;
+            Ok(success("Cloudflare WARP profile is ready."))
         }),
         // The shared provider flows (core/src/proton, windscribe.rs): each
         // fetches a fresh profile, which is saved like an imported one.
