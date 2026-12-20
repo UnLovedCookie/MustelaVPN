@@ -58,19 +58,7 @@ fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-struct Options<'a> { region: &'a str, protocol: &'a str, mode: &'a str, guard: bool }
-
-fn options(value: &str) -> Result<Options<'_>, String> {
-    let (region, transport) = value.split_once('/').unwrap_or((value, "udp"));
-    let (protocol, dns) = transport.split_once('/').unwrap_or((transport, "default"));
-    let (mode, guard) = match dns.split_once('/') {
-        Some((mode, "guard")) => (mode, true),
-        Some(_) => return Err("Invalid firewall setting.".into()),
-        None => (dns, false),
-    };
-    if mode != "default" && !crate::dns::valid_mode(mode) { return Err("Invalid VPN DNS mode.".into()); }
-    Ok(Options { region, protocol, mode, guard })
-}
+use crate::connect_options::{dns_advice, parse as options, Options};
 
 /// Saved WireGuard profiles, in the app's private storage.
 fn profile_path(provider: &str) -> Option<std::path::PathBuf> {
@@ -150,19 +138,11 @@ fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<
     }
 }
 
-/// Why the connection ended after encrypted DNS failed, and what to try.
-fn dns_advice(error: &str) -> &'static str {
-    if error.contains("rcode 5") {
-        "Mustela VPN disconnected so your DNS lookups stay private. The DNS provider refuses this exit's address: choose Automatic DNS or another provider, or another region."
-    } else {
-        "Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region."
-    }
-}
-
 fn start(provider: &str, value: &str) -> Result<Active, String> {
-    let Options { region, protocol, mode, guard } = options(value)?;
+    let parsed = options(value)?;
+    let encrypted = parsed.custom_dns();
+    let Options { region, protocol, mode, guard } = parsed;
     crate::kill_switch::set(guard, crate::kill_switch::tor_setup_enabled());
-    let encrypted = mode != "default";
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let active = |engine, interface, exit: Option<(String, String)>, city, message: String| Active {
         id, provider: provider.to_owned(), options: value.to_owned(), engine, interface,
@@ -448,16 +428,6 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn options_match_the_desktop_form() {
-        let parsed = options("auto/udp/quad9-h3-fallback/guard").unwrap();
-        assert_eq!((parsed.region, parsed.protocol, parsed.mode, parsed.guard), ("auto", "udp", "quad9-h3-fallback", true));
-        let parsed = options("endpoint/masque/default").unwrap();
-        assert_eq!((parsed.region, parsed.protocol, parsed.mode, parsed.guard), ("endpoint", "masque", "default", false));
-        assert!(options("auto/udp/quad9-udp").is_err());
-        assert!(options("auto/udp/default/open").is_err());
-    }
-
     #[test]
     fn status_without_a_tunnel_reports_settings() {
         let text = status();

@@ -11,7 +11,9 @@ mod session;
 mod dns_setup;
 mod routing_service;
 mod ipv6;
+mod connect_options;
 mod control;
+mod service_api;
 mod kill_switch;
 mod masque;
 // Used by masque.rs outside tests.
@@ -391,18 +393,12 @@ fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str, value: &s
                 else { "This provider cannot run inside that entry layer.".into() });
         }
         let openvpn = matches!(provider, "riseup" | "vpngate");
-        let (region, transport) = settings.split_once('/').unwrap_or((settings, "udp"));
-        let (protocol,dns)=transport.split_once('/').unwrap_or((transport,"default"));
-        let (mode, guard)=match dns.split_once('/') {
-            Some((mode, "guard")) => (mode, true),
-            Some(_) => return Err("Invalid firewall setting.".into()),
-            None => (dns, false),
-        };
+        let parsed = connect_options::parse(settings)?;
+        let custom = parsed.custom_dns();
+        let connect_options::Options { region, protocol, mode, guard } = parsed;
         if provider == "warp" && entry.is_some() && protocol != "masque" {
             return Err("Cloudflare WARP runs inside Proton Stealth over MASQUE only.".into());
         }
-        let custom=mode!="default";
-        if custom && !dns::valid_mode(mode) { return Err("Invalid VPN DNS mode.".into()); }
         let service_ready = (openvpn || custom) && dns_setup::ready(runner);
         if openvpn && !service_ready {
             return Err("Install or update the Mustela VPN service to block IPv6 during OpenVPN connections.".into());

@@ -14,6 +14,7 @@
 // Shared with core/ (see docs/ARCHITECTURE.md).
 #[path = "../../../core/src/attempt.rs"] mod attempt;
 #[path = "../../../core/src/connect_ip.rs"] mod connect_ip;
+#[path = "../../../core/src/connect_options.rs"] mod connect_options;
 #[path = "../../../core/src/connect_ip_h2.rs"] mod connect_ip_h2;
 // Shared modules carry desktop-only helpers too.
 #[allow(dead_code)] #[path = "../../../core/src/control_http.rs"] mod control_http;
