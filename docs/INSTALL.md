@@ -19,13 +19,13 @@ The desktop setup uses Polkit and a running authentication agent. A terminal alt
 On CachyOS or Arch, run these commands from the source directory.
 
 ```sh
-sudo pacman -S --needed base-devel rust cmake pkgconf curl openssl asio jsoncpp libnl nftables iproute2 iputils
+sudo pacman -S --needed base-devel rust cmake pkgconf curl asio jsoncpp libnl nftables iproute2 iputils
 ./install.sh
 ```
 
 Run the installer as your desktop user. It builds Mustela VPN, asks for administrator access to install `mustela.service`, and adds a launcher to your application menu. The desktop app runs as your user. The headless `mustela-service` executable lives in the root-owned `/usr/local/mustela` directory. The service authorizes privileged requests from the installing account.
 
-For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler (for the OpenVPN 3 client), Rust 1.95+, standalone Asio, OpenSSL 3 or 4, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
+For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler (for the OpenVPN 3 client), Rust 1.95+, standalone Asio, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
 
 ## Windows
 
@@ -51,7 +51,7 @@ How the Windows build maps the Linux design:
 
 Service logs go to `%ProgramData%\MustelaVPN\service.log`. The desktop log is `%LOCALAPPDATA%\MustelaVPN\app.log`. Kill switch filters are not persistent across reboots: the service re-applies the saved kill switch when it starts at boot.
 
-To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.20+ and vcpkg. Install OpenVPN 3's dependencies with `vcpkg install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md`, then run `cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll` and the Inno Setup installer in `packaging/windows`.
+To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.20+ and vcpkg. Install OpenVPN 3's dependencies with `vcpkg install asio jsoncpp tap-windows6 --triplet x64-windows-static-md`, then run `cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll` and the Inno Setup installer in `packaging/windows`.
 
 ## Android
 

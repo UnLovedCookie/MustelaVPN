@@ -22,10 +22,10 @@ fn windscribe_account(message: &str) -> Result<String, String> {
     use crate::windscribe::*;
     let reply = if message == ACCOUNT { account_summary() }
         else if message == REGIONS { regions() }
-        else if message == SIGNUP { signup() }
+        else if message == SIGNUP { routed(signup) }
         else if message == FORGET { forget() }
-        else if let Some(hash) = message.strip_prefix(LOGIN) { login(hash.trim()) }
-        else if let Some(solution) = message.strip_prefix(CAPTCHA) { solve(solution) }
+        else if let Some(hash) = message.strip_prefix(LOGIN) { routed(|| login(hash.trim())) }
+        else if let Some(solution) = message.strip_prefix(CAPTCHA) { routed(|| solve(solution)) }
         else { Err("Unknown Windscribe request.".into()) };
     reply.map(|data| format!("data\n{data}"))
 }

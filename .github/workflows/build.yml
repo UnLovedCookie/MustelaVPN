@@ -34,7 +34,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch libssl-dev iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Verify pinned installer engine selection
         if: steps.changes.outputs.engines == 'true' || steps.changes.outputs.install == 'true'
@@ -389,14 +389,14 @@ jobs:
           path: |
             ${{ github.workspace }}\vcpkg-cache
             C:\vcpkg\installed
-          key: vcpkg-x64-windows-static-md-asio-jsoncpp-openssl-tap-windows6-v2
+          key: vcpkg-x64-windows-static-md-asio-jsoncpp-tap-windows6-v3
       - name: Install OpenVPN 3 dependencies
         shell: pwsh
         env:
           VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\vcpkg-cache
         run: |
           New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
-          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install asio jsoncpp tap-windows6 --triplet x64-windows-static-md
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
       - name: Build the application
         shell: pwsh

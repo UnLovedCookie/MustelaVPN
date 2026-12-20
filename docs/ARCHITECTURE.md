@@ -22,7 +22,7 @@ mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe 
 | Service | `mustela-service` from `service/`, run by systemd as `--dns-router` | `mustela-service.exe`, same source, run by the SCM as `--dns-router` |
 | OpenVPN 3 client | the service re-runs itself with `--openvpn3-client` | same |
 
-Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds OpenVPN 3 Core: it fetches the source, applies the per-platform overlays, builds `service/openvpn3.cpp` into a static library, and hands the link line to `service/build.rs`. A plain `cargo build` works too and gives a service without the OpenVPN 3 client.
+Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds OpenVPN 3 Core: it builds the core first (`core/build.rs` writes the AWS-LC include flags), fetches the source, applies the per-platform overlays and the AWS-LC patch (OpenVPN 3 shares the core's AWS-LC, no OpenSSL), builds `service/openvpn3.cpp` into a static library, and hands the link line to `service/build.rs`. A plain `cargo build` works too and gives a service without the OpenVPN 3 client.
 
 ## Where things live
 

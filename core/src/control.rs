@@ -49,7 +49,9 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         format!("Mustela VPN firewall service is unavailable: {e}")
     })?;
     // A release download can take several minutes.
-    let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
+    // A Windscribe account request may try an entry layer after another.
+    let seconds = if windscribe_routed_request(message) || message.starts_with(crate::wireguard::WINDSCRIBE_ENROLL) { 240 }
+        else if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         || message.starts_with("wireguard-layer ") || message.starts_with("masque-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
@@ -86,6 +88,14 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         "" => Err("No response from the Mustela VPN firewall service.".into()),
         _ => Err(reply.into_owned()),
     }
+}
+
+/// Windscribe requests that make or sign in to an account. They run through an
+/// entry layer (see `windscribe::routed`), which is a tunnel, so they are
+/// handled in order with the other tunnel requests.
+fn windscribe_routed_request(message: &str) -> bool {
+    use crate::windscribe::*;
+    message == SIGNUP || message.starts_with(LOGIN) || message.starts_with(CAPTCHA)
 }
 
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
@@ -131,7 +141,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     // over Tor. They change no tunnel state, so they run beside
                     // other requests: a background refresh used to hold up the
                     // next connect until it finished (5 to 10 s for Riseup).
-                    if let Some(message) = request.as_deref().filter(|message| crate::service_api::is_download(message)) {
+                    if let Some(message) = request.as_deref().filter(|message| crate::service_api::is_download(message) && !windscribe_routed_request(message)) {
                         let message = message.to_owned();
                         thread::spawn(move || {
                             let reply = crate::attempt::scoped(stream.source(), || crate::service_api::download(&message))
@@ -159,6 +169,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 };
                                 return Ok(if renewed { "data\nrenewed" } else { "data\nunchanged" }.to_owned());
                             }
+                            if windscribe_routed_request(&message) { return crate::service_api::download(&message); }
                             if message == "warp-enroll" {
                                 return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
                             }

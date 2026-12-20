@@ -41,6 +41,7 @@ mod stealth;
 mod chrome_tls;
 mod gota;
 mod layer;
+mod setup_route;
 mod fastest;
 mod auto;
 mod udp_probe;
