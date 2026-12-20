@@ -7,6 +7,10 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  # Cargo 1.100's new build directory layout makes rust-cache drop most crates, so
+  # every run rebuilt about a hundred of them. Keep the old layout until that is fixed.
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
 # A newer push to the same branch or pull request supersedes a running build.
 concurrency:
   group: build-${{ github.ref }}
@@ -29,6 +33,7 @@ jobs:
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
       - name: Install build dependencies
@@ -207,6 +212,7 @@ jobs:
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           key: ${{ matrix.name }}
           workspaces: android/native -> target
       # aws-lc-sys (Stealth's TLS) ships bindings for arm64 only; the x86_64
@@ -379,8 +385,8 @@ jobs:
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
-          # v1: caches saved before short names were turned off name crates by them.
-          prefix-key: v1-rust
+          # Bump when the cached crates must be rebuilt (v1: short names; v2: Cargo layout).
+          prefix-key: v2-rust
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
       - name: Cache OpenVPN 3 dependencies
