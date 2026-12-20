@@ -38,7 +38,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration) -> Option<(So
         let mut probes = tokio::task::JoinSet::new();
         for &endpoint in endpoints {
             let (private, public, preshared) = (key.private_key, key.public_key, key.preshared_key);
-            probes.spawn(async move { handshake(private, public, preshared, endpoint).await.map(|time| (endpoint, time)) });
+            probes.spawn(async move { handshake(private, public, preshared, endpoint, true).await.map(|time| (endpoint, time)) });
         }
         tokio::time::timeout(budget, async {
             while let Some(done) = probes.join_next().await {
@@ -52,16 +52,19 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration) -> Option<(So
     found
 }
 
-async fn handshake(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr) -> Option<Duration> {
+async fn handshake(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool) -> Option<Duration> {
     let (tun_tx, tun_rx, _udp) = new_udp_tun_channel(1, Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED, MtuWatcher::new(1280));
     let public = PublicKey::from(public);
     let mut peer = Peer::new(public).with_endpoint(endpoint);
     if let Some(psk) = preshared { peer = peer.with_preshared_key(psk); }
     let builder = build().with_udp(crate::stealth::Factory::Udp(crate::stealth::Udp::default()))
         .with_ip_pair(tun_tx, tun_rx).with_private_key(StaticSecret::from(private)).with_peer(peer);
-    // The service's own mark keeps the probe off the VPN's routes and past the kill switch.
+    // The service's own mark (which needs root) keeps the probe off the VPN's routes
+    // and past the kill switch.
     #[cfg(unix)]
-    let builder = builder.with_fwmark(MARK.parse().ok()?);
+    let builder = if marked { builder.with_fwmark(MARK.parse().ok()?) } else { builder };
+    #[cfg(not(unix))]
+    let _ = marked;
     let device = builder.build().await.ok()?;
     let started = Instant::now();
     device.force_handshake(&public).await.ok()?;
@@ -89,9 +92,9 @@ mod tests {
             .with_peer(Peer::new(PublicKey::from(client_public))).build()).unwrap();
         let there = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
         let silent = SocketAddr::from((Ipv4Addr::LOCALHOST, port.wrapping_add(1).max(1024)));
-        let ran = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(3), handshake(client, server_public, None, there)).await });
+        let ran = runtime.block_on(async { tokio::time::timeout(Duration::from_secs(3), handshake(client, server_public, None, there, false)).await });
         assert!(ran.unwrap().is_some());
-        let none = runtime.block_on(async { tokio::time::timeout(Duration::from_millis(300), handshake(client, server_public, None, silent)).await });
+        let none = runtime.block_on(async { tokio::time::timeout(Duration::from_millis(300), handshake(client, server_public, None, silent, false)).await });
         assert!(none.is_err() || none.unwrap().is_none());
     }
 }
