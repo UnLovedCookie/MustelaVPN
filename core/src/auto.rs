@@ -17,14 +17,12 @@
 //! Offers are compared by
 //!
 //!   cost = round trip × provider hint × `weight(provider)` × `overhead(protocol)`
-//!          × what this network taught (`crate::protocol_history`)
 //!
-//! where the last factor is how far the protocol's measured download speed on
-//! this network falls short of the fastest one measured here, and is higher
-//! after the protocol recently failed here. The desktop connects with exactly
-//! the protocol chosen; when it fails, it asks again with that protocol
-//! skipped, so the next fastest protocol or provider takes over.
-use crate::{fastest::{self, Best, Candidate}, protocol_history::Learned, udp_probe};
+//! Nothing is remembered between connects: every comparison measures afresh.
+//! The desktop connects with exactly the protocol chosen; when it fails, it
+//! asks again with that protocol skipped, so the next fastest protocol or
+//! provider takes over.
+use crate::{fastest::{self, Best, Candidate}, udp_probe};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::mpsc,
@@ -103,18 +101,12 @@ fn weight(provider: &str) -> f64 {
     match provider { "riseup" => 1.25, "windscribe" => 1.1, _ => 1.0 }
 }
 
-/// What a protocol costs before this network has shown its speed: tunnels
-/// over TCP stall on every lost packet (Proton Stealth is WireGuard inside
-/// TLS), so they count a little slower than the UDP ones. A measured speed
-/// (see `crate::protocol_history`) then says how much slower they really are.
+/// What a protocol costs beyond its round trip: tunnels over TCP stall on
+/// every lost packet (Proton Stealth is WireGuard inside TLS), so they count a
+/// little slower than the UDP ones.
 fn overhead(protocol: &str) -> f64 {
     match protocol { "stealth" | "tcp" => 1.15, _ => 1.0 }
 }
-
-/// What this network has not measured yet costs slightly less than what it
-/// has, so each protocol whose round trip ties with the measured best gets one
-/// turn to show its speed.
-const UNTRIED: f64 = 0.97;
 
 /// One provider's protocol on its best server, as compared.
 #[derive(Clone, Debug)]
@@ -167,10 +159,6 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
     let skip: Vec<&str> = words.find_map(|word| word.strip_prefix("skip=")).map(|list| list.split(',').collect()).unwrap_or_default();
     if !valid_region(region) { return Err("Choose an Automatic region.".into()); }
     if !CHOICES.contains(&chosen) { return Err("Unknown Automatic protocol.".into()); }
-    let network = crate::protocol_history::current_network();
-    for (provider, protocol) in skip.iter().filter_map(|entry| entry.split_once(':')) {
-        if PAIRS.contains(&(provider, protocol)) { crate::protocol_history::record_failure(provider, protocol); }
-    }
     let probe = fastest::can_probe(false);
     let eligible: Vec<(&'static str, &'static str)> = PAIRS.iter().copied().filter(|(provider, protocol)| covers(chosen, protocol)
         && !skipped(&skip, provider, protocol)
@@ -186,8 +174,7 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
         collect(&eligible, region, probe)
     };
     crate::timing("Automatic provider comparison", start);
-    let learned = Learned::load(network);
-    settle(&mut offers, &learned);
+    settle(&mut offers);
     let choice = match choose(&offers) {
         Some(choice) => choice.clone(),
         // In a chosen country, no answer means no provider has a server there.
@@ -203,11 +190,11 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
     };
     let mut ranked: Vec<&Offer> = offers.iter().collect();
     ranked.sort_by(|a, b| rank(a, b));
-    let summary = ranked.iter().map(|offer| format!("{}:{} {}{}", offer.provider, offer.protocol, match offer.cost {
+    let summary = ranked.iter().map(|offer| format!("{}:{} {}", offer.provider, offer.protocol, match offer.cost {
         Some(cost) if offer.measured => format!("{cost:.0}"),
         Some(cost) => format!("~{cost:.0} (not timed)"),
         None => "unknown".into(),
-    }, learned.mbps(offer.provider, offer.protocol).map_or_else(String::new, |mbps| format!(" @{mbps:.0}Mbit/s")))).collect::<Vec<_>>().join(", ");
+    })).collect::<Vec<_>>().join(", ");
     crate::diagnostic("INFO", &format!("Automatic chose {} {} ({}, region {}) by cost [{summary}]; setting {chosen}.",
         choice.provider, choice.protocol, choice.detail, choice.region));
     Ok(crate::object(&[
@@ -221,9 +208,8 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
 
 /// Applies what is known once every offer is in: WireGuard counts as measured
 /// only if some UDP probe answered (and not at all if UDP probes were sent and
-/// none answered), and every cost takes the protocol's overhead and what this
-/// network taught.
-fn settle(offers: &mut [Offer], learned: &Learned) {
+/// none answered), and every cost takes the protocol's overhead.
+fn settle(offers: &mut [Offer]) {
     let udp_answered = offers.iter().any(|offer| offer.udp_answer == Some(true));
     let udp_silent = !udp_answered && offers.iter().any(|offer| offer.udp_answer == Some(false));
     for offer in offers.iter_mut() {
@@ -231,10 +217,7 @@ fn settle(offers: &mut [Offer], learned: &Learned) {
             offer.measured = false;
             if udp_silent { offer.detail.push_str(", UDP did not answer"); }
         }
-        let known = learned.mbps(offer.provider, offer.protocol).is_some() || learned.factor(offer.provider, offer.protocol) > 1.0;
-        let untried = if known { 1.0 } else { UNTRIED };
-        let factor = overhead(offer.protocol) * learned.factor(offer.provider, offer.protocol) * untried;
-        offer.cost = offer.cost.map(|cost| cost * factor);
+        offer.cost = offer.cost.map(|cost| cost * overhead(offer.protocol));
     }
 }
 
@@ -522,16 +505,15 @@ mod tests {
 
     #[test]
     fn wireguard_counts_as_timed_only_when_udp_gets_through() {
-        let learned = Learned::load("test-network-none".into());
         let wireguard = || Offer { needs_udp: true, ..offer("proton", "wireguard", Some(20.0), true) };
         let stealth = || offer("proton", "stealth", Some(20.0), true);
         // A QUIC answer from Cloudflare: WireGuard (less overhead) wins.
         let mut offers = vec![wireguard(), stealth(), Offer { udp_answer: Some(true), ..offer("warp", "masque", Some(40.0), true) }];
-        settle(&mut offers, &learned);
+        settle(&mut offers);
         assert_eq!(choose(&offers).unwrap().protocol, "wireguard");
         // UDP probes went unanswered: the TCP protocol wins.
         let mut offers = vec![wireguard(), stealth(), Offer { udp_answer: Some(false), ..offer("warp", "masque", None, false) }];
-        settle(&mut offers, &learned);
+        settle(&mut offers);
         assert_eq!(choose(&offers).unwrap().protocol, "stealth");
     }
 

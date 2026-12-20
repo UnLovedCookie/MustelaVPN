@@ -26,7 +26,6 @@
 #[path = "../../../core/src/json.rs"] mod json;
 #[path = "../../../core/src/fallback.rs"] mod fallback;
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
-#[allow(dead_code)] #[path = "../../../core/src/protocol_history.rs"] mod protocol_history;
 #[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
 #[path = "../../../core/src/md5.rs"] mod md5;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
