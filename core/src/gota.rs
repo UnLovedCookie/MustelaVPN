@@ -241,13 +241,19 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     let masque_exit = layer.as_ref().is_some_and(|addresses| crate::masque::known_endpoint()
         .is_some_and(|endpoint| matches!(endpoint.ip(), IpAddr::V4(ip) if addresses.contains(&ip))));
     let mtu = if layer.is_some() && !masque_exit { mtu.min(LAYER_MTU) } else { mtu };
-    // A full WARP tunnel straight over the network tries a larger size: its
-    // device starts there while the routes hold traffic at the profile's
+    let stealth = crate::wireguard::stealth(provider);
+    // Proton over UDP starts at 1280 too. Its profile says 1420, which is
+    // 1480 bytes on the wire: a phone hotspot that carried at most 1428
+    // dropped every large packet, so the local agent's TLS reply never came
+    // and every server failed with a silent agent, while Stealth (TCP) worked.
+    let proton_udp = provider == Provider::Proton && !stealth;
+    let mtu = if proton_udp && layer.is_none() { mtu.min(LAYER_MTU) } else { mtu };
+    // A full WARP or Proton UDP tunnel straight over the network tries a
+    // larger size: its device starts there while the routes hold traffic at
     // 1280 until a probe shows the path carries it (see `mtu`). Linux only.
     #[cfg(unix)]
-    let widen = (provider == Provider::Warp && layer.is_none() && !crate::masque::layered()
+    let widen = ((provider == Provider::Warp || proton_udp) && layer.is_none() && !crate::masque::layered()
         && mtu < crate::mtu::MAX).then_some(crate::mtu::MAX);
-    let stealth = crate::wireguard::stealth(provider);
     if stealth { eprintln!("Mustela VPN WireGuard: using Proton Stealth (TLS) to {endpoint}"); }
     // Proton's local agent and connectivity check must answer through an
     // entry layer too, so route their addresses into it.
@@ -437,7 +443,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     }
     *active = Some(Session {runtime, device, routes, #[cfg(windows)] adapter});
     #[cfg(unix)]
-    if provider == Provider::Proton && layer.is_none() {
+    if matches!(provider, Provider::Proton | Provider::Windscribe) && layer.is_none() {
         if let Some((_, uuid, _)) = active_status() { refuse_dead_ipv6(uuid, iface); }
     }
     #[cfg(unix)]

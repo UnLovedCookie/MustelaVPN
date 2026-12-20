@@ -36,6 +36,18 @@ impl UdpTransportFactory for ProtectedUdp {
     }
 }
 
+pub(crate) use crate::wireguard_profile::validate;
+
+/// Whether a saved key is under a day old (as the desktop's wireguard.rs).
+pub(crate) fn key_current(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+        .and_then(|created| created.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(86_400))
+}
+
+/// Recovering a revoked WARP registration is the desktop service's job.
+pub(crate) fn recover_warp() -> Result<bool, String> { Ok(false) }
+
 pub(crate) struct Session {
     runtime: tokio::runtime::Runtime,
     device: Option<Device<Transports>>,

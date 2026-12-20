@@ -24,6 +24,8 @@ impl App {
             "riseup" => RISEUP_PROTOCOLS[self.protocol_index].0,
             "warp" => WARP_PROTOCOLS[self.warp_protocol_index].0,
             "proton" => PROTON_PROTOCOLS[self.proton_protocol_index].0,
+            // Windscribe connects over WireGuard only.
+            "windscribe" => "wireguard",
             "vpngate" => VPNGATE_PROTOCOLS[self.vpngate_protocol_index].0,
             _ => "auto",
         }
@@ -53,12 +55,13 @@ impl App {
             _ => false,
         }
     }
+    /// The saved protocol, or Automatic where this provider and filtering
+    /// choice do not offer it (DoQ on Cloudflare, DNSCrypt on Control D).
     pub(super) fn dns_protocol_index(&self) -> usize {
-        if DNS_PROTOCOLS[self.dns_mode_index].0 == "doq" && self.dns_provider == "cloudflare" {
-            0
-        } else {
-            self.dns_mode_index
-        }
+        if self.dns_protocol_available(self.dns_mode_index) { self.dns_mode_index } else { 0 }
+    }
+    pub(super) fn dns_protocol_available(&self, index: usize) -> bool {
+        mustela_core::valid_dns_mode(&format!("{}-{}", self.dns_configuration(), DNS_PROTOCOLS[index].0))
     }
     pub(super) fn dns_configuration_key(&self) -> String {
         format!("dnsConfiguration.{}", self.dns_provider)
@@ -141,7 +144,7 @@ impl App {
         let engaged = active(&self.vpn_state) || self.intent != Intent::None;
         let changing = self.active_transition() || self.intent != Intent::None || self.enrolling_warp || self.restart_after_disconnect;
         let ready = self.initialized && self.vpn_state != "unknown" && self.vpn_state != "unavailable";
-        let mut text = if self.picking { "Finding the fastest VPN…" } else if self.enrolling_warp { if self.provider() == "proton" { "Connecting to Proton…" } else { "Registering WARP…" } } else { match display {
+        let mut text = if self.picking { "Finding the fastest VPN…" } else if self.windscribe_busy { "Setting up Windscribe…" } else if self.enrolling_warp { match self.provider() { "proton" => "Connecting to Proton…", "windscribe" => "Connecting to Windscribe…", _ => "Registering WARP…" } } else { match display {
             "connected" => match self.dns_setup { DnsSetup::Failed => "VPN active", DnsSetup::Confirmed => "Connected", DnsSetup::Pending => "Applying DNS…" },
             "connecting" => "Connecting…",
             "disconnecting" => "Disconnecting…",
@@ -155,7 +158,7 @@ impl App {
         let connecting = self.picking || self.enrolling_warp || display == "connecting";
         let phase = if online { Phase::Online } else if connecting { Phase::Connecting } else if profile_missing { Phase::Missing } else { Phase::Idle };
         let can_cancel = self.operation_busy && (self.intent == Intent::Connect || self.enrolling_warp || self.picking) && !self.cancelling;
-        let power_enabled = can_cancel || (!self.operation_busy && ready && display != "disconnecting");
+        let power_enabled = can_cancel || (!self.operation_busy && !self.windscribe_busy && ready && display != "disconnecting");
         let power_name = if can_cancel { "Cancel connection" } else if engaged { "Disconnect VPN" } else { "Connect VPN" };
         let system_route = self.system_owns_dns();
         let dns_on = !system_route && flag(&self.dns_state, "running") && flag(&self.dns_state, "selected");
@@ -189,10 +192,12 @@ impl App {
                 route_summary(AUTO, &format!("auto/auto/{dns}"))
             }
             else { route_summary(&self.selected_provider, &self.connection_options()) };
-        let editable = self.can_edit_dns();
-        let open = !self.operation_busy && !self.active_transition();
+        let benchmarking = self.benchmark.is_some();
+        let editable = self.can_edit_dns() && !benchmarking;
+        let open = !self.operation_busy && !self.active_transition() && !benchmarking;
+        let power_enabled = power_enabled && !benchmarking;
         View {
-            text: text.into(),
+            text: self.benchmark_status().unwrap_or_else(|| text.into()),
             phase, online, engaged, changing, can_cancel, power_enabled, power_name,
             power_tip: if profile_missing { "Connect as a Proton guest".into() } else { power_name.into() },
             profile_missing,
@@ -227,7 +232,8 @@ impl App {
         let state = child(&self.latest, provider);
         let city = text(&state, "city");
         let via = match text(&state, "via").as_str() {
-            "masque" => " · via Warp MASQUE", "stealth" => " · via Proton Stealth", "warp" => " · via Cloudflare WARP", "proton" => " · via Proton VPN", _ => "",
+            "masque" => " · via Warp MASQUE", "stealth" => " · via Proton Stealth", "warp" => " · via Cloudflare WARP", "proton" => " · via Proton VPN",
+            "windscribe" => " · via Windscribe", _ => "",
         };
         if !city.is_empty() { return format!("Location: {city}{via}"); }
         let code = text(&state, "country");

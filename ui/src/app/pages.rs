@@ -151,6 +151,8 @@ impl App {
             let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
                 "riseup" => Some(&self.images.riseup), "warp" => Some(&self.images.warp), "proton" => Some(&self.images.proton),
+                "windscribe" => Some(&self.images.windscribe),
+                "vpngate" => Some(&self.images.vpngate),
                 "quad9" => Some(&self.images.quad9), "adguard" => Some(&self.images.adguard),
                 "controld" => Some(&self.images.controld), "cloudflare" => Some(&self.images.cloudflare),
                 _ => None,
@@ -209,6 +211,25 @@ impl App {
         }
     }
 
+    /// "Speed benchmark": connects with each of Automatic's pairs in turn and
+    /// measures it; the tooltip lists the last run's results.
+    pub(super) fn benchmark_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32) {
+        let palette = self.palette;
+        let running = self.benchmark.is_some();
+        let mut tip = String::from("Connects with each provider and protocol Automatic compares (about a minute in all) and measures download, upload and round trip through each. Automatic then picks by those speeds on this network.");
+        if !self.benchmark_summary.is_empty() { tip.push_str("\n\nLast run:\n"); tip.push_str(&self.benchmark_summary); }
+        self.row_label(ui, panel.min.x, *y + 15.0, "Speed benchmark", &tip);
+        let stopping = self.benchmark.as_ref().is_some_and(|bench| bench.stopping);
+        let text = if running { "Stop" } else { "Benchmark now" };
+        let enabled = if running { !stopping } else { self.can_benchmark() };
+        let width = widgets::button_width(ui, text);
+        let rect = self.place(Rect::from_min_size(pos2(panel.max.x - width, *y), vec2(width, 30.0)), "button");
+        if widgets::button(ui, rect.min, Id::unique("benchmark"), text, enabled, &palette).on_hover_text(&tip).clicked() && enabled {
+            if running { self.stop_benchmark(); } else { self.start_benchmark(); }
+        }
+        *y += 30.0 + 6.0;
+    }
+
     /// The "VPN protocol" row. Automatic is first in every provider's list.
     pub(super) fn protocol_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View, protocols: &[(&str, &str)], current: usize, tip: &str) -> Option<usize> {
         let labels: Vec<String> = protocols.iter().map(|p| p.1.to_owned()).collect();
@@ -219,11 +240,13 @@ impl App {
         let (list_top, settings_gap) = self.provider_spacing();
         let mut y = page.min.y + list_top;
         let selected = self.selected_provider.clone();
-        let cards: [(&'static str, &'static str, &[&'static str], &str); 5] = [
+        let cards: [(&'static str, &'static str, &[&'static str], &str); 6] = [
             ("auto", "Automatic", &["Fastest Provider"], "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol."),
             ("riseup", "Riseup VPN", &["Open Source", "No Logs"], ""),
             ("warp", "Cloudflare WARP", &["Closed Source", "Minimal Logs"], ""),
             ("proton", "Proton VPN", &["Open Source", "No Logs"], ""),
+            ("windscribe", "Windscribe", &["Open Source", "No Logs"],
+                "Mustela manages a free hashed account and replaces it after 24 hours, when the data allowance runs out, or if Windscribe rejects the hash. Windscribe may request a captcha."),
             ("vpngate", "VPN Gate", &["Keeps logs for 3 Months"], VPNGATE_WARNING),
         ];
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
@@ -245,6 +268,7 @@ impl App {
                     "Automatic times every provider's protocols on this network and connects with the fastest, then moves to the next fastest if it fails. Stealth / MASQUE (Proton Stealth or Warp MASQUE) gets through networks that block VPNs. Choosing a protocol compares only the providers that offer it.") {
                     self.set_auto_protocol(index);
                 }
+                self.benchmark_row(ui, panel, &mut y);
             }
             "riseup" => {
                 let regions: Vec<String> = self.regions.iter().map(|r| r.0.clone()).collect();
@@ -276,6 +300,14 @@ impl App {
                     self.set_warp_protocol(index);
                 }
                 self.route_row(ui, panel, &mut y, view, "WARP already is Cloudflare, and runs on the same WireGuard engine as Proton Stealth, so neither is offered here.");
+            }
+            "windscribe" => {
+                let regions: Vec<String> = self.windscribe_regions.iter().map(|r| r.0.clone()).collect();
+                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.windscribe_region_index,
+                    view.providers_enabled && regions.len() > 1, "Countries your Windscribe account's servers are in. Automatic picks the fastest server anywhere.") {
+                    self.set_windscribe_region(index);
+                }
+                self.route_row(ui, panel, &mut y, view, "Through Warp MASQUE, Windscribe sees Cloudflare's address instead of yours.");
             }
             _ => {
                 let regions: Vec<String> = self.proton_regions.iter().map(|r| r.0.clone()).collect();
@@ -312,9 +344,9 @@ impl App {
         let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         let modes = DNS_PROTOCOLS.map(|(_, label)| label.to_owned());
-        let unavailable: &[usize] = if self.dns_provider == "cloudflare" { &[2] } else { &[] };
+        let unavailable: Vec<usize> = (0..DNS_PROTOCOLS.len()).filter(|index| !self.dns_protocol_available(*index)).collect();
         if let Some(index) = self.combo_row_with(ui, panel, &mut y, "DNS protocol", &modes, self.dns_protocol_index(), view.dns_editable,
-            "Automatic uses DoH3, switches to encrypted DoH2 when UDP is blocked or slow, and uses DoH2 over Proton Stealth. DoQ is unavailable for Cloudflare.", unavailable) {
+            "Automatic times every protocol the resolver offers on each connection and keeps the fastest, falling back to a TCP protocol if UDP stops working. Over Proton Stealth it only uses DoH2 and DoT. DoQ is unavailable for Cloudflare, and DNSCrypt is only offered by Quad9 and AdGuard.", &unavailable) {
             self.set_dns_mode(index);
         }
 
@@ -387,6 +419,8 @@ impl App {
         let Some(modal) = self.modals.front() else { return };
         let (id, progress) = (modal.id, modal.progress);
         let (title, body, action, decline) = (modal.title.clone(), modal.body.clone(), modal.action.clone(), modal.decline.clone());
+        let art = modal.art.clone();
+        let mut input = modal.input.clone();
         let mut answer = None;
         let frame = egui::Frame::NONE.fill(palette.window).stroke(Stroke::new(1.0, palette.card_border))
             .corner_radius(12.0).inner_margin(egui::Margin::symmetric(18, 16));
@@ -395,6 +429,16 @@ impl App {
             ui.spacing_mut().item_spacing.y = 12.0;
             ui.label(egui::RichText::new(&title).font(theme::semibold(17.0)).color(palette.text));
             ui.add(egui::Label::new(egui::RichText::new(&body).font(theme::regular(theme::REGULAR)).color(palette.text)).wrap());
+            if let Some(art) = &art {
+                egui::ScrollArea::both().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(art).monospace().size(9.0).color(palette.text)).extend());
+                });
+            }
+            if let Some(value) = input.as_mut() {
+                let field = ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { answer = Some(true); }
+                else if !field.has_focus() && art.is_some() && value.is_empty() { field.request_focus(); }
+            }
             if progress {
                 let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
                 ui.painter().rect_filled(rect, 4.0, palette.alternate);
@@ -414,7 +458,9 @@ impl App {
             });
         });
         if !progress && answer.is_none() && response.should_close() { answer = Some(false); }
+        if let (Some(value), Some(modal)) = (input, self.modals.front_mut()) { modal.input = Some(value); }
         if let Some(accepted) = answer {
+            self.modal_text = self.modals.front().and_then(|modal| modal.input.clone());
             if let Some(mut modal) = self.modals.pop_front() {
                 if let Some(callback) = modal.answer.take() { callback(self, accepted); }
             }

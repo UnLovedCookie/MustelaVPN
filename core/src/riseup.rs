@@ -249,7 +249,7 @@ mod tests {
     #[test] fn udp_gateways_are_typed_and_port_ordered() {
         let mut ports = vec![53, 1194, 80, 443];
         ports.sort_by_key(|port| tcp_port_rank(*port));
-        assert_eq!(ports, [443, 80, 53, 1194]);
+        assert_eq!(ports, [443, 53, 80, 1194]);
         let list = gateways(&metadata("199.58.83.11", "udp"), "auto", "udp").unwrap();
         assert_eq!(list[0].ports, vec![1194, 53, 80]);
         assert!(gateways(&metadata("199.58.83.11", "tcp"), "auto", "udp").is_err());

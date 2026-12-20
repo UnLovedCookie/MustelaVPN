@@ -32,13 +32,16 @@ use std::{
 };
 
 /// Every provider and protocol Automatic compares, in the order that breaks
-/// ties: the open source, no-logs providers first and the volunteer-run one
-/// last, and within a provider the protocol with the least overhead first.
-const PAIRS: [(&str, &str); 8] = [
-    ("proton", "wireguard"), ("proton", "stealth"), ("warp", "wireguard"), ("warp", "masque"),
-    ("riseup", "udp"), ("riseup", "tcp"), ("vpngate", "udp"), ("vpngate", "tcp"),
+/// ties: the open source, no-logs providers first, and within a provider the
+/// protocol with the least overhead first. VPN Gate is left out (Aiden,
+/// 2026-12-18): its volunteer servers take seconds to connect and often fail,
+/// which stalls Automatic's connects and speed comparisons. It stays
+/// available on its own page.
+const PAIRS: [(&str, &str); 7] = [
+    ("proton", "wireguard"), ("proton", "stealth"), ("warp", "wireguard"), ("warp", "masque"), ("windscribe", "wireguard"),
+    ("riseup", "udp"), ("riseup", "tcp"),
 ];
-const PROVIDERS: [&str; 4] = ["proton", "warp", "riseup", "vpngate"];
+const PROVIDERS: [&str; 4] = ["proton", "warp", "windscribe", "riseup"];
 
 /// Automatic's VPN protocol choices. "stealth" covers both protocols made to
 /// get through blocking networks, Proton Stealth and WARP MASQUE; "masque" is
@@ -91,8 +94,13 @@ const WARP_UNTIMED_MS: f64 = 15.0;
 ///   and they keep connection logs. Its own hint already counts the listed line
 ///   speed, and its round trip counts half again on top of that, so it wins
 ///   only when it is clearly the closest, or is the only one in the region.
+/// - Windscribe runs WireGuard too, but a free account has a small monthly
+///   data allowance, so it counts a tenth more: on a tie, the providers
+///   without a cap carry the traffic. Its speed is never measured with a
+///   download (see `protocol_history::valid`), which would spend that data.
+///   It is compared only with a signed-in account that has data left.
 fn weight(provider: &str) -> f64 {
-    match provider { "riseup" => 1.25, "vpngate" => 1.5, _ => 1.0 }
+    match provider { "riseup" => 1.25, "windscribe" => 1.1, _ => 1.0 }
 }
 
 /// What a protocol costs before this network has shown its speed: tunnels
@@ -138,12 +146,12 @@ fn covers(chosen: &str, protocol: &str) -> bool {
     }
 }
 
-fn valid_region(region: &str) -> bool {
+pub(crate) fn valid_region(region: &str) -> bool {
     region == "auto" || (region.len() == 2 && region.bytes().all(|b| b.is_ascii_lowercase()))
 }
 
 /// The ISO code for a provider's country code ("uk" is "gb").
-fn iso(code: &str) -> String {
+pub(crate) fn iso(code: &str) -> String {
     let code = code.to_ascii_lowercase();
     if code == "uk" { "gb".into() } else { code }
 }
@@ -351,15 +359,11 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
                 out.push(Offer { protocol, needs_udp: protocol == "wireguard", ..base.clone() });
             }
         },
+        "windscribe" => if let Some(offer) = windscribe(region, probe)? { out.push(offer); },
         "riseup" => for &protocol in protocols {
             if let Some((best, location, detail, endpoint)) = crate::riseup::fastest(&crate::System, region, protocol, probe)? {
                 let region = if region == "auto" { "auto".into() } else { location };
                 out.push(openvpn_offer(provider, protocol, best, region, detail, endpoint, probe));
-            }
-        },
-        "vpngate" => for &protocol in protocols {
-            if let Some((best, detail, endpoint)) = crate::vpngate::fastest(region, protocol, probe)? {
-                out.push(openvpn_offer(provider, protocol, best, region.to_owned(), detail, endpoint, probe));
             }
         },
         _ => out.extend(warp(protocols, probe)),
@@ -381,6 +385,23 @@ fn proton(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     Ok(Some(Offer {
         provider: "proton", protocol: "stealth", region: if region == "auto" { "auto".into() } else { country },
         cost: cost.map(|cost| cost * weight("proton")), measured, needs_udp: false, udp_answer: None, detail,
+    }))
+}
+
+/// Windscribe's WireGuard offer, from the service, which holds the account.
+/// None without a signed-in account with data left (see `windscribe::service_fastest`).
+fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
+    let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::windscribe::FASTEST, u8::from(probe)))?;
+    let reply = crate::json::parse(&reply)?;
+    if reply.get("none").is_some() { return Ok(None); }
+    let cost = match reply.get("cost") { Some(crate::json::Json::Number(cost)) if cost.is_finite() && *cost >= 0.0 => Some(*cost), _ => None };
+    let measured = matches!(reply.get("measured"), Some(crate::json::Json::Bool(true)));
+    let country = reply.get("country").and_then(crate::json::Json::text).unwrap_or("").to_owned();
+    if !valid_region(&country) || country == "auto" { return Err("Windscribe named an invalid country.".into()); }
+    let detail: String = reply.get("detail").and_then(crate::json::Json::text).unwrap_or("").chars().take(80).collect();
+    Ok(Some(Offer {
+        provider: "windscribe", protocol: "wireguard", region: if region == "auto" { "auto".into() } else { country },
+        cost: cost.map(|cost| cost * weight("windscribe")), measured, needs_udp: true, udp_answer: None, detail,
     }))
 }
 
@@ -419,11 +440,9 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
 /// region menu. Proton's list comes from the service, which signs up a guest
 /// for it when none is warm, so Proton is compared by the time the user connects.
 pub(crate) fn regions() -> Result<String, String> {
-    let (vpngate, riseup, proton) = std::thread::scope(|scope| {
-        let riseup = scope.spawn(|| crate::riseup::countries(&crate::System));
+    let (riseup, proton) = std::thread::scope(|scope| {
         let proton = scope.spawn(proton_countries);
-        let vpngate = crate::vpngate::countries();
-        (vpngate, riseup.join().unwrap_or_else(|_| Err("Riseup gateway list failed.".into())), proton.join().unwrap_or_default())
+        (crate::riseup::countries(&crate::System), proton.join().unwrap_or_default())
     });
     let mut countries: Vec<(String, String)> = Vec::new();
     let mut add = |code: &str, name: Option<&str>| {
@@ -435,13 +454,8 @@ pub(crate) fn regions() -> Result<String, String> {
     // Proton's and Riseup's names first, as the other region menus show them.
     for code in &proton { add(code, None); }
     for code in riseup.as_deref().unwrap_or_default() { add(code, None); }
-    for (code, name) in vpngate.as_deref().unwrap_or_default() {
-        let known = crate::proton::country_title(&iso(code));
-        add(code, if known.len() == 2 { Some(name.as_str()) } else { None });
-    }
     if countries.is_empty() {
-        let errors = [riseup.err(), vpngate.err()].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        return Err(if errors.is_empty() { "No provider listed any regions yet.".into() } else { errors });
+        return Err(riseup.err().unwrap_or_else(|| "No provider listed any regions yet.".into()));
     }
     countries.sort_by(|a, b| a.1.cmp(&b.1));
     let rows = countries.iter().map(|(code, name)| crate::object(&[
@@ -471,8 +485,9 @@ mod tests {
         let covered = |chosen: &str| PAIRS.iter().filter(|(_, q)| covers(chosen, q)).copied().collect::<Vec<_>>();
         assert_eq!(covered("stealth"), vec![("proton", "stealth"), ("warp", "masque")]);
         assert_eq!(covered("masque"), covered("stealth"));
-        assert_eq!(covered("wireguard"), vec![("proton", "wireguard"), ("warp", "wireguard")]);
-        assert_eq!(covered("tcp"), vec![("riseup", "tcp"), ("vpngate", "tcp")]);
+        assert_eq!(covered("wireguard"), vec![("proton", "wireguard"), ("warp", "wireguard"), ("windscribe", "wireguard")]);
+        assert_eq!(covered("tcp"), vec![("riseup", "tcp")]);
+        assert!(!PAIRS.iter().any(|(provider, _)| *provider == "vpngate"), "VPN Gate is not part of Automatic");
         assert_eq!(covered("auto").len(), PAIRS.len());
     }
 
@@ -487,8 +502,8 @@ mod tests {
     fn chooses_lowest_measured_cost_then_estimates() {
         let offers = [offer("riseup", "udp", Some(30.0), true), offer("proton", "stealth", Some(40.0), true), offer("warp", "masque", Some(15.0), false)];
         assert_eq!(choose(&offers).unwrap().provider, "riseup");
-        let offers = [offer("vpngate", "udp", Some(20.0), false), offer("proton", "wireguard", Some(25.0), false), offer("riseup", "tcp", None, false)];
-        assert_eq!(choose(&offers).unwrap().provider, "vpngate");
+        let offers = [offer("warp", "wireguard", Some(20.0), false), offer("proton", "wireguard", Some(25.0), false), offer("riseup", "tcp", None, false)];
+        assert_eq!(choose(&offers).unwrap().provider, "warp");
         // Ties go to the earlier pair in PAIRS.
         let offers = [offer("warp", "masque", Some(20.0), true), offer("warp", "wireguard", Some(20.0), true), offer("proton", "stealth", Some(20.0), true)];
         assert_eq!((choose(&offers).unwrap().provider, choose(&offers).unwrap().protocol), ("proton", "stealth"));
@@ -521,13 +536,13 @@ mod tests {
 
     #[test]
     fn late_offers_join_the_next_comparison() {
-        let late = Offer { region: "zz".into(), ..offer("vpngate", "udp", Some(90.0), true) };
-        file_latest("vpngate", &["udp", "tcp"], "zz", true, &[late]);
-        let mut offers = vec![Offer { region: "zz".into(), ..offer("riseup", "udp", Some(30.0), true) }];
-        let eligible = [("riseup", "udp"), ("vpngate", "udp"), ("vpngate", "tcp")];
+        let late = Offer { region: "zz".into(), ..offer("riseup", "tcp", Some(90.0), true) };
+        file_latest("riseup", &["tcp"], "zz", true, &[late]);
+        let mut offers = vec![Offer { region: "zz".into(), ..offer("proton", "wireguard", Some(30.0), true) }];
+        let eligible = [("proton", "wireguard"), ("riseup", "tcp")];
         add_late(&mut offers, &eligible, "zz", true);
         assert_eq!(offers.len(), 2);
-        assert!(offers[1].provider == "vpngate" && offers[1].detail.ends_with("from the last comparison"));
+        assert!(offers[1].provider == "riseup" && offers[1].detail.ends_with("from the last comparison"));
         // Not for another region, nor untimed comparisons.
         let mut other = Vec::new();
         add_late(&mut other, &eligible, "yy", true);

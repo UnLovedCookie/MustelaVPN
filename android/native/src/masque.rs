@@ -19,6 +19,9 @@ use tokio::sync::Notify;
 
 const PROVIDER_DNS: [&str; 2] = ["1.1.1.1", "2606:4700:4700::1111"];
 
+/// Whether a tunnel is up, which the shared code never replaces a key under.
+pub(crate) fn active() -> Option<()> { crate::controller::tunnel_up().then_some(()) }
+
 /// Saves a MASQUE identity, enrolling with Cloudflare the first time.
 pub(crate) fn prepare() -> Result<(), String> { crate::warp::prepare_masque() }
 

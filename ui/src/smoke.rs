@@ -102,7 +102,15 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.vpn_state = "needs_setup".into();
     h.app.active_provider.clear();
     h.app.dns_setup = DnsSetup::Pending;
-    h.app.dns_mode_index = 2;
+    h.app.dns_mode_index = 5;
+    h.app.dns_provider = "controld".into();
+    check(h.app.dns_selection() == "controld-auto", "Control D uses Automatic protocol with DNSCrypt saved")?;
+    h.app.dns_provider = "quad9".into();
+    check(h.app.dns_selection() == "quad9-dnscrypt", "Quad9 offers DNSCrypt")?;
+    h.app.dns_mode_index = 3;
+    h.app.dns_provider = "cloudflare".into();
+    check(h.app.dns_selection() == "cloudflare-dot", "Cloudflare offers DoT")?;
+    h.app.dns_mode_index = 4;
     h.app.dns_provider = "cloudflare".into();
     check(h.app.dns_selection() == "cloudflare-auto", "Cloudflare uses Automatic protocol with DoQ saved")?;
     h.app.dns_provider = "adguard".into();
@@ -129,7 +137,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
     // Every fixed-size page fits with each provider's options and the error banner.
-    for provider in ["auto", "riseup", "warp", "proton", "vpngate"] {
+    for provider in ["auto", "riseup", "warp", "proton", "windscribe", "vpngate"] {
         for warning in [false, true] {
             h.app.select_provider(provider);
             h.app.notice = warning.then(|| ("A connection error appears here. Full details are available in the log.".into(), String::new()));
@@ -146,15 +154,29 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.notice = None;
 
     // Every provider shows the same rows: its regions, VPN protocol and Route through, and no fallback switches.
-    for (provider, rows) in [("auto", 2), ("riseup", 3), ("warp", 2), ("proton", 3), ("vpngate", 3)] {
+    for (provider, rows) in [("auto", 2), ("riseup", 3), ("warp", 2), ("proton", 3), ("windscribe", 2), ("vpngate", 3)] {
         h.app.select_provider(provider);
         h.app.tab = 1;
         h.frames(2);
         let labels = h.placed("combo").len();
         check(labels == rows && h.placed("switch").is_empty(), &format!("{provider} shows {labels} option rows"))?;
     }
+    // No account control appears before signup, after login or at the cap.
+    h.app.select_provider("windscribe");
+    h.app.tab = 1;
+    for summary in [
+        serde_json::json!({"ok": true, "account": false}),
+        serde_json::json!({"ok": true, "account": true, "signed_in": false}),
+        serde_json::json!({"ok": true, "account": true, "signed_in": true}),
+        serde_json::json!({"ok": true, "account": true, "signed_in": true, "out_of_data": true}),
+    ] {
+        h.app.windscribe = summary.as_object().cloned().unwrap_or_default();
+        h.frames(2);
+        check(h.placed("button").is_empty() && h.placed("combo").len() == 2, "Windscribe only shows region and routing")?;
+    }
+    h.app.windscribe.clear();
     // Automatic and Direct are the defaults, except that VPN Gate routes through Warp MASQUE over UDP.
-    for (provider, options) in [("riseup", "auto/udp/"), ("warp", "endpoint/wireguard/"), ("proton", "endpoint/wireguard/"), ("vpngate", "masque>auto/udp/")] {
+    for (provider, options) in [("riseup", "auto/udp/"), ("warp", "endpoint/wireguard/"), ("proton", "endpoint/wireguard/"), ("windscribe", "endpoint/wireguard/"), ("vpngate", "masque>auto/udp/")] {
         h.app.select_provider(provider);
         let chosen = h.app.connection_options();
         check(chosen.starts_with(options), &format!("{provider} default options: {chosen}"))?;
@@ -177,6 +199,16 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(h.app.connection_options().starts_with("masque>auto/udp/"), "VPN Gate keeps its own settings after Automatic")?;
     h.app.select_provider("auto");
     check(h.app.provider().is_empty(), "choosing Automatic again compares again")?;
+    // The benchmark connects each pair as Automatic would, with exactly that protocol.
+    for (provider, protocol) in crate::app::BENCHMARK_PAIRS {
+        h.app.apply_pick(pick(provider, "auto", protocol));
+        let got = h.app.connection_options();
+        check(got.split('/').nth(1) == Some(protocol) && h.app.provider() == provider, &format!("benchmark {provider} {protocol}: {got}"))?;
+    }
+    h.app.auto_pick = None;
+    h.app.tab = 1;
+    h.frames(2);
+    check(!h.placed("button").is_empty(), "Automatic's page shows Benchmark now")?;
     // Proton offers Stealth as a VPN protocol, so it cannot also pick it under
     // Route through; Warp MASQUE it can.
     h.app.select_provider("proton");

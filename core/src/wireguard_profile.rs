@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 pub(crate) enum Provider {
     Warp,
     Proton,
+    Windscribe,
 }
 
 impl Provider {
@@ -16,12 +17,13 @@ impl Provider {
         match id {
             "warp" => Some(Self::Warp),
             "proton" => Some(Self::Proton),
+            "windscribe" => Some(Self::Windscribe),
             _ => None,
         }
     }
 
     pub(crate) fn id(self) -> &'static str {
-        match self { Self::Warp => "warp", Self::Proton => "proton" }
+        match self { Self::Warp => "warp", Self::Proton => "proton", Self::Windscribe => "windscribe" }
     }
 }
 
@@ -131,7 +133,7 @@ pub(crate) fn trace_location(trace: &str) -> (String, String) {
 pub(crate) fn confirms_egress(provider: Provider, trace: &str) -> bool {
     match provider {
         Provider::Warp => trace.lines().any(|line| matches!(line, "warp=on" | "warp=plus")),
-        Provider::Proton => trace.lines().filter_map(|line| line.strip_prefix("ip="))
+        Provider::Proton | Provider::Windscribe => trace.lines().filter_map(|line| line.strip_prefix("ip="))
             .any(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok()),
     }
 }

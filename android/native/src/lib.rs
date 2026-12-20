@@ -19,6 +19,7 @@
 #[allow(dead_code)] #[path = "../../../core/src/control_http.rs"] mod control_http;
 #[allow(dead_code)] #[path = "../../../core/src/dns.rs"] mod dns;
 #[path = "../../../core/src/dns_transport.rs"] mod dns_transport;
+#[allow(dead_code)] #[path = "../../../core/src/dnscrypt.rs"] mod dnscrypt;
 // Automatic (best) is the desktop's alone so far.
 #[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
@@ -55,6 +56,29 @@ mod tun;
 mod tunnel_dns;
 mod vpngate;
 mod wireguard;
+
+/// Windscribe is desktop-only so far; the shared HTTPS code only needs its host name.
+/// The desktop's curl-like TLS (Windscribe only) is not built here.
+mod chrome_tls {
+    use std::{io, pin::Pin, task::{Context, Poll}};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    pub(crate) struct AppTls<S>(S, std::convert::Infallible);
+    impl<S> AppTls<S> { pub(crate) fn alpn(&self) -> Option<Vec<u8>> { match self.1 {} } }
+    impl<S: Unpin> AsyncRead for AppTls<S> {
+        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> { match self.1 {} }
+    }
+    impl<S: Unpin> AsyncWrite for AppTls<S> {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> { match self.1 {} }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { match self.1 {} }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { match self.1 {} }
+    }
+    pub(crate) async fn connect_like_curl<S: AsyncRead + AsyncWrite + Unpin>(_: S, _: &str) -> io::Result<AppTls<S>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "Not available on Android."))
+    }
+}
+mod windscribe { pub(crate) const HOST: &str = "api.windscribe.com"; }
+/// Android has no layered connections.
+mod layer { pub(crate) fn layered() -> bool { false } }
 
 /// What the app's Kotlin code can call, through the JNI functions in
 /// bridge.rs. Every reply is a JSON object with "ok".

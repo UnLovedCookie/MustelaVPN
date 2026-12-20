@@ -1,18 +1,8 @@
-//! Guest identities: signing them up, keeping the next one ready in memory
-//! and on disk, handing a new one to each connect, and keeping the server
-//! list fresh.
-//!
-//! Each connect takes an identity (session and WireGuard key) that no earlier
-//! connection used. Proton sees the computer's address on every WireGuard
-//! connection, so a key kept across connects would tie together connections
-//! made from different networks (home, then a café). The next identity is
-//! signed up in the background once one is taken, so a connect normally does
-//! not wait for a sign-up.
+//! One Proton guest for both transports, retries and benchmarks. A live
+//! tunnel keeps its own copy so rotation never tears down a connection.
 use super::*;
 
-/// How long a signed-up identity that no connect has used yet stays usable:
-/// the certificate has lasted about a day, so this stays well inside its life.
-pub(super) const GUEST_FOR: Duration = REFRESH_AFTER;
+pub(super) const GUEST_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 /// A server list younger than this is used as it is.
 pub(super) const LIST_FRESH: Duration = Duration::from_secs(5 * 60);
 /// An older list, up to this age, still picks the server at once while a
@@ -20,17 +10,13 @@ pub(super) const LIST_FRESH: Duration = Duration::from_secs(5 * 60);
 /// fails the connect, and the desktop's retry picks another.
 pub(super) const LIST_USABLE: Duration = Duration::from_secs(6 * 60 * 60);
 
-/// The newest identity, used or not, and the server list it fetched. It is
-/// what is kept on disk.
+/// The guest available for new connections, persisted across service restarts.
 pub(super) static CACHE: Mutex<Option<Guest>> = Mutex::new(None);
 /// The identity the latest connect took, for its tunnel's local-agent sign-in
 /// and certificate renewals. Kept in memory only.
 pub(super) static TUNNEL: Mutex<Option<Guest>> = Mutex::new(None);
 pub(super) static LISTING: AtomicBool = AtomicBool::new(false);
-static PREPARING: AtomicBool = AtomicBool::new(false);
-/// One sign-up at a time: the region list, a connect, Automatic's warm-up and
-/// the next identity can all ask at once, and each would otherwise sign up
-/// its own guest over Tor. A caller that waited finds the new one cached.
+/// Serialize sign-up and certificate renewal, including refresh-token use.
 static SIGNUP: Mutex<()> = Mutex::new(());
 
 pub(super) fn cache() -> std::sync::MutexGuard<'static, Option<Guest>> {
@@ -39,7 +25,7 @@ pub(super) fn cache() -> std::sync::MutexGuard<'static, Option<Guest>> {
 pub(super) fn tunnel() -> std::sync::MutexGuard<'static, Option<Guest>> {
     TUNNEL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
-fn signup_lock() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn signup_lock() -> std::sync::MutexGuard<'static, ()> {
     SIGNUP.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
@@ -59,7 +45,7 @@ pub(super) fn guest_text(guest: &Guest) -> String {
         ("secret", quote(&guest.secret)), ("cert", quote(&guest.cert)), ("seed", quote(&STANDARD.encode(guest.seed))),
         ("uid", quote(&guest.uid)), ("access", quote(&guest.access)), ("refresh", quote(&guest.refresh)),
         ("public", quote(&guest.public_pem)), ("at", seconds(guest.at).to_string()), ("listed", seconds(guest.listed).to_string()),
-        ("device", quote(&guest.device.text())), ("used", guest.used.to_string()), ("renew", seconds(guest.renew).to_string()),
+        ("device", quote(&guest.device.text())), ("renew", seconds(guest.renew).to_string()),
     ])
 }
 
@@ -80,13 +66,13 @@ pub(super) fn guest_from(text: &str, logicals: String) -> Option<Guest> {
     let time = |key| number(&saved, key).map(|value| UNIX_EPOCH + Duration::from_secs(value as u64));
     let seed: [u8; 32] = STANDARD.decode(field("seed")?).ok()?.try_into().ok()?;
     if logicals.len() > LOGICALS_LIMIT { return None; }
-    // An identity saved before identities were per connect has no device and
-    // was used by earlier connects: it still serves its server list.
-    let device = field("device").and_then(|text| Device::from_text(&text));
-    let used = device.is_none() || !matches!(saved.get("used"), Some(Json::Bool(false)));
+    // Older versions reset "at" on renewal, so retire previously used
+    // credentials on upgrade. Unused pre-generated guests have a reliable age.
+    if matches!(saved.get("used"), Some(Json::Bool(true))) { return None; }
+    let device = Device::from_text(&field("device")?)?;
     let at = time("at")?;
     Some(Guest {
-        device: device.unwrap_or_else(Device::random), used, renew: time("renew").unwrap_or(at + REFRESH_AFTER),
+        device, renew: time("renew").unwrap_or(at + REFRESH_AFTER),
         secret: field("secret")?, cert: field("cert")?, seed, logicals,
         uid: field("uid")?, access: field("access")?, refresh: field("refresh")?, public_pem: field("public")?,
         at, listed: time("listed")?,
@@ -117,8 +103,6 @@ pub(super) fn refresh_list_later(guest: &Guest) {
     });
 }
 
-/// The newest guest identity, for its server list: the cached one (in memory
-/// or saved) while its certificate is young, otherwise a new sign-up.
 pub(super) fn cached_guest() -> Result<Guest, String> {
     let _signup = signup_lock();
     cached_guest_now()
@@ -136,29 +120,68 @@ fn current() -> Option<Guest> {
     })
 }
 
-/// Whether an identity's certificate is still young enough to connect with.
-fn fresh(guest: &Guest) -> bool { age(guest.at) < GUEST_FOR && SystemTime::now() < guest.renew }
+/// A clock rollback also ends reuse. Certificate renewal never changes at.
+fn reusable(at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(at).is_ok_and(|age| age < GUEST_FOR)
+}
 
-fn cached_guest_now() -> Result<Guest, String> {
-    if let Some(guest) = current().filter(fresh) {
-        let listed = age(guest.listed);
-        if listed < LIST_FRESH { return Ok(guest); }
-        if listed < LIST_USABLE { refresh_list_later(&guest); return Ok(guest); }
-        // Too old to pick from: fetch the list now, on the same session.
-        if let Ok(logicals) = free_logicals(&guest.device, &guest.uid, &guest.access) {
-            let mut cache = cache();
-            let current = cache.get_or_insert(guest);
-            current.logicals = logicals;
-            current.listed = SystemTime::now();
-            save_guest(current, true);
-            return Ok(current.clone());
+pub(super) fn unauthorized(error: &str) -> bool {
+    error.starts_with("Proton VPN API returned HTTP 401:")
+}
+
+/// Called under SIGNUP. An old tunnel must never evict a newer identity.
+pub(super) fn invalidate(guest: &Guest) {
+    let mut cached = cache();
+    if cached.as_ref().is_some_and(|g| g.seed == guest.seed) {
+        *cached = None;
+        if let Err(error) = std::fs::remove_file(guest_file()) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("Mustela VPN Proton: could not retire guest: {error}");
+            }
         }
     }
-    sign_up()
+}
+
+fn cached_guest_now() -> Result<Guest, String> {
+    let Some(mut guest) = current().filter(|g| reusable(g.at, SystemTime::now())) else {
+        return sign_up();
+    };
+    match update(&mut guest) {
+        Ok(()) if reusable(guest.at, SystemTime::now()) => Ok(guest),
+        Ok(()) => sign_up(),
+        Err(error) if unauthorized(&error) => {
+            invalidate(&guest);
+            sign_up()
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn update(guest: &mut Guest) -> Result<(), String> {
+    let due = SystemTime::now() >= guest.renew;
+    if due { renew_guest(guest)?; }
+    let listed = age(guest.listed);
+    if listed < LIST_USABLE {
+        if listed >= LIST_FRESH { refresh_list_later(guest); }
+        return Ok(());
+    }
+    let list = || free_logicals(&guest.device, &guest.uid, &guest.access);
+    let logicals = match list() {
+        Err(error) if !due && unauthorized(&error) => {
+            renew_guest(guest)?;
+            free_logicals(&guest.device, &guest.uid, &guest.access)?
+        }
+        result => result?,
+    };
+    guest.logicals = logicals;
+    guest.listed = SystemTime::now();
+    *cache() = Some(guest.clone());
+    save_guest(guest, true);
+    Ok(())
 }
 
 /// Sign up a new identity (key, phone, credentialless session, then the
-/// certificate and server list together) and cache it, unused.
+/// certificate and server list together) and cache it.
 fn sign_up() -> Result<Guest, String> {
     let device = Device::random();
     let (secret, public_pem, seed) = key_pair()?;
@@ -178,7 +201,7 @@ fn sign_up() -> Result<Guest, String> {
     crate::timing("Proton certificate and server list", step);
     let now = SystemTime::now();
     let guest = Guest {
-        device, used: false, renew: signed.renew,
+        device, renew: signed.renew,
         secret, cert: signed.cert, seed, logicals, uid, access, refresh, public_pem, at: now, listed: now,
     };
     *cache() = Some(guest.clone());
@@ -186,70 +209,59 @@ fn sign_up() -> Result<Guest, String> {
     Ok(guest)
 }
 
-/// The identity for a new connect: the one signed up ahead of time when no
-/// connect has used it, otherwise a new sign-up now. It is marked used, and
-/// the next one is signed up in the background.
-pub(super) fn connect_guest() -> Result<Guest, String> {
-    let guest = {
-        let _signup = signup_lock();
-        let ready = current().filter(|guest| !guest.used && fresh(guest));
-        let mut guest = match ready { Some(guest) => guest, None => sign_up()? };
-        guest.used = true;
-        let mut cache = cache();
-        if cache.as_ref().is_some_and(|cached| cached.uid == guest.uid) {
-            *cache = Some(guest.clone());
-            save_guest(&guest, false);
-        }
-        guest
+/// A renewal or the next guest starts this long before it is due, so a
+/// connect seldom waits for one (a sign-up costs 12 to 16 s over Tor).
+const PREPARE_AHEAD: Duration = Duration::from_secs(60 * 60);
+
+/// Whether `guest` needs a renewal or a replacement within `PREPARE_AHEAD`.
+fn prepare_due(guest: &Guest, now: SystemTime) -> bool {
+    !reusable(guest.at, now + PREPARE_AHEAD) || now + PREPARE_AHEAD >= guest.renew
+}
+
+/// Renews the cached guest's certificate, or signs up its successor, in the
+/// background when either falls due within `PREPARE_AHEAD`. Skipped while
+/// the kill switch is armed (it never opens the setup exception behind a
+/// connect's back) and while a tunnel is up with the Tor setting off: the
+/// request would leave through that tunnel and tie the guest to it. A live
+/// Proton tunnel renews its own guest.
+pub(super) fn prepare_later() {
+    static PREPARING: AtomicBool = AtomicBool::new(false);
+    let blocked = || {
+        let tunnel_up = crate::gota::active().is_some() || crate::sys::interface_exists(crate::TUNNEL);
+        (crate::kill_switch::armed() && !crate::kill_switch::offline_armed())
+            || (tunnel_up && !crate::kill_switch::tor_setup_enabled())
     };
-    *tunnel() = Some(guest.clone());
-    // A list too old to pick from is fetched before the connect goes on.
-    let guest = if age(guest.listed) < LIST_USABLE { guest } else { cached_guest()?.clone_list_into(guest) };
-    prepare_next_later();
-    Ok(guest)
-}
-
-/// The identity the latest connect took, for a retry of that connect on
-/// another server; a new one when there is none.
-pub(super) fn tunnel_guest() -> Result<Guest, String> {
-    let taken = tunnel().clone();
-    match taken { Some(guest) => Ok(guest), None => connect_guest() }
-}
-
-impl Guest {
-    /// `guest` with this identity's newer server list.
-    fn clone_list_into(&self, mut guest: Guest) -> Guest {
-        guest.logicals = self.logicals.clone();
-        guest.listed = self.listed;
-        guest
-    }
-}
-
-/// Sign up the next identity in the background, unless an unused one is
-/// already cached or being signed up. Skipped while a connected tunnel's kill
-/// switch is armed, so it never opens the setup exception behind a connect's
-/// back, and while a tunnel is up with the Tor setting off: the sign-up would
-/// then leave through that tunnel, and Proton could tie the next identity to
-/// this connection.
-pub(super) fn prepare_next_later() {
-    let tunnel_up = crate::gota::active().is_some() || crate::sys::interface_exists(crate::TUNNEL);
-    if (crate::kill_switch::armed() && !crate::kill_switch::offline_armed())
-        || (tunnel_up && !crate::kill_switch::tor_setup_enabled()) {
-        return;
-    }
-    if current().is_some_and(|guest| !guest.used && fresh(&guest)) || PREPARING.swap(true, Ordering::SeqCst) { return; }
-    std::thread::spawn(|| {
+    if blocked() || !cache().as_ref().is_some_and(|g| prepare_due(g, SystemTime::now())) { return; }
+    if PREPARING.swap(true, Ordering::SeqCst) { return; }
+    std::thread::spawn(move || {
         let start = Instant::now();
-        let result = {
+        let result = (|| {
             let _signup = signup_lock();
-            if current().is_some_and(|guest| !guest.used && fresh(&guest)) { Ok(()) } else { sign_up().map(drop) }
-        };
+            let Some(mut guest) = current() else { return Ok(false) };
+            let now = SystemTime::now();
+            if !prepare_due(&guest, now) || blocked() { return Ok(false); }
+            if !reusable(guest.at, now + PREPARE_AHEAD) { return sign_up().map(|_| true); }
+            if proton_tunnel_active() && tunnel().as_ref().is_some_and(|t| t.seed == guest.seed) { return Ok(false); }
+            match renew_guest(&mut guest) {
+                Err(error) if unauthorized(&error) => { invalidate(&guest); Err(error) }
+                result => result.map(|()| true),
+            }
+        })();
         match result {
-            Ok(()) => crate::timing("Proton next guest identity", start),
-            Err(error) => eprintln!("Mustela VPN Proton: signing up the next guest identity failed: {error}"),
+            Ok(true) => crate::timing("Proton guest prepared ahead", start),
+            Ok(false) => {}
+            Err(error) => eprintln!("Mustela VPN Proton: preparing the guest ahead failed: {error}"),
         }
         PREPARING.store(false, Ordering::SeqCst);
     });
+}
+
+/// Every enrollment, including a fallback, observes the same age limit.
+pub(super) fn connect_guest() -> Result<Guest, String> {
+    let _signup = signup_lock();
+    let guest = cached_guest_now()?;
+    *tunnel() = Some(guest.clone());
+    Ok(guest)
 }
 
 /// The guest session when one is already warm (in memory or saved, with a
@@ -259,21 +271,64 @@ pub(super) fn prepare_next_later() {
 /// compare Proton with providers that answer at once.
 pub(super) fn warm_guest() -> Option<Guest> {
     static WARMING: AtomicBool = AtomicBool::new(false);
-    if let Some(guest) = current().filter(|guest| (guest.used || fresh(guest)) && age(guest.listed) < LIST_USABLE) {
-        if age(guest.listed) >= LIST_FRESH { refresh_list_later(&guest); }
-        // Have the next connect's identity ready too.
-        if guest.used { prepare_next_later(); }
-        return Some(guest);
+    {
+        let _signup = SIGNUP.try_lock().ok()?;
+        if let Some(guest) = current().filter(|g| reusable(g.at, SystemTime::now()) && age(g.listed) < LIST_USABLE) {
+            if age(guest.listed) >= LIST_FRESH { refresh_list_later(&guest); }
+            drop(_signup);
+            prepare_later();
+            return Some(guest);
+        }
     }
     if !crate::kill_switch::armed() && !WARMING.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
             let start = Instant::now();
             match cached_guest() {
-                Ok(_) => crate::timing("Proton guest sign-up for Automatic", start),
+                Ok(_) => crate::timing("Proton guest setup for Automatic", start),
                 Err(error) => eprintln!("Mustela VPN Proton: guest sign-up for Automatic failed: {error}"),
             }
             WARMING.store(false, Ordering::SeqCst);
         });
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotation_follows_creation_even_across_renewals_and_restarts() {
+        let created = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert!(reusable(created, created));
+        assert!(reusable(created, created + Duration::from_secs(86_399)));
+        assert!(!reusable(created, created + Duration::from_secs(86_400)));
+        assert!(!reusable(created, created - Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn prepares_an_hour_before_renewal_or_rotation() {
+        let created = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let (secret, public_pem, seed) = key_pair().unwrap();
+        let guest = Guest {
+            device: Device::random(), renew: created + Duration::from_secs(12 * 3600), secret, cert: String::new(), seed,
+            logicals: String::new(), uid: String::new(), access: String::new(), refresh: String::new(), public_pem,
+            at: created, listed: created,
+        };
+        assert!(!prepare_due(&guest, created));
+        assert!(!prepare_due(&guest, created + Duration::from_secs(11 * 3600 - 1)));
+        assert!(prepare_due(&guest, created + Duration::from_secs(11 * 3600)));
+        let renewed = Guest { renew: created + Duration::from_secs(30 * 3600), ..guest };
+        assert!(!prepare_due(&renewed, created + Duration::from_secs(23 * 3600 - 1)));
+        assert!(prepare_due(&renewed, created + Duration::from_secs(23 * 3600)));
+    }
+
+    #[test]
+    fn network_and_policy_errors_do_not_rotate_guests() {
+        assert!(unauthorized("Proton VPN API returned HTTP 401: Invalid access token"));
+        for error in ["timeout", "Proton VPN API returned HTTP 429: slow down",
+            "Proton VPN API returned HTTP 403: guest access disabled", "Proton VPN API returned HTTP 503: unavailable"] {
+            assert!(!unauthorized(error));
+        }
+    }
 }

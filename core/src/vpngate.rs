@@ -313,24 +313,6 @@ fn timing_choices(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
     }).collect()
 }
 
-/// VPN Gate's fastest server for a region and protocol, for Automatic: its
-/// cost (see `crate::fastest::best`), a description and its OpenVPN address.
-pub(crate) fn fastest(region: &str, protocol: &str, probe: bool) -> Result<Option<(crate::fastest::Best, String, SocketAddr)>, String> {
-    if !valid_region(region) { return Err("Choose a VPN Gate region.".into()); }
-    let servers = working(servers()?, region, protocol);
-    let Some(best) = crate::fastest::best(&timing_choices(&servers), probe) else { return Ok(None) };
-    let server = &servers[best.index];
-    Ok(Some((best, format!("{} {} {}", server.ip, server.country.to_ascii_uppercase(), server.protocol()), server.endpoint())))
-}
-
-/// The countries VPN Gate lists servers in: lowercase code and name.
-pub(crate) fn countries() -> Result<Vec<(String, String)>, String> {
-    let mut countries: Vec<(String, String)> = servers()?.into_iter().map(|server| (server.country, server.country_name)).collect();
-    countries.sort_unstable();
-    countries.dedup_by(|a, b| a.0 == b.0);
-    Ok(countries)
-}
-
 /// 1.0 for a line of 50 Mbit/s or more, up to 1.5 for an unknown or very slow one.
 fn speed_factor(speed: u64) -> f64 {
     const FULL: f64 = 50_000_000.0;

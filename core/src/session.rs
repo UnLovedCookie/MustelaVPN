@@ -12,13 +12,19 @@ fn global_value(text: &str) -> &str {
 fn system_dns<R: Runner>(r: &R) -> Result<(String,String),String> {
     Ok((checked(r,"resolvectl",&["dns"],5)?,checked(r,"resolvectl",&["domain"],5)?))
 }
-/// Whether the system resolver uses the Mustela VPN forwarder, and whether any
-/// catch-all DNS route is installed.
+/// Whether the system resolver uses the Mustela VPN forwarder, and whether
+/// another catch-all DNS route is installed globally.
 #[cfg(unix)]
 fn resolver_state<R: Runner>(r: &R) -> Result<(bool,bool),String> {
     let (servers,domains)=system_dns(r)?;
-    let conflict=global_conflict(&servers,&domains);
-    Ok((global_value(&servers)==dns::ADDRESS && conflict, conflict))
+    Ok((forwarder_routes(&servers,&domains), global_conflict(&servers,&domains)))
+}
+/// The forwarder is in use when the link that lists it also carries the
+/// catch-all domain, as the service sets it up on the tunnel.
+#[cfg(any(unix, test))]
+fn forwarder_routes(servers: &str, domains: &str) -> bool {
+    routing_service::forwarder_links(servers).into_iter().any(|link|
+        routing_service::link_values(domains, link).contains(&"~."))
 }
 #[cfg(windows)]
 fn resolver_state<R: Runner>(_: &R) -> Result<(bool,bool),String> {
@@ -53,7 +59,7 @@ fn parse_status(data: &str) -> Option<DnsStatus> {
     };
     let protocol = if let Some(field) = fields.next() {
         let id = field.strip_prefix("protocol=")?;
-        if !matches!(id, "h3" | "h2" | "doq") { return None; }
+        if !matches!(id, "h3" | "h2" | "dot" | "doq" | "dnscrypt") { return None; }
         Some(id.into())
     } else {
         None
@@ -127,5 +133,12 @@ mod tests {
         assert!(global_conflict("Global: 127.0.0.1","Global: ~."));
         assert!(!global_conflict("Global: 127.0.0.1","Global:"));
         assert!(!global_conflict("Global:","Global: ~."));
+    }
+    #[test]
+    fn the_forwarder_counts_only_with_its_catch_all_domain() {
+        let servers=format!("Global:\nLink 24 (mustela0): {}\nLink 2 (wlan0): 10.0.0.1",dns::ADDRESS);
+        assert!(forwarder_routes(&servers,"Global:\nLink 24 (mustela0): ~.\nLink 2 (wlan0):"));
+        assert!(!forwarder_routes(&servers,"Global: ~.\nLink 24 (mustela0):\nLink 2 (wlan0):"));
+        assert!(!forwarder_routes("Global:\nLink 2 (wlan0): 10.0.0.1","Global:\nLink 2 (wlan0): ~."));
     }
 }

@@ -14,21 +14,24 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
+mod benchmark;
+pub(crate) use benchmark::BENCHMARK_PAIRS;
 mod choices;
 mod connection;
 mod pages;
 mod updates;
 mod view;
+mod windscribe;
 mod window;
 pub use window::Window;
 use pages::prepare_context;
 
 pub const VERSION: &str = mustela_core::VERSION;
 pub const WIDTH: f32 = 548.0;
-pub const HEIGHT: f32 = 500.0;
+pub const HEIGHT: f32 = 550.0;
 
 const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
-const VPN_PROVIDERS: [&str; 4] = ["riseup", "warp", "proton", "vpngate"];
+const VPN_PROVIDERS: [&str; 5] = ["riseup", "warp", "proton", "windscribe", "vpngate"];
 /// The "Automatic" provider: the core compares every provider's fastest server
 /// and the desktop connects to the winner (see `core/src/auto.rs`).
 const AUTO: &str = "auto";
@@ -44,6 +47,9 @@ const RISEUP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "Ope
 const VPNGATE_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
 const WARP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("masque", "MASQUE")];
 const PROTON_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth")];
+/// The start of the error a Windscribe connect gets when the free data is used
+/// up (`windscribe::OUT_OF_DATA` in the core).
+const WINDSCRIBE_OUT_OF_DATA: &str = "Windscribe free data is used up";
 /// Automatic's protocols: each one limits the comparison to the providers that
 /// offer it. "Stealth / MASQUE" covers both protocols made to get through
 /// blocking networks: Proton Stealth and Warp MASQUE.
@@ -95,6 +101,10 @@ pub struct Modal {
     progress: bool,
     answer: Option<Answer>,
     id: u64,
+    /// Monospace text shown above the input, such as a text captcha.
+    art: Option<String>,
+    /// A one-line text field and its value; the answer reads it from `App::modal_text`.
+    input: Option<String>,
 }
 
 /// What the window shows for the current state, derived on every frame.
@@ -209,8 +219,27 @@ pub struct App {
     proton_region_index: usize,
     proton_regions_refreshed: Option<Instant>,
     proton_regions_requested: bool,
+    windscribe_regions: Vec<(String, String)>,
+    windscribe_region_index: usize,
+    windscribe_regions_refreshed: Option<Instant>,
+    windscribe_regions_requested: bool,
+    /// The hashed account's summary from the service (`windscribe_account`).
+    pub(crate) windscribe: Object,
+    /// When the account summary was last asked for.
+    windscribe_checked: Option<Instant>,
+    windscribe_checking: bool,
+    /// An account sign-up or sign-in (with its captcha) is in progress.
+    pub(crate) windscribe_busy: bool,
+    /// Connect once the account sign-up or sign-in finishes.
+    windscribe_connect_after: bool,
+    /// The automatic sign-up already started once this session, so a declined
+    /// captcha is not asked again until the user asks.
+    windscribe_offered: bool,
+    windscribe_retries: u32,
+    /// The text of the modal input that was just answered.
+    modal_text: Option<String>,
     /// Index into ROUTES for each provider, in VPN_PROVIDERS order.
-    route_index: [usize; 4],
+    route_index: [usize; 5],
     warp_protocol_index: usize,
     proton_protocol_index: usize,
     auto_regions: Vec<(String, String)>,
@@ -224,6 +253,9 @@ pub struct App {
     auto_failed: Vec<String>,
     /// Automatic is comparing providers.
     picking: bool,
+    /// "Benchmark now" in progress, and the results of the last run.
+    benchmark: Option<benchmark::Benchmark>,
+    benchmark_summary: String,
     /// When Automatic last compared in the background, so a connect finds
     /// every round trip already measured.
     auto_warmed: Option<Instant>,
@@ -248,6 +280,7 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
         "riseup" => "https://riseup.net/en/about-us/policy/privacy-policy",
         "warp" => "https://developers.cloudflare.com/warp-client/privacy/",
         "proton" => "https://protonvpn.com/privacy-policy",
+        "windscribe" => "https://windscribe.com/privacy",
         "vpngate" => "https://www.vpngate.net/en/about_abuse.aspx",
         "quad9" => "https://quad9.net/privacy/policy/",
         "adguard" => "https://adguard-dns.io/en/privacy.html",
@@ -259,7 +292,9 @@ fn privacy_policy(provider: &str) -> Option<&'static str> {
 
 const DEFAULT_DNS_PROVIDER: &str = "auto";
 const DNS_PROVIDERS: [&str; 6] = [DEFAULT_DNS_PROVIDER, "quad9", "adguard", "controld", "cloudflare", "default"];
-const DNS_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("h3", "DoH3"), ("doq", "DoQ")];
+const DNS_PROTOCOLS: [(&str, &str); 6] = [
+    ("auto", "Automatic"), ("h3", "DoH3"), ("h2", "DoH2"), ("dot", "DoT"), ("doq", "DoQ"), ("dnscrypt", "DNSCrypt"),
+];
 
 /// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
 /// (on unless turned off). DoH3 with fallbacks is what the Automatic protocol
@@ -287,7 +322,7 @@ fn dns_title(id: &str) -> &'static str {
 }
 
 fn provider_title(id: &str) -> &'static str {
-    match id { "riseup" => "Riseup VPN", "warp" => "Cloudflare WARP", "proton" => "Proton VPN", "vpngate" => "VPN Gate", _ => "" }
+    match id { "riseup" => "Riseup VPN", "warp" => "Cloudflare WARP", "proton" => "Proton VPN", "windscribe" => "Windscribe", "vpngate" => "VPN Gate", _ => "" }
 }
 
 /// The index of a saved choice in a (setting, label) list; the first (Automatic) when unset.
@@ -313,6 +348,7 @@ fn saved_route(settings: &Settings, provider: &str) -> usize {
 fn route_available(provider: &str, index: usize) -> bool {
     match index {
         MASQUE => provider != "warp",
+        // Windscribe, like Proton, runs on the WireGuard engine.
         STEALTH => matches!(provider, "riseup" | "vpngate" | "warp"),
         _ => true,
     }
@@ -337,9 +373,9 @@ pub fn route_summary(provider: &str, options: &str) -> String {
 fn route_summary_with_dns(provider: &str, options: &str, active_dns: Option<(&str, &str)>) -> String {
     let name = |key: &str| -> String {
         match key {
-            "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
+            "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "windscribe" => "Windscribe", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
             "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth",
-            "h3" => "DoH3", "h2" => "DoH2", "doq" => "DoQ", _ => "",
+            "h3" => "DoH3", "h2" => "DoH2", "dot" => "DoT", "doq" => "DoQ", "dnscrypt" => "DNSCrypt", _ => "",
         }.to_owned()
     };
     let (entry, options) = options.split_once('>').map_or(("", options), |(entry, rest)| (entry, rest));
@@ -471,6 +507,18 @@ impl App {
             proton_region_index: 0,
             proton_regions_refreshed: None,
             proton_regions_requested: false,
+            windscribe_regions: vec![("Automatic".into(), "auto".into())],
+            windscribe_region_index: 0,
+            windscribe_regions_refreshed: None,
+            windscribe_regions_requested: false,
+            windscribe: Object::new(),
+            windscribe_checked: None,
+            windscribe_checking: false,
+            windscribe_busy: false,
+            windscribe_connect_after: false,
+            windscribe_offered: false,
+            windscribe_retries: 0,
+            modal_text: None,
             route_index: VPN_PROVIDERS.map(|provider| saved_route(&settings, provider)),
             warp_protocol_index: choice(&WARP_PROTOCOLS, settings.string("warpProtocol")),
             proton_protocol_index: choice(&PROTON_PROTOCOLS, settings.string("protonProtocol")),
@@ -483,6 +531,8 @@ impl App {
             auto_pick: None,
             auto_failed: Vec::new(),
             picking: false,
+            benchmark: None,
+            benchmark_summary: String::new(),
             auto_warmed: None,
             dns_mode_index: DNS_PROTOCOLS.iter().position(|(id, _)| settings.string("dnsMode") == Some(*id)).unwrap_or(0),
             dns_provider,
@@ -543,9 +593,23 @@ impl App {
     pub(super) fn prompt(&mut self, title: &str, body: &str, action: Option<&str>, decline: &str, answer: impl FnOnce(&mut App, bool) + 'static) -> u64 {
         self.next_modal += 1;
         self.modals.push_back(Modal { title: title.into(), body: body.into(), action: action.map(Into::into),
-            decline: decline.into(), progress: false, answer: Some(Box::new(answer)), id: self.next_modal });
+            decline: decline.into(), progress: false, answer: Some(Box::new(answer)), id: self.next_modal, art: None, input: None });
         self.ctx.request_repaint();
         self.next_modal
+    }
+
+    /// A prompt with a text field, and `art` (monospace) above it when given.
+    /// `answer` gets the field's text when the action is chosen, else None.
+    pub(super) fn ask(&mut self, title: &str, body: &str, art: Option<&str>, value: &str, action: &str,
+        answer: impl FnOnce(&mut App, Option<String>) + 'static) {
+        self.next_modal += 1;
+        self.modals.push_back(Modal { title: title.into(), body: body.into(), action: Some(action.into()), decline: "Cancel".into(),
+            progress: false, id: self.next_modal, art: art.map(Into::into), input: Some(value.into()),
+            answer: Some(Box::new(move |app: &mut App, accepted: bool| {
+                let text = app.modal_text.take();
+                answer(app, if accepted { text } else { None });
+            })) });
+        self.ctx.request_repaint();
     }
 
     pub fn tell(&mut self, title: &str, body: &str) { self.prompt(title, body, None, "Cancel", |_, _| {}); }
@@ -554,7 +618,7 @@ impl App {
     pub(super) fn progress(&mut self, title: &str, body: &str) -> u64 {
         self.next_modal += 1;
         self.modals.push_back(Modal { title: title.into(), body: body.into(), action: None, decline: String::new(),
-            progress: true, answer: None, id: self.next_modal });
+            progress: true, answer: None, id: self.next_modal, art: None, input: None });
         self.next_modal
     }
 

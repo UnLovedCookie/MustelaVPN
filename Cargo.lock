@@ -3648,7 +3648,7 @@ dependencies = [
 
 [[package]]
 name = "mustela-core"
-version = "1.7.0"
+version = "1.9.1"
 dependencies = [
  "arti-client",
  "async-trait",
@@ -3657,6 +3657,7 @@ dependencies = [
  "brotli-decompressor",
  "bytes",
  "cc",
+ "chacha20",
  "curve25519-dalek",
  "flate2",
  "futures",
@@ -3671,9 +3672,12 @@ dependencies = [
  "ipnetwork",
  "object",
  "p256 0.14.0",
+ "poly1305",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
+ "salsa20",
  "sec1 0.8.1",
  "serde_json",
  "sha2 0.11.3",
@@ -5402,6 +5406,16 @@ dependencies = [
  "either",
  "fluid-let",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "salsa20"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
+dependencies = [
+ "cfg-if",
+ "cipher 0.5.2",
 ]
 
 [[package]]

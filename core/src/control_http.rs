@@ -110,7 +110,11 @@ fn app_request(call: &AppCall, http2: bool) -> Result<Request<Full<Bytes>>, Stri
         builder.uri(&call.path).header(header::HOST, &call.host)
     };
     for (name, value) in &call.headers { builder = builder.header(name, value); }
-    builder = builder.header(header::ACCEPT_ENCODING, "gzip");
+    // OkHttp adds gzip after the app's headers; an app whose client sends its
+    // own (curl, earlier in its order) names it in `headers` instead.
+    if !call.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("accept-encoding")) {
+        builder = builder.header(header::ACCEPT_ENCODING, "gzip");
+    }
     if !http2 { builder = builder.header(header::CONNECTION, "close"); }
     builder.body(Full::new(Bytes::copy_from_slice(call.body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.".to_owned())
@@ -121,6 +125,20 @@ async fn app_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Re
     let stream = TlsConnector::from(app_tls()).connect(name, stream).await
         .map_err(|error| format!("TLS handshake failed: {error}"))?;
     let http2 = stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
+    app_exchange(stream, http2, call, limit).await
+}
+
+/// `app_send` with curl's TLS handshake on OpenSSL (see
+/// `chrome_tls::connect_like_curl`) instead of rustls'.
+async fn curl_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Reply, String> {
+    let stream = crate::chrome_tls::connect_like_curl(stream, &call.host).await
+        .map_err(|error| format!("TLS handshake failed: {error}"))?;
+    let http2 = stream.alpn().as_deref() == Some(&b"h2"[..]);
+    app_exchange(stream, http2, call, limit).await
+}
+
+/// Sends `call` on an open TLS stream and reads the (possibly compressed) reply.
+async fn app_exchange(stream: impl Io, http2: bool, call: AppCall, limit: usize) -> Result<Reply, String> {
     let request = app_request(&call, http2)?;
     let (response, _driver) = if http2 {
         let (mut sender, connection) = hyper::client::conn::http2::handshake(
@@ -135,13 +153,26 @@ async fn app_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Re
         (sender.send_request(request).await.map_err(|_| "HTTPS request failed")?, driver)
     };
     let status = response.status().as_u16();
-    let gzipped = response.headers().get(header::CONTENT_ENCODING)
-        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+    let encoding = response.headers().get(header::CONTENT_ENCODING).map(|value| value.as_bytes().to_ascii_lowercase());
     let bytes = Limited::new(response.into_body(), limit).collect().await
         .map_err(|_| "Invalid or oversized HTTPS response")?.to_bytes();
-    let bytes = if gzipped { gunzip(&bytes, limit)? } else { bytes.to_vec() };
+    let bytes = match encoding.as_deref() {
+        Some(b"gzip") => gunzip(&bytes, limit)?,
+        Some(b"deflate") => inflate(&bytes, limit)?,
+        _ => bytes.to_vec(),
+    };
     let body = String::from_utf8(bytes).map_err(|_| "HTTPS response was not UTF-8")?;
     Ok(Reply { status, body })
+}
+
+/// Unpack a `deflate` (zlib) body of up to `limit` bytes once unpacked.
+fn inflate(packed: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let mut body = Vec::new();
+    flate2::read::ZlibDecoder::new(packed).take(limit as u64 + 1).read_to_end(&mut body)
+        .map_err(|_| "Invalid deflated HTTPS response")?;
+    if body.len() > limit { return Err("Invalid or oversized HTTPS response".into()); }
+    Ok(body)
 }
 
 /// Unpack a gzipped body of up to `limit` bytes once unpacked.
@@ -220,11 +251,20 @@ pub(crate) fn github_host(host: &str) -> bool {
     host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com")
 }
 
+/// Hosts that refuse Tor exit relays, which always connect directly, even
+/// with the Tor setting on: GitHub (update checks and release downloads) and
+/// Windscribe's API, whose edge closes connections from Tor exits during the
+/// TLS handshake. Windscribe learns nothing new from this: the tunnel it is
+/// setting up connects from the same address moments later.
+pub(crate) fn refuses_tor(host: &str) -> bool {
+    github_host(host) || host == crate::windscribe::HOST
+}
+
 /// With the Tor setting on, everything the app fetches itself (provider
-/// registration, server and region lists) uses Tor, except GitHub update
-/// checks and downloads, whether or not the kill switch blocks traffic.
+/// registration, server and region lists) uses Tor, except the hosts that
+/// refuse it (`refuses_tor`), whether or not the kill switch blocks traffic.
 fn uses_tor(route: SetupRoute, host: &str) -> bool {
-    if github_host(host) { return false; }
+    if refuses_tor(host) { return false; }
     match route {
         SetupRoute::Tor => true,
         SetupRoute::Normal => crate::kill_switch::tor_setup_enabled(),
@@ -264,13 +304,27 @@ pub(crate) fn request_limited(
 pub(crate) fn request_like_app(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
+    let call = app_call(host, path, method, headers, body)?;
+    routed(host, |stream| app_send(stream, call, limit))
+}
+
+/// `request_like_app` for an app whose client is curl on OpenSSL
+/// (Windscribe's): the same request, over a TLS handshake shaped like that
+/// client's rather than rustls'. The certificate is checked as usual.
+pub(crate) fn request_like_curl(
+    host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
+) -> Result<Reply, String> {
+    let call = app_call(host, path, method, headers, body)?;
+    routed(host, |stream| curl_send(stream, call, limit))
+}
+
+fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str) -> Result<AppCall, String> {
     if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 || body.len() > LIMIT {
         return Err("Invalid HTTPS setup request.".into());
     }
     let headers: Vec<(String, String)> = headers.iter().filter(|(_, value)| !value.is_empty())
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
-    let call = AppCall { host: host.to_owned(), path: path.to_owned(), method, headers, body: body.to_owned() };
-    routed(host, |stream| app_send(stream, call, limit))
+    Ok(AppCall { host: host.to_owned(), path: path.to_owned(), method, headers, body: body.to_owned() })
 }
 
 /// Runs one setup exchange on a connection to `host`, over Tor or direct as
@@ -429,6 +483,8 @@ mod tests {
         for host in ["api.black.riseup.net", "www.vpngate.net", "notgithub.com", "github.com.example"] {
             assert!(!super::github_host(host), "{host}");
         }
+        assert!(super::refuses_tor("api.windscribe.com") && super::refuses_tor("api.github.com"));
+        assert!(!super::refuses_tor("windscribe.com.example") && !super::refuses_tor("api.black.riseup.net"));
     }
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {

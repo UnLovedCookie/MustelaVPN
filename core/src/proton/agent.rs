@@ -36,7 +36,7 @@ pub(crate) fn agent_signin(device: &str, budget: Duration) -> Result<(), String>
     let config = agent_tls(&guest)?;
     let device = device.to_owned();
     let start = Instant::now();
-    crate::control_http::wait(budget + Duration::from_secs(1), async move {
+    let result = crate::control_http::wait(budget + Duration::from_secs(1), async move {
         let mut attempt = 1;
         loop {
             let left = budget.saturating_sub(start.elapsed());
@@ -47,13 +47,33 @@ pub(crate) fn agent_signin(device: &str, budget: Duration) -> Result<(), String>
             };
             match result {
                 Ok(()) => return Ok(()),
+                Err(error) if error == REJECTED => return Err(error),
                 Err(error) => eprintln!("Mustela VPN Proton: local-agent sign-in attempt {attempt} failed: {error}"),
             }
             attempt += 1;
             // A refused or reset connection fails at once; pace those retries.
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    })
+    });
+    if result.as_ref().is_err_and(|e| e == REJECTED) {
+        let _signup = signup_lock();
+        invalidate(&guest);
+    }
+    result
+}
+
+// The desktop retries a local agent failure after the failed tunnel closes.
+// Only an explicit peer alert retires the key, never a silent server or a
+// local failure to validate the server certificate.
+const REJECTED: &str = "Proton's local agent rejected the guest certificate.";
+
+fn agent_error(context: &str, error: std::io::Error) -> String {
+    use rustls::{AlertDescription, Error};
+    match error.get_ref().and_then(|e| e.downcast_ref::<Error>()) {
+        Some(Error::AlertReceived(AlertDescription::CertificateRevoked | AlertDescription::CertificateExpired
+            | AlertDescription::BadCertificate | AlertDescription::CertificateUnknown)) => REJECTED.into(),
+        _ => format!("{context}: {error}"),
+    }
 }
 
 pub(super) async fn agent_attempt(config: Arc<rustls::ClientConfig>, device: &str) -> Result<(), String> {
@@ -65,12 +85,12 @@ pub(super) async fn agent_attempt(config: Arc<rustls::ClientConfig>, device: &st
         .map_err(|e| format!("Could not reach the Proton local agent: {e}"))?;
     let name = rustls::pki_types::ServerName::IpAddress(AGENT_IP.into());
     let mut tls = tokio_rustls::TlsConnector::from(config).connect(name, stream).await
-        .map_err(|e| format!("Local-agent TLS handshake failed: {e}"))?;
+        .map_err(|e| agent_error("Local-agent TLS handshake failed", e))?;
     let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         let read = tls.read(&mut chunk).await
-            .map_err(|e| format!("Local-agent read failed: {e}"))?;
+            .map_err(|e| agent_error("Local-agent read failed", e))?;
         if read == 0 { return Err("The Proton local agent closed before clearing the jail.".into()); }
         buffer.extend_from_slice(&chunk[..read]);
         if buffer.len() > 64 * 1024 { return Err("The Proton local agent sent too much data.".into()); }
@@ -141,31 +161,49 @@ pub(super) fn proton_tunnel_active() -> bool {
 /// first if Proton has expired it. Updates the tunnel's identity in place, and
 /// the cached copy when it is the same one.
 pub(super) fn refresh_certificate() -> Result<(), String> {
-    let guest = tunnel().clone().ok_or("No Proton guest session to renew.")?;
-    let device = guest.device;
-    let (uid, access, refresh, signed) = match register_key(&device, &guest.uid, &guest.access, &guest.public_pem) {
-        Ok(signed) => (guest.uid.clone(), guest.access.clone(), guest.refresh.clone(), signed),
-        Err(_) if !guest.refresh.is_empty() => {
-            let (uid, access, refresh) = refresh_session(&device, &guest.uid, &guest.refresh)?;
-            let signed = register_key(&device, &uid, &access, &guest.public_pem)?;
-            (uid, access, refresh, signed)
+    let _signup = signup_lock();
+    let mut guest = tunnel().clone().ok_or("No Proton guest session to renew.")?;
+    if let Err(error) = renew_guest(&mut guest) {
+        if unauthorized(&error) { invalidate(&guest); }
+        return Err(error);
+    }
+    *tunnel() = Some(guest);
+    Ok(())
+}
+
+/// Caller holds SIGNUP. Preserve the creation time even if Proton changes
+/// the session UID. Save rotated refresh tokens before retrying the request.
+pub(super) fn renew_guest(guest: &mut Guest) -> Result<(), String> {
+    let signed = match register_key(&guest.device, &guest.uid, &guest.access, &guest.public_pem) {
+        Ok(signed) => signed,
+        Err(error) if unauthorized(&error) && !guest.refresh.is_empty() => {
+            let (uid, access, refresh) = refresh_session(&guest.device, &guest.uid, &guest.refresh)?;
+            guest.uid = uid;
+            guest.access = access;
+            guest.refresh = refresh;
+            persist_credentials(guest);
+            if let Some(active) = tunnel().as_mut().filter(|active| active.seed == guest.seed) {
+                *active = guest.clone();
+            }
+            register_key(&guest.device, &guest.uid, &guest.access, &guest.public_pem)?
         }
         Err(error) => return Err(error),
     };
-    let renew = |current: &mut Guest| {
-        current.uid = uid.clone();
-        current.access = access.clone();
-        current.refresh = refresh.clone();
-        current.cert = signed.cert.clone();
-        current.renew = signed.renew;
-        current.at = SystemTime::now();
-    };
-    if let Some(current) = tunnel().as_mut().filter(|current| current.uid == guest.uid) { renew(current); }
-    if let Some(current) = cache().as_mut().filter(|current| current.uid == guest.uid) {
-        renew(current);
+    guest.cert = signed.cert;
+    guest.renew = signed.renew;
+    persist_credentials(guest);
+    Ok(())
+}
+
+fn persist_credentials(guest: &Guest) {
+    if let Some(current) = cache().as_mut().filter(|current| current.seed == guest.seed) {
+        current.uid.clone_from(&guest.uid);
+        current.access.clone_from(&guest.access);
+        current.refresh.clone_from(&guest.refresh);
+        current.cert.clone_from(&guest.cert);
+        current.renew = guest.renew;
         save_guest(current, false);
     }
-    Ok(())
 }
 
 /// Exchange a refresh token for a new access token on the same session, with
@@ -326,3 +364,15 @@ impl rustls::client::danger::ServerCertVerifier for ProtonAgentVerifier {
 }
 
 pub(super) const PROTON_NAME: &[u8] = b"ProtonVPN";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_remote_certificate_rejection_retires_the_guest() {
+        use rustls::{AlertDescription, Error};
+        let peer = std::io::Error::other(Error::AlertReceived(AlertDescription::CertificateRevoked));
+        assert_eq!(super::agent_error("TLS", peer), super::REJECTED);
+        let network = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_ne!(super::agent_error("TLS", network), super::REJECTED);
+    }
+}

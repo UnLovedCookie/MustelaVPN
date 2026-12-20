@@ -122,7 +122,13 @@ pub(crate) fn order_by_dns(endpoints: &mut [std::net::SocketAddr], good: &[(Ipv4
     });
 }
 
-pub(crate) fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 80 => 1, 53 => 2, _ => 3 } }
+/// The order Riseup's TCP ports are tried in, and the port its gateways are
+/// timed on. Networks that block UDP usually drop 1194/tcp silently, so it
+/// goes last. Port 80 goes after 53: trains, hotels and captive portals often
+/// pass it through a transparent web proxy, which answers the handshake itself
+/// (Amtrak's in 6 to 13 ms, for a gateway 60 ms away) and then swallows
+/// OpenVPN until the 8 s server timeout.
+pub(crate) fn tcp_port_rank(port: u16) -> u8 { match port { 443 => 0, 53 => 1, 80 => 2, _ => 3 } }
 
 pub(crate) fn pem_blocks(bytes: &[u8], labels: &[&str]) -> Result<String, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "Invalid OpenVPN PEM encoding.")?;

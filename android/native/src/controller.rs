@@ -283,6 +283,9 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
     }
 }
 
+/// Whether a tunnel is up.
+pub(crate) fn tunnel_up() -> bool { lock(&ACTIVE).is_some() }
+
 pub(crate) fn disconnect() -> String {
     crate::attempt::cancel();
     let _busy = lock(&BUSY);

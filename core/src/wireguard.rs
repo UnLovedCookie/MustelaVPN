@@ -19,11 +19,12 @@ fn service_directory(provider: Provider) -> std::path::PathBuf {
     crate::sys::path(match provider {
         Provider::Warp => "/usr/local/mustela/state/warp-wireguard",
         Provider::Proton => "/usr/local/mustela/state/proton-wireguard",
+        Provider::Windscribe => "/usr/local/mustela/state/windscribe-wireguard",
     })
 }
 
 pub(crate) fn refresh_profile_status() -> Result<(), String> {
-    let status=[Provider::Warp,Provider::Proton].into_iter()
+    let status=[Provider::Warp,Provider::Proton,Provider::Windscribe].into_iter()
         .filter(|provider| provider.service_profile().is_file())
         .map(Provider::id).collect::<Vec<_>>().join("\n");
     fs::write(crate::sys::path(PROFILES), status).map_err(|error| error.to_string())
@@ -77,11 +78,36 @@ pub(crate) fn service_enroll_warp() -> Result<(), String> {
     }
     let dir=service_directory(Provider::Warp);
     if !Provider::Warp.service_profile().is_file() {
-        let config=crate::warp::enroll(&dir)?;
-        service_import(Provider::Warp,&config)?;
-        let _=fs::remove_file(dir.join("wireguard-registration.json"));
+        save_warp(&dir)?;
     }
     refresh_profile_status()
+}
+
+/// Only the service writes these private files, once per new key. Reading
+/// endpoints or renewing a Windscribe configuration never touches the key.
+pub(crate) fn key_current(path: &std::path::Path) -> bool {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+        .and_then(|created| created.elapsed().ok()).is_some_and(within_day)
+}
+
+fn within_day(age: std::time::Duration) -> bool {
+    age < std::time::Duration::from_secs(86_400)
+}
+
+fn save_warp(dir: &std::path::Path) -> Result<(), String> {
+    let config = crate::warp::enroll(dir)?;
+    crate::attempt::check()?;
+    user::write_private(&Provider::Warp.service_profile(), config.as_bytes())?;
+    let _ = fs::remove_file(dir.join("wireguard-registration.json"));
+    Ok(())
+}
+
+pub(crate) fn recover_warp() -> Result<bool, String> {
+    let profile = fs::read_to_string(Provider::Warp.service_profile()).map_err(|e| e.to_string())?;
+    if !crate::warp::revoked(&profile) { return Ok(false); }
+    crate::attempt::check()?;
+    save_warp(&service_directory(Provider::Warp))?;
+    Ok(true)
 }
 
 /// Enroll a Proton guest profile for `region` (a 2-letter country code, or
@@ -133,6 +159,51 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
     refresh_profile_status()
 }
 
+/// Connect-time setup for Windscribe: a fresh WireGuard profile for the
+/// saved hashed account in `region` ("auto" or a country code). `another`
+/// asks for a server other than the one that just failed.
+pub(crate) fn enroll_windscribe<R: Runner>(r: &R, region: &str, another: &str) -> Result<String, String> {
+    let region = if region.is_empty() { "auto" } else { region };
+    if !crate::auto::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    let suffix = match another {
+        "" => "", "another" => " another", "resume" => " resume", "reauth" => " reauth", "replace-oldest" => " replace-oldest",
+        _ => return Err("Invalid Windscribe request.".into()),
+    };
+    let _lock=user::lock()?;
+    crate::ensure_other_vpn_idle()?;
+    crate::ensure_nm_clear(r)?;
+    crate::control::read_service_data(&format!("{}{region}{}", WINDSCRIBE_ENROLL, suffix))
+}
+
+/// The service request behind `enroll_windscribe`: "windscribe-enroll <region> [another|resume|reauth|replace-oldest]".
+pub(crate) const WINDSCRIBE_ENROLL: &str = "windscribe-enroll ";
+
+/// Service side of `enroll_windscribe`.
+pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String> {
+    let mut fields = request.split_ascii_whitespace();
+    let region = fields.next().unwrap_or("auto");
+    let mode = fields.next();
+    let (another, replace, resume) = match mode {
+        None | Some("reauth") => (false, false, false), Some("another") => (true, false, false),
+        Some("resume") => (false, false, true), Some("replace-oldest") => (false, true, true),
+        Some(_) => return Err("Invalid Windscribe request.".into()),
+    };
+    if fields.next().is_some() { return Err("Invalid Windscribe request.".into()); }
+    crate::ensure_other_vpn_idle()?;
+    if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
+        return Err("Disconnect the current VPN before connecting to Windscribe.".into());
+    }
+    match crate::windscribe::enroll(region, another, replace, resume, mode == Some("reauth"))? {
+        crate::windscribe::Enrollment::Profile(config) => {
+            service_import(Provider::Windscribe, &config)?;
+            Ok("ok".into())
+        }
+        // No tunnel can start until the desktop processes this response
+        // and requests a profile under the new identity.
+        crate::windscribe::Enrollment::Rotation(reply) => Ok(format!("data\n{reply}")),
+    }
+}
+
 /// Marks, beside the profile, that `provider` connects through Proton Stealth.
 fn stealth_marker(provider: Provider) -> std::path::PathBuf { service_directory(provider).join("transport") }
 
@@ -171,12 +242,14 @@ pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
         let ready = match provider {
             Provider::Warp => "WARP profile ready",
             Provider::Proton => "Ready to connect as a Proton guest",
+            Provider::Windscribe => "Ready to connect with your Windscribe account",
         };
         (State::Disconnected, ready.into())
     } else {
         let message = match provider {
             Provider::Warp => "WARP enrollment will start on Connect.",
             Provider::Proton => "Guest connection will start on Connect.",
+            Provider::Windscribe => "Windscribe connects with your hashed account on Connect.",
         };
         (State::NeedsSetup, message.into())
     }
@@ -227,6 +300,7 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
             // Proton is verified by reaching any non-Cloudflare site through the tunnel.
             probe_reachable(device, "Proton")
         }
+        Provider::Windscribe => probe_reachable(device, "Windscribe"),
     }
 }
 
@@ -315,6 +389,16 @@ pub(crate) fn exit_location(device: &str) -> Option<(String, String)> {
 }
 pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result<(String,std::net::SocketAddr), String> {
     use std::net::{SocketAddr, ToSocketAddrs};
+    // Resolve the new endpoint before installing any firewall or layer rules.
+    // GotaTun's second read must use the exact same registration.
+    if provider == Provider::Warp && !reuse_endpoint && !key_current(&provider.service_profile())
+        && !crate::sys::interface_exists(crate::TUNNEL) && !crate::sys::interface_exists(crate::LAYER_TUNNEL) {
+        let profile = fs::read_to_string(provider.service_profile()).map_err(|e| e.to_string())?;
+        if crate::warp::managed(&profile) {
+            crate::attempt::check()?;
+            save_warp(&service_directory(provider))?;
+        }
+    }
     let config=read_profile(&provider.service_profile())?;
     let directory=service_directory(provider);
     user::private_dir(&directory)?;
@@ -385,7 +469,7 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
 }
 
 fn provider_name(provider: Provider) -> &'static str {
-    match provider { Provider::Warp => "Cloudflare WARP", Provider::Proton => "Proton VPN" }
+    match provider { Provider::Warp => "Cloudflare WARP", Provider::Proton => "Proton VPN", Provider::Windscribe => "Windscribe" }
 }
 
 pub(crate) fn disconnect(provider: Provider) -> Result<String, String> {
@@ -398,7 +482,13 @@ pub(crate) fn disconnect(provider: Provider) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{confirms_egress, endpoints, validate, Provider};
+    use super::{confirms_egress, endpoints, validate, within_day, Provider};
+
+    #[test]
+    fn key_rotation_is_due_at_exactly_one_day() {
+        assert!(within_day(std::time::Duration::from_secs(86_399)));
+        assert!(!within_day(std::time::Duration::from_secs(86_400)));
+    }
 
     #[test]
     fn only_warp_tries_alternate_udp_ports_on_the_same_peer_ip() {
