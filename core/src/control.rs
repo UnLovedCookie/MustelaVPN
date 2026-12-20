@@ -49,7 +49,9 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
         format!("Mustela VPN firewall service is unavailable: {e}")
     })?;
     // A release download can take several minutes.
-    let seconds = if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
+    // A Windscribe account request may try an entry layer after another.
+    let seconds = if windscribe_routed_request(message) || message.starts_with(crate::wireguard::WINDSCRIBE_ENROLL) { 240 }
+        else if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
         else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         || message.starts_with("wireguard-layer ") || message.starts_with("masque-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
@@ -90,7 +92,15 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
 
 fn is_download(message: &str) -> bool {
     message.starts_with("https ") || message == crate::proton::REGIONS || message == crate::vpngate::RESOURCE
-        || windscribe_account_request(message)
+        || (windscribe_account_request(message) && !windscribe_routed_request(message))
+}
+
+/// Windscribe requests that make or sign in to an account. They run through an
+/// entry layer (see `windscribe::routed`), which is a tunnel, so they are
+/// handled in order with the other tunnel requests.
+fn windscribe_routed_request(message: &str) -> bool {
+    use crate::windscribe::*;
+    message == SIGNUP || message.starts_with(LOGIN) || message.starts_with(CAPTCHA)
 }
 
 /// Windscribe's account and list requests: each is one or two API calls that
@@ -105,10 +115,10 @@ fn windscribe_account(message: &str) -> Result<String, String> {
     use crate::windscribe::*;
     let reply = if message == ACCOUNT { account_summary() }
         else if message == REGIONS { regions() }
-        else if message == SIGNUP { signup() }
+        else if message == SIGNUP { routed(signup) }
         else if message == FORGET { forget() }
-        else if let Some(hash) = message.strip_prefix(LOGIN) { login(hash.trim()) }
-        else if let Some(solution) = message.strip_prefix(CAPTCHA) { solve(solution) }
+        else if let Some(hash) = message.strip_prefix(LOGIN) { routed(|| login(hash.trim())) }
+        else if let Some(solution) = message.strip_prefix(CAPTCHA) { routed(|| solve(solution)) }
         else { Err("Unknown Windscribe request.".into()) };
     reply.map(|data| format!("data\n{data}"))
 }
@@ -199,6 +209,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 };
                                 return Ok(if renewed { "data\nrenewed" } else { "data\nunchanged" }.to_owned());
                             }
+                            if windscribe_routed_request(&message) { return windscribe_account(&message); }
                             if message == "warp-enroll" {
                                 return crate::wireguard::service_enroll_warp().map(|()| String::from("ok"));
                             }

@@ -4,9 +4,12 @@
 //! configuration for that account and builds an ordinary WireGuard profile.
 //!
 //! Every step runs in the privileged service over `control_http`, like Proton
-//! and WARP, but always directly: Windscribe's API closes connections from
-//! Tor exits (`control_http::refuses_tor`). The account hash and session live
-//! in the service's root-only state directory.
+//! and WARP. Windscribe's API closes connections from Tor exits
+//! (`control_http::refuses_tor`), so making or signing in to an account and
+//! enrolling a key go through Cloudflare WARP (MASQUE), else Proton Stealth,
+//! else other Proton Stealth servers, and fail rather than go straight from
+//! the user's address (`routed`, `setup_route`). The account hash and session
+//! live in the service's root-only state directory.
 //!
 //! Creating the account needs one captcha, which the user solves in the
 //! desktop: Mustela asks for Windscribe's text (ASCII art) captcha. A free
@@ -48,6 +51,10 @@ const STATUS_FOR: Duration = Duration::from_secs(60);
 /// How long a server that failed is skipped.
 const FAILED_FOR: Duration = Duration::from_secs(15 * 60);
 const ERR: &str = "Windscribe returned an invalid reply.";
+/// Starts an error that means the API host could not be reached or would not
+/// answer (a blocked exit, a dead route), not that it replied with an error.
+/// Routing the call through the next entry layer may help (see `routed`).
+const UNREACHABLE: &str = "Windscribe's API did not answer: ";
 
 /// The start of the error a connect gets when the free data is used up. The
 /// desktop looks for it to tell the user and to move Automatic elsewhere.
@@ -130,9 +137,9 @@ fn call(method: http::Method, endpoint: &str, bearer: &str, fields: &[(&str, &st
     let reply = crate::control_http::request_like_curl(HOST, &path, method, &[
         ("accept", "*/*"), ("accept-encoding", "deflate, gzip"),
         ("content-type", content), ("authorization", &authorization), ("user-agent", &user_agent),
-    ], &body, limit)?;
+    ], &body, limit).map_err(|error| if error == crate::attempt::CANCELLED { error } else { format!("{UNREACHABLE}{error}") })?;
     let parsed = json::parse_bounded(&reply.body, limit)
-        .map_err(|_| format!("Windscribe API returned HTTP {} without a readable reply.", reply.status))?;
+        .map_err(|_| format!("{UNREACHABLE}HTTP {} without a readable reply.", reply.status))?;
     if let Some(error) = api_error(&parsed) {
         if number(&parsed, "errorCode") == Some(701.0) { forget_session(bearer); }
         return Err(error);
@@ -141,6 +148,19 @@ fn call(method: http::Method, endpoint: &str, bearer: &str, fields: &[(&str, &st
         Json::Object(mut map) => map.remove("data").ok_or_else(|| ERR.to_owned()),
         _ => Err(ERR.into()),
     }
+}
+
+/// Whether `error` says the API could not be reached (see `UNREACHABLE`).
+fn unreachable(error: &str) -> bool { error.starts_with(UNREACHABLE) }
+
+/// Runs `exchange`, which makes Windscribe API calls, through an entry layer:
+/// Cloudflare WARP over MASQUE, else Proton Stealth, else other Proton Stealth
+/// servers (see `setup_route`). The API refuses Tor exits, so this stands in
+/// for Tor; it never sends the calls straight from the user's address. An
+/// account is made or signed in only through here.
+pub(crate) fn routed<T>(exchange: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    crate::setup_route::run(&mut crate::setup_route::Service::new(), &crate::setup_route::PLAN, HOST,
+        || crate::control_http::resolve_ipv4(HOST), unreachable, exchange)
 }
 
 fn number(json: &Json, key: &str) -> Option<f64> {
@@ -946,6 +966,13 @@ mod tests {
         registration.cidr6.clear();
         let config = profile(&secret, &public, &registration, &server).unwrap();
         assert!(config.contains(&NO_IPV6.to_string()) && crate::wireguard::validate(&config).is_ok());
+    }
+
+    #[test]
+    fn only_a_silent_host_counts_as_unreachable() {
+        assert!(unreachable(&format!("{UNREACHABLE}Could not reach api.windscribe.com: timed out")));
+        assert!(unreachable(&format!("{UNREACHABLE}HTTP 403 without a readable reply.")));
+        assert!(!unreachable("Windscribe did not accept this account hash.") && !unreachable(crate::attempt::CANCELLED));
     }
 
     #[test]

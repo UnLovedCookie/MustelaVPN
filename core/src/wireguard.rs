@@ -211,7 +211,7 @@ pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String>
     if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
         return Err("Disconnect the current VPN before connecting to Windscribe.".into());
     }
-    match crate::windscribe::enroll(region, another, replace, resume, mode == Some("reauth"))? {
+    match crate::windscribe::routed(|| crate::windscribe::enroll(region, another, replace, resume, mode == Some("reauth")))? {
         crate::windscribe::Enrollment::Profile(config) => {
             service_import(Provider::Windscribe, &config)?;
             Ok("ok".into())
