@@ -116,6 +116,14 @@ class Settings(context: Context) {
     var warpTermsAccepted: Boolean
         get() = prefs.getBoolean("warpTerms", false)
         set(value) = prefs.edit().putBoolean("warpTerms", value).apply()
+    /** Connect whenever the app starts and whenever an internet connection comes up. */
+    var autoConnect: Boolean
+        get() = prefs.getBoolean("autoConnect", false)
+        set(value) = prefs.edit().putBoolean("autoConnect", value).apply()
+    /** Start Mustela VPN when the phone starts (it then applies the kill switch, and connects with [autoConnect]). */
+    var startAtLogin: Boolean
+        get() = prefs.getBoolean("startAtLogin", false)
+        set(value) = prefs.edit().putBoolean("startAtLogin", value).apply()
     /** The user wants the VPN on; an always-on start or a reboot restores it. */
     var wanted: Boolean
         get() = prefs.getBoolean("wanted", false)

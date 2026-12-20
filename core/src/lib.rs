@@ -222,6 +222,10 @@ pub(crate) fn timing(step: &str, since: Instant) {
 static LOGGER: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
 
 /// Sends the core's diagnostics to `logger` (the desktop's app.log) instead of standard error.
+/// Whether this computer has a network route (a default gateway; always true on
+/// Windows, which cannot tell). The desktop app uses it to connect when an internet connection comes up (Auto connect).
+pub fn online() -> bool { cfg!(windows) || sys::network_id().is_some() }
+
 pub fn set_logger(logger: fn(&str, &str)) { let _ = LOGGER.set(logger); }
 
 pub(crate) fn diagnostic(level: &str, message: &str) {

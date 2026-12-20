@@ -119,6 +119,9 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
         }
         loadRegions()
+        AutoConnect.apply(this)
+        // A new start of the app connects with Auto connect; a rotation does not.
+        if (savedInstanceState == null && settings.autoConnect && !settings.wanted) AutoConnect.connect(this)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -440,6 +443,16 @@ class MainActivity : Activity() {
             Native.request("settings", if (settings.killSwitch) "on" else "off", if (value) "on" else "off")
         })
         column.addView(note(R.string.tor_setup_note))
+        column.addView(switchRow(R.string.auto_connect, SwitchView(this, palette).apply { setChecked(settings.autoConnect, false) }) { value ->
+            settings.autoConnect = value
+            AutoConnect.apply(this)
+            if (value && !settings.wanted) requestVpn { AutoConnect.connect(this) }
+        })
+        column.addView(note(R.string.auto_connect_note))
+        column.addView(switchRow(R.string.start_at_login, SwitchView(this, palette).apply { setChecked(settings.startAtLogin, false) }) { value ->
+            settings.startAtLogin = value
+        })
+        column.addView(note(R.string.start_at_login_note))
         column.addView(row(R.string.always_on, PillButton(this, palette, getString(R.string.open)).apply {
             setOnClickListener { startActivity(Intent(SystemSettings.ACTION_VPN_SETTINGS)) }
         }, ViewGroup.LayoutParams.WRAP_CONTENT))

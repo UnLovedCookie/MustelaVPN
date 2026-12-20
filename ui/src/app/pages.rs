@@ -363,16 +363,20 @@ impl App {
             "Send everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Update checks and downloads go directly to GitHub, which blocks Tor. Your VPN traffic does not use Tor.") {
             self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
         }
-        if self.switch_row(ui, panel, &mut y, "Auto-connect at login", self.auto_connect, true,
-            "Start Mustela VPN when you log in and connect to the selected VPN.") {
-            let enabled = !self.auto_connect;
-            // Auto-connect owns the login item: turning it on adds one and turning it off removes it.
+        if self.switch_row(ui, panel, &mut y, "Auto connect", self.auto_connect, true,
+            "Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection.") {
+            self.auto_connect = !self.auto_connect;
+            if !self.auto_connect { self.cancel_auto_connect(); }
+            self.settings.set_flag("autoConnect", self.auto_connect);
+        }
+        if self.switch_row(ui, panel, &mut y, "Start at login", self.start_at_login, true,
+            "Start Mustela VPN when you log in. With Auto connect it also connects.") {
+            let enabled = !self.start_at_login;
             if !self.smoke && !platform::set_start_at_login(enabled) {
                 self.error("Could not update the Mustela VPN login item.");
             } else {
-                if !enabled { self.cancel_auto_connect(); }
-                self.auto_connect = enabled;
-                self.settings.set_flag("autoConnect", enabled);
+                self.start_at_login = enabled;
+                self.settings.set_flag("startAtLogin", enabled);
             }
         }
         let update_tip = if cfg!(windows) {

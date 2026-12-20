@@ -260,7 +260,12 @@ pub struct App {
     pub(crate) dns_mode_index: usize,
     pub(crate) offline_lock: bool,
     tor_setup: bool,
+    /// Connect when the app starts and whenever an internet connection comes up.
     auto_connect: bool,
+    /// Start the app when the user logs in (the login item).
+    start_at_login: bool,
+    /// Whether the network was up at the last poll, to see a connection come up.
+    was_online: bool,
     auto_update: bool,
     close_to_tray: bool,
     choosing_profile: bool,
@@ -467,6 +472,9 @@ impl App {
             offline_lock: false,
             tor_setup: true,
             auto_connect: settings.flag("autoConnect", false),
+            // Before the two settings were split, Auto-connect owned the login item.
+            start_at_login: settings.flag("startAtLogin", settings.flag("autoConnect", false)),
+            was_online: mustela_core::online(),
             auto_update: settings.flag("autoUpdate", true),
             close_to_tray: settings.flag("closeToTray", true),
             choosing_profile: false,
@@ -481,15 +489,13 @@ impl App {
         let provider = app.selected_provider.clone();
         app.select_provider(&provider);
         if !smoke {
-            // The login item exists only for auto-connect. If it was removed outside the app, auto-connect is off.
-            if app.auto_connect && !platform::starts_at_login() {
-                app.auto_connect = false;
-                app.settings.set_flag("autoConnect", false);
+            // The login item can be removed outside the app: then the setting is off.
+            if app.start_at_login && !platform::starts_at_login() {
+                app.start_at_login = false;
             }
-            // Keep the login item pointing at this copy, for example after the AppImage moved. Older builds could
-            // add it without auto-connect through a separate "Start at login" setting, so remove that leftover.
-            platform::set_start_at_login(app.auto_connect);
-            app.auto_connect_pending &= app.auto_connect;
+            // Keep the login item pointing at this copy, for example after the AppImage moved.
+            platform::set_start_at_login(app.start_at_login);
+            app.settings.set_flag("startAtLogin", app.start_at_login);
             let now = Instant::now();
             app.poll_at = Some(now + app.poll_interval);
             app.startup_at = Some(now);
