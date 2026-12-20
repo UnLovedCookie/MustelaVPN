@@ -47,7 +47,7 @@ jobs:
           test -s build/engines.cmake
       - name: Build the application
         env:
-          CARGO_LOG: cargo::core::compiler::fingerprint=info
+          CARGO_TERM_VERBOSE: "true"
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4
