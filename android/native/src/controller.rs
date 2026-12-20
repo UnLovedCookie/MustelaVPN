@@ -139,8 +139,8 @@ fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<
     }
 }
 
-/// The fallbacks the app allows: Riseup over TCP, WARP over MASQUE.
-static FALLBACKS: Mutex<(bool, bool)> = Mutex::new((true, true));
+/// The fallbacks the app allows: Riseup over TCP, WARP over MASQUE, Proton over Stealth.
+static FALLBACKS: Mutex<[bool; 3]> = Mutex::new([true; 3]);
 /// The Windscribe region the app last enrolled for, for a retry on another server.
 static WINDSCRIBE_REGION: Mutex<String> = Mutex::new(String::new());
 
@@ -148,12 +148,12 @@ static WINDSCRIBE_REGION: Mutex<String> = Mutex::new(String::new());
 /// one for the chosen region (the options' first field), as the desktop does.
 fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
     let parsed = options(value)?;
-    if parsed.protocol != "wireguard" { return Err("Proton VPN connects over WireGuard on Android.".into()); }
+    if !matches!(parsed.protocol, "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
     let region = if parsed.region == "endpoint" { "auto" } else { parsed.region };
-    let pinned_options = format!("endpoint/wireguard/{}{}", parsed.mode, if parsed.guard { "/guard" } else { "" });
+    let pinned_options = format!("endpoint/{}/{}{}", parsed.protocol, parsed.mode, if parsed.guard { "/guard" } else { "" });
     crate::attempt::check()?;
     crate::kill_switch::set(parsed.guard, crate::kill_switch::tor_setup_enabled());
-    save_profile("proton", &crate::proton::enroll(region, false, another)?)?;
+    save_profile("proton", &crate::proton::enroll(region, parsed.protocol == "stealth", another)?)?;
     start_once("proton", &pinned_options).map(|mut active| { active.options = value.to_owned(); active })
 }
 
@@ -182,11 +182,11 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
         };
         let error = match attempt { Ok(active) => return Ok(active), Err(error) => error };
         if crate::attempt::cancelled() { return Err(error); }
-        let (riseup_tcp, warp_masque) = *lock(&FALLBACKS);
+        let [riseup_tcp, warp_masque, proton_stealth] = *lock(&FALLBACKS);
         let step = next(&Failure {
             provider, transport: value.split('/').nth(1).unwrap_or(""), message: &error,
-            fallback_allowed: match provider { "riseup" => riseup_tcp, "warp" => warp_masque, _ => false },
-            automatic_provider: false, stealth_available: false,
+            fallback_allowed: match provider { "riseup" => riseup_tcp, "warp" => warp_masque, "proton" => proton_stealth, _ => false },
+            automatic_provider: false, stealth_available: crate::stealth::AVAILABLE,
             proton_retries, proton_dns_retried, windscribe_retries,
         });
         another = false;
@@ -195,7 +195,8 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
             Some(Next::WarpMasque) => value = value.replacen("/wireguard/", "/masque/", 1),
             Some(Next::ProtonAnotherServer { dns }) => { another = true; if dns { proton_dns_retried = true } else { proton_retries += 1 } }
             Some(Next::WindscribeAnotherServer) => { another = true; windscribe_retries += 1; }
-            Some(Next::ProtonStealth) | None => return Err(error),
+            Some(Next::ProtonStealth) => value = value.replacen("/wireguard/", "/stealth/", 1),
+            None => return Err(error),
         }
         crate::log::warn(&format!("{error} Trying again ({step:?})."));
     }
@@ -326,13 +327,13 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
                 |server| server.and_then(crate::vpngate_connect::location),
                 |_| crate::vpngate::record_dns_failure(""))
         }
-        "warp" | "proton" | "windscribe" if region == "endpoint" && protocol == "wireguard" => {
+        "warp" | "proton" | "windscribe" if region == "endpoint" && (protocol == "wireguard" || (provider == "proton" && protocol == "stealth")) => {
             let (profile, endpoint) = pinned(provider)?;
             let profile = crate::wireguard::parse(&profile, endpoint)?;
             let session_name = match provider { "warp" => "Mustela VPN · WARP", "windscribe" => "Mustela VPN · Windscribe", _ => "Mustela VPN · Proton VPN" };
             crate::attempt::check()?;
             let interface = profile.interface(session_name, encrypted)?.establish(guard)?;
-            let session = crate::wireguard::start(crate::wireguard::Provider::from_id(provider).ok_or("Unknown WireGuard provider")?, profile, mode, &interface)?;
+            let session = crate::wireguard::start(crate::wireguard::Provider::from_id(provider).ok_or("Unknown WireGuard provider")?, profile, mode, &interface, protocol == "stealth")?;
             if let Err(error) = verify_dns(&session.resolver) { session.stop(); return Err(error); }
             let exit = Some(session.exit.clone());
             Ok(active(Engine::WireGuard(session), Some(interface), exit, None, "GotaTun WireGuard tunnel egress verified.".into()))
@@ -516,8 +517,12 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
     let result = match action {
         // The app's settings, sent at start and whenever they change, so
         // setup requests made while disconnected take the right route.
-        // Which fallbacks the app's protocol choices allow (Riseup over TCP, WARP over MASQUE).
-        "fallbacks" => flag(first).and_then(|riseup| flag(second).map(|warp| { *lock(&FALLBACKS) = (riseup, warp); success("Fallbacks applied.") })),
+        // Which fallbacks the app's protocol choices allow: a comma list of "riseup", "warp", "proton".
+        "fallbacks" => {
+            let allowed: Vec<&str> = first.split(',').collect();
+            *lock(&FALLBACKS) = ["riseup", "warp", "proton"].map(|provider| allowed.contains(&provider));
+            Ok(success("Fallbacks applied."))
+        }
         // What both apps show: provider and DNS cards, and a route's summary line.
         "providers" => return crate::providers::table(),
         "route_summary" => return object(&[("ok", "true".into()), ("route", quote(&crate::providers::route_summary(first, second)))]),
@@ -562,10 +567,9 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
                 Some(_) => return Err("Choose a Proton protocol.".to_owned()),
                 None => (second, false),
             };
-            if transport == "stealth" { return Err("Proton Stealth is not available on Android yet.".into()); }
-            if !matches!(transport, "" | "wireguard") { return Err("Choose a Proton protocol.".into()); }
+            if !matches!(transport, "" | "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
             let region = if first.is_empty() { "auto" } else { first };
-            save_profile("proton", &crate::proton::enroll(region, false, another)?)?;
+            save_profile("proton", &crate::proton::enroll(region, transport == "stealth", another)?)?;
             Ok(success("Connected to Proton as a guest."))
         }),
         "proton_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::control::read_service_data(crate::proton::REGIONS) }),

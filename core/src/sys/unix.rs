@@ -257,6 +257,9 @@ pub(crate) mod ipc {
 
 /// The WARP MASQUE transport's tunnel device and outer socket.
 // Unit tests replace the live transport.
+/// Plain UDP for WireGuard: GotaTun's own sockets.
+pub(crate) mod udp { pub(crate) type Factory = gotatun::udp::socket::UdpSocketFactory; }
+
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) mod transport {
     use std::{io, net::Ipv4Addr};

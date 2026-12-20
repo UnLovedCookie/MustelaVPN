@@ -14,11 +14,11 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type Transports = (ProtectedUdp, Tun, Tun);
+type Transports = (crate::stealth::Factory, Tun, Tun);
 
 /// GotaTun's UDP sockets, excluded from the tunnel they carry. Larger socket
 /// buffers keep bursts at high throughput from being dropped.
-struct ProtectedUdp(UdpSocketFactory);
+pub(crate) struct ProtectedUdp(UdpSocketFactory);
 impl Default for ProtectedUdp {
     fn default() -> Self {
         Self(UdpSocketFactory { recv_buffer_size: Some(4 << 20), send_buffer_size: Some(4 << 20) })
@@ -105,9 +105,10 @@ impl Profile {
     }
 }
 
-/// Starts the tunnel, waits for a handshake and checks its egress.
+/// Starts the tunnel, waits for a handshake and checks its egress. With
+/// `stealth` the WireGuard packets travel over TLS (core/src/stealth.rs).
 /// `mode` is "default" for the provider's resolvers, or an encrypted mode.
-pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface: &Interface) -> Result<Session, String> {
+pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface: &Interface, stealth: bool) -> Result<Session, String> {
     let encrypted = mode != "default";
     let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(workers).thread_name("mustela-wireguard")
@@ -125,7 +126,7 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
     let device = {
         let _context = runtime.enter();
         Tun::new(fd, profile.mtu, resolver.clone()).map_err(|error| format!("Could not open the VPN interface: {error}"))
-    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(ProtectedUdp::default()).with_ip(tun)
+    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(if stealth { crate::stealth::Factory::Stealth(profile.endpoint) } else { crate::stealth::Factory::Udp(ProtectedUdp::default()) }).with_ip(tun)
         .with_private_key(profile.private_key).with_peer(peer.clone()).build())
         .map_err(|error| format!("Could not start GotaTun: {error}")));
     let device = match device {

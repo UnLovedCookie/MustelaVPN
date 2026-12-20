@@ -63,32 +63,13 @@ mod tunnel_dns;
 mod vpngate_connect;
 mod wireguard;
 
-/// Windscribe is desktop-only so far; the shared HTTPS code only needs its host name.
-/// The desktop's curl-like TLS (Windscribe only) is not built here.
-mod chrome_tls {
-    use std::{io, pin::Pin, task::{Context, Poll}};
-    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-    pub(crate) struct AppTls<S>(S, std::convert::Infallible);
-    impl<S> AppTls<S> { pub(crate) fn alpn(&self) -> Option<Vec<u8>> { match self.1 {} } }
-    impl<S: Unpin> AsyncRead for AppTls<S> {
-        fn poll_read(self: Pin<&mut Self>, _: &mut Context<'_>, _: &mut ReadBuf<'_>) -> Poll<io::Result<()>> { match self.1 {} }
-    }
-    impl<S: Unpin> AsyncWrite for AppTls<S> {
-        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> { match self.1 {} }
-        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { match self.1 {} }
-        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> { match self.1 {} }
-    }
-    pub(crate) async fn connect_like_curl<S: AsyncRead + AsyncWrite + Unpin>(_: S, _: &str) -> io::Result<AppTls<S>> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "Not available on Android."))
-    }
-}
+#[path = "../../../core/src/chrome_tls.rs"] mod chrome_tls;
 #[path = "../../../core/src/service_api.rs"] mod service_api;
 #[path = "../../../core/src/windscribe.rs"] mod windscribe;
 #[path = "../../../core/src/proton/mod.rs"] mod proton;
 #[path = "../../../core/src/vpngate.rs"] mod vpngate;
 #[path = "../../../core/src/udp_probe.rs"] mod udp_probe;
-/// Proton Stealth is desktop-only so far; the shared Proton code needs its default port.
-mod stealth { pub(crate) const DEFAULT_PORT: u16 = 443; pub(crate) const AVAILABLE: bool = false; }
+#[path = "../../../core/src/stealth.rs"] mod stealth;
 /// Android has no layered connections.
 mod layer { pub(crate) fn layered() -> bool { false } }
 

@@ -12,7 +12,7 @@
 //! the build fails if any unprefixed C symbol is left.
 use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
-fn main() {
+pub fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // aws-lc-sys (links = "aws_lc_<version>") exports its headers' directory.
     let (key, include) = env::vars().find(|(key, _)| key.starts_with("DEP_AWS_LC_") && key.ends_with("_INCLUDE"))

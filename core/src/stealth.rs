@@ -298,9 +298,7 @@ pub(crate) enum Factory {
     Stealth(SocketAddr),
 }
 
-#[cfg(unix)]
-pub(crate) type Udp = gotatun::udp::socket::UdpSocketFactory;
-#[cfg(windows)]
+/// The platform's plain UDP transport (`sys::udp::Factory`).
 pub(crate) type Udp = crate::sys::udp::Factory;
 
 #[derive(Clone)]
@@ -322,7 +320,10 @@ impl UdpTransportFactory for Factory {
             Self::Stealth(server) => {
                 #[cfg(target_os = "linux")]
                 let fwmark = params.fwmark;
-                #[cfg(not(target_os = "linux"))]
+                // Android has no marks, but `mark_socket` keeps a socket out of the VPN there.
+                #[cfg(target_os = "android")]
+                let fwmark = Some(0);
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
                 let fwmark = None;
                 let (outgoing_tx, outgoing_rx) = mpsc::channel(QUEUE);
                 let (incoming_tx, incoming_rx) = mpsc::channel(QUEUE);

@@ -316,7 +316,8 @@ class MustelaVpnService : VpnService() {
 
     private fun applySettings() {
         Native.request("settings", if (settings.killSwitch) "on" else "off", if (settings.torSetup) "on" else "off")
-        Native.request("fallbacks", if (settings.riseupTcpFallback) "on" else "off", if (settings.warpMasqueFallback) "on" else "off")
+        Native.request("fallbacks", listOfNotNull("riseup".takeIf { settings.riseupTcpFallback },
+            "warp".takeIf { settings.warpMasqueFallback }, "proton".takeIf { settings.protonChoice == "auto" }).joinToString(","), "")
     }
 
     /** Runs on [worker]. */

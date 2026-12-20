@@ -381,6 +381,11 @@ class MainActivity : Activity() {
                 settings.riseupChoice = choice
                 if (reload) loadRegions()
             }
+            "proton" -> {
+                val choice = Settings.PROTON_PROTOCOLS[index]
+                if (choice == settings.protonChoice) return
+                settings.protonChoice = choice
+            }
             "warp" -> {
                 val choice = WARP_PROTOCOLS[index]
                 if (choice == settings.warpChoice) return
@@ -471,7 +476,7 @@ class MainActivity : Activity() {
         val provider = settings.provider
         providerCards.forEach { it.chosen = it.id == provider }
         regionRow.visibility = if (provider == "warp") View.GONE else View.VISIBLE
-        val hasProtocol = provider in listOf("auto", "riseup", "warp", "vpngate")
+        val hasProtocol = provider in listOf("auto", "riseup", "warp", "proton", "vpngate")
         protocolRow.visibility = if (hasProtocol) View.VISIBLE else View.GONE
         protonRow.visibility = if (provider == "proton" || provider == "windscribe") View.VISIBLE else View.GONE
         protocolNote.visibility = protocolRow.visibility
@@ -496,7 +501,12 @@ class MainActivity : Activity() {
                     WARP_PROTOCOLS.indexOf(settings.warpChoice))
                 protocolNote.setText(R.string.warp_protocol_note)
             }
-            "proton" -> protonRow.setText(R.string.proton_guest_note)
+            "proton" -> {
+                protocols.set(listOf(R.string.automatic, R.string.transport_wireguard, R.string.transport_stealth_tls).map(::getString),
+                    Settings.PROTON_PROTOCOLS.indexOf(settings.protonChoice))
+                protocolNote.setText(R.string.proton_protocol_note)
+                protonRow.setText(R.string.proton_guest_note)
+            }
             "windscribe" -> protonRow.setText(R.string.windscribe_note)
         }
         if (provider != "warp") loadRegions()

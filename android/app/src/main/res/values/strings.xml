@@ -40,6 +40,8 @@
     <string name="riseup_tcp_fallback">Retry over TCP when UDP is blocked</string>
     <string name="transport_wireguard">WireGuard</string>
     <string name="transport_masque">MASQUE</string>
+    <string name="transport_stealth_tls">Stealth</string>
+    <string name="proton_protocol_note">Automatic connects over WireGuard and switches to Stealth, which carries WireGuard over TLS like Chrome, when the network blocks WireGuard.</string>
     <string name="transport_stealth">Stealth / MASQUE</string>
     <string name="auto_protocol_note">Automatic times every provider and protocol on this network and connects with the fastest. Stealth is Cloudflare WARP over MASQUE here.</string>
     <string name="warp_masque_fallback">Retry over MASQUE when WireGuard is blocked</string>

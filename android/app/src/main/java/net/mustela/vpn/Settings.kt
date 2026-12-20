@@ -113,6 +113,10 @@ class Settings(context: Context) {
             warpMasque = value == "masque"
             warpMasqueFallback = value == "auto"
         }
+    /** The same for Proton: "auto" is WireGuard that retries over Stealth (WireGuard over TLS). */
+    var protonChoice: String
+        get() = prefs.getString("protonChoice", "auto")!!.takeIf { it in PROTON_PROTOCOLS } ?: "auto"
+        set(value) = prefs.edit().putString("protonChoice", value).apply()
     var warpTermsAccepted: Boolean
         get() = prefs.getBoolean("warpTerms", false)
         set(value) = prefs.edit().putBoolean("warpTerms", value).apply()
@@ -149,7 +153,7 @@ class Settings(context: Context) {
             "warp" -> if (masque) "endpoint/masque" else "endpoint/wireguard"
             // Proton enrolls a guest for its region on every connect; Windscribe's profile
             // was made for its region when the app signed in (see MainActivity.prepare).
-            "proton" -> "$protonRegion/wireguard"
+            "proton" -> "$protonRegion/${if (protonChoice == "stealth") "stealth" else "wireguard"}"
             else -> "endpoint/wireguard"
         }
         return "$base/$dnsMode" + if (killSwitch) "/guard" else ""
@@ -157,6 +161,7 @@ class Settings(context: Context) {
 
     companion object {
         val PROVIDERS = listOf("auto", "riseup", "vpngate", "warp", "proton", "windscribe")
+        val PROTON_PROTOCOLS = listOf("auto", "wireguard", "stealth")
         val AUTO_PROTOCOLS = listOf("auto", "wireguard", "stealth", "udp", "tcp")
         val DNS_PROVIDERS = listOf("auto", "quad9", "adguard", "controld", "cloudflare", "default")
         val DNS_PROTOCOLS = listOf("auto", "h3", "doq")

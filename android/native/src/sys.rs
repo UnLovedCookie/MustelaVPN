@@ -92,6 +92,17 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _: bool) -
     else { Err(io::Error::other("The tunnel's network is not ready")) }
 }
 
+/// Stealth's watch for a changed network (core/src/stealth.rs) has no path to read here; Android
+/// tells the library itself (`network_changed`).
+pub(crate) mod transport {
+    pub(crate) fn path(_: std::net::Ipv4Addr) -> Option<(String, String)> { None }
+}
+
+/// The plain UDP transport the shared Stealth factory falls back to.
+pub(crate) mod udp {
+    pub(crate) use crate::wireguard::ProtectedUdp as Factory;
+}
+
 /// The device name tunnel_dns.rs gives the DNS forwarder.
 pub(crate) const TUNNEL_DEVICE: &str = "tun";
 
