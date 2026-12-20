@@ -169,7 +169,7 @@ jobs:
     # the debug key unless a release key is configured. The arm64 build also
     # runs the Rust library's tests; the x86_64 build then runs its APK on an
     # Android 14 emulator: launch, connect to Riseup through the UI, and
-    # check for crashes. Not part of publish-release yet.
+    # check for crashes. The arm64 APK is published with each release.
     name: android (${{ matrix.name }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -461,8 +461,8 @@ jobs:
           $service = Join-Path $PWD 'stage\mustela-service.exe'
           if (Test-Path $service) { Start-Process $service -ArgumentList '--uninstall-service' -Wait -NoNewWindow }
   publish-release:
-    needs: [linux, windows]
-    # Every release carries both the AppImage and the Windows installer.
+    needs: [linux, windows, android]
+    # Every release carries the AppImage, the Windows installer and the arm64 APK.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.id == 1485278473
     runs-on: ubuntu-24.04
     permissions:
@@ -476,6 +476,10 @@ jobs:
         with:
           name: mustela-windows-x64
           path: dist/windows
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-apk-arm64
+          path: dist/android
       - name: Publish a new Mustela VPN version
         shell: bash
         env:
@@ -495,9 +499,13 @@ jobs:
           installer="MustelaVPN-${tag#v}-windows-x64.exe"
           mv "windows/$installer" .
           sha256sum "$installer" > "$installer.sha256"
+          # Obtainium and other updaters match the APK by name.
+          apk="MustelaVPN-$tag-android-arm64.apk"
+          mv android/MustelaVPN-android-arm64.apk "$apk"
+          sha256sum "$apk" > "$apk.sha256"
           zsync=()
           if [[ -f $image.zsync ]]; then zsync=("$image.zsync"); fi
-          assets=("$image" "$image.sha256" "${zsync[@]}" "$service" "$service.sha256" "$installer" "$installer.sha256")
+          assets=("$image" "$image.sha256" "${zsync[@]}" "$service" "$service.sha256" "$installer" "$installer.sha256" "$apk" "$apk.sha256")
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             # Attach whatever an earlier run of this version left out.
             present=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')

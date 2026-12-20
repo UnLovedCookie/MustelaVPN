@@ -2,8 +2,8 @@
   <img src="ui/assets/mustela.png" width="92" height="92" alt="Mustela VPN ferret">
 </p>
 <h1 align="center">Mustela VPN</h1>
-<p align="center"><b>A free, open-source VPN client for Linux and Windows.</b><br>
-Five providers, no account needed, encrypted DNS and a system-wide kill switch.</p>
+<p align="center"><b>A free, open-source VPN client for Linux, Windows and Android.</b><br>
+Six providers, no account needed, encrypted DNS and a system-wide kill switch.</p>
 <p align="center">
   <a href="https://mustelavpn.pages.dev/">Website</a> ·
   <a href="#install">Install</a> ·
@@ -72,6 +72,10 @@ Both commands download the latest release from [GitHub Releases](../../releases)
 
 To pick a version, use `... | sh -s -- --version v1.10.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.10.0'` first on Windows.
 
+**Android** (10 or later, arm64): download `MustelaVPN-v1.10.0-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
+
+<a href="obtainium://add/https://github.com/UnLovedCookie/MustelaVPN"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="54"></a>
+
 **Manual install:** download `MustelaVPN-v1.10.0-x86_64.AppImage` (Linux) or `MustelaVPN-v1.10.0-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
 
 **Uninstall:**
@@ -84,7 +88,7 @@ curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/insta
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1))) -Uninstall
 ```
 
-Requirements, building from source, the Windows design, the Android app (built by CI, not released yet), updates and where files are stored are in [docs/INSTALL.md](docs/INSTALL.md).
+Requirements, building from source, the Windows design, the Android app, updates and where files are stored are in [docs/INSTALL.md](docs/INSTALL.md).
 
 ## Troubleshooting
 
