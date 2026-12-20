@@ -157,6 +157,8 @@ add_custom_command(OUTPUT "${RUST_LIBRARY}"
     COMMAND "${CMAKE_COMMAND}" -E env
         "CC_${RUST_TARGET_LOWER}=${NDK_CC}" "CXX_${RUST_TARGET_LOWER}=${NDK_CXX}" "AR_${RUST_TARGET_LOWER}=${NDK_AR}"
         "CARGO_TARGET_${RUST_TARGET_UPPER}_LINKER=${NDK_CC}"
+        # aws-lc-sys finds the NDK's headers through this when it runs bindgen (x86 targets).
+        "ANDROID_NDK_ROOT=${NDK_ROOT}"
         --unset=AWS_LC_SYS_SYSTEM_DIR AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_SYS_STATIC=1 AWS_LC_SYS_NO_PREFIX=0
         "${CARGO_EXECUTABLE}" build --lib --release --target ${RUST_TARGET}
         --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml" --target-dir "${RUST_TARGET_DIR}"

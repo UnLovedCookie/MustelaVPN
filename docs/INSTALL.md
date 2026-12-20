@@ -55,7 +55,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.2
 
 ## Android
 
-Android 10 or later. The Android app supports **Riseup** (OpenVPN UDP or TCP), **Cloudflare WARP** over WireGuard or MASQUE, and **Proton VPN** (import a WireGuard profile from your Proton account), with the desktop's encrypted DNS choices (Automatic DNS by default, or Quad9, AdGuard, Control D or Cloudflare with their filtering configurations, over Automatic, DoH3 or DoQ), the kill switch and **Use Tor in app**. It uses the same Rust and OpenVPN 3 code as the desktop, inside Android's VPN service. VPN Gate, native Proton sign-in, Proton Stealth, layered connections and the Automatic provider picker are desktop-only for now.
+Android 10 or later. The Android app supports **Automatic** (the desktop's provider comparison), **Riseup** (OpenVPN UDP or TCP), **VPN Gate**, **Cloudflare WARP** over WireGuard or MASQUE, **Proton VPN** (signs in as a guest; WireGuard or Stealth) and **Windscribe** (a hashed account, with its captcha), with the desktop's encrypted DNS choices (Automatic DNS by default, or Quad9, AdGuard, Control D or Cloudflare with their filtering configurations, over Automatic, DoH3 or DoQ), the kill switch, **Auto connect**, **Start at login** and **Use Tor in app**. It uses the same Rust and OpenVPN 3 code as the desktop, inside Android's VPN service. Layered connections (Route through) are desktop-only for now.
 
 Install the APK from the `android` build jobs: `MustelaVPN-android-arm64.apk` (artifact `android-apk-arm64`) for phones, `MustelaVPN-android-x86_64.apk` (artifact `android-apk-x86_64`) for x86_64 emulators. Without a release key, CI signs it with a debug key that it keeps between runs, so test builds install over each other. To sign with your own key, set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` for a local build, or add the keystore as base64 in the `MUSTELA_KEYSTORE_BASE64` repository secret, with the other three as secrets, for CI. Keep that key: Android only installs updates signed with the same key.
 
@@ -71,7 +71,7 @@ How the Android app maps the desktop design:
 | OpenVPN 3 subprocess with `ovpn` offload | OpenVPN 3 Core in the app, on the VPN interface through its TunBuilder |
 | MASQUE over HTTP/3, or HTTP/2 when UDP is blocked | The same Rust CONNECT-IP code, on a protected socket; the QUIC connection moves to a new network without reconnecting |
 
-To build it yourself, install JDK 17, the Android SDK with NDK 27.2.12479018 and CMake 3.22.1, Rust 1.100+ with the `aarch64-linux-android` target, and Perl, then run `gradle assembleRelease` in `android/` with Gradle 8.11+. Set `mustela.abis` in `android/gradle.properties` to build other ABIs. The Rust library's tests run on Linux with `cargo test --manifest-path android/native/Cargo.toml`.
+To build it yourself, install JDK 17, the Android SDK with NDK 27.2.12479018 and CMake 3.22.1, Rust 1.100+ with the `aarch64-linux-android` target, Perl, and (for the x86 ABIs, where AWS-LC ships no prebuilt bindings) `cargo install --locked bindgen-cli` with libclang, then run `gradle assembleRelease` in `android/` with Gradle 8.11+. Set `mustela.abis` in `android/gradle.properties` to build other ABIs. The Rust library's tests run on Linux with `cargo test --manifest-path android/native/Cargo.toml`.
 
 ## Update or uninstall
 

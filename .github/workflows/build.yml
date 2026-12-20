@@ -207,6 +207,18 @@ jobs:
         with:
           key: ${{ matrix.name }}
           workspaces: android/native -> target
+      # aws-lc-sys (Stealth's TLS) ships bindings for arm64 only; the x86_64
+      # emulator build generates them with the bindgen command line tool.
+      - name: Cache bindgen
+        if: matrix.name == 'x86_64'
+        id: bindgen
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/bindgen
+          key: bindgen-cli-v1
+      - name: Install bindgen
+        if: matrix.name == 'x86_64' && steps.bindgen.outputs.cache-hit != 'true'
+        run: cargo install --locked bindgen-cli
       - name: Cache OpenSSL and C++ objects
         uses: actions/cache@v6
         with:
