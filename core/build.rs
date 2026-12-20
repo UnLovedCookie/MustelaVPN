@@ -3,17 +3,21 @@
 //!
 //! `aws-lc-sys` builds AWS-LC's libcrypto with every symbol prefixed by its
 //! version (`aws_lc_0_48_0_...`), but its own libssl (feature "ssl") keeps
-//! OpenSSL's names: `SSL_new`, `SSL_CTX_new` and the rest. The service also
-//! links OpenVPN 3 against OpenSSL, so those names collide and OpenVPN 3's
-//! calls land in AWS-LC and crash. So this compiles libssl from the same
+//! OpenSSL's names: `SSL_new`, `SSL_CTX_new` and the rest, which could collide
+//! with any other libssl in the process. So this compiles libssl from the same
 //! AWS-LC sources itself, with a prefix header that names libssl's public
 //! functions too, so every symbol it defines carries the prefix and nothing
 //! can bind to it by accident. It links against `aws-lc-sys`'s libcrypto, and
 //! the build fails if any unprefixed C symbol is left.
+//!
+//! OpenVPN 3 (CMake builds it) uses the same AWS-LC: when CMake sets
+//! `MUSTELA_AWSLC_FLAGS`, this writes a compiler response file there with the
+//! include directories and the prefix, so the whole service has one TLS library.
 use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=MUSTELA_AWSLC_FLAGS");
     // aws-lc-sys (links = "aws_lc_<version>") exports its headers' directory.
     let (key, include) = env::vars().find(|(key, _)| key.starts_with("DEP_AWS_LC_") && key.ends_with("_INCLUDE"))
         .expect("aws-lc-sys exported no include directory");
@@ -71,6 +75,11 @@ fn main() {
     configure(&mut build);
     build.std("c11").files(&c).compile("mustela_awslc_ssl_c");
 
+    if let Some(file) = env::var_os("MUSTELA_AWSLC_FLAGS") {
+        let (dir, define) = if msvc { ("/I", "/D") } else { ("-isystem ", "-D") };
+        fs::write(file, format!("{dir}\"{}\" {dir}\"{}\" {define}BORINGSSL_PREFIX={prefix}\n",
+            prefixed.display(), include.display())).unwrap();
+    }
     for library in ["mustela_awslc_ssl", "mustela_awslc_ssl_c"] {
         let archive = out.join(if msvc { format!("{library}.lib") } else { format!("lib{library}.a") });
         let left = unprefixed(&archive, &prefix);

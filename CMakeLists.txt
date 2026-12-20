@@ -11,7 +11,7 @@ endif()
 configure_file(packaging/cmake/ReleaseRepository.in release-repository.txt @ONLY)
 if(WIN32)
     # The supported Windows setup is vcpkg with the static, dynamic-CRT triplet:
-    #   vcpkg install asio jsoncpp openssl tap-windows6 --triplet x64-windows-static-md
+    #   vcpkg install asio jsoncpp tap-windows6 --triplet x64-windows-static-md
     #   cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake
     #         -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
     if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)

@@ -28,14 +28,15 @@ endif()
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/gotatun.revision" CONTENT "${MUSTELA_GOTATUN_TAG}\n" @ONLY)
 set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
 
-# The core embeds AWS-LC with its own symbol names, apart from the system
-# OpenSSL that OpenVPN 3 links. MSBuild names the running project in
+# The core embeds AWS-LC with prefixed symbol names, and OpenVPN 3 is compiled
+# against that same copy. MSBuild names the running project in
 # VSTEL_MSBuildProjectFullPath, which the cc crate tracks: unset it, or every
 # target rebuilds AWS-LC, ring and SQLite.
 set(CARGO_ENV "${CMAKE_COMMAND}" -E env
     --unset=AWS_LC_SYS_SYSTEM_DIR
     --unset=VSTEL_MSBuildProjectFullPath
     MUSTELA_RELEASE_REPOSITORY=${MUSTELA_RELEASE_REPOSITORY}
+    MUSTELA_AWSLC_FLAGS=${AWSLC_FLAGS_FILE}
     AWS_LC_SYS_USE_SYSTEM=0
     AWS_LC_SYS_STATIC=1
     AWS_LC_SYS_NO_PREFIX=0)
@@ -46,6 +47,15 @@ set(SERVICE_OUTPUT "${CMAKE_BINARY_DIR}/mustela-service${CMAKE_EXECUTABLE_SUFFIX
 file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/core/src/*.rs" "${CMAKE_SOURCE_DIR}/ui/src/*.rs" "${CMAKE_SOURCE_DIR}/ui/assets/*"
     "${CMAKE_SOURCE_DIR}/service/src/*.rs")
+# OpenVPN 3 needs AWS-LC's include directories before it can compile: build the
+# core first (its build.rs writes them), the rest of the workspace afterwards.
+add_custom_command(
+    OUTPUT "${AWSLC_FLAGS_FILE}"
+    COMMAND ${CARGO_ENV} "${CARGO_EXECUTABLE}" build ${CARGO_ARGS} -p mustela-core
+    COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${AWSLC_FLAGS_FILE}"
+    DEPENDS "${CMAKE_SOURCE_DIR}/core/build.rs" "${CMAKE_SOURCE_DIR}/core/Cargo.toml" "${RUST_MANIFEST_ROOT}/Cargo.lock"
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    VERBATIM)
 add_custom_command(
     OUTPUT "${DESKTOP_OUTPUT}" "${SERVICE_OUTPUT}"
     COMMAND ${CARGO_ENV} "MUSTELA_OPENVPN3_LINK=${OPENVPN3_LINK_FILE}"

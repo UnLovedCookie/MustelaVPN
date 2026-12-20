@@ -100,14 +100,13 @@ diff -ruN a/openvpn/openssl/ssl/sslctx.hpp b/openvpn/openssl/ssl/sslctx.hpp
              const SSL_CIPHER *ciph = SSL_get_current_cipher(c_ssl);
              if (ciph)
              {
--                char *desc = SSL_CIPHER_description(ciph, nullptr, 0);
 +#ifdef OPENSSL_IS_AWSLC
 +                // AWS-LC's SSL_CIPHER_description needs a caller buffer
 +                char desc_buf[256];
 +                const char *desc = SSL_CIPHER_description(ciph, desc_buf, sizeof(desc_buf));
 +#define OPENVPN_FREE_DESC(p)
 +#else
-+                const char *desc = SSL_CIPHER_description(ciph, nullptr, 0);
+                 char *desc = SSL_CIPHER_description(ciph, nullptr, 0);
 +#define OPENVPN_FREE_DESC(p) OPENSSL_free(p)
 +#endif
                  if (!desc)
