@@ -2,9 +2,11 @@
 # linked into the Cargo-built service (service/build.rs). Riseup and VPN Gate
 # use it; everything else in the service is Rust.
 #
+# TLS is the AWS-LC the Rust core already embeds (see OpenVPN3AwsLc.cmake), so
+# OpenSSL is not needed and the service links one TLS library.
+#
 # Writes openvpn3-link-<config>.txt: the library, its dependencies and the
 # platform's link flags, one linker argument per line.
-find_package(OpenSSL 3 REQUIRED)
 find_path(ASIO_INCLUDE_DIR NAMES asio.hpp)
 if(NOT ASIO_INCLUDE_DIR)
     message(FATAL_ERROR
@@ -41,7 +43,7 @@ if(WIN32)
     target_compile_definitions(mustela_openvpn3 PRIVATE _WIN32_WINNT=0x0600 TAP_WIN_COMPONENT_ID=tap0901
         _CRT_SECURE_NO_WARNINGS ASIO_DISABLE_LOCAL_SOCKETS NOMINMAX)
     target_compile_options(mustela_openvpn3 PRIVATE /bigobj /utf-8 /W3 /wd4200 /wd4146)
-    target_link_libraries(mustela_openvpn3 PRIVATE OpenSSL::SSL OpenSSL::Crypto JsonCpp::JsonCpp)
+    target_link_libraries(mustela_openvpn3 PRIVATE JsonCpp::JsonCpp)
     # JsonCpp::JsonCpp is an interface target over the real library.
     set(jsoncpp JsonCpp::JsonCpp)
     foreach(candidate IN ITEMS jsoncpp_static jsoncpp_lib)
@@ -50,8 +52,7 @@ if(WIN32)
             break()
         endif()
     endforeach()
-    set(openvpn3_link
-        "$<TARGET_LINKER_FILE:OpenSSL::SSL>" "$<TARGET_LINKER_FILE:OpenSSL::Crypto>" "$<TARGET_LINKER_FILE:${jsoncpp}>")
+    set(openvpn3_link "$<TARGET_LINKER_FILE:${jsoncpp}>")
     foreach(library fwpuclnt iphlpapi wininet setupapi cfgmgr32 rpcrt4 wtsapi32 ws2_32 crypt32 user32 advapi32 ole32 shlwapi)
         list(APPEND openvpn3_link "${library}.lib")
     endforeach()
@@ -64,15 +65,15 @@ else()
         "${OPENVPN3_OVERLAY_DIR}" "${ASIO_INCLUDE_DIR}" "${openvpn3_SOURCE_DIR}")
     target_compile_definitions(mustela_openvpn3 PRIVATE ENABLE_OVPNDCO)
     target_compile_options(mustela_openvpn3 PRIVATE "$<$<CONFIG:Release>:-Os;-ffunction-sections;-fdata-sections>")
-    target_link_libraries(mustela_openvpn3 PRIVATE OpenSSL::SSL OpenSSL::Crypto PkgConfig::JSONCPP PkgConfig::OVPN_LIBNL)
+    target_link_libraries(mustela_openvpn3 PRIVATE PkgConfig::JSONCPP PkgConfig::OVPN_LIBNL)
     # The service package carries its libraries in lib/ next to the executable.
     set(openvpn3_link
-        "$<TARGET_LINKER_FILE:OpenSSL::SSL>" "$<TARGET_LINKER_FILE:OpenSSL::Crypto>"
         "$<TARGET_PROPERTY:PkgConfig::JSONCPP,INTERFACE_LINK_LIBRARIES>"
         "$<TARGET_PROPERTY:PkgConfig::OVPN_LIBNL,INTERFACE_LINK_LIBRARIES>"
         # $<COMMA>: a plain comma would end the $<JOIN> below.
         -lstdc++ "-Wl$<COMMA>-rpath$<COMMA>$ORIGIN/lib" "-Wl$<COMMA>--disable-new-dtags" "$<$<CONFIG:Release>:-Wl$<COMMA>--strip-all>")
 endif()
+include("${CMAKE_CURRENT_LIST_DIR}/OpenVPN3AwsLc.cmake")
 set(OPENVPN3_LINK_FILE "${CMAKE_BINARY_DIR}/openvpn3-link-$<CONFIG>.txt")
 file(GENERATE OUTPUT "${OPENVPN3_LINK_FILE}"
     CONTENT "$<TARGET_FILE:mustela_openvpn3>\n$<JOIN:${openvpn3_link},\n>\n")
