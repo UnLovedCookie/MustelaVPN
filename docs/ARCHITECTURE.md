@@ -84,9 +84,17 @@ Both apps build the same files from `core/src/`: a fix there reaches the desktop
 | `wireguard_profile.rs` | Profile validation, parsing (`parse`, `dns`), the Cloudflare trace reader and egress check | `src/wireguard.rs`: GotaTun on the VPN interface, MTU capped at 1500 |
 | `connect_ip.rs`, `connect_ip_h2.rs`, `masque_open.rs` | WARP MASQUE: CONNECT-IP over HTTP/3 or HTTP/2, and opening it (QUIC first, TCP after a head start) | `src/masque.rs`: the `exempt` hook is `protect()` |
 | `dns.rs`, `dns_transport.rs` | The encrypted DNS `Forwarder` (DoH3, DoH2, DoQ), server choice, health and refusal retries | `src/tunnel_dns.rs`, `tcp_dns.rs`, `packet.rs`: answering the tunnel's own resolver address |
+| `windscribe.rs`, `proton/`, `vpngate.rs` | Windscribe's hashed account, captcha and WireGuard profiles; Proton's guest sign-in, server choice and local-agent sign-in; VPN Gate's list, checks, server choice and failure memory | `src/controller.rs` connects them; `src/vpngate_connect.rs` connects a listed VPN Gate server through OpenVPN 3 |
+| `connect_options.rs`, `service_api.rs`, `md5.rs` | The connect request's form and DNS-failure advice; what the service answers about providers (account, region lists, timings), which the desktop serves over its socket and Android calls in its own process (`src/control.rs`); Windscribe's request hash | none |
 | `warp.rs`, `control_http.rs`, `tor_setup.rs`, `json.rs`, `user.rs`, `attempt.rs` | WARP registration, the app's own HTTPS (with Tor), JSON, settings files, connect attempts | none |
 
-Shared modules reach the system only through `crate::sys::...` and `crate::diagnostic`: each crate supplies its own `sys` (`core/src/sys/` on the desktop, `android/native/src/sys.rs` on Android) with the same function names. When a shared module needs a new system call, add it to both, with a no-op where a platform has nothing to do. Small shims (`android/native/src/routing_service.rs`, `gota.rs`, `vpngate.rs`) stand in for desktop modules that shared code names.
+Shared modules reach the system only through `crate::sys::...` and `crate::diagnostic`: each crate supplies its own `sys` (`core/src/sys/` on the desktop, `android/native/src/sys.rs` on Android) with the same function names. When a shared module needs a new system call, add it to both, with a no-op where a platform has nothing to do. Small shims (`android/native/src/routing_service.rs`, `gota.rs`, `control.rs`, and the `chrome_tls`, `layer` and `stealth` stubs in `lib.rs`) stand in for desktop modules that shared code names.
+
+### Adding a provider feature for both apps
+
+1. Write the provider's logic in `core/` as a function that returns data (a profile, a list, a JSON reply), and give a service-side request a handler in `core/src/service_api.rs` when the desktop reaches it through the service. Keep process, firewall and tunnel steps out of it: those go in `lib.rs` (desktop) and `android/native/src/controller.rs` (Android).
+2. Include the module in `android/native/src/lib.rs`. If it names a desktop-only module, add a small shim there rather than a `#[cfg]` in the shared file.
+3. Add the connect arm in `controller.rs` and the same action names the desktop UI sends, then the Kotlin screen. The Android job builds, tests and runs the APK on an emulator for every pull request, so a change in `core/` that breaks Android fails there.
 
 ## Rules of thumb
 
