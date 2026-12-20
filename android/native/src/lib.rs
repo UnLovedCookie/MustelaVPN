@@ -40,6 +40,19 @@
 #[allow(dead_code)]
 #[path = "../../../core/src/wireguard_profile.rs"] mod wireguard_profile;
 
+/// Windscribe's account calls go through a desktop entry layer (core's
+/// setup_route.rs); the app has no service or layers, so its own egress
+/// carries them and `run` just makes the exchange.
+mod setup_route {
+    pub(crate) struct Service;
+    impl Service { pub(crate) fn new() -> Self { Self } }
+    pub(crate) const PLAN: [(); 0] = [];
+    pub(crate) fn run<T>(
+        _: &mut Service, _: &[()], _: &str, _: impl FnOnce() -> Result<Vec<std::net::Ipv4Addr>, String>,
+        _: fn(&str) -> bool, mut exchange: impl FnMut() -> Result<T, String>,
+    ) -> Result<T, String> { exchange() }
+}
+
 // Android's own layers.
 /// The tunnel's device name for the shared code that asks (fastest.rs).
 pub(crate) const TUNNEL: &str = sys::TUNNEL_DEVICE;
