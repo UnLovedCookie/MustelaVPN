@@ -13,7 +13,6 @@ use std::time::Duration;
 
 pub(crate) const PROFILE_END: &str = "</mustela-profile>";
 pub(crate) const READY: &str = "/run/mustela-openvpn/core-ready";
-const PENDING: &str = "/run/mustela-openvpn/core-ready.tmp";
 const PROFILE_LIMIT: usize = 65_536;
 
 /// Called with the tunnel report once connected, or with null once disconnected.
@@ -55,10 +54,7 @@ unsafe extern "C" fn on_ready(context: *mut c_void, report: *const c_char) {
         return;
     }
     let report = unsafe { CStr::from_ptr(report) }.to_string_lossy();
-    let pending = crate::sys::path(PENDING);
-    let written = ready_file(&report).and_then(|text| {
-        std::fs::write(&pending, text).and_then(|()| std::fs::rename(&pending, &ready)).map_err(|error| error.to_string())
-    });
+    let written = ready_file(&report).and_then(|text| crate::atomic::write(&ready, text).map_err(|error| error.to_string()));
     if let Err(error) = written {
         eprintln!("OpenVPN 3: {error}");
         unsafe { (engine.stop)() };

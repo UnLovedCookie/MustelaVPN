@@ -1,4 +1,5 @@
 //! A control plane. Established system backends handle encryption and packets.
+mod atomic;
 mod attempt;
 mod control_http;
 mod dns_transport;
