@@ -39,7 +39,7 @@ pub(crate) fn read_service_data(request: &str) -> Result<String, String> {
 }
 
 pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
-    exchange(&format!("https {resource}"), true)
+    read_service_data(&format!("https {resource}"))
 }
 
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
