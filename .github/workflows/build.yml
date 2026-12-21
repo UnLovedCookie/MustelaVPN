@@ -19,8 +19,7 @@ concurrency:
 # overflowed the repository's 10 GB cache and pushed main's out.
 jobs:
   review:
-    needs: [linux, android-check, android, windows]
-    if: always() && github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       checks: read
@@ -35,23 +34,29 @@ jobs:
           python3 - <<'PY'
           import json, os, subprocess, re
           reports = []
-          repo = os.environ["GITHUB_REPOSITORY"]
-          def get(path):
-              return subprocess.check_output(["gh","api",f"repos/{repo}/{path}"])
-          jobs = json.loads(get("actions/runs/"+os.environ["GITHUB_RUN_ID"]+"/jobs"))["jobs"]
-          for job in jobs:
-              if job['status'] != 'completed' or job['name']=='publish-release': continue
-              name, num = job["name"], job["id"]
-              annotations = json.loads(get(f"check-runs/{num}/annotations"))
-              messages = [a['message'].splitlines()[0] for a in annotations if a['annotation_level'] in ('warning','failure')]
-              log = get(f"actions/jobs/{num}/logs").decode(errors='replace')
-              for line in log.splitlines():
+          for job, platform in [[156588581108,"android-check"],[156588581366,"windows"],[156588581470,"linux"],[156588581688,"android (x86_64)"],[156588582407,"android (arm64)"]]:
+              url = f"repos/{os.environ['GITHUB_REPOSITORY']}/check-runs/{job}/annotations?per_page=100"
+              items = json.loads(subprocess.check_output(["gh","api",url]))
+              reports.append(f"{platform} {len(items)} annotations")
+              for a in items:
+                  if a['annotation_level'] not in ('warning','failure'): continue
+                  title = re.sub(r'[^a-zA-Z0-9 .,/:_()-]', ' ', a['message'].splitlines()[0])[:145]
+                  label = f"{platform} {a['path']} {a['start_line']} {title}"
+                  if label not in reports: reports.append(label)
+          import zipfile, io
+          data = subprocess.check_output(["gh","api",f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/50744931343/logs"])
+          archive = zipfile.ZipFile(io.BytesIO(data))
+          seen = set()
+          for name in archive.namelist():
+              if "/" in name or "review" in name or "publish-release" in name: continue
+              for line in archive.read(name).decode(errors="replace").splitlines():
                   m = re.search(r'(?i)(?:^|\s|##\[)(?:warning(?: [A-Z]+[0-9]+)?[:\]]|error[:\]]|w: file:|deprecated gradle features|cmake warning).*',line)
-                  if m and "error: null" not in line: messages.append(m.group())
-              for msg in messages:
-                  short = re.sub(r'[^a-zA-Z0-9 .,:_()/-]', ' ',msg).strip()[:155]
-                  if name+" "+short not in reports: reports.append(name+" "+short)
-          reports.insert(0, f"{len(reports)} diagnostics")
+                  if not m or "error: null" in line: continue
+                  msg = re.sub(r'[^a-zA-Z0-9 .,:_()/-]', ' ',m.group()).strip()[:155]
+                  if msg in seen: continue
+                  seen.add(msg)
+                  reports.append(name[:28]+" "+msg)
+          reports.insert(0, f"{len(seen)} distinct diagnostics")
           with open(os.environ["GITHUB_OUTPUT"],"a") as out:
               print("reports="+json.dumps(reports[:24]),file=out)
           PY
