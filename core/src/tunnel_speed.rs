@@ -33,6 +33,25 @@ pub(crate) struct Link {
 pub(crate) struct Deliver(mpsc::Sender<Vec<u8>>);
 pub(crate) struct Collect { packets: async_mpsc::UnboundedReceiver<Vec<u8>> }
 
+impl Deliver {
+    /// Hands the stack a packet that came out of a tunnel; false once the stack is gone.
+    pub(crate) fn push(&self, packet: Vec<u8>) -> bool { self.0.send(packet).is_ok() }
+}
+impl Collect {
+    /// The next packet the stack sends into the tunnel.
+    pub(crate) async fn next(&mut self) -> Option<Vec<u8>> { self.packets.recv().await }
+}
+
+/// One burst at a time: tunnels share the network's one line, so overlapping bursts
+/// would each measure a share of it. Handshakes and setup still run in parallel.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The speed test server's IPv4 address, looked up with the system resolver.
+pub(crate) fn server() -> Option<Ipv4Addr> {
+    std::net::ToSocketAddrs::to_socket_addrs(&(HOST, 443)).ok()?
+        .find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None })
+}
+
 pub(crate) fn wire() -> (Link, Deliver, Collect) {
     let (deliver, from_tunnel) = mpsc::channel();
     let (to_tunnel, packets) = async_mpsc::unbounded_channel();
@@ -91,6 +110,7 @@ fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapse
 /// connection or TLS fails, or the burst moved too little to show a speed.
 /// `local` is the tunnel's address; `deadline` bounds setup and the burst.
 pub(crate) fn download(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline: Duration) -> Option<f64> {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     match run(link, local, server, burst, deadline) {
         Ok(mbps) => Some(mbps),
         Err(why) => { eprintln!("Mustela VPN speed test: {why}"); None }

@@ -137,6 +137,13 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
+                    if request.as_deref() == Some(crate::auto::MASQUE_REQUEST) {
+                        thread::spawn(move || {
+                            let reply = crate::masque_speed::service().map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
                     if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::windscribe::FASTEST)) {
                         let args = args.to_owned();
                         thread::spawn(move || {

@@ -16,15 +16,18 @@ use std::{net::SocketAddr, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, t
 /// How long the endpoints get to answer.
 const BUDGET: Duration = Duration::from_millis(900);
 /// The speed burst: how long it counts, and how long setup and the burst may take.
-const BURST: Duration = Duration::from_millis(700);
+const BURST: Duration = Duration::from_millis(400);
 const SPEED_BUDGET: Duration = Duration::from_millis(3000);
+const WAIT_FOR_BURSTS: Duration = Duration::from_secs(8);
+/// Proton's tunnels, over UDP or inside TLS, get a little longer to answer.
+const PROFILE_BUDGET: Duration = Duration::from_millis(1500);
 
 /// The service's answer to `crate::auto::HANDSHAKE_REQUEST`: the handshake time
 /// and port, and the download speed of a short burst through that same tunnel.
 pub(crate) fn service_warp() -> Result<String, String> {
     let Ok((profile, endpoint)) = crate::wireguard::pinned_profile(Provider::Warp, true) else { return Ok(none()) };
     let endpoints = crate::wireguard_profile::endpoints(Provider::Warp, endpoint);
-    Ok(match time(&profile, &endpoints, BUDGET, true) {
+    Ok(match time(&profile, &endpoints, BUDGET, true, false) {
         Some(found) => {
             let mut fields = vec![("ms", format!("{:.1}", found.handshake.as_secs_f64() * 1000.0)), ("port", found.endpoint.port().to_string())];
             if let Some(mbps) = found.mbps { fields.push(("mbps", format!("{mbps:.1}"))); }
@@ -36,19 +39,24 @@ pub(crate) fn service_warp() -> Result<String, String> {
 
 fn none() -> String { crate::object(&[("none", "true".into())]) }
 
-struct Found { endpoint: SocketAddr, handshake: Duration, mbps: Option<f64> }
+/// A completed handshake: how long it took and the burst's speed in Mbit/s, when one ran.
+pub(crate) struct Found { pub(crate) endpoint: SocketAddr, pub(crate) handshake: Duration, pub(crate) mbps: Option<f64> }
+
+/// A WireGuard `profile`'s handshake and speed burst, over UDP or, with `stealth`,
+/// inside Proton Stealth's TLS. None when nothing answered.
+pub(crate) fn profile(profile: &str, stealth: bool) -> Option<Found> {
+    let endpoint = crate::wireguard_profile::field(profile, "Endpoint")?.parse().ok()?;
+    time(profile, &[endpoint], PROFILE_BUDGET, true, stealth)
+}
 
 /// The fastest completed handshake of `profile`'s peer over any of `endpoints`
 /// within `budget`, and with `speed`, a short download through that tunnel.
-fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool) -> Option<Found> {
+fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, stealth: bool) -> Option<Found> {
     let key = crate::wireguard_profile::parse(profile, *endpoints.first()?).ok()?;
     let local = key.addresses.iter().find_map(|network| match network.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None });
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok()?;
     // The server's address, looked up beside the handshakes.
-    let server = Arc::new(Mutex::new(speed.then(|| std::thread::spawn(|| {
-        std::net::ToSocketAddrs::to_socket_addrs(&(crate::tunnel_speed::HOST, 443)).ok()?
-            .find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None })
-    }))));
+    let server = Arc::new(Mutex::new(speed.then(|| std::thread::spawn(crate::tunnel_speed::server))));
     let won = Arc::new(AtomicBool::new(false));
     let found = runtime.block_on(async {
         let mut probes = tokio::task::JoinSet::new();
@@ -57,7 +65,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool) 
             let (server, won) = (server.clone(), won.clone());
             probes.spawn(async move {
                 let (link, deliver, collect) = crate::tunnel_speed::wire();
-                let device = start(private, public, preshared, endpoint, true, deliver, collect).await?;
+                let device = start(private, public, preshared, endpoint, true, stealth, deliver, collect).await?;
                 let started = Instant::now();
                 device.force_handshake(&PublicKey::from(public)).await.ok()?;
                 let handshake = started.elapsed();
@@ -78,7 +86,8 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool) 
                 Some(Found { endpoint, handshake, mbps })
             });
         }
-        tokio::time::timeout(if speed { SPEED_BUDGET + budget } else { budget }, async {
+        // Bursts run one at a time, so a burst may wait for the others' before its own.
+        tokio::time::timeout(if speed { budget + WAIT_FOR_BURSTS } else { budget }, async {
             while let Some(done) = probes.join_next().await {
                 if let Ok(Some(found)) = done { return Some(found); }
             }
@@ -90,13 +99,14 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool) 
     found
 }
 
-async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool,
+async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
     deliver: crate::tunnel_speed::Deliver, collect: crate::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::stealth::Factory, crate::tunnel_speed::Deliver, crate::tunnel_speed::Collect)>> {
     // Without allowed IPs the device drops every packet to and from the peer.
     let mut peer = Peer::new(PublicKey::from(public)).with_endpoint(endpoint)
         .with_allowed_ips(["0.0.0.0/0".parse::<ipnetwork::IpNetwork>().ok()?]);
     if let Some(psk) = preshared { peer = peer.with_preshared_key(psk); }
-    let builder = build().with_udp(crate::stealth::Factory::Udp(crate::stealth::Udp::default()))
+    let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) } else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };
+    let builder = build().with_udp(outer)
         .with_ip_pair(deliver, collect).with_private_key(StaticSecret::from(private)).with_peer(peer);
     // The service's own mark (which needs root) keeps the probe off the VPN's routes
     // and past the kill switch.
@@ -121,7 +131,7 @@ mod tests {
 
     async fn handshake(private: [u8; 32], public: [u8; 32], endpoint: SocketAddr) -> Option<Duration> {
         let (_link, deliver, collect) = crate::tunnel_speed::wire();
-        let device = start(private, public, None, endpoint, false, deliver, collect).await?;
+        let device = start(private, public, None, endpoint, false, false, deliver, collect).await?;
         let started = Instant::now();
         device.force_handshake(&PublicKey::from(public)).await.ok()?;
         Some(started.elapsed())

@@ -48,16 +48,13 @@ const PROVIDERS: [&str; 4] = ["proton", "warp", "windscribe", "riseup"];
 /// the older name of that choice.
 const CHOICES: [&str; 6] = ["auto", "wireguard", "stealth", "masque", "udp", "tcp"];
 
-/// How long Automatic waits for every provider's server list and timing. A
-/// list already in memory answers at once and timing takes at most
-/// `fastest::BUDGET`; a provider still downloading its list after this is left
-/// out of this choice.
-const WAIT: Duration = Duration::from_secs(2);
-/// Once one provider has a timed offer, how much longer the others get. Each
-/// times its servers in parallel within `fastest::BUDGET`, and stops early
-/// once a fast one answered, so a provider still busy after this is one whose
-/// servers answer slowly.
-const GRACE: Duration = Duration::from_millis(450);
+/// How long Automatic waits for every provider's server list, timing and
+/// in-process speed burst. Bursts take turns (see `crate::tunnel_speed`), each
+/// about half a second with its setup, so four of them take a few seconds; a
+/// provider still busy after this is left out of this choice.
+const WAIT: Duration = Duration::from_secs(5);
+/// Once one provider has a timed offer, how much longer the others get.
+const GRACE: Duration = Duration::from_secs(4);
 /// How long a provider's offers that came in after a comparison had moved on
 /// stand in for it in the next one. A slow provider (VPN Gate's long list, far
 /// servers) keeps timing after `GRACE` and files its offers here, so the next
@@ -342,9 +339,14 @@ fn openvpn_offer(provider: &'static str, protocol: &'static str, best: Best, reg
 fn offers(provider: &'static str, protocols: &[&'static str], region: &str, probe: bool) -> Result<Vec<Offer>, String> {
     let mut out = Vec::new();
     match provider {
-        "proton" => if let Some(base) = proton(region, probe)? {
+        "proton" => if let Some((base, tunnels)) = proton(region, probe)? {
             for &protocol in protocols {
-                out.push(Offer { protocol, needs_udp: protocol == "wireguard", ..base.clone() });
+                let (shown, mbps) = match protocol { "wireguard" => (tunnels.wireguard, tunnels.wireguard.flatten()), _ => (tunnels.stealth, tunnels.stealth.flatten()) };
+                // A tunnel that came up shows UDP (or TLS) passes; WireGuard silent while
+                // Stealth answered shows UDP does not reach Proton here.
+                let udp_answer = match protocol { "wireguard" => if shown.is_some() { Some(true) } else { tunnels.stealth.map(|_| false) }, _ => None };
+                let detail = match (shown, mbps) { (Some(_), Some(mbps)) => format!("{}, {mbps:.0} Mbit/s", base.detail), _ => base.detail.clone() };
+                out.push(Offer { protocol, needs_udp: protocol == "wireguard" && shown.is_none(), udp_answer, mbps, detail, ..base.clone() });
             }
         },
         "windscribe" => if let Some(offer) = windscribe(region, probe)? { out.push(offer); },
@@ -361,7 +363,12 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
 
 /// Proton's offer, from the service, which holds the guest session. Both
 /// protocols run on the same server, timed on its Stealth port.
-fn proton(region: &str, probe: bool) -> Result<Option<Offer>, String> {
+/// What the in-process tunnels to Proton's chosen server showed: whether each protocol's
+/// handshake completed, and its burst speed.
+#[derive(Default)]
+struct Tunnels { wireguard: Option<Option<f64>>, stealth: Option<Option<f64>> }
+
+fn proton(region: &str, probe: bool) -> Result<Option<(Offer, Tunnels)>, String> {
     let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::proton::FASTEST, u8::from(probe)))?;
     let reply = crate::json::parse(&reply)?;
     if reply.get("none").is_some() { return Ok(None); }
@@ -370,10 +377,15 @@ fn proton(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     let country = reply.get("country").and_then(crate::json::Json::text).unwrap_or("").to_owned();
     if region != "auto" && !valid_region(&country) && country != "uk" { return Err("Proton named an invalid country.".into()); }
     let detail: String = reply.get("detail").and_then(crate::json::Json::text).unwrap_or("").chars().take(80).collect();
-    Ok(Some(Offer {
+    let number = |name| match reply.get(name) { Some(crate::json::Json::Number(n)) if n.is_finite() && *n > 0.0 => Some(*n), _ => None };
+    let tunnels = Tunnels {
+        wireguard: number("wireguard_ms").map(|_| number("wireguard_mbps")),
+        stealth: number("stealth_ms").map(|_| number("stealth_mbps")),
+    };
+    Ok(Some((Offer {
         provider: "proton", protocol: "stealth", region: if region == "auto" { "auto".into() } else { country },
         cost: cost.map(|cost| cost * weight("proton")), measured, needs_udp: false, udp_answer: None, mbps: None, detail,
-    }))
+    }, tunnels)))
 }
 
 /// Windscribe's WireGuard offer, from the service, which holds the account.
@@ -398,13 +410,14 @@ fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
 /// entries when no handshake could be timed; MASQUE by a QUIC packet to its
 /// endpoint. The QUIC answer is also what shows that UDP gets through to Cloudflare.
 fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
-    let (tcp, quic, handshake) = std::thread::scope(|scope| {
+    let (tcp, quic, handshake, masque) = std::thread::scope(|scope| {
+        let masque = scope.spawn(|| if probe && protocols.contains(&"masque") { service_speed(MASQUE_REQUEST) } else { None });
         let quic = scope.spawn(|| probe.then(|| udp_probe::quic(SocketAddr::from(WARP_MASQUE), fastest::BUDGET)));
         let handshake = scope.spawn(|| if probe && protocols.contains(&"wireguard") { warp_handshake() } else { None });
         let candidates: Vec<Candidate> = WARP_ENTRIES.iter()
             .map(|ip| Candidate::new(SocketAddr::from((*ip, 443)), "warp")).collect();
         let tcp = fastest::best(&candidates, probe).and_then(|best| best.time);
-        (tcp, quic.join().ok().flatten(), handshake.join().ok().flatten())
+        (tcp, quic.join().ok().flatten(), handshake.join().ok().flatten(), masque.join().ok().flatten())
     });
     let ms = |time: Duration| time.as_secs_f64() * 1000.0;
     protocols.iter().map(|&protocol| {
@@ -424,9 +437,9 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
             // Timing was possible and nothing answered: WARP is likely
             // blocked here, so it only wins when nothing else was timed.
             measured: time.is_some(), needs_udp: protocol == "wireguard" && !live, udp_answer,
-            mbps: if live { handshake.and_then(|(_, mbps)| mbps) } else { None },
-            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("anycast {} ms{}", time.as_millis(), match handshake.filter(|_| live) {
-                Some((handshake, mbps)) => format!(", handshake {} ms{}", handshake.as_millis(), mbps.map_or_else(String::new, |mbps| format!(", {mbps:.0} Mbit/s"))),
+            mbps: if live { handshake.and_then(|(_, mbps)| mbps) } else if protocol == "masque" { masque.and_then(|(_, mbps)| mbps) } else { None },
+            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("anycast {} ms{}", time.as_millis(), match handshake.filter(|_| live).or(masque.filter(|_| protocol == "masque")) {
+                Some((handshake, mbps)) => format!(", tunnel {} ms{}", handshake.as_millis(), mbps.map_or_else(String::new, |mbps| format!(", {mbps:.0} Mbit/s"))),
                 None => String::new(),
             })),
         }
@@ -440,8 +453,14 @@ pub(crate) const HANDSHAKE_REQUEST: &str = "wireguard-handshake warp";
 
 /// WARP's live WireGuard handshake time and a short download speed through it,
 /// asked of the service (it holds the key).
-fn warp_handshake() -> Option<(Duration, Option<f64>)> {
-    let reply = crate::json::parse(&crate::control::read_service_data(HANDSHAKE_REQUEST).ok()?).ok()?;
+fn warp_handshake() -> Option<(Duration, Option<f64>)> { service_speed(HANDSHAKE_REQUEST) }
+
+/// The service request for WARP MASQUE's open time and speed (see `crate::masque_speed`).
+pub(crate) const MASQUE_REQUEST: &str = "masque-speed";
+
+/// A tunnel's setup time and burst speed from a service request: `{"ms":..,"mbps":..}`.
+fn service_speed(request: &str) -> Option<(Duration, Option<f64>)> {
+    let reply = crate::json::parse(&crate::control::read_service_data(request).ok()?).ok()?;
     let number = |name| match reply.get(name) { Some(crate::json::Json::Number(n)) if n.is_finite() && *n > 0.0 => Some(*n), _ => None };
     Some((Duration::from_secs_f64(number("ms")? / 1000.0), number("mbps")))
 }
