@@ -51,15 +51,32 @@ const TURN_WAIT: Duration = Duration::from_millis(2500);
 const MIN_ATTEMPT: Duration = Duration::from_millis(400);
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The speed test servers in the order to ask them, looked up with the system resolver.
+/// The speed test servers in the order to ask them. Every tunnel's test asks at once, so a
+/// lookup is shared for a few seconds.
 pub(crate) fn servers() -> Vec<Target> {
-    [CLOUDFLARE, FALLBACK].into_iter().filter_map(|(host, path)| {
-        // The system resolver, or the setup resolver when a kill switch holds its traffic (Android's does).
-        let ip = std::net::ToSocketAddrs::to_socket_addrs(&(host, 443)).ok()
-            .and_then(|mut found| found.find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None }))
-            .or_else(|| crate::control_http::resolve_ipv4(host).ok()?.first().copied())?;
-        Some(Target { host, path, ip })
-    }).collect()
+    static FOUND: std::sync::Mutex<Option<(Instant, Vec<Target>)>> = std::sync::Mutex::new(None);
+    // Held through the lookup, so tests that start together wait for one answer.
+    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, servers)) = found.as_ref().filter(|(at, servers)| at.elapsed() < Duration::from_secs(30) && !servers.is_empty()) {
+        return servers.clone();
+    }
+    let servers: Vec<Target> = std::thread::scope(|scope| {
+        let lookups: Vec<_> = [CLOUDFLARE, FALLBACK].map(|(host, path)| scope.spawn(move || Some(Target { host, path, ip: lookup(host)? }))).into();
+        lookups.into_iter().filter_map(|lookup| lookup.join().ok().flatten()).collect()
+    });
+    *found = Some((Instant::now(), servers.clone()));
+    servers
+}
+
+/// A host's IPv4 address: by the setup resolver when a kill switch holds the system
+/// resolver's traffic (a lookup would hang for seconds), else by the system resolver.
+fn lookup(host: &str) -> Option<Ipv4Addr> {
+    if crate::kill_switch::armed() {
+        return crate::control_http::resolve_ipv4(host).ok()?.first().copied();
+    }
+    std::net::ToSocketAddrs::to_socket_addrs(&(host, 443)).ok()?
+        .find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None })
+        .or_else(|| crate::control_http::resolve_ipv4(host).ok()?.first().copied())
 }
 
 /// A speed test server: its name, the path of a big file and its address.

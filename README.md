@@ -70,13 +70,13 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), verify its SHA-256 checksums, and install nothing if they don't match. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
 
-To pick a version, use `... | sh -s -- --version v1.12.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.12.1'` first on Windows.
+To pick a version, use `... | sh -s -- --version v1.12.2` on Linux, or set `$env:MUSTELA_VERSION = 'v1.12.2'` first on Windows.
 
-**Android** (10 or later, arm64): download `MustelaVPN-v1.12.1-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
+**Android** (10 or later, arm64): download `MustelaVPN-v1.12.2-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
 
 <a href="obtainium://add/https://github.com/UnLovedCookie/MustelaVPN"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="54"></a>
 
-**Manual install:** download `MustelaVPN-v1.12.1-x86_64.AppImage` (Linux) or `MustelaVPN-v1.12.1-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
+**Manual install:** download `MustelaVPN-v1.12.2-x86_64.AppImage` (Linux) or `MustelaVPN-v1.12.2-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
 
 **Uninstall:**
 
