@@ -323,14 +323,6 @@ class MustelaVpnService : VpnService() {
     /** Runs on [worker]. */
     private fun connect(provider: String = settings.provider, options: String = settings.options()) {
         if (!settings.wanted) return
-        // WARP registers a device with Cloudflare: never without the terms
-        // accepted in the app, whatever started this connect (always-on too).
-        if (provider == "warp" && !settings.warpTermsAccepted) {
-            settings.wanted = false
-            main.post { notifyFailure(getString(R.string.warp_terms_needed)) }
-            stopTunnel()
-            return
-        }
         applySettings()
         // With the kill switch on, nothing leaves while the tunnel is set up;
         // setup requests use protected sockets (or Tor).

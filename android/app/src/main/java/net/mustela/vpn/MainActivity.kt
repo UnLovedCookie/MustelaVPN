@@ -343,10 +343,7 @@ class MainActivity : Activity() {
         providerCards.forEach { card ->
             card.setOnClickListener {
                 if (settings.provider == card.id) return@setOnClickListener
-                val choose = { settings.provider = card.id; hideNotice(); showProvider(); changed() }
-                // WARP is chosen only once Cloudflare's terms are accepted:
-                // Cancel keeps the provider that was chosen before.
-                if (card.id == "warp" && !settings.warpTermsAccepted) showWarpTerms { choose() } else choose()
+                settings.provider = card.id; hideNotice(); showProvider(); changed()
             }
         }
         cards(column, providerCards)
@@ -555,16 +552,11 @@ class MainActivity : Activity() {
 
     /**
      * What a connect with the chosen provider needs first, for the power
-     * button and for a reconnect after a change alike: Cloudflare's terms
-     * and a registered device for WARP, a saved profile for Proton.
+     * button and for a reconnect after a change alike: a registered device for WARP, a saved profile for Proton.
      * Runs [then] once those are in place.
      */
     private fun prepare(then: () -> Unit) {
         if (busy != null) return
-        if (settings.provider == "warp" && !settings.warpTermsAccepted) {
-            showWarpTerms { prepare(then) }
-            return
-        }
         if (settings.provider == "warp" && !settings.warpMasque && !profileSaved("warp")) {
             setBusy(R.string.warp_enrolling)
             background.execute {
@@ -583,16 +575,6 @@ class MainActivity : Activity() {
             return
         }
         then()
-    }
-
-    /** Cloudflare's terms for WARP; [accepted] runs only after Accept. */
-    private fun showWarpTerms(accepted: () -> Unit) {
-        AlertDialog.Builder(this)
-            .setTitle(R.string.warp_terms_title)
-            .setMessage(R.string.warp_terms)
-            .setPositiveButton(R.string.accept) { _, _ -> settings.warpTermsAccepted = true; accepted() }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
     }
 
     private var afterPermission: (() -> Unit)? = null
