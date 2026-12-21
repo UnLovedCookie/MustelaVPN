@@ -382,6 +382,9 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
             let message = active.message.clone();
             crate::log::info(&message);
             *lock(&ACTIVE) = Some(active);
+            if crate::kill_switch::armed() {
+                crate::log::info("VPN connected with kill switch enabled.");
+            }
             success(&message)
         }
         Err(error) => {

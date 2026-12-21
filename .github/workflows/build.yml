@@ -18,69 +18,6 @@ concurrency:
 # Rust caches are saved by main only. Pull requests read them: copies of their own
 # overflowed the repository's 10 GB cache and pushed main's out.
 jobs:
-  review:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-24.04
-    permissions:
-      checks: read
-      actions: read
-    outputs:
-      reports: ${{ steps.report.outputs.reports }}
-    steps:
-      - id: report
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          python3 - <<'PY'
-          import json, os, subprocess, re
-          reports = []
-          for job, platform in [[156588581108,"android-check"],[156588581366,"windows"],[156588581470,"linux"],[156588581688,"android (x86_64)"],[156588582407,"android (arm64)"]]:
-              url = f"repos/{os.environ['GITHUB_REPOSITORY']}/check-runs/{job}/annotations?per_page=100"
-              items = json.loads(subprocess.check_output(["gh","api",url]))
-              reports.append(f"{platform} {len(items)} annotations")
-              for a in items:
-                  if a['annotation_level'] != 'notice': continue
-                  title = re.sub(r'[^a-zA-Z0-9 .,/:_()-]', ' ', a['message'].splitlines()[0])[:145]
-                  label = f"{platform} {a['path']} {a['start_line']} {title}"
-                  if label not in reports: reports.append(label)
-          import zipfile, io
-          data = subprocess.check_output(["gh","api",f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/50744931343/logs"])
-          archive = zipfile.ZipFile(io.BytesIO(data))
-          seen = set()
-          for name in archive.namelist():
-              if "/" in name or "review" in name or "publish-release" in name: continue
-              lines = archive.read(name).decode(errors="replace").splitlines()
-              for ix,line in enumerate(lines):
-                  if line.strip().endswith('Warning:'):
-                      reports.append(name[:24]+" "+re.sub(r'[^a-zA-Z0-9 .,:_()/-]', ' ',lines[ix+1][28:])[:140])
-                  if 'cannnot unmap' in line: reports.append(name[:24]+" "+re.sub(r'[^a-zA-Z0-9 .,:_()/-]', ' ',lines[ix-1][28:])[:140])
-              if "x86_64" not in name: continue
-              tail = [l for l in lines if 'MustelaVPN:' in l and '##[' not in l and not re.search(r'(?i)token|hash|credential|key|session|secret|password',l)]
-              for line in tail[-18:]:
-                  msg = re.sub(r'[^a-zA-Z0-9 .,:_()/-]', ' ',line.split('MustelaVPN:')[-1]).strip()[:145]
-                  if msg not in seen:
-                      seen.add(msg)
-                      reports.append(str(len(reports))+' '+msg)
-              for line in []:
-                  m = re.search(r'(?i)(?:^|\s|##\[)(?:warning(?: [A-Z]+[0-9]+)?[:\]]|error[:\]]|w: file:|deprecated gradle features|cmake warning).*',line)
-                  if not m or "error: null" in line: continue
-                  msg = re.sub(r'[^a-zA-Z0-9 .,:_()/-]', ' ',m.group()).strip()[:155]
-                  if msg in seen: continue
-                  seen.add(msg)
-                  reports.append(name[:28]+" "+msg)
-          reports.insert(0, f"{len(seen)} distinct diagnostics")
-          with open(os.environ["GITHUB_OUTPUT"],"a") as out:
-              print("reports="+json.dumps(reports[:30]),file=out)
-          PY
-  diagnostics:
-    needs: review
-    runs-on: ubuntu-24.04
-    strategy:
-      matrix:
-        report: ${{ fromJSON(needs.review.outputs.reports) }}
-    name: ${{ matrix.report }}
-    steps:
-      - run: echo "Reviewed main CI annotation"
   linux:
     runs-on: ubuntu-24.04
     steps:
