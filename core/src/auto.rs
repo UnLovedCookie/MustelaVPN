@@ -412,8 +412,10 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
             // No QUIC answer: MASQUE is likely blocked here, so it only wins
             // when nothing else was timed.
             "masque" => (quic.flatten(), quic.map(|answer| answer.is_some()), false),
-            // A completed handshake is the proof that UDP works to WARP.
-            _ if handshake.is_some() => (handshake.map(|(time, _)| time), Some(true), true),
+            // A completed handshake is the proof that UDP works to WARP. Its cost stays the
+            // round trip, like the other protocols': a handshake also counts the server's
+            // crypto, which would count against WireGuard alone.
+            _ if handshake.is_some() => (tcp.or(handshake.map(|(time, _)| time)), Some(true), true),
             _ => (tcp, quic.map(|answer| answer.is_some()), false),
         };
         Offer {
@@ -423,8 +425,10 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
             // blocked here, so it only wins when nothing else was timed.
             measured: time.is_some(), needs_udp: protocol == "wireguard" && !live, udp_answer,
             mbps: if live { handshake.and_then(|(_, mbps)| mbps) } else { None },
-            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("{} {} ms{}", if live { "WireGuard handshake" } else { "anycast" }, time.as_millis(),
-                if live { handshake.and_then(|(_, mbps)| mbps).map_or_else(String::new, |mbps| format!(", {mbps:.0} Mbit/s")) } else { String::new() })),
+            detail: time.map_or_else(|| "anycast, not timed".into(), |time| format!("anycast {} ms{}", time.as_millis(), match handshake.filter(|_| live) {
+                Some((handshake, mbps)) => format!(", handshake {} ms{}", handshake.as_millis(), mbps.map_or_else(String::new, |mbps| format!(", {mbps:.0} Mbit/s"))),
+                None => String::new(),
+            })),
         }
     }).collect()
 }

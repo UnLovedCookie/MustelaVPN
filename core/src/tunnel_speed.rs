@@ -91,22 +91,29 @@ fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapse
 /// connection or TLS fails, or the burst moved too little to show a speed.
 /// `local` is the tunnel's address; `deadline` bounds setup and the burst.
 pub(crate) fn download(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline: Duration) -> Option<f64> {
+    match run(link, local, server, burst, deadline) {
+        Ok(mbps) => Some(mbps),
+        Err(why) => { eprintln!("Mustela VPN speed test: {why}"); None }
+    }
+}
+
+fn run(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline: Duration) -> Result<f64, &'static str> {
     let start = Instant::now();
     let mut port = Port { incoming: VecDeque::new(), out: link.to_tunnel };
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
     let [a, b, c, d] = local.octets();
     iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::new(IpAddress::v4(a, b, c, d), 32)); });
     // A gateway is not resolved on an IP medium, any address does.
-    iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(a, b, c, d)).ok()?;
+    iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(a, b, c, d)).map_err(|_| "no route")?;
     let mut sockets = SocketSet::new(Vec::new());
     let handle = sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0; BUFFER]), tcp::SocketBuffer::new(vec![0; BUFFER / 4])));
     let mut port_number = [0u8; 2];
-    crate::sys::random(&mut port_number).ok()?;
+    crate::sys::random(&mut port_number).map_err(|_| "no random")?;
     let local_port = 49152 + u16::from_le_bytes(port_number) % 16000;
     let [a, b, c, d] = server.octets();
-    sockets.get_mut::<tcp::Socket>(handle).connect(iface.context(), IpEndpoint::new(IpAddress::v4(a, b, c, d), 443), local_port).ok()?;
+    sockets.get_mut::<tcp::Socket>(handle).connect(iface.context(), IpEndpoint::new(IpAddress::v4(a, b, c, d), 443), local_port).map_err(|_| "connect refused by the stack")?;
 
-    let mut tls = rustls::ClientConnection::new(tls_config(), rustls::pki_types::ServerName::try_from(HOST).ok()?).ok()?;
+    let mut tls = rustls::ClientConnection::new(tls_config(), rustls::pki_types::ServerName::try_from(HOST).map_err(|_| "bad host")?).map_err(|_| "TLS setup")?;
     let mut sent_request = false;
     let (mut body_start, mut body_bytes, mut header) = (None::<Instant>, 0u64, Vec::new());
     let mut buffer = vec![0u8; 16 * 1024];
@@ -114,22 +121,22 @@ pub(crate) fn download(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Dur
         while let Ok(packet) = link.from_tunnel.try_recv() { port.incoming.push_back(packet); }
         iface.poll(stack_time(start), &mut port, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
-        if !socket.is_active() && start.elapsed() > Duration::from_millis(50) { return None; }
+        if !socket.is_active() && start.elapsed() > Duration::from_millis(50) { return Err("TCP connection failed"); }
         if socket.may_recv() && socket.can_recv() {
             // Ciphertext from the socket into rustls, plaintext out of it.
-            let Ok(read) = socket.recv_slice(&mut buffer) else { return None };
+            let Ok(read) = socket.recv_slice(&mut buffer) else { return Err("TCP read failed") };
             let mut cursor = &buffer[..read];
-            while !cursor.is_empty() { tls.read_tls(&mut cursor).ok()?; }
-            tls.process_new_packets().ok()?;
+            while !cursor.is_empty() { tls.read_tls(&mut cursor).map_err(|_| "TLS read")?; }
+            tls.process_new_packets().map_err(|_| "TLS handshake failed")?;
             loop {
                 match tls.reader().read(&mut buffer) {
-                    Ok(0) => return finish(body_start, body_bytes),
+                    Ok(0) => return finish(body_start, body_bytes, "the download ended early"),
                     Ok(got) if body_start.is_some() => body_bytes += got as u64,
                     Ok(got) => {
                         // Skip the response header, counting from the body.
                         header.extend_from_slice(&buffer[..got]);
                         if let Some(end) = header.windows(4).position(|w| w == b"\r\n\r\n") {
-                            if !header.starts_with(b"HTTP/1.1 200") && !header.starts_with(b"HTTP/2 200") { return None; }
+                            if !header.starts_with(b"HTTP/1.1 200") && !header.starts_with(b"HTTP/2 200") { return Err("the speed test server refused"); }
                             body_start = Some(Instant::now());
                             body_bytes = (header.len() - end - 4) as u64;
                         }
@@ -140,25 +147,30 @@ pub(crate) fn download(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Dur
         }
         if !tls.is_handshaking() && !sent_request {
             let request = format!("GET /__down?bytes={ASK_BYTES} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
-            tls.writer().write_all(request.as_bytes()).ok()?;
+            tls.writer().write_all(request.as_bytes()).map_err(|_| "request")?;
             sent_request = true;
         }
         while tls.wants_write() && socket.can_send() {
             let mut out = Vec::new();
-            tls.write_tls(&mut out).ok()?;
-            if socket.send_slice(&out).ok()? < out.len() { return None; }
+            tls.write_tls(&mut out).map_err(|_| "TLS write")?;
+            if socket.send_slice(&out).map_err(|_| "TCP write")? < out.len() { return Err("TCP write was short"); }
         }
-        if body_start.is_some_and(|began| began.elapsed() >= burst) { return finish(body_start, body_bytes); }
+        if body_start.is_some_and(|began| began.elapsed() >= burst) { return finish(body_start, body_bytes, "too little arrived"); }
         // Sleep until the stack wants to run or a packet arrives.
         let wait = iface.poll_delay(stack_time(start), &sockets).map_or(Duration::from_millis(5), |delay| Duration::from_micros(delay.total_micros()));
-        if let Ok(packet) = link.from_tunnel.recv_timeout(wait.min(Duration::from_millis(5))) { port.incoming.push_back(packet); }
+        match link.from_tunnel.recv_timeout(wait.min(Duration::from_millis(5))) {
+            Ok(packet) => port.incoming.push_back(packet),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            // The tunnel was dropped: stop, do not spin until the deadline.
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the tunnel closed"),
+        }
     }
-    finish(body_start, body_bytes)
+    finish(body_start, body_bytes, "timed out before the download began")
 }
 
-fn finish(began: Option<Instant>, bytes: u64) -> Option<f64> {
-    let seconds = began?.elapsed().as_secs_f64();
-    (bytes >= MIN_BYTES && seconds > 0.05).then(|| bytes as f64 * 8.0 / seconds / 1_000_000.0)
+fn finish(began: Option<Instant>, bytes: u64, why: &'static str) -> Result<f64, &'static str> {
+    let seconds = began.ok_or(why)?.elapsed().as_secs_f64();
+    if bytes >= MIN_BYTES && seconds > 0.05 { Ok(bytes as f64 * 8.0 / seconds / 1_000_000.0) } else { Err(why) }
 }
 
 fn tls_config() -> Arc<rustls::ClientConfig> {
@@ -185,10 +197,10 @@ mod tests {
 
     #[test]
     fn speed_needs_enough_bytes_and_time() {
-        assert!(finish(None, 1_000_000).is_none());
+        assert!(finish(None, 1_000_000, "x").is_err());
         let began = Instant::now() - Duration::from_secs(1);
-        assert!(finish(Some(began), 10_000).is_none());
-        let mbps = finish(Some(began), 12_500_000).unwrap();
+        assert!(finish(Some(began), 10_000, "x").is_err());
+        let mbps = finish(Some(began), 12_500_000, "x").unwrap();
         assert!((mbps - 100.0).abs() < 5.0);
     }
 }

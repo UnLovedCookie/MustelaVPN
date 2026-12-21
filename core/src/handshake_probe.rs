@@ -61,9 +61,11 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool) 
                 let started = Instant::now();
                 device.force_handshake(&PublicKey::from(public)).await.ok()?;
                 let handshake = started.elapsed();
-                // Only the first tunnel up gets the burst, so ports do not share the line.
-                let mbps = match (local, won.swap(true, Ordering::SeqCst)) {
-                    (Some(local), false) if speed => {
+                // Only the first tunnel up reports, and gets the burst, so the other
+                // ports neither share the line nor answer first without a speed.
+                if won.swap(true, Ordering::SeqCst) { return None; }
+                let mbps = match local {
+                    Some(local) if speed => {
                         let lookup = server.lock().ok()?.take();
                         tokio::task::spawn_blocking(move || {
                             let server = lookup?.join().ok().flatten()?;
@@ -90,7 +92,9 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool) 
 
 async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool,
     deliver: crate::tunnel_speed::Deliver, collect: crate::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::stealth::Factory, crate::tunnel_speed::Deliver, crate::tunnel_speed::Collect)>> {
-    let mut peer = Peer::new(PublicKey::from(public)).with_endpoint(endpoint);
+    // Without allowed IPs the device drops every packet to and from the peer.
+    let mut peer = Peer::new(PublicKey::from(public)).with_endpoint(endpoint)
+        .with_allowed_ips(["0.0.0.0/0".parse::<ipnetwork::IpNetwork>().ok()?]);
     if let Some(psk) = preshared { peer = peer.with_preshared_key(psk); }
     let builder = build().with_udp(crate::stealth::Factory::Udp(crate::stealth::Udp::default()))
         .with_ip_pair(deliver, collect).with_private_key(StaticSecret::from(private)).with_peer(peer);
