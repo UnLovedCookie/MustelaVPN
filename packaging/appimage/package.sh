@@ -59,7 +59,6 @@ mv -- "$service_layout/dns-routing-install.sh" "$service_layout/install-service"
 install -m 0644 packaging/mustela.service "$service_layout/"
 ldd "$service_layout/mustela-service" > "$tools/service-libraries"
 copy_dependencies "$tools/service-libraries" "$service_layout/lib"
-test "$("$service_layout/mustela-service" --version)" = "$version"
 
 mkdir -p dist
 image=MustelaVPN-v$version-x86_64.AppImage
@@ -81,6 +80,9 @@ if [ -n "${CI-}" ] && [ ! -s "dist/$image.zsync" ]; then
     exit 1
 fi
 (cd dist && sha256sum "$image" > "$image.sha256" && sha256sum "$service" > "$service.sha256")
+# CI only builds artifacts. Keep the manual packaging checks available locally.
+if [ "${1-}" = --package-only ]; then exit 0; fi
+test "$("$service_layout/mustela-service" --version)" = "$version"
 "dist/$image" --smoke-test
 "dist/$image" --uninstall --audit
 # Exercise the installed service execution mode without changing the runner's network.
