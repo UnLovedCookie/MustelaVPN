@@ -35,6 +35,8 @@ fn firewall_update() -> std::sync::MutexGuard<'static, Openings> {
     FIREWALL_UPDATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether the kill switch stops the timing probes (`fastest`) from reaching servers.
+pub(crate) fn probes_blocked() -> bool { armed() }
 pub(crate) fn armed() -> bool { crate::sys::path(ARMED).exists() }
 pub(crate) fn offline_armed() -> bool { fs::read_to_string(crate::sys::path(ARMED)).as_deref().ok() == Some("offline") }
 
