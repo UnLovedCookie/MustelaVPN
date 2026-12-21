@@ -192,7 +192,11 @@ impl Body {
                     // Skip the response header, counting from the body.
                     self.header.extend_from_slice(&plain[..got]);
                     if let Some(end) = self.header.windows(4).position(|w| w == b"\r\n\r\n") {
-                        if !self.header.starts_with(b"HTTP/1.1 200") && !self.header.starts_with(b"HTTP/2 200") { return Err("the speed test server refused"); }
+                        if !self.header.starts_with(b"HTTP/1.1 200") && !self.header.starts_with(b"HTTP/2 200") {
+                            let line = self.header.split(|byte| *byte == b'\r').next().unwrap_or_default();
+                            eprintln!("Mustela VPN speed test: the server answered {:?}", String::from_utf8_lossy(&line[..line.len().min(40)]));
+                            return Err("the speed test server refused");
+                        }
                         self.began = Some(Instant::now());
                         self.bytes = (self.header.len() - end - 4) as u64;
                     }

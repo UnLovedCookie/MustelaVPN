@@ -627,7 +627,10 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     // Data use and the list come from the last connect or page visit; without
     // them, fetch both in the background for the next comparison.
     let (Some(status), Some(list)) = (cached_status(), cached_list()) else { warm(account); return none() };
-    if blocked(&status).is_some() && !due(&account, &status, now()?) { return none(); }
+    if let (Some(reason), false) = (blocked(&status), due(&account, &status, now()?)) {
+        eprintln!("Mustela VPN Windscribe: left out of Automatic: {reason}");
+        return none();
+    }
     let servers = candidates(&list, region);
     let Some(best) = crate::fastest::best(&timing(&servers), probe) else { return none() };
     let server = &servers[best.index];
