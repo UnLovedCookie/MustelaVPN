@@ -8,7 +8,7 @@
 //! once and the first handshake wins, so WARP's ports that a network drops
 //! cost nothing.
 use crate::wireguard::Provider;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 use crate::gota::MARK;
 use gotatun::{device::{build, Peer}, x25519::{PublicKey, StaticSecret}};
 use std::{net::SocketAddr, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
@@ -166,9 +166,9 @@ async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>,
         .with_ip_pair(deliver, collect).with_private_key(StaticSecret::from(private)).with_peer(peer);
     // The service's own mark (which needs root) keeps the probe off the VPN's routes
     // and past the kill switch. Android has no marks: its socket factory protects the socket.
-    #[cfg(unix)]
-    let builder = if marked && !cfg!(target_os = "android") { builder.with_fwmark(MARK.parse().ok()?) } else { builder };
-    #[cfg(not(unix))]
+    #[cfg(all(unix, not(target_os = "android")))]
+    let builder = if marked { builder.with_fwmark(MARK.parse().ok()?) } else { builder };
+    #[cfg(not(all(unix, not(target_os = "android"))))]
     let _ = marked;
     builder.build().await.ok()
 }
