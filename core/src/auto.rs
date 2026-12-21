@@ -176,11 +176,12 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
     // OpenVPN cannot run in process, so Riseup is speed-tested last through a real
     // system tunnel, which `tunnel_speed` brings up and takes down again.
     if probe {
+        let riseup_start = Instant::now();
         if let Some(offer) = offers.iter_mut().filter(|offer| offer.provider == "riseup" && offer.measured).min_by_key(|offer| offer.protocol != "udp") {
             offer.mbps = tunnel_speed(&offer.region, offer.protocol);
             if let Some(mbps) = offer.mbps { offer.detail.push_str(&format!(", {mbps:.0} Mbit/s")); }
         }
-        crate::timing("Automatic Riseup tunnel speed", start);
+        crate::timing("Automatic Riseup tunnel speed", riseup_start);
     }
     settle(&mut offers);
     let choice = match choose(&offers) {

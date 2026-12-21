@@ -19,7 +19,7 @@ pub(crate) fn service() -> Result<String, String> {
     let Ok(identity) = Identity::load() else { return Ok(none()) };
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().map_err(|error| error.to_string())?;
     let found = runtime.block_on(async { tokio::time::timeout(TOTAL, run(&identity)).await.ok().flatten() });
-    runtime.shutdown_background();
+    runtime.shutdown_timeout(Duration::from_millis(300));
     Ok(match found {
         Some((open, mbps)) => {
             let mut fields = vec![("ms", format!("{:.1}", open.as_secs_f64() * 1000.0))];

@@ -14,7 +14,7 @@ const MIN_BYTES: f64 = 50_000.0;
 /// cannot connect or nothing came through. Never with a VPN up or a kill switch on.
 pub(crate) fn download(region: &str, protocol: &str) -> Option<f64> {
     if crate::sys::interface_exists(crate::TUNNEL) || crate::kill_switch::armed() { return None; }
-    crate::change(&System, true, "riseup", &format!("{region}/{protocol}/")).ok()?;
+    crate::change(&System, true, "riseup", &format!("{region}/{protocol}")).ok()?;
     let mbps = burst(&System);
     if let Err(error) = crate::change(&System, false, "riseup", "") {
         crate::diagnostic("WARN", &format!("Riseup speed test could not disconnect: {error}"));

@@ -135,34 +135,23 @@ fn run(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline:
 
     let mut tls = rustls::ClientConnection::new(tls_config(), rustls::pki_types::ServerName::try_from(HOST).map_err(|_| "bad host")?).map_err(|_| "TLS setup")?;
     let mut sent_request = false;
-    let (mut body_start, mut body_bytes, mut header) = (None::<Instant>, 0u64, Vec::new());
+    let mut body = Body::default();
     let mut buffer = vec![0u8; 16 * 1024];
+    let mut plain = vec![0u8; 16 * 1024];
     while start.elapsed() < deadline {
         while let Ok(packet) = link.from_tunnel.try_recv() { port.incoming.push_back(packet); }
         iface.poll(stack_time(start), &mut port, &mut sockets);
         let socket = sockets.get_mut::<tcp::Socket>(handle);
         if !socket.is_active() && start.elapsed() > Duration::from_millis(50) { return Err("TCP connection failed"); }
         if socket.may_recv() && socket.can_recv() {
-            // Ciphertext from the socket into rustls, plaintext out of it.
+            // Ciphertext from the socket into rustls, plaintext out of it. rustls holds only
+            // so much unprocessed, so each piece is processed and drained before the next.
             let Ok(read) = socket.recv_slice(&mut buffer) else { return Err("TCP read failed") };
             let mut cursor = &buffer[..read];
-            while !cursor.is_empty() { tls.read_tls(&mut cursor).map_err(|_| "TLS read")?; }
-            tls.process_new_packets().map_err(|_| "TLS handshake failed")?;
-            loop {
-                match tls.reader().read(&mut buffer) {
-                    Ok(0) => return finish(body_start, body_bytes, "the download ended early"),
-                    Ok(got) if body_start.is_some() => body_bytes += got as u64,
-                    Ok(got) => {
-                        // Skip the response header, counting from the body.
-                        header.extend_from_slice(&buffer[..got]);
-                        if let Some(end) = header.windows(4).position(|w| w == b"\r\n\r\n") {
-                            if !header.starts_with(b"HTTP/1.1 200") && !header.starts_with(b"HTTP/2 200") { return Err("the speed test server refused"); }
-                            body_start = Some(Instant::now());
-                            body_bytes = (header.len() - end - 4) as u64;
-                        }
-                    }
-                    Err(_) => break,
-                }
+            while !cursor.is_empty() {
+                tls.read_tls(&mut cursor).map_err(|_| "TLS read")?;
+                tls.process_new_packets().map_err(|_| "TLS handshake failed")?;
+                if body.drain(&mut tls, &mut plain)? { return finish(body.began, body.bytes, "the download ended early"); }
             }
         }
         if !tls.is_handshaking() && !sent_request {
@@ -175,7 +164,7 @@ fn run(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline:
             tls.write_tls(&mut out).map_err(|_| "TLS write")?;
             if socket.send_slice(&out).map_err(|_| "TCP write")? < out.len() { return Err("TCP write was short"); }
         }
-        if body_start.is_some_and(|began| began.elapsed() >= burst) { return finish(body_start, body_bytes, "too little arrived"); }
+        if body.began.is_some_and(|began| began.elapsed() >= burst) { return finish(body.began, body.bytes, "too little arrived"); }
         // Sleep until the stack wants to run or a packet arrives.
         let wait = iface.poll_delay(stack_time(start), &sockets).map_or(Duration::from_millis(5), |delay| Duration::from_micros(delay.total_micros()));
         match link.from_tunnel.recv_timeout(wait.min(Duration::from_millis(5))) {
@@ -185,7 +174,33 @@ fn run(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline:
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the tunnel closed"),
         }
     }
-    finish(body_start, body_bytes, "timed out before the download began")
+    finish(body.began, body.bytes, "timed out before the download began")
+}
+
+/// The response so far: the body's first byte time and size, after the header.
+#[derive(Default)]
+struct Body { began: Option<Instant>, bytes: u64, header: Vec<u8> }
+
+impl Body {
+    /// Reads what rustls has decrypted. Ok(true) when the server ended the response.
+    fn drain(&mut self, tls: &mut rustls::ClientConnection, plain: &mut [u8]) -> Result<bool, &'static str> {
+        loop {
+            match tls.reader().read(plain) {
+                Ok(0) => return Ok(true),
+                Ok(got) if self.began.is_some() => self.bytes += got as u64,
+                Ok(got) => {
+                    // Skip the response header, counting from the body.
+                    self.header.extend_from_slice(&plain[..got]);
+                    if let Some(end) = self.header.windows(4).position(|w| w == b"\r\n\r\n") {
+                        if !self.header.starts_with(b"HTTP/1.1 200") && !self.header.starts_with(b"HTTP/2 200") { return Err("the speed test server refused"); }
+                        self.began = Some(Instant::now());
+                        self.bytes = (self.header.len() - end - 4) as u64;
+                    }
+                }
+                Err(_) => return Ok(false),
+            }
+        }
+    }
 }
 
 fn finish(began: Option<Instant>, bytes: u64, why: &'static str) -> Result<f64, &'static str> {

@@ -20,7 +20,7 @@ const BURST: Duration = Duration::from_millis(400);
 const SPEED_BUDGET: Duration = Duration::from_millis(3000);
 const WAIT_FOR_BURSTS: Duration = Duration::from_secs(8);
 /// Proton's tunnels, over UDP or inside TLS, get a little longer to answer.
-const PROFILE_BUDGET: Duration = Duration::from_millis(1500);
+const PROFILE_BUDGET: Duration = Duration::from_millis(1000);
 
 /// The service's answer to `crate::auto::HANDSHAKE_REQUEST`: the handshake time
 /// and port, and the download speed of a short burst through that same tunnel.
@@ -58,44 +58,62 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
     // The server's address, looked up beside the handshakes.
     let server = Arc::new(Mutex::new(speed.then(|| std::thread::spawn(crate::tunnel_speed::server))));
     let won = Arc::new(AtomicBool::new(false));
+    let cancel = tokio_util::sync::CancellationToken::new();
     let found = runtime.block_on(async {
         let mut probes = tokio::task::JoinSet::new();
         for &endpoint in endpoints {
             let (private, public, preshared) = (key.private_key, key.public_key, key.preshared_key);
-            let (server, won) = (server.clone(), won.clone());
+            let (server, won, cancel) = (server.clone(), won.clone(), cancel.clone());
             probes.spawn(async move {
                 let (link, deliver, collect) = crate::tunnel_speed::wire();
                 let device = start(private, public, preshared, endpoint, true, stealth, deliver, collect).await?;
                 let started = Instant::now();
-                device.force_handshake(&PublicKey::from(public)).await.ok()?;
+                let peer = PublicKey::from(public);
+                // Each endpoint gives up after `budget`, and all stop once one has won.
+                let answered = tokio::select! {
+                    done = tokio::time::timeout(budget, device.force_handshake(&peer)) => done.is_ok_and(|done| done.is_ok()),
+                    () = cancel.cancelled() => false,
+                };
                 let handshake = started.elapsed();
                 // Only the first tunnel up reports, and gets the burst, so the other
                 // ports neither share the line nor answer first without a speed.
-                if won.swap(true, Ordering::SeqCst) { return None; }
-                let mbps = match local {
-                    Some(local) if speed => {
-                        let lookup = server.lock().ok()?.take();
-                        tokio::task::spawn_blocking(move || {
-                            let server = lookup?.join().ok().flatten()?;
-                            crate::tunnel_speed::download(link, local, server, BURST, SPEED_BUDGET)
-                        }).await.ok().flatten()
-                    }
-                    _ => None,
-                };
-                drop(device);
-                Some(Found { endpoint, handshake, mbps })
+                let found = if answered && !won.swap(true, Ordering::SeqCst) {
+                    cancel.cancel();
+                    let mbps = match local {
+                        Some(local) if speed => {
+                            let lookup = server.lock().ok().and_then(|mut lookup| lookup.take());
+                            tokio::task::spawn_blocking(move || {
+                                let server = lookup?.join().ok().flatten()?;
+                                crate::tunnel_speed::download(link, local, server, BURST, SPEED_BUDGET)
+                            }).await.ok().flatten()
+                        }
+                        _ => None,
+                    };
+                    Some(Found { endpoint, handshake, mbps })
+                } else { None };
+                // Stop the device properly: dropped on a runtime that is going away it
+                // would never free its buffers.
+                device.stop().await;
+                found
             });
         }
         // Bursts run one at a time, so a burst may wait for the others' before its own.
-        tokio::time::timeout(if speed { budget + WAIT_FOR_BURSTS } else { budget }, async {
-            while let Some(done) = probes.join_next().await {
-                if let Ok(Some(found)) = done { return Some(found); }
+        let limit = tokio::time::sleep(budget + if speed { WAIT_FOR_BURSTS } else { Duration::ZERO });
+        tokio::pin!(limit);
+        let mut found = None;
+        loop {
+            tokio::select! {
+                done = probes.join_next() => match done {
+                    Some(Ok(Some(winner))) => found = Some(winner),
+                    Some(_) => {}
+                    None => break,
+                },
+                () = &mut limit => { cancel.cancel(); probes.abort_all(); break; }
             }
-            None
-        }).await.ok().flatten()
+        }
+        found
     });
-    // Dropping the devices stops them; do not wait for the losers.
-    runtime.shutdown_background();
+    runtime.shutdown_timeout(Duration::from_millis(300));
     found
 }
 
