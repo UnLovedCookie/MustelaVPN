@@ -105,7 +105,7 @@ Shared modules reach the system only through `crate::sys::...` and `crate::diagn
 - Platform differences belong in `core/src/sys/`. Shared modules call `crate::sys::...` and stay free of `#[cfg]` where possible.
 - The service trusts nothing from the desktop: every request is parsed and validated in `control.rs`, `kill_switch.rs` or the module it is handed to.
 - CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
-- Releases come from `main`. CI publishes the AppImage, the service tarball and the Windows installer together. The `android` job builds the APK as an artifact.
+- Releases come from `main`. CI publishes the AppImage, the service tarball, the Windows installer and the arm64 APK together.
 - A change to a shared core module affects the Android app too: run `cargo test --manifest-path android/native/Cargo.toml` as well.
 - Before copying logic into `android/native`, check whether it can move into a shared module instead. Keep only what differs on a phone in `android/native/src/`.
 

@@ -8,8 +8,8 @@ Details moved out of the README. Quick install commands are in the [README](../R
 Download the prebuilt x86-64 AppImage from [GitHub Releases](https://github.com/UnLovedCookie/MustelaVPN/releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.10.0-x86_64.AppImage
-./MustelaVPN-v1.10.0-x86_64.AppImage
+chmod +x MustelaVPN-v1.10.1-x86_64.AppImage
+./MustelaVPN-v1.10.1-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
@@ -57,7 +57,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.2
 
 Android 10 or later. The Android app supports **Automatic** (the desktop's provider comparison), **Riseup** (OpenVPN UDP or TCP), **VPN Gate**, **Cloudflare WARP** over WireGuard or MASQUE, **Proton VPN** (signs in as a guest; WireGuard or Stealth) and **Windscribe** (a hashed account, with its captcha), with the desktop's encrypted DNS choices (Automatic DNS by default, or Quad9, AdGuard, Control D or Cloudflare with their filtering configurations, over Automatic, DoH3 or DoQ), the kill switch, **Auto connect**, **Start at login** and **Use Tor in app**. It uses the same Rust and OpenVPN 3 code as the desktop, inside Android's VPN service. Layered connections (Route through) are desktop-only for now.
 
-Install the APK from the `android` build jobs: `MustelaVPN-android-arm64.apk` (artifact `android-apk-arm64`) for phones, `MustelaVPN-android-x86_64.apk` (artifact `android-apk-x86_64`) for x86_64 emulators. Without a release key, CI signs it with a debug key that it keeps between runs, so test builds install over each other. To sign with your own key, set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` for a local build, or add the keystore as base64 in the `MUSTELA_KEYSTORE_BASE64` repository secret, with the other three as secrets, for CI. Keep that key: Android only installs updates signed with the same key.
+Each release carries `MustelaVPN-<version>-android-arm64.apk` for phones, and Obtainium can install and update it from the repository. CI also builds `MustelaVPN-android-x86_64.apk` for emulators (artifact `android-apk-x86_64`). Without a release key, CI signs it with a debug key that it keeps between runs, so test builds install over each other. To sign with your own key, set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` for a local build, or add the keystore as base64 in the `MUSTELA_KEYSTORE_BASE64` repository secret, with the other three as secrets, for CI. Keep that key: Android only installs updates signed with the same key.
 
 How the Android app maps the desktop design:
 
