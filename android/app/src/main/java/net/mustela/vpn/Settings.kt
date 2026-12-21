@@ -117,9 +117,6 @@ class Settings(context: Context) {
     var protonChoice: String
         get() = prefs.getString("protonChoice", "auto")!!.takeIf { it in PROTON_PROTOCOLS } ?: "auto"
         set(value) = prefs.edit().putString("protonChoice", value).apply()
-    var warpTermsAccepted: Boolean
-        get() = prefs.getBoolean("warpTerms", false)
-        set(value) = prefs.edit().putBoolean("warpTerms", value).apply()
     /** Connect whenever the app starts and whenever an internet connection comes up. */
     var autoConnect: Boolean
         get() = prefs.getBoolean("autoConnect", false)

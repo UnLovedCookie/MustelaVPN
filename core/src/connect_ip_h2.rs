@@ -26,8 +26,9 @@ const QUEUE: usize = 1024;
 const BATCH: usize = 64 * 1024;
 /// HTTP/2 PING keeps the connection alive and proves it still answers. A
 /// TCP connection on a network that went away only fails after minutes.
-const PING_EVERY: Duration = Duration::from_secs(5);
-const PONG_WAIT: Duration = Duration::from_secs(5);
+/// Longer on Android, where each ping wakes the radio (see `connect_ip::KEEP_ALIVE`).
+const PING_EVERY: Duration = Duration::from_secs(if cfg!(target_os = "android") { 25 } else { 5 });
+const PONG_WAIT: Duration = Duration::from_secs(if cfg!(target_os = "android") { 10 } else { 5 });
 const CLOSED: &str = "WARP closed the HTTP/2 tunnel";
 const TLS_FAILED: &str = "WARP HTTP/2 TLS handshake failed";
 /// TCP connections to try. Not every server behind WARP's TCP address does

@@ -49,9 +49,11 @@ file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_SOURCE_DIR}/service/src/*.rs")
 # OpenVPN 3 needs AWS-LC's include directories before it can compile: build the
 # core first (its build.rs writes them), the rest of the workspace afterwards.
+# `--workspace --lib` picks the same dependency features as the second build, so
+# nothing compiles twice.
 add_custom_command(
     OUTPUT "${AWSLC_FLAGS_FILE}"
-    COMMAND ${CARGO_ENV} "${CARGO_EXECUTABLE}" build ${CARGO_ARGS} -p mustela-core
+    COMMAND ${CARGO_ENV} "${CARGO_EXECUTABLE}" build ${CARGO_ARGS} --workspace --lib
     COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${AWSLC_FLAGS_FILE}"
     DEPENDS "${CMAKE_SOURCE_DIR}/core/build.rs" "${CMAKE_SOURCE_DIR}/core/Cargo.toml" "${RUST_MANIFEST_ROOT}/Cargo.lock"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
