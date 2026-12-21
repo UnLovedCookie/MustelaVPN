@@ -42,8 +42,8 @@ pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
 
 pub(crate) fn interface_exists(name: &str) -> bool { Path::new("/sys/class/net").join(name).exists() }
 /// The network this computer is on, as its default gateway's address and
-/// hardware address, so Automatic can keep what it learned per network (see
-/// `crate::protocol_history`). Mustela's own tunnels are left out.
+/// hardware address, which also tells whether there is a network at all.
+/// Mustela's own tunnels are left out.
 pub(crate) fn network_id() -> Option<String> {
     let routes = fs::read_to_string("/proc/net/route").ok()?;
     let arp = fs::read_to_string("/proc/net/arp").unwrap_or_default();

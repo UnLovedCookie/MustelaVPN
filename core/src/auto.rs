@@ -86,7 +86,7 @@ const WARP_UNTIMED_MS: f64 = 15.0;
 /// - Windscribe runs WireGuard too, but a free account has a small monthly
 ///   data allowance, so it counts a tenth more: on a tie, the providers
 ///   without a cap carry the traffic. Its speed is never measured with a
-///   download (see `protocol_history::valid`), which would spend that data.
+///   download, which would spend that data.
 ///   It is compared only with a signed-in account that has data left.
 fn weight(provider: &str) -> f64 {
     match provider { "riseup" => 1.25, "windscribe" => 1.1, _ => 1.0 }
@@ -150,8 +150,7 @@ fn skipped(skip: &[&str], provider: &str, protocol: &str) -> bool {
 
 /// `auto_pick <region> <protocol>[ skip=<provider>[:<protocol>],...]`: the
 /// provider, region and protocol to connect with, as JSON for the desktop.
-/// `skip` names what just failed on this connect; a failed protocol is also
-/// remembered for this network (see `crate::protocol_history`).
+/// `skip` names what just failed on this connect.
 pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str) -> Option<f64>) -> Result<String, String> {
     let mut words = request.split_whitespace();
     let chosen = words.next().unwrap_or("auto");

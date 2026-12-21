@@ -14,20 +14,8 @@ struct Logger {
 static LOGGER: Mutex<Logger> = Mutex::new(Logger { path: PathBuf::new(), file: None });
 
 /// Linux: $XDG_DATA_HOME/mustela or ~/.local/share/mustela. Windows: %LOCALAPPDATA%\MustelaVPN,
-/// which only the signed-in user can open.
-pub fn data_directory() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        let local = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())?;
-        Some(PathBuf::from(local).join("MustelaVPN"))
-    }
-    #[cfg(not(windows))]
-    {
-        let absolute = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|p| p.is_absolute());
-        if let Some(data) = absolute("XDG_DATA_HOME") { return Some(data.join("mustela")); }
-        absolute("HOME").map(|home| home.join(".local/share/mustela"))
-    }
-}
+/// which only the signed-in user can open (the core decides, so both sides agree).
+pub use mustela_core::data_directory;
 
 /// Creates the directory and checks that it is a private directory of this user.
 pub fn prepare_data_directory(dir: &Path) -> bool {

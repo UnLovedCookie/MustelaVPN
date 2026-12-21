@@ -7,10 +7,16 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  # Cargo 1.100's new build directory layout makes rust-cache drop most crates, so
+  # every run rebuilt about a hundred of them. Keep the old layout until that is fixed.
+  __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
 # A newer push to the same branch or pull request supersedes a running build.
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+# Rust caches are saved by main only. Pull requests read them: copies of their own
+# overflowed the repository's 10 GB cache and pushed main's out.
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -29,6 +35,9 @@ jobs:
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: v1-rust
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
       - name: Install build dependencies
@@ -176,6 +185,9 @@ jobs:
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: v1-rust
           key: check
           workspaces: android/native -> target
       - run: sudo apt-get update && sudo apt-get install -y libssl-dev
@@ -226,6 +238,9 @@ jobs:
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          prefix-key: v1-rust
           key: ${{ matrix.name }}
           workspaces: android/native -> target
       # aws-lc-sys (Stealth's TLS) ships bindings for arm64 only; the x86_64
@@ -316,34 +331,14 @@ jobs:
             MustelaVPN-android-*.apk
             MustelaVPN-android-*.apk.sha256
           if-no-files-found: error
-      # The emulator test, on the x86_64 build only. A booted emulator is
-      # kept as a snapshot between runs, so most runs skip the cold boot.
+      # The emulator test, on the x86_64 build only. It boots from cold: a saved
+      # snapshot took 2 GB of the repository's 10 GB cache and saved little time.
       - name: Enable KVM
         if: matrix.name == 'x86_64'
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Restore the emulator snapshot
-        if: matrix.name == 'x86_64'
-        id: avd-cache
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.android/avd/*
-            ~/.android/adb*
-          key: avd-34-google_apis-x86_64-v1
-      - name: Create the emulator snapshot
-        if: matrix.name == 'x86_64' && steps.avd-cache.outputs.cache-hit != 'true'
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          force-avd-creation: false
-          disable-animations: false
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: echo "Saved a booted emulator for later runs."
       - name: Run the app on the emulator
         if: matrix.name == 'x86_64'
         continue-on-error: true
@@ -352,11 +347,8 @@ jobs:
           api-level: 34
           arch: x86_64
           target: google_apis
-          force-avd-creation: false
           disable-animations: true
-          # Starts from the saved snapshot and never writes back to it, so
-          # every run begins from the same clean state.
-          emulator-options: -no-window -no-snapshot-save -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: .github/scripts/android-emulator-test.sh MustelaVPN-android-x86_64.apk emulator-test
       - uses: actions/upload-artifact@v7
         if: always() && matrix.name == 'x86_64'
@@ -394,8 +386,10 @@ jobs:
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
-          # v1: caches saved before short names were turned off name crates by them.
-          prefix-key: v1-rust
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Bump when the cached crates must be rebuilt (v1: short names; v2: Cargo layout).
+          prefix-key: v2-rust
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
       - name: Cache OpenVPN 3 dependencies
