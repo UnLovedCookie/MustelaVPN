@@ -120,8 +120,7 @@ pub(crate) fn update(change: impl FnOnce(&mut Entry), network: &str, provider: &
     entries.push(changed);
     let skip = entries.len().saturating_sub(KEEP);
     let path = dir.join(FILE);
-    let temporary = dir.join(format!("{FILE}.tmp"));
-    if fs::write(&temporary, format(&entries[skip..])).is_ok() { let _ = fs::rename(&temporary, &path); }
+    let _ = crate::atomic::write(&path, format(&entries[skip..]));
 }
 
 /// How much slower than the best measured protocol on `network` this one is

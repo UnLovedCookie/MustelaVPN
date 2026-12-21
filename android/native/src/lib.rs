@@ -12,6 +12,7 @@
 //! the encrypted DNS upstream and the egress check, goes through the tunnel.
 
 // Shared with core/ (see docs/ARCHITECTURE.md).
+#[path = "../../../core/src/atomic.rs"] mod atomic;
 #[path = "../../../core/src/attempt.rs"] mod attempt;
 #[path = "../../../core/src/connect_ip.rs"] mod connect_ip;
 #[path = "../../../core/src/connect_options.rs"] mod connect_options;

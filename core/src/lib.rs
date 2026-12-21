@@ -1,4 +1,5 @@
 //! A control plane. Established system backends handle encryption and packets.
+mod atomic;
 mod attempt;
 mod control_http;
 mod dns_transport;
@@ -6,6 +7,8 @@ mod tor_setup;
 mod json;
 mod dns;
 mod dnscrypt;
+/// The desktop user's private data folder, where the app keeps its log and downloads.
+pub fn data_directory() -> Option<std::path::PathBuf> { user::data_dir().ok() }
 pub use dns::{dns_configurations, valid_mode as valid_dns_mode};
 mod session;
 mod dns_setup;

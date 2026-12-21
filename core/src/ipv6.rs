@@ -44,9 +44,7 @@ pub(crate) fn clear_confirmation() -> Result<(), String> {
 fn confirm(uuids: &[String]) -> Result<(), String> {
     let value = uuids.join("\n");
     if fs::read_to_string(crate::sys::path(STATUS)).as_deref().ok() != Some(value.as_str()) {
-        let temporary = crate::sys::path(&format!("{STATUS}.tmp"));
-        fs::write(&temporary, value).map_err(|e| e.to_string())?;
-        fs::rename(temporary, crate::sys::path(STATUS)).map_err(|e| e.to_string())?;
+        crate::atomic::write(&crate::sys::path(STATUS), value).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 const HOST: &str = "www.cloudflare.com";
-const ADDRESSES: [Ipv4Addr; 2] = [Ipv4Addr::new(104, 16, 123, 96), Ipv4Addr::new(104, 16, 124, 96)];
+const ADDRESSES: [Ipv4Addr; 2] = crate::wireguard_profile::TRACE_ADDRESSES;
 
 /// Cloudflare's trace page, fetched through the tunnel.
 pub(crate) fn trace() -> Result<String, String> {

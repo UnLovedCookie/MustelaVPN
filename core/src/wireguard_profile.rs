@@ -121,6 +121,10 @@ pub(crate) fn parse(profile: &str, endpoint: SocketAddr) -> Result<Tunnel, Strin
     })
 }
 
+/// Cloudflare addresses (www.cloudflare.com) the egress probes connect to by number.
+pub(crate) const TRACE_ADDRESSES: [std::net::Ipv4Addr; 2] =
+    [std::net::Ipv4Addr::new(104, 16, 123, 96), std::net::Ipv4Addr::new(104, 16, 124, 96)];
+
 /// The exit's country code and the Cloudflare data center that answered,
 /// from Cloudflare's trace page: empty when the trace lacks one or it looks wrong.
 pub(crate) fn trace_location(trace: &str) -> (String, String) {
