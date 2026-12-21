@@ -52,6 +52,8 @@ tor-rtcompat = { version = "0.49", default-features = false, features = ["tokio"
 webpki-roots = "1"
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "pem"] }
 x509-cert = { version = "0.3", default-features = false }
+# The userspace TCP/IP stack that speed-tests a tunnel in process (`tunnel_speed`).
+smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
 
 # Proton Stealth's Chrome-shaped TLS and Windscribe's curl-shaped TLS: AWS-LC's libssl,
 # built with a version prefix by the same build script as the desktop's (core/build.rs).

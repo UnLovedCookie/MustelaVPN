@@ -71,6 +71,9 @@ pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
+/// Bionic's allocator returns freed memory itself.
+pub(crate) fn release_memory() {}
+
 pub(crate) fn mark_socket(socket: socket2::SockRef<'_>, _mark: u32) -> io::Result<()> {
     protect(socket.as_raw_fd())
 }

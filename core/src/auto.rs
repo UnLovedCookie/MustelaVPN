@@ -440,8 +440,8 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
 }
 
 /// The service request for WARP's handshake time (see `crate::handshake_probe`); the
-/// reply is `{"ms":..,"port":..}` or `{"none":true}`. The Android app has no such
-/// service, so its comparison falls back to the TCP round trip.
+/// reply is `{"ms":..,"port":..}` or `{"none":true}` (the Android app answers it in
+/// process, and only once WARP has saved a profile; until then it falls back to the TCP round trip).
 pub(crate) const HANDSHAKE_REQUEST: &str = "wireguard-handshake warp";
 
 /// WARP's live WireGuard handshake time and a short download speed through it,

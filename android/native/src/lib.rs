@@ -22,12 +22,11 @@
 #[path = "../../../core/src/dns_transport.rs"] mod dns_transport;
 #[allow(dead_code)] #[path = "../../../core/src/dnscrypt.rs"] mod dnscrypt;
 #[path = "../../../core/src/auto.rs"] mod auto;
-/// The desktop service's in-process tunnel probe has no Android form: Automatic
-/// compares by round trips here.
-mod handshake_probe {
-    pub(crate) struct Found { pub(crate) handshake: std::time::Duration, pub(crate) mbps: Option<f64> }
-    pub(crate) fn profile(_: &str, _: bool) -> Option<Found> { None }
-}
+// Automatic's in-process tunnel tests (handshakes and download bursts) are the desktop's own code;
+// their sockets are excluded from the VPN like the tunnels' (see `sys::mark_socket`).
+#[path = "../../../core/src/handshake_probe.rs"] mod handshake_probe;
+#[path = "../../../core/src/masque_speed.rs"] mod masque_speed;
+#[path = "../../../core/src/tunnel_speed.rs"] mod tunnel_speed;
 #[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
 #[path = "../../../core/src/fallback.rs"] mod fallback;

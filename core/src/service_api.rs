@@ -59,6 +59,8 @@ pub(crate) fn windscribe_fastest(args: &str) -> Result<String, String> {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn handle(message: &str) -> Option<Result<String, String>> {
     if let Some(args) = message.strip_prefix(crate::proton::FASTEST) { return Some(proton_fastest(args)); }
+    if message == crate::auto::HANDSHAKE_REQUEST { return Some(crate::handshake_probe::service_warp().map(|data| format!("data\n{data}"))); }
+    if message == crate::auto::MASQUE_REQUEST { return Some(crate::masque_speed::service().map(|data| format!("data\n{data}"))); }
     if let Some(args) = message.strip_prefix(crate::windscribe::FASTEST) { return Some(windscribe_fastest(args)); }
     is_download(message).then(|| download(message))
 }

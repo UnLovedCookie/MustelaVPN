@@ -157,6 +157,7 @@ fn new_peer(public: PublicKey, endpoint: SocketAddr, preshared: Option<[u8; 32]>
     Some(peer)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
     deliver: crate::tunnel_speed::Deliver, collect: crate::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::stealth::Factory, crate::tunnel_speed::Deliver, crate::tunnel_speed::Collect)>> {
     let peer = new_peer(PublicKey::from(public), endpoint, preshared)?;
@@ -164,9 +165,9 @@ async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>,
     let builder = build().with_udp(outer)
         .with_ip_pair(deliver, collect).with_private_key(StaticSecret::from(private)).with_peer(peer);
     // The service's own mark (which needs root) keeps the probe off the VPN's routes
-    // and past the kill switch.
+    // and past the kill switch. Android has no marks: its socket factory protects the socket.
     #[cfg(unix)]
-    let builder = if marked { builder.with_fwmark(MARK.parse().ok()?) } else { builder };
+    let builder = if marked && !cfg!(target_os = "android") { builder.with_fwmark(MARK.parse().ok()?) } else { builder };
     #[cfg(not(unix))]
     let _ = marked;
     builder.build().await.ok()
