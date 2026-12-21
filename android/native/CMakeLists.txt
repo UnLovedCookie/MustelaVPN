@@ -104,10 +104,10 @@ FetchContent_Declare(openvpn3
     GIT_REPOSITORY "https://github.com/OpenVPN/openvpn3.git"
     GIT_TAG "${MUSTELA_OPENVPN3_REV}"
     SOURCE_SUBDIR mustela-source-only)
-# Standalone Asio 1.28.1, the version the desktop's Linux CI builds with.
+# Standalone Asio 1.40.0. Headers now live directly under include/.
 FetchContent_Declare(asio
     GIT_REPOSITORY "https://github.com/chriskohlhoff/asio.git"
-    GIT_TAG 1f8d154829b902dbc45a651587c6c6df948358e8
+    GIT_TAG b06b5eaf695e255bf3e3807a5596118615c76da6
     SOURCE_SUBDIR mustela-source-only)
 FetchContent_MakeAvailable(openvpn3 asio)
 
@@ -174,7 +174,7 @@ add_library(mustela SHARED openvpn/client.cpp "${openvpn3_SOURCE_DIR}/openvpn/cr
 add_dependencies(mustela openssl_build mustela_rust)
 set_target_properties(mustela PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
 target_include_directories(mustela SYSTEM PRIVATE
-    "${OVERLAY}" "${asio_SOURCE_DIR}/asio/include" "${openvpn3_SOURCE_DIR}" "${OPENSSL_PREFIX}/include")
+    "${OVERLAY}" "${asio_SOURCE_DIR}/include" "${openvpn3_SOURCE_DIR}" "${OPENSSL_PREFIX}/include")
 target_compile_definitions(mustela PRIVATE ASIO_STANDALONE USE_ASIO USE_OPENSSL)
 target_compile_options(mustela PRIVATE -O3 -ffunction-sections -fdata-sections -fvisibility=hidden)
 target_link_options(mustela PRIVATE
