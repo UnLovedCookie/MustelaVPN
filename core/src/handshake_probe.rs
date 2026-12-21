@@ -21,6 +21,9 @@ const SPEED_BUDGET: Duration = Duration::from_millis(3000);
 const WAIT_FOR_BURSTS: Duration = Duration::from_secs(8);
 /// Proton's tunnels, over UDP or inside TLS, get a little longer to answer.
 const PROFILE_BUDGET: Duration = Duration::from_millis(1000);
+/// Stealth needs a TCP connection and TLS first, and Proton's entry sometimes drops the
+/// first connection, which the transport retries after 500 ms.
+const STEALTH_BUDGET: Duration = Duration::from_millis(2500);
 
 /// The service's answer to `crate::auto::HANDSHAKE_REQUEST`: the handshake time
 /// and port, and the download speed of a short burst through that same tunnel.
@@ -46,7 +49,7 @@ pub(crate) struct Found { pub(crate) endpoint: SocketAddr, pub(crate) handshake:
 /// inside Proton Stealth's TLS. None when nothing answered.
 pub(crate) fn profile(profile: &str, stealth: bool) -> Option<Found> {
     let endpoint = crate::wireguard_profile::field(profile, "Endpoint")?.parse().ok()?;
-    time(profile, &[endpoint], PROFILE_BUDGET, true, stealth)
+    time(profile, &[endpoint], if stealth { STEALTH_BUDGET } else { PROFILE_BUDGET }, true, stealth)
 }
 
 /// The fastest completed handshake of `profile`'s peer over any of `endpoints`
@@ -75,6 +78,9 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                     () = cancel.cancelled() => false,
                 };
                 let handshake = started.elapsed();
+                if !answered && !cancel.is_cancelled() {
+                    eprintln!("Mustela VPN probe: no {} handshake with {endpoint} within {} ms", if stealth { "Stealth" } else { "WireGuard" }, handshake.as_millis());
+                }
                 // Only the first tunnel up reports, and gets the burst, so the other
                 // ports neither share the line nor answer first without a speed.
                 let found = if answered && !won.swap(true, Ordering::SeqCst) {
