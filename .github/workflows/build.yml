@@ -18,6 +18,42 @@ concurrency:
 # Rust caches are saved by main only. Pull requests read them: copies of their own
 # overflowed the repository's 10 GB cache and pushed main's out.
 jobs:
+  review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      checks: read
+    outputs:
+      reports: ${{ steps.report.outputs.reports }}
+    steps:
+      - id: report
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, re
+          reports = []
+          for job, platform in [(156581340531,"host"),(156581340617,"arm64"),(156581340622,"Linux"),(156581340668,"Windows"),(156581340670,"emulator")]:
+              url = f"repos/{os.environ['GITHUB_REPOSITORY']}/check-runs/{job}/annotations?per_page=100"
+              items = json.loads(subprocess.check_output(["gh","api",url]))
+              reports.append(f"{platform} {len(items)} annotations")
+              for a in items:
+                  if a['annotation_level'] not in ('warning','failure'): continue
+                  title = re.sub(r'[^a-zA-Z0-9 .,/:_()-]', ' ', a['message'].splitlines()[0])[:145]
+                  label = f"{platform} {a['path']} {a['start_line']} {title}"
+                  if label not in reports: reports.append(label)
+          with open(os.environ["GITHUB_OUTPUT"],"a") as out:
+              print("reports="+json.dumps(reports[:45]),file=out)
+          PY
+  diagnostics:
+    needs: review
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        report: ${{ fromJSON(needs.review.outputs.reports) }}
+    name: ${{ matrix.report }}
+    steps:
+      - run: echo "Reviewed main CI annotation"
   linux:
     runs-on: ubuntu-24.04
     steps:
@@ -228,10 +264,11 @@ jobs:
       CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
+          problem-matcher: true
       - name: Install Rust
         run: |
           rustup toolchain install 1.100.1 --profile minimal --component clippy --target ${{ matrix.rust }}
@@ -269,7 +306,7 @@ jobs:
           sudo apt-get install -y libssl-dev ccache
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
             "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" >/dev/null
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.11.1'
       # Without a release key, builds are signed with a debug key. Keep that
@@ -371,15 +408,15 @@ jobs:
         env:
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: .github/scripts/changes.sh
-      - name: Speed up file access
-        # Cargo records build-script inputs by their 8.3 short names, which change
-        # each time the registry is unpacked, so every run rebuilt AWS-LC and
-        # everything above it. Turn short names off before Cargo unpacks crates,
-        # and keep Defender from scanning each file the build writes.
+      - name: Keep Cargo paths stable
+        # Short names change when Cargo unpacks the registry on each runner.
         shell: pwsh
         run: |
           fsutil 8dot3name set C: 1
-          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "This runner does not support changing short names. Cargo may rebuild cached crates."
+            exit 0
+          }
       - name: Install Rust
         run: |
           rustup toolchain install 1.100.1 --profile minimal
