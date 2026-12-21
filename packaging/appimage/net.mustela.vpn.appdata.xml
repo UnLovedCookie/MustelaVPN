@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>net.mustela.vpn</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Mustela VPN</name>
+  <summary>Connect to VPN providers and configure encrypted DNS</summary>
+  <description>
+    <p>Mustela VPN lets you choose a VPN provider, region and protocol or compare
+    available servers automatically. You can also select an encrypted DNS provider
+    and block traffic when the VPN disconnects.</p>
+  </description>
+  <launchable type="desktop-id">net.mustela.vpn.desktop</launchable>
+  <url type="homepage">https://github.com/UnLovedCookie/MustelaVPN</url>
+  <url type="bugtracker">https://github.com/UnLovedCookie/MustelaVPN/issues</url>
+  <developer id="net.mustela"><name>Mustela VPN contributors</name></developer>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -32,7 +32,20 @@ set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
 # against that same copy. MSBuild names the running project in
 # VSTEL_MSBuildProjectFullPath, which the cc crate tracks: unset it, or every
 # target rebuilds AWS-LC, ring and SQLite.
+# GNU Make closes its jobserver descriptors for ordinary custom commands.
+# Pass them to Cargo when CMake supports recursive jobs. With older Makefile
+# generators, keep Cargo from inheriting references to closed descriptors.
+set(CARGO_JOBSERVER)
+set(CARGO_MAKE_ENV)
+if(CMAKE_GENERATOR MATCHES "Makefiles")
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL 3.28)
+        set(CARGO_JOBSERVER JOB_SERVER_AWARE TRUE)
+    else()
+        set(CARGO_MAKE_ENV --unset=MAKEFLAGS --unset=MFLAGS)
+    endif()
+endif()
 set(CARGO_ENV "${CMAKE_COMMAND}" -E env
+    ${CARGO_MAKE_ENV}
     --unset=AWS_LC_SYS_SYSTEM_DIR
     --unset=VSTEL_MSBuildProjectFullPath
     MUSTELA_RELEASE_REPOSITORY=${MUSTELA_RELEASE_REPOSITORY}
@@ -53,6 +66,7 @@ file(GLOB_RECURSE RUST_SOURCES CONFIGURE_DEPENDS
 # nothing compiles twice.
 add_custom_command(
     OUTPUT "${AWSLC_FLAGS_FILE}"
+    ${CARGO_JOBSERVER}
     COMMAND ${CARGO_ENV} "${CARGO_EXECUTABLE}" build ${CARGO_ARGS} --workspace --lib
     COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${AWSLC_FLAGS_FILE}"
     DEPENDS "${CMAKE_SOURCE_DIR}/core/build.rs" "${CMAKE_SOURCE_DIR}/core/Cargo.toml" "${RUST_MANIFEST_ROOT}/Cargo.lock"
@@ -60,6 +74,7 @@ add_custom_command(
     VERBATIM)
 add_custom_command(
     OUTPUT "${DESKTOP_OUTPUT}" "${SERVICE_OUTPUT}"
+    ${CARGO_JOBSERVER}
     COMMAND ${CARGO_ENV} "MUSTELA_OPENVPN3_LINK=${OPENVPN3_LINK_FILE}"
             "${CARGO_EXECUTABLE}" build ${CARGO_ARGS} -p mustela-ui -p mustela-service
     COMMAND "${CMAKE_COMMAND}" -E copy
@@ -78,8 +93,10 @@ add_custom_target(mustela ALL DEPENDS "${DESKTOP_OUTPUT}" "${SERVICE_OUTPUT}")
 # they reuse its compiled dependencies: cmake --build build --target rust_tests
 # (core) or desktop_tests (desktop). Release mode turns off debug assertions.
 add_custom_target(rust_tests
+    ${CARGO_JOBSERVER}
     COMMAND ${CARGO_ENV} "${CARGO_EXECUTABLE}" test ${CARGO_ARGS} -p mustela-core -p mustela-ui --lib
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" USES_TERMINAL VERBATIM)
 add_custom_target(desktop_tests
+    ${CARGO_JOBSERVER}
     COMMAND ${CARGO_ENV} "${CARGO_EXECUTABLE}" test ${CARGO_ARGS} -p mustela-core -p mustela-ui --bins
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" USES_TERMINAL VERBATIM)

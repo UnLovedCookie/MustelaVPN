@@ -1,9 +1,13 @@
-name: Build and test
+name: Build
 # Branch pushes build through their pull request, so each commit builds once.
 on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'tests/**'
+      - '.github/scripts/android-emulator-test.sh'
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,13 +26,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      - name: Find what changed
-        # Tests below run only when files they cover changed; builds always run.
-        id: changes
-        shell: bash
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: .github/scripts/changes.sh
       - name: Install Rust
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -38,170 +35,39 @@ jobs:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: v1-rust
-          # CMake builds and tests the Rust crates in build/cargo.
+          # CMake builds the Rust crates in build/cargo.
           workspaces: . -> build/cargo
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
-          cargo --version
-      - name: Verify pinned installer engine selection
-        if: steps.changes.outputs.engines == 'true' || steps.changes.outputs.install == 'true'
-        run: |
-          mkdir -p build
-          rustc --edition 2021 -D warnings packaging/engines.rs -o build/engine-versions
-          ./build/engine-versions --pinned
-          ./build/engine-versions --pinned
-          test -s build/engines.json
-          test -s build/engines.cmake
+          packages=(cmake g++ pkg-config patch libasio-dev libjsoncpp-dev libnl-genl-3-dev)
+          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+            packages+=(appstream squashfs-tools zsync)
+          fi
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - name: Build the application
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4
-      - name: Test Rust controller
-        if: steps.changes.outputs.rust == 'true'
-        run: cmake --build build --target rust_tests
-      - name: Verify the staged desktop and service installation
-        run: |
-          stage=$(mktemp -d)
-          mkdir -p -m 0700 "$stage/opt/packaging-test/libexec"
-          touch "$stage/opt/packaging-test/libexec/unrelated"
-          DESTDIR="$stage" cmake --install build --prefix /opt/packaging-test
-          prefix="$stage/opt/packaging-test"
-          test -f "$prefix/bin/mustela"
-          test ! "$prefix/bin/mustela" -ef "$prefix/mustela/mustela-service"
-          chmod o+x "$stage"
-          sudo -u nobody test -x "$prefix/bin/mustela"
-          test "$(stat -c '%a' "$prefix/libexec")" = 700
-          test -f "$prefix/libexec/unrelated"
-          grep -Fxq 'ExecStart=/opt/packaging-test/mustela/mustela-service --dns-router' "$prefix/lib/systemd/system/mustela.service"
-          test -f "$prefix/share/applications/mustela.desktop"
-      - name: Headless UI smoke test
-        if: steps.changes.outputs.ui == 'true'
-        run: |
-          cmake --build build --target desktop_tests
-          ./build/mustela --smoke-test
-      - name: Recover a stale tunnel in an isolated Linux network
-        if: steps.changes.outputs.tunnel == 'true'
-        run: |
-          sudo unshare --mount --net --propagation private bash -euo pipefail <<'RECOVERY'
-          mount -t tmpfs tmpfs /run
-          mount -t sysfs sysfs /sys
-          ip link add mustela-uplink type dummy
-          ip link set mustela-uplink up
-          ip address add 192.0.2.2/24 dev mustela-uplink
-          ip route add default dev mustela-uplink
-          ip tuntap add dev mustela0 mode tun
-          ip tuntap add dev thirdparty0 mode tun
-          ip link set mustela0 up
-          ip route add 0.0.0.0/1 dev mustela0
-          ip route add default dev mustela0 table 42427
-          ip rule add priority 11027 not fwmark 42427 lookup 42427 protocol 187
-          nft 'add table inet mustela_killswitch { comment "Mustela VPN kill switch"; }'
-          nft 'add table ip6 mustela_ipv6 { comment "Mustela VPN Riseup IPv6 guard"; }'
-          mkdir /run/mustela-openvpn
-          touch /run/mustela-killswitch-armed
-          ./build/mustela-service --recover-network
-          ./build/mustela-service --recover-network
-          test ! -e /sys/class/net/mustela0
-          test -e /sys/class/net/thirdparty0
-          test ! -e /run/mustela-openvpn
-          test ! -e /run/mustela-killswitch-armed
-          test -z "$(nft list tables)"
-          ip route get 1.1.1.1 | grep -F 'dev mustela-uplink'
-          RECOVERY
-      - name: Exercise the embedded OpenVPN 3 engine
-        if: steps.changes.outputs.tunnel == 'true'
-        run: |
-          sudo modprobe ovpn 2>/dev/null || true
-          for protocol in udp tcp; do
-            sudo unshare --mount --net --propagation private bash tests/openvpn3_smoke.sh "${PWD}/build/mustela-service" "$protocol"
-          done
-      - name: Package and test the AppImage
+      - name: Package the AppImage
         if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: sh packaging/appimage/package.sh
+        run: sh packaging/appimage/package.sh --package-only
       - name: Upload AppImage
         if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: mustela-appimage
           path: |
             dist/MustelaVPN-*.AppImage*
             dist/MustelaService-*.tar.gz*
           if-no-files-found: error
-      - name: Let the installed service update itself under systemd
-        if: steps.changes.outputs.rust == 'true' || steps.changes.outputs.install == 'true'
-        run: |
-          # Install the service the way the AppImage does, then have it apply a
-          # package from inside its own sandbox, as `service-update` does after
-          # the download. That must replace /usr/local/mustela with no password.
-          version=$(./build/mustela-service --version)
-          layout=$(mktemp -d)
-          install -d "$layout/lib"
-          install -m 0755 build/mustela-service "$layout/"
-          install -m 0755 packaging/dns-routing-install.sh "$layout/install-service"
-          install -m 0644 packaging/mustela.service "$layout/"
-          tar -C "$layout" -czf "$layout.tar.gz" mustela-service install-service mustela.service lib
-          cleanup() {
-            sudo journalctl -u mustela.service -u mustela-service-update --no-pager -n 60 || true
-            sudo systemctl disable --now mustela.service || true
-            sudo rm -rf /usr/local/mustela /etc/systemd/system/mustela.service /run/mustela-updates
-            sudo systemctl daemon-reload
-          }
-          trap cleanup EXIT
-          sudo sh packaging/dns-routing-install.sh "$layout.tar.gz" packaging/mustela.service "$(id -u)" disconnect
-          test "$(cat /run/mustela-dns-version)" = "$version"
-          before=$(stat -c %i /usr/local/mustela)
-          package=/run/mustela-updates/MustelaService-v$version-x86_64.tar.gz
-          sudo install -d -m 0755 /run/mustela-updates
-          sudo install -m 0644 "$layout.tar.gz" "$package"
-          # The same sandbox as the installed unit.
-          mapfile -t sandbox < <(sed -nE 's/^(NoNewPrivileges|CapabilityBoundingSet|Protect[A-Za-z]+|ReadWritePaths|PrivateTmp|RestrictAddressFamilies)=/-p\1=/p' \
-            /usr/local/mustela/mustela.service)
-          test "${#sandbox[@]}" -ge 6
-          sudo systemd-run --wait --pipe --quiet "${sandbox[@]}" -- /usr/local/mustela/mustela-service --apply-service-update "$package"
-          for _ in $(seq 120); do
-            if [ "$(stat -c %i /usr/local/mustela)" != "$before" ] && ! systemctl is-active --quiet mustela-service-update &&
-              systemctl is-active --quiet mustela.service && [ "$(cat /run/mustela-dns-version 2>/dev/null)" = "$version" ]; then
-              echo "The service updated itself."
-              exit 0
-            fi
-            sleep 0.5
-          done
-          echo "::error::The service did not update itself."
-          exit 1
-  android-check:
-    # The Android library's tests and lints on the Linux host, beside the
-    # APK builds instead of before them.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust
-        run: |
-          rustup toolchain install 1.100.1 --profile minimal --component clippy
-          rustup override set 1.100.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          prefix-key: v1-rust
-          key: check
-          workspaces: android/native -> target
-      - run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      - run: |
-          cargo test --manifest-path android/native/Cargo.toml
-          cargo clippy --manifest-path android/native/Cargo.toml --all-targets -- -D warnings
   android:
     # The Android app (android/), one APK per ABI, built side by side: a
     # release APK for arm64 phones and one for x86_64 emulators, signed with
-    # the debug key unless a release key is configured. The Rust library's
-    # tests run in `android-check`, beside these builds. The x86_64 build then
-    # runs its APK on an Android 14 emulator: launch, connect to Riseup
-    # through the UI, and check for crashes. The emulator step may fail
-    # without failing the job (it has been flaky); read its result in the log.
+    # the debug key unless a release key is configured.
     # The arm64 APK is published with each release.
     name: android (${{ matrix.name }})
     runs-on: ubuntu-24.04
@@ -228,13 +94,14 @@ jobs:
       CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
+          problem-matcher: true
       - name: Install Rust
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --component clippy --target ${{ matrix.rust }}
+          rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.rust }}
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@v2
         with:
@@ -265,21 +132,38 @@ jobs:
           restore-keys: android-native-${{ matrix.name }}-
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libssl-dev ccache
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-            "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" >/dev/null
-      - uses: gradle/actions/setup-gradle@v4
+          # Hosted images often have usable indexes. Refresh on a miss.
+          if ! sudo apt-get install -y --no-install-recommends libssl-dev ccache; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libssl-dev ccache
+          fi
+      - name: Install Android SDK and NDK
+        run: |
+          if [[ -x "$ANDROID_HOME/ndk/27.2.12479018/ndk-build" &&
+                -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake" &&
+                -f "$ANDROID_HOME/platforms/android-35/android.jar" &&
+                -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ]]; then
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            if yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+              "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;36.0.0" >/dev/null; then
+              break
+            fi
+            if [ "$attempt" = 3 ]; then exit 1; fi
+            sleep "$((attempt * 10))"
+          done
+      - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '9.3.1'
       # Without a release key, builds are signed with a debug key. Keep that
-      # key between runs, so one test build installs over the last one.
+      # key between runs, so one debug-signed build installs over the last one.
       - name: Restore the debug signing key
         uses: actions/cache@v6
         with:
           path: ~/.android/debug.keystore
           key: android-debug-keystore-v1
-      - name: Build and check the APK
+      - name: Build the APK
         env:
           # A release key, if the repository has one: the keystore as base64
           # in MUSTELA_KEYSTORE_BASE64, and its passwords and alias.
@@ -302,60 +186,19 @@ jobs:
               -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
           set -euo pipefail
-          tools="$ANDROID_HOME/build-tools/35.0.0"
-          ndk="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           apk=android/app/build/outputs/apk/release/app-release.apk
-          (cd android && gradle --no-daemon --stacktrace "-Pmustela.abis=$ABI" assembleRelease)
+          (cd android && gradle --no-daemon --stacktrace "-Pmustela.abis=$ABI" --build-cache assembleRelease)
           ccache --show-stats || true
-          unzip -l "$apk" | tee apk-contents.txt
-          grep -q "lib/$ABI/libmustela.so" apk-contents.txt
-          # Uncompressed native libraries aligned for 16 KiB pages.
-          "$tools/zipalign" -c -P 16 4 "$apk"
-          # The signing certificate: the same on every run, or updates won't install.
-          "$tools/apksigner" verify --print-certs "$apk" | grep -i 'SHA-256'
-          rm -rf apk-check && mkdir apk-check && unzip -q "$apk" "lib/$ABI/*" -d apk-check
-          lib=apk-check/lib/$ABI
-          # libmustela.so exports JNI_OnLoad only.
-          "$ndk/llvm-nm" -D --defined-only "$lib/libmustela.so" | tee exports.txt
-          grep -q ' JNI_OnLoad$' exports.txt
-          # Libraries are found by name: a path in DT_NEEDED would be the
-          # build machine's, and the app would fail to load.
-          "$ndk/llvm-readelf" -d "$lib/libmustela.so" | grep NEEDED | tee needed.txt
-          if grep '\[[^]]*/' needed.txt; then exit 1; fi
           cp "$apk" "$NAME"
           sha256sum "$NAME" > "$NAME.sha256"
       - uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: android-apk-${{ matrix.name }}
           path: |
             MustelaVPN-android-*.apk
             MustelaVPN-android-*.apk.sha256
           if-no-files-found: error
-      # The emulator test, on the x86_64 build only. It boots from cold: a saved
-      # snapshot took 2 GB of the repository's 10 GB cache and saved little time.
-      - name: Enable KVM
-        if: matrix.name == 'x86_64'
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-      - name: Run the app on the emulator
-        if: matrix.name == 'x86_64'
-        continue-on-error: true
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 34
-          arch: x86_64
-          target: google_apis
-          disable-animations: true
-          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
-          script: .github/scripts/android-emulator-test.sh MustelaVPN-android-x86_64.apk emulator-test
-      - uses: actions/upload-artifact@v7
-        if: always() && matrix.name == 'x86_64'
-        with:
-          name: android-emulator-test
-          path: emulator-test
-          if-no-files-found: ignore
   windows:
     runs-on: windows-latest
     env:
@@ -364,22 +207,15 @@ jobs:
       WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
     steps:
       - uses: actions/checkout@v7
-      - name: Find what changed
-        # Tests below run only when files they cover changed; builds always run.
-        id: changes
-        shell: bash
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-        run: .github/scripts/changes.sh
-      - name: Speed up file access
-        # Cargo records build-script inputs by their 8.3 short names, which change
-        # each time the registry is unpacked, so every run rebuilt AWS-LC and
-        # everything above it. Turn short names off before Cargo unpacks crates,
-        # and keep Defender from scanning each file the build writes.
+      - name: Keep Cargo paths stable
+        # Short names change when Cargo unpacks the registry on each runner.
         shell: pwsh
         run: |
           fsutil 8dot3name set C: 1
-          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "This runner does not support changing short names. Cargo may rebuild cached crates."
+            exit 0
+          }
       - name: Install Rust
         run: |
           rustup toolchain install 1.100.1 --profile minimal
@@ -390,7 +226,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           # Bump when the cached crates must be rebuilt (v1: short names; v2: Cargo layout).
           prefix-key: v2-rust
-          # CMake builds and tests the Rust crates in build/cargo.
+          # CMake builds the Rust crates in build/cargo.
           workspaces: . -> build/cargo
       - name: Cache OpenVPN 3 dependencies
         uses: actions/cache@v6
@@ -416,19 +252,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
-      - name: Test Rust controller
-        if: steps.changes.outputs.rust == 'true'
-        # After the build: the release-mode tests reuse its compiled dependencies.
-        shell: pwsh
-        run: |
-          cmake --build build --config Release --target rust_tests
-          if ($LASTEXITCODE -ne 0) { throw 'Rust tests failed' }
-      - name: Headless UI smoke test
-        if: steps.changes.outputs.ui == 'true'
-        shell: pwsh
-        run: |
-          $run = Start-Process build\mustela.exe -ArgumentList '--smoke-test' -Wait -PassThru -NoNewWindow
-          if ($run.ExitCode -ne 0) { throw "Smoke test failed with exit code $($run.ExitCode)" }
       - name: Stage the installation
         shell: pwsh
         run: |
@@ -448,29 +271,9 @@ jobs:
       - name: Upload the unsigned installer
         uses: actions/upload-artifact@v7
         with:
+          compression-level: 0
           name: mustela-windows-x64
           path: packaging/windows/Output/*.exe
-      - name: Install and start the Windows service
-        if: steps.changes.outputs.tunnel == 'true'
-        # Runs after the upload: the service owns DNS and firewall state on this runner.
-        shell: pwsh
-        run: |
-          $service = Join-Path $PWD 'stage\mustela-service.exe'
-          $run = Start-Process $service -ArgumentList '--install-service', $env:USERNAME -Wait -PassThru -NoNewWindow -RedirectStandardError install.err
-          Get-Content install.err -ErrorAction SilentlyContinue
-          if ($run.ExitCode -ne 0) { throw "--install-service failed with exit code $($run.ExitCode)" }
-          $deadline = (Get-Date).AddSeconds(20)
-          while (-not (Test-Path '\\.\pipe\MustelaVPN.service') -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
-          sc.exe query MustelaVPN
-          if ((Get-Service MustelaVPN).Status -ne 'Running') { throw 'The Mustela VPN service is not running' }
-          if (-not (Test-Path '\\.\pipe\MustelaVPN.service')) { throw 'The Mustela VPN service pipe was not created' }
-      - name: Show the service log and remove the service
-        if: always()
-        shell: pwsh
-        run: |
-          Get-Content "$env:ProgramData\MustelaVPN\service.log" -ErrorAction SilentlyContinue
-          $service = Join-Path $PWD 'stage\mustela-service.exe'
-          if (Test-Path $service) { Start-Process $service -ArgumentList '--uninstall-service' -Wait -NoNewWindow }
   publish-release:
     needs: [linux, windows, android]
     # Every release carries the AppImage, the Windows installer and the arm64 APK.

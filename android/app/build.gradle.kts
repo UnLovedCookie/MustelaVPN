@@ -6,7 +6,6 @@ import org.gradle.api.tasks.TaskAction
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 // The version follows the desktop app (CMakeLists.txt, core/Cargo.toml).
@@ -76,8 +75,6 @@ android {
         jniLibs.useLegacyPackaging = false
     }
 }
-
-kotlin { jvmToolchain(17) }
 
 /**
  * The desktop app's images (ui/assets): its icon as the launcher icon and
