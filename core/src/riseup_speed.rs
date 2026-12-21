@@ -6,7 +6,7 @@
 use crate::{System, Runner};
 use std::time::Duration;
 
-const BURST: Duration = Duration::from_millis(1200);
+const BURST: Duration = Duration::from_millis(800);
 /// A burst counts from this many bytes.
 const MIN_BYTES: f64 = 50_000.0;
 

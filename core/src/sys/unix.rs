@@ -13,6 +13,16 @@ extern "C" { fn geteuid() -> u32; fn flock(fd: i32, operation: i32) -> i32; }
 pub(crate) fn path(path: &str) -> PathBuf { PathBuf::from(path) }
 
 /// The identity the service compares with the authorized desktop user.
+/// Gives freed memory back to the system. A probe's tunnels allocate a few MB each on
+/// threads of their own, and glibc keeps that in per-thread arenas otherwise.
+pub(crate) fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        unsafe { malloc_trim(0) };
+    }
+}
+
 pub(crate) fn user_id() -> String { unsafe { geteuid() }.to_string() }
 pub(crate) fn is_admin() -> bool { (unsafe { geteuid() }) == 0 }
 

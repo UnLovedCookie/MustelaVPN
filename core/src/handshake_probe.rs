@@ -114,6 +114,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
         found
     });
     runtime.shutdown_timeout(Duration::from_millis(300));
+    crate::sys::release_memory();
     found
 }
 

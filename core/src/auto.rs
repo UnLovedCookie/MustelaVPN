@@ -17,8 +17,8 @@
 //! Offers are compared by
 //!
 //!   cost = round trip × provider hint × `weight(provider)` × `overhead(protocol)`
-//!          × how far a short in-process download through the tunnel fell short of
-//!            the fastest one timed now (`crate::tunnel_speed`; 1 when none ran)
+//!          × how far a short download through the tunnel fell short of the fastest one
+//!            timed now (`crate::tunnel_speed`); a tunnel with no speed counts as the slowest timed
 //!
 //! Nothing is remembered between connects: every comparison measures afresh.
 //! The desktop connects with exactly the protocol chosen; when it fails, it
@@ -199,11 +199,11 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
     };
     let mut ranked: Vec<&Offer> = offers.iter().collect();
     ranked.sort_by(|a, b| rank(a, b));
-    let summary = ranked.iter().map(|offer| format!("{}:{} {}", offer.provider, offer.protocol, match offer.cost {
+    let summary = ranked.iter().map(|offer| format!("{}:{} {}{}", offer.provider, offer.protocol, match offer.cost {
         Some(cost) if offer.measured => format!("{cost:.0}"),
         Some(cost) => format!("~{cost:.0} (not timed)"),
         None => "unknown".into(),
-    })).collect::<Vec<_>>().join(", ");
+    }, offer.mbps.map_or_else(String::new, |mbps| format!(" @{mbps:.0}Mbit/s")))).collect::<Vec<_>>().join(", ");
     crate::diagnostic("INFO", &format!("Automatic chose {} {} ({}, region {}) by cost [{summary}]; setting {chosen}.",
         choice.provider, choice.protocol, choice.detail, choice.region));
     Ok(crate::object(&[
@@ -218,15 +218,19 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
 /// Applies what is known once every offer is in: WireGuard counts as measured
 /// only if some UDP probe answered (and not at all if UDP probes were sent and
 /// none answered), and every cost takes the protocol's overhead and how far its
-/// burst fell short of the fastest.
+/// burst fell short of the fastest (no burst counts as the slowest timed).
 fn settle(offers: &mut [Offer]) {
     let udp_answered = offers.iter().any(|offer| offer.udp_answer == Some(true));
     let udp_silent = !udp_answered && offers.iter().any(|offer| offer.udp_answer == Some(false));
     // A burst that ran shows how far each tunnel falls short of the fastest one
     // timed now, up to `MAX_SLOW`; one that did not run counts as the fastest.
     let best = offers.iter().filter_map(|offer| offer.mbps).fold(0.0, f64::max);
+    let slow_for = |mbps: f64| (best / mbps).clamp(1.0, MAX_SLOW);
+    // A burst that did not run (or failed) shows nothing: it counts as the slowest
+    // timed one, never as the fastest, so a tunnel that cannot show its speed does not win by it.
+    let slowest = offers.iter().filter_map(|offer| offer.mbps).map(slow_for).fold(1.0, f64::max);
     for offer in offers.iter_mut() {
-        let slow = offer.mbps.map_or(1.0, |mbps| (best / mbps).clamp(1.0, MAX_SLOW));
+        let slow = offer.mbps.map_or(slowest, slow_for);
         if offer.needs_udp && offer.measured && !udp_answered {
             offer.measured = false;
             if udp_silent { offer.detail.push_str(", UDP did not answer"); }
@@ -533,12 +537,14 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_burst_costs_more_than_the_fastest_and_no_burst_costs_nothing_extra() {
+    fn a_slow_burst_costs_more_than_the_fastest_and_no_burst_counts_as_the_slowest() {
         let burst = |provider, mbps| Offer { mbps, ..offer(provider, "wireguard", Some(20.0), true) };
         let mut offers = vec![burst("proton", Some(100.0)), burst("warp", Some(200.0)), burst("windscribe", None), burst("riseup", Some(10.0))];
         settle(&mut offers);
         let cost = |provider: &str| offers.iter().find(|o| o.provider == provider).and_then(|o| o.cost).unwrap();
-        assert!((cost("warp") - 20.0).abs() < 1e-9 && (cost("windscribe") - 20.0).abs() < 1e-9);
+        assert!((cost("warp") - 20.0).abs() < 1e-9);
+        // No speed counts as the slowest timed (here the capped 3x).
+        assert!((cost("windscribe") - 60.0).abs() < 1e-9);
         assert!((cost("proton") - 40.0).abs() < 1e-9);
         // Capped at MAX_SLOW.
         assert!((cost("riseup") - 60.0).abs() < 1e-9);
