@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       checks: read
+      actions: read
     outputs:
       reports: ${{ steps.report.outputs.reports }}
     steps:
@@ -33,7 +34,7 @@ jobs:
           python3 - <<'PY'
           import json, os, subprocess, re
           reports = []
-          for job, platform in [(156581340531,"host"),(156581340617,"arm64"),(156581340622,"Linux"),(156581340668,"Windows"),(156581340670,"emulator")]:
+          for job, platform in [(156522049488,"Win failure"),(156344412543,"Emulator failure"),(155435556881,"Linux failure")]:
               url = f"repos/{os.environ['GITHUB_REPOSITORY']}/check-runs/{job}/annotations?per_page=100"
               items = json.loads(subprocess.check_output(["gh","api",url]))
               reports.append(f"{platform} {len(items)} annotations")
@@ -42,8 +43,22 @@ jobs:
                   title = re.sub(r'[^a-zA-Z0-9 .,/:_()-]', ' ', a['message'].splitlines()[0])[:145]
                   label = f"{platform} {a['path']} {a['start_line']} {title}"
                   if label not in reports: reports.append(label)
+          import zipfile, io
+          data = subprocess.check_output(["gh","api",f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/runs/50742683635/logs"])
+          archive = zipfile.ZipFile(io.BytesIO(data))
+          seen = set()
+          for name in archive.namelist():
+              if "/" in name or "publish-release" in name: continue
+              for line in archive.read(name).decode(errors="replace").splitlines():
+                  m = re.search(r'(?i)(?:^|\s|##\[)(?:warning(?: [A-Z]+[0-9]+)?[:\]]|error[:\]]|w: file:|deprecated gradle features|cmake warning).*',line)
+                  if not m: continue
+                  msg = re.sub(r'[^a-zA-Z0-9 .,:_()/-]', ' ',m.group()).strip()[:155]
+                  if msg in seen: continue
+                  seen.add(msg)
+                  reports.append(name[:28]+" "+msg)
+          reports.insert(0, f"{len(seen)} distinct diagnostics")
           with open(os.environ["GITHUB_OUTPUT"],"a") as out:
-              print("reports="+json.dumps(reports[:45]),file=out)
+              print("reports="+json.dumps(reports[:24]),file=out)
           PY
   diagnostics:
     needs: review
@@ -79,7 +94,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y squashfs-tools zsync cmake g++ pkg-config patch iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
+          sudo apt-get install -y appstream squashfs-tools zsync cmake g++ pkg-config patch iproute2 nftables libasio-dev libjsoncpp-dev libnl-genl-3-dev openvpn
           cargo --version
       - name: Verify pinned installer engine selection
         if: steps.changes.outputs.engines == 'true' || steps.changes.outputs.install == 'true'

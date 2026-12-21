@@ -28,7 +28,10 @@ cat /proc/sys/kernel/random/uuid > "$share/appimage-build-id"
 install -m 0644 ui/assets/mustela.png "$appdir/"
 install -m 0755 build/mustela "$appdir/usr/bin/"
 install -m 0755 packaging/appimage/AppRun "$appdir/"
-ln -s usr/share/mustela/mustela.desktop "$appdir/mustela.desktop"
+install -Dm644 packaging/appimage/net.mustela.vpn.appdata.xml "$appdir/usr/share/metainfo/net.mustela.vpn.appdata.xml"
+install -Dm644 packaging/mustela.desktop "$appdir/usr/share/applications/net.mustela.vpn.desktop"
+install -Dm644 ui/assets/mustela.png "$appdir/usr/share/icons/hicolor/256x256/apps/mustela.png"
+ln -s usr/share/applications/net.mustela.vpn.desktop "$appdir/net.mustela.vpn.desktop"
 ln -s mustela.png "$appdir/.DirIcon"
 
 # The egui desktop loads the host's OpenGL, X11 and Wayland libraries at run time.
