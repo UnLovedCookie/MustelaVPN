@@ -87,7 +87,7 @@ fn save_profile(provider: &str, text: &str) -> Result<(), String> {
 /// The profile with its Endpoint as an address. A host name is resolved
 /// once and remembered, so a reconnect with the kill switch on needs no
 /// lookup, as on the desktop.
-fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
+pub(crate) fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
     use std::net::ToSocketAddrs;
     let profile = read_profile(provider)?;
     let cache = profile_path(provider).ok_or("Unknown WireGuard provider")?.with_file_name("endpoint");

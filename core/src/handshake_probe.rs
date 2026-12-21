@@ -8,7 +8,7 @@
 //! once and the first handshake wins, so WARP's ports that a network drops
 //! cost nothing.
 use crate::wireguard::Provider;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 use crate::gota::MARK;
 use gotatun::{device::{build, Peer}, x25519::{PublicKey, StaticSecret}};
 use std::{net::SocketAddr, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
@@ -157,6 +157,7 @@ fn new_peer(public: PublicKey, endpoint: SocketAddr, preshared: Option<[u8; 32]>
     Some(peer)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
     deliver: crate::tunnel_speed::Deliver, collect: crate::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::stealth::Factory, crate::tunnel_speed::Deliver, crate::tunnel_speed::Collect)>> {
     let peer = new_peer(PublicKey::from(public), endpoint, preshared)?;
@@ -164,10 +165,10 @@ async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>,
     let builder = build().with_udp(outer)
         .with_ip_pair(deliver, collect).with_private_key(StaticSecret::from(private)).with_peer(peer);
     // The service's own mark (which needs root) keeps the probe off the VPN's routes
-    // and past the kill switch.
-    #[cfg(unix)]
+    // and past the kill switch. Android has no marks: its socket factory protects the socket.
+    #[cfg(all(unix, not(target_os = "android")))]
     let builder = if marked { builder.with_fwmark(MARK.parse().ok()?) } else { builder };
-    #[cfg(not(unix))]
+    #[cfg(not(all(unix, not(target_os = "android"))))]
     let _ = marked;
     builder.build().await.ok()
 }

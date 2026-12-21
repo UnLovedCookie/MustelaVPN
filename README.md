@@ -37,7 +37,7 @@ Each provider has three settings, all **Automatic** by default: **VPN region**, 
 
 - **Automatic region** times a handshake to servers in several countries, weighs it by load or speed, and picks the best. If it can't measure, it falls back to distance from your time zone.
 - **Automatic protocol** starts with the fastest transport and falls back when a network blocks it (Riseup UDP → TCP, WARP WireGuard → MASQUE, Proton WireGuard → Stealth).
-- **Automatic provider** tests every provider afresh on every connect and keeps no history. On Linux and Windows, Proton, WARP and Windscribe each run a real tunnel inside the app and time a short download (about 0.4 s), all set up in parallel. Riseup is tested through a system tunnel. The fastest wins, a failed one is skipped, and the whole comparison takes about 4–5 s. On Android it compares round-trip times. VPN Gate is left out.
+- **Automatic provider** tests every provider afresh on every connect and keeps no history. On Linux and Windows, Proton, WARP and Windscribe each run a real tunnel inside the app and time a short download (about 0.4 s), all set up in parallel. Riseup is tested through a system tunnel. The fastest wins, a failed one is skipped, and the whole comparison takes about 4–5 s. On Android the same tests run inside the app, except Riseup, which is compared by round-trip time. VPN Gate is left out.
 
 ### Layered VPN
 
@@ -70,13 +70,13 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), verify its SHA-256 checksums, and install nothing if they don't match. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
 
-To pick a version, use `... | sh -s -- --version v1.11.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.11.1'` first on Windows.
+To pick a version, use `... | sh -s -- --version v1.12.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.12.0'` first on Windows.
 
-**Android** (10 or later, arm64): download `MustelaVPN-v1.11.1-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
+**Android** (10 or later, arm64): download `MustelaVPN-v1.12.0-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
 
 <a href="obtainium://add/https://github.com/UnLovedCookie/MustelaVPN"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="54"></a>
 
-**Manual install:** download `MustelaVPN-v1.11.1-x86_64.AppImage` (Linux) or `MustelaVPN-v1.11.1-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
+**Manual install:** download `MustelaVPN-v1.12.0-x86_64.AppImage` (Linux) or `MustelaVPN-v1.12.0-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
 
 **Uninstall:**
 

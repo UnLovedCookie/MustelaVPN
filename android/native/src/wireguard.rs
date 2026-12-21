@@ -45,6 +45,12 @@ pub(crate) fn key_current(path: &std::path::Path) -> bool {
         .is_some_and(|age| age < Duration::from_secs(86_400))
 }
 
+/// The saved profile and its endpoint, for Automatic's handshake test (core/src/handshake_probe.rs).
+/// None until the provider has connected once and saved a profile.
+pub(crate) fn pinned_profile(provider: Provider, _: bool) -> Result<(String, SocketAddr), String> {
+    crate::controller::pinned(provider.id())
+}
+
 /// Recovering a revoked WARP registration is the desktop service's job.
 pub(crate) fn recover_warp() -> Result<bool, String> { Ok(false) }
 
