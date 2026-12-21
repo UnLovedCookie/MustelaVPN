@@ -39,20 +39,17 @@ jobs:
           python3 <<'PY'
           import pathlib, tomllib, json, os, re, urllib.request
           data=[]
-          for f in pathlib.Path.home().glob('.cargo/registry/index/*/.cache/**/*'):
-              if not f.is_file(): continue
-              if not any(re.search('^'+re.escape(f.name)+' = ',open(x+'/Cargo.toml').read(),re.M) for x in ['android/native','core','ui']): continue
-              versions=[json.loads(v) for v in f.read_bytes().split(b'\0') if v.startswith(b'{')]
-              stable=[v['vers'] for v in versions if not v['yanked'] and '-' not in v['vers']]
-              if stable: data.append(f.name+' '+stable[-1])
           for url in ['https://dl.google.com/dl/android/maven2/com/android/tools/build/gradle','https://repo.maven.apache.org/maven2/org/jetbrains/kotlin/kotlin-gradle-plugin']:
               try: versions=re.findall('<version>([0-9.]+)</version>',urllib.request.urlopen(url+'/maven-metadata.xml').read().decode())
               except Exception: continue
-              data.append(' '.join(versions[-12:]))
+              data.append(' '.join([v for v in versions if v.startswith('8.13.')][-4:] or versions[-3:]))
+          for url,pattern in [('https://services.gradle.org/versions/all',r'"version"\s*:\s*"(8\.14[.0-9]*)"'),('https://api.github.com/repos/OpenVPN/openvpn3/tags',r'"name"\s*:\s*"([0-9.]+)"'),('https://api.github.com/repos/openssl/openssl/releases',r'"tag_name"\s*:\s*"openssl-(3\.5\.\d+)"'),('https://api.github.com/repos/chriskohlhoff/asio/tags',r'"name"\s*:\s*"(asio-[0-9-]+)"')]:
+              try: data.append('tags '+ ' '.join(re.findall(pattern,urllib.request.urlopen(url).read().decode())[:3]))
+              except Exception: pass
           import subprocess,base64,zlib
           diff=subprocess.check_output(['git','diff','--unified=1','--','Cargo.lock'])
           blob=base64.b64encode(zlib.compress(diff)).decode()
-          data=[', '.join(data[i:i+7]) for i in range(0,len(data),7)]+['patch%03d-'%i+blob[i:i+210] for i in range(0,min(len(blob),4200),210)]+['size '+str(len(blob))]
+          data=[', '.join(data[i:i+7]) for i in range(0,len(data),7)]+['patch%03d-'%i+blob[i:i+210] for i in range(0,len(blob),210)]+['size '+str(len(blob))]
           with open(os.environ['GITHUB_OUTPUT'],'a') as o: print('versions='+json.dumps(data),file=o)
           PY
     outputs:
