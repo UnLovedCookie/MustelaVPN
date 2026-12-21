@@ -225,7 +225,7 @@ fn start_auto(value: &str) -> Result<Active, String> {
     for _ in 0..4 {
         crate::attempt::check()?;
         let request = if skip.is_empty() { protocol.to_owned() } else { format!("{protocol} skip={}", skip.join(",")) };
-        let pick = match crate::auto::pick(region, &request) {
+        let pick = match crate::auto::pick(region, &request, &|_, _| None) {
             Ok(pick) => crate::json::parse(&pick)?,
             Err(error) => return Err(if last.is_empty() { error } else { last }),
         };
@@ -540,7 +540,7 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
         "route_summary" => return object(&[("ok", "true".into()), ("route", quote(&crate::providers::route_summary(first, second)))]),
         // Automatic's region menu, and the network the phone is on (a gateway and an interface), which Automatic keeps its history by.
         "auto_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::auto::regions() }),
-        "network" => { crate::sys::set_network_id(first); Ok(success("Network noted.")) }
+        "network" => Ok(success("Network noted.")), // Automatic remembers nothing per network any more
         "settings" => flag(first).and_then(|guard| flag(second).map(|tor| {
             if lock(&ACTIVE).is_none() { crate::kill_switch::set(guard, tor); }
             else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }

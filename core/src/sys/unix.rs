@@ -13,6 +13,21 @@ extern "C" { fn geteuid() -> u32; fn flock(fd: i32, operation: i32) -> i32; }
 pub(crate) fn path(path: &str) -> PathBuf { PathBuf::from(path) }
 
 /// The identity the service compares with the authorized desktop user.
+/// Gives freed memory back to the system. A probe's tunnels allocate a few MB each on
+/// threads of their own, and glibc keeps that in per-thread arenas otherwise.
+pub(crate) fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" { fn malloc_trim(pad: usize) -> i32; fn mallopt(parameter: i32, value: i32) -> i32; }
+        // glibc raises its mmap threshold as big blocks are freed, after which later big
+        // blocks (a WireGuard device's 26 MB receive buffers) stay in the heap for good.
+        // A fixed threshold keeps them mmapped, so freeing returns them at once.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| { unsafe { mallopt(-3, 128 * 1024) }; });
+        unsafe { malloc_trim(0) };
+    }
+}
+
 pub(crate) fn user_id() -> String { unsafe { geteuid() }.to_string() }
 pub(crate) fn is_admin() -> bool { (unsafe { geteuid() }) == 0 }
 
@@ -27,8 +42,8 @@ pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
 
 pub(crate) fn interface_exists(name: &str) -> bool { Path::new("/sys/class/net").join(name).exists() }
 /// The network this computer is on, as its default gateway's address and
-/// hardware address, so Automatic can keep what it learned per network (see
-/// `crate::protocol_history`). Mustela's own tunnels are left out.
+/// hardware address, which also tells whether there is a network at all.
+/// Mustela's own tunnels are left out.
 pub(crate) fn network_id() -> Option<String> {
     let routes = fs::read_to_string("/proc/net/route").ok()?;
     let arp = fs::read_to_string("/proc/net/arp").unwrap_or_default();

@@ -60,6 +60,9 @@ fn process_token() -> Option<Handle> {
 }
 
 /// The identity the service compares with the authorized desktop user.
+/// Windows' heap returns freed memory by itself.
+pub(crate) fn release_memory() {}
+
 pub(crate) fn user_id() -> String { process_token().and_then(|token| token_sid(token.0)).unwrap_or_default() }
 
 pub(crate) fn is_admin() -> bool {

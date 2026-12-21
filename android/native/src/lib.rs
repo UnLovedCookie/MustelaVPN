@@ -12,7 +12,6 @@
 //! the encrypted DNS upstream and the egress check, goes through the tunnel.
 
 // Shared with core/ (see docs/ARCHITECTURE.md).
-#[path = "../../../core/src/atomic.rs"] mod atomic;
 #[path = "../../../core/src/attempt.rs"] mod attempt;
 #[path = "../../../core/src/connect_ip.rs"] mod connect_ip;
 #[path = "../../../core/src/connect_options.rs"] mod connect_options;
@@ -23,11 +22,16 @@
 #[path = "../../../core/src/dns_transport.rs"] mod dns_transport;
 #[allow(dead_code)] #[path = "../../../core/src/dnscrypt.rs"] mod dnscrypt;
 #[path = "../../../core/src/auto.rs"] mod auto;
+/// The desktop service's in-process tunnel probe has no Android form: Automatic
+/// compares by round trips here.
+mod handshake_probe {
+    pub(crate) struct Found { pub(crate) handshake: std::time::Duration, pub(crate) mbps: Option<f64> }
+    pub(crate) fn profile(_: &str, _: bool) -> Option<Found> { None }
+}
 #[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
 #[path = "../../../core/src/fallback.rs"] mod fallback;
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
-#[allow(dead_code)] #[path = "../../../core/src/protocol_history.rs"] mod protocol_history;
 #[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
 #[path = "../../../core/src/md5.rs"] mod md5;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;

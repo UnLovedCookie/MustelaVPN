@@ -119,8 +119,11 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     let (region, probe) = request.split_once(' ').ok_or("Invalid Proton comparison request.")?;
     if !valid_region(region) || region.is_empty() { return Err("Choose a Proton region.".into()); }
     let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Proton comparison request.".into()) };
-    let Some((best, detail, country)) = fastest(region, probe) else { return Ok(crate::object(&[("none", "true".into())])) };
+    let Some((best, detail, country, profiles)) = fastest(region, probe) else { return Ok(crate::object(&[("none", "true".into())])) };
+    let tunnels = tunnels(&profiles, probe);
     Ok(crate::object(&[
+        ("wireguard_ms", tunnels[0].clone()), ("wireguard_mbps", tunnels[1].clone()),
+        ("stealth_ms", tunnels[2].clone()), ("stealth_mbps", tunnels[3].clone()),
         ("cost", best.cost_ms.map_or_else(|| "null".into(), |cost| format!("{cost:.3}"))),
         ("measured", best.time.is_some().to_string()),
         ("country", quote(&country)),
@@ -128,17 +131,34 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     ]))
 }
 
+/// Both protocols' tunnels to the chosen server, tried in process (see
+/// `crate::handshake_probe`; their speed bursts take turns): each one's setup time and
+/// speed in ms and Mbit/s, as JSON numbers or "null".
+fn tunnels(profiles: &(String, String), probe: bool) -> [String; 4] {
+    let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
+    let (wireguard, stealth) = if probe && crate::wireguard::validate(&profiles.0).is_ok() {
+        std::thread::scope(|scope| {
+            let wireguard = scope.spawn(|| crate::handshake_probe::profile(&profiles.0, false));
+            let stealth = scope.spawn(|| crate::stealth::AVAILABLE.then(|| crate::handshake_probe::profile(&profiles.1, true)).flatten());
+            (wireguard.join().ok().flatten(), stealth.join().ok().flatten())
+        })
+    } else { (None, None) };
+    let ms = |found: &Option<crate::handshake_probe::Found>| number(found.as_ref().map(|found| found.handshake.as_secs_f64() * 1000.0));
+    let mbps = |found: &Option<crate::handshake_probe::Found>| number(found.as_ref().and_then(|found| found.mbps));
+    [ms(&wireguard), mbps(&wireguard), ms(&stealth), mbps(&stealth)]
+}
 /// Proton's fastest free server in `region`: its cost (see
 /// `crate::fastest::best`), a description, and the server's country as Proton
 /// names it, the region to enroll in when one was asked for (Proton has used
 /// "uk" for the ISO code "gb"). None when no guest session is warm yet or no
 /// server is free there.
-pub(super) fn fastest(region: &str, probe: bool) -> Option<(crate::fastest::Best, String, String)> {
+pub(super) fn fastest(region: &str, probe: bool) -> Option<(crate::fastest::Best, String, String, (String, String))> {
     let guest = warm_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).ok()?;
     let mut servers = working_candidates(&list, region);
     if servers.is_empty() && region == "gb" { servers = working_candidates(&list, "uk"); }
     let best = crate::fastest::best(&timing_choices(&servers), probe)?;
     let server = &servers[best.index];
-    Some((best, format!("{} {} load {:.0}%", server.entry, server.country.to_ascii_uppercase(), server.load), server.country.clone()))
+    let profiles = (super::config_profile(&guest.secret, server, false), super::config_profile(&guest.secret, server, true));
+    Some((best, format!("{} {} load {:.0}%", server.entry, server.country.to_ascii_uppercase(), server.load), server.country.clone(), profiles))
 }

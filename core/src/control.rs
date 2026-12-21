@@ -129,6 +129,21 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
+                    // WARP's handshake timing waits up to a second for the network.
+                    if request.as_deref() == Some(crate::auto::HANDSHAKE_REQUEST) {
+                        thread::spawn(move || {
+                            let reply = crate::handshake_probe::service_warp().map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
+                    if request.as_deref() == Some(crate::auto::MASQUE_REQUEST) {
+                        thread::spawn(move || {
+                            let reply = crate::masque_speed::service().map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
                     if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::windscribe::FASTEST)) {
                         let args = args.to_owned();
                         thread::spawn(move || {

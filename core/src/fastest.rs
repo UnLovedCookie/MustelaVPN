@@ -199,7 +199,6 @@ fn handshake(target: SocketAddr, budget: Duration) -> std::io::Result<()> {
 
 /// Forgets measured round trips, which belong to the network they were
 /// measured on.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn forget() {
     if let Ok(mut cache) = CACHE.lock() { cache.clear(); }
 }

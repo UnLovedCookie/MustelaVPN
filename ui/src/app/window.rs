@@ -59,11 +59,9 @@ impl App {
             && self.auto_connect_retry_at.is_none()
     }
 
-    /// Continues after a restart in the tray: it is not a new login, so no auto-connect, and the
-    /// window's copy warmed the Automatic comparison moments ago.
+    /// Continues after a restart in the tray: it is not a new login, so no auto-connect.
     pub fn resume(&mut self) {
         self.cancel_auto_connect();
-        self.auto_warmed = Some(Instant::now());
     }
     pub fn quitting(&self) -> bool { self.quitting }
     /// Whether the last window closed to go to the tray rather than to quit.
