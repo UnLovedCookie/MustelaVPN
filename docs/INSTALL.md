@@ -71,7 +71,7 @@ How the Android app maps the desktop design:
 | OpenVPN 3 subprocess with `ovpn` offload | OpenVPN 3 Core in the app, on the VPN interface through its TunBuilder |
 | MASQUE over HTTP/3, or HTTP/2 when UDP is blocked | The same Rust CONNECT-IP code, on a protected socket; the QUIC connection moves to a new network without reconnecting |
 
-To build it yourself, install JDK 17, the Android SDK with NDK 27.2.12479018 and CMake 3.22.1, Rust 1.100+ with the `aarch64-linux-android` target, Perl, and (for the x86 ABIs, where AWS-LC ships no prebuilt bindings) `cargo install --locked bindgen-cli` with libclang, then run `gradle assembleRelease` in `android/` with Gradle 8.14.9. Set `mustela.abis` in `android/gradle.properties` to build other ABIs. The Rust library's tests run on Linux with `cargo test --manifest-path android/native/Cargo.toml`.
+To build it yourself, install JDK 17, the Android SDK with platform 35, Build Tools 36.0.0, NDK 27.2.12479018 and CMake 3.22.1, Rust 1.100+ with the `aarch64-linux-android` target, Perl, and (for the x86 ABIs, where AWS-LC ships no prebuilt bindings) `cargo install --locked bindgen-cli` with libclang, then run `gradle assembleRelease` in `android/` with Gradle 9.3.1. Set `mustela.abis` in `android/gradle.properties` to build other ABIs. The Rust library's tests run on Linux with `cargo test --manifest-path android/native/Cargo.toml`.
 
 ## Update or uninstall
 

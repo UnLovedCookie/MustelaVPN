@@ -272,7 +272,7 @@ jobs:
         run: |
           for attempt in 1 2 3; do
             if yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-              "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;35.0.0" >/dev/null; then
+              "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;36.0.0" >/dev/null; then
               break
             fi
             if [ "$attempt" = 3 ]; then exit 1; fi
@@ -280,7 +280,7 @@ jobs:
           done
       - uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.14.9'
+          gradle-version: '9.3.1'
       # Without a release key, builds are signed with a debug key. Keep that
       # key between runs, so one test build installs over the last one.
       - name: Restore the debug signing key
@@ -311,7 +311,7 @@ jobs:
               -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
           fi
           set -euo pipefail
-          tools="$ANDROID_HOME/build-tools/35.0.0"
+          tools="$ANDROID_HOME/build-tools/36.0.0"
           ndk="$ANDROID_HOME/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
           apk=android/app/build/outputs/apk/release/app-release.apk
           (cd android && gradle --no-daemon --stacktrace "-Pmustela.abis=$ABI" assembleRelease)
