@@ -48,6 +48,7 @@ mod udp_probe;
 mod handshake_probe;
 mod tunnel_speed;
 mod masque_speed;
+mod riseup_speed;
 mod vpngate;
 mod vpngate_connect;
 mod riseup_pem;
@@ -618,7 +619,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "riseup_regions" => riseup::regions(runner, arg1),
         "vpngate_regions" => vpngate::regions(),
         "auto_regions" => auto::regions(),
-        "auto_pick" => auto::pick(arg1, arg2),
+        "auto_pick" => auto::pick(arg1, arg2, &riseup_speed::download),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),

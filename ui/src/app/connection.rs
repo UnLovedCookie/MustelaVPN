@@ -13,7 +13,6 @@ impl App {
         if (self.window_visible && self.tab == 1 && self.selected_provider == "windscribe") || self.active_provider == "windscribe" {
             self.refresh_windscribe(false);
         }
-        self.warm_automatic();
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));

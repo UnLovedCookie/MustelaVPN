@@ -114,6 +114,11 @@ fn exchange(target: SocketAddr, request: &[u8], budget: Duration, answers: impl 
     }
 }
 
+/// Forgets every answer: Automatic times afresh on every connect.
+pub(crate) fn forget() {
+    if let Ok(mut cache) = CACHE.lock() { cache.clear(); }
+}
+
 type Entry = (Kind, SocketAddr, Option<Duration>, Instant);
 static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 

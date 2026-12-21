@@ -55,14 +55,6 @@ const CHOICES: [&str; 6] = ["auto", "wireguard", "stealth", "masque", "udp", "tc
 const WAIT: Duration = Duration::from_secs(5);
 /// Once one provider has a timed offer, how much longer the others get.
 const GRACE: Duration = Duration::from_secs(4);
-/// How long a provider's offers that came in after a comparison had moved on
-/// stand in for it in the next one. A slow provider (VPN Gate's long list, far
-/// servers) keeps timing after `GRACE` and files its offers here, so the next
-/// comparison, or the connect after a background one, still weighs it.
-const LATE_FOR: Duration = Duration::from_secs(120);
-
-/// Every provider's latest offers: (offer, region asked, whether timed, when).
-static LATEST: std::sync::Mutex<Vec<(Offer, String, bool, Instant)>> = std::sync::Mutex::new(Vec::new());
 /// One comparison at a time: a second one (the connect while a background one
 /// runs) waits and then finds every round trip cached, instead of timing every
 /// server twice at once.
@@ -157,12 +149,15 @@ fn skipped(skip: &[&str], provider: &str, protocol: &str) -> bool {
 /// provider, region and protocol to connect with, as JSON for the desktop.
 /// `skip` names what just failed on this connect; a failed protocol is also
 /// remembered for this network (see `crate::protocol_history`).
-pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
+pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str) -> Option<f64>) -> Result<String, String> {
     let mut words = request.split_whitespace();
     let chosen = words.next().unwrap_or("auto");
     let skip: Vec<&str> = words.find_map(|word| word.strip_prefix("skip=")).map(|list| list.split(',').collect()).unwrap_or_default();
     if !valid_region(region) { return Err("Choose an Automatic region.".into()); }
     if !CHOICES.contains(&chosen) { return Err("Unknown Automatic protocol.".into()); }
+    // Nothing is reused from an earlier connect.
+    fastest::forget();
+    udp_probe::forget();
     let probe = fastest::can_probe(false);
     let eligible: Vec<(&'static str, &'static str)> = PAIRS.iter().copied().filter(|(provider, protocol)| covers(chosen, protocol)
         && !skipped(&skip, provider, protocol)
@@ -178,6 +173,15 @@ pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
         collect(&eligible, region, probe)
     };
     crate::timing("Automatic provider comparison", start);
+    // OpenVPN cannot run in process, so Riseup is speed-tested last through a real
+    // system tunnel, which `tunnel_speed` brings up and takes down again.
+    if probe {
+        if let Some(offer) = offers.iter_mut().filter(|offer| offer.provider == "riseup" && offer.measured).min_by_key(|offer| offer.protocol != "udp") {
+            offer.mbps = tunnel_speed(&offer.region, offer.protocol);
+            if let Some(mbps) = offer.mbps { offer.detail.push_str(&format!(", {mbps:.0} Mbit/s")); }
+        }
+        crate::timing("Automatic Riseup tunnel speed", start);
+    }
     settle(&mut offers);
     let choice = match choose(&offers) {
         Some(choice) => choice.clone(),
@@ -259,7 +263,6 @@ fn collect(eligible: &[(&'static str, &'static str)], region: &str, probe: bool)
         let spawned = std::thread::Builder::new().name("mustela-auto".into()).spawn(move || {
             let offers = offers(provider, &protocols, &region, probe);
             if let Err(error) = &offers { crate::diagnostic("WARN", &format!("Automatic: {provider} unavailable: {error}")); }
-            if let Ok(list) = &offers { file_latest(provider, &protocols, &region, probe, list); }
             let _ = sender.send(offers.unwrap_or_default());
         });
         if spawned.is_err() { continue; }
@@ -279,32 +282,7 @@ fn collect(eligible: &[(&'static str, &'static str)], region: &str, probe: bool)
             Err(_) => break,
         }
     }
-    add_late(&mut offers, eligible, region, probe);
     offers
-}
-
-/// Files a provider's offers for `add_late`, replacing what it filed before
-/// for the same protocols and region.
-fn file_latest(provider: &str, protocols: &[&str], region: &str, probe: bool, list: &[Offer]) {
-    let Ok(mut latest) = LATEST.lock() else { return };
-    latest.retain(|(offer, asked, _, at)| at.elapsed() < LATE_FOR
-        && !(offer.provider == provider && protocols.contains(&offer.protocol) && asked == region));
-    latest.extend(list.iter().map(|offer| (offer.clone(), region.to_owned(), probe, Instant::now())));
-}
-
-/// Adds, for each eligible protocol that did not answer in time, its offer
-/// from a recent comparison of the same region (see `LATE_FOR`).
-fn add_late(offers: &mut Vec<Offer>, eligible: &[(&'static str, &'static str)], region: &str, probe: bool) {
-    let Ok(latest) = LATEST.lock() else { return };
-    for &(provider, protocol) in eligible {
-        if offers.iter().any(|offer| offer.provider == provider && offer.protocol == protocol) { continue; }
-        if let Some((offer, ..)) = latest.iter().rev().find(|(offer, asked, timed, at)| offer.provider == provider
-            && offer.protocol == protocol && asked == region && *timed == probe && at.elapsed() < LATE_FOR) {
-            let mut offer = offer.clone();
-            offer.detail.push_str(", from the last comparison");
-            offers.push(offer);
-        }
-    }
 }
 
 /// How long to wait for a UDP answer from a server whose TCP round trip is
@@ -567,27 +545,12 @@ mod tests {
 
     #[test]
     fn rejects_bad_requests() {
+        let pick = |region, request| pick(region, request, &|_, _| None);
         assert!(pick("USA", "auto").is_err());
         assert!(pick("auto", "ipsec").is_err());
         // Stealth is Proton's and WARP's alone; in a country WARP is out too.
         assert!(pick("de", "stealth skip=proton").is_err());
         assert!(pick("auto", "stealth skip=proton,warp").is_err());
-    }
-
-    #[test]
-    fn late_offers_join_the_next_comparison() {
-        let late = Offer { region: "zz".into(), ..offer("riseup", "tcp", Some(90.0), true) };
-        file_latest("riseup", &["tcp"], "zz", true, &[late]);
-        let mut offers = vec![Offer { region: "zz".into(), ..offer("proton", "wireguard", Some(30.0), true) }];
-        let eligible = [("proton", "wireguard"), ("riseup", "tcp")];
-        add_late(&mut offers, &eligible, "zz", true);
-        assert_eq!(offers.len(), 2);
-        assert!(offers[1].provider == "riseup" && offers[1].detail.ends_with("from the last comparison"));
-        // Not for another region, nor untimed comparisons.
-        let mut other = Vec::new();
-        add_late(&mut other, &eligible, "yy", true);
-        add_late(&mut other, &eligible, "zz", false);
-        assert!(other.is_empty());
     }
 
     #[test]
