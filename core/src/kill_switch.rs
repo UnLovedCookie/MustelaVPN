@@ -17,11 +17,11 @@ const COMMENT: &str = "Mustela VPN kill switch";
 /// take many seconds) used to hold it throughout, so a connect or disconnect
 /// that arrived meanwhile failed with "The firewall is busy". The counts are
 /// the setup requests in flight that need the offline block opened for them.
-static FIREWALL_UPDATE: std::sync::Mutex<Openings> = std::sync::Mutex::new(Openings { tor: 0, direct: 0 });
+static FIREWALL_UPDATE: std::sync::Mutex<Openings> = std::sync::Mutex::new(Openings { tor: 0, direct: 0, probe: 0 });
 
-/// Setup requests in flight while the kill switch blocks offline traffic.
+/// Setup requests and Automatic's comparisons (`probe`) in flight while the kill switch blocks offline traffic.
 #[derive(Clone, Copy, Default)]
-struct Openings { tor: usize, direct: usize }
+struct Openings { tor: usize, direct: usize, probe: usize }
 
 impl Openings {
     fn route(&mut self, route: SetupRoute) -> Option<&mut usize> {
@@ -35,8 +35,9 @@ fn firewall_update() -> std::sync::MutexGuard<'static, Openings> {
     FIREWALL_UPDATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether the kill switch stops the timing probes (`fastest`) from reaching servers.
-pub(crate) fn probes_blocked() -> bool { armed() }
+/// Whether the kill switch stops Automatic's timing and speed tests from reaching servers: they run in
+/// the service, which opens the offline block for them (`with_probe_window`), but not while a tunnel is armed.
+pub(crate) fn probes_blocked() -> bool { armed() && !(offline_armed() && sys::is_admin()) }
 pub(crate) fn armed() -> bool { crate::sys::path(ARMED).exists() }
 pub(crate) fn offline_armed() -> bool { fs::read_to_string(crate::sys::path(ARMED)).as_deref().ok() == Some("offline") }
 
@@ -91,6 +92,11 @@ fn idle_rules(open: Openings) -> String {
     if open.direct > 0 {
         enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} tcp dport {{ 80, 443 }} accept;", crate::control_http::SETUP_MARK));
     }
+    // Automatic's timing and speed tests: the service's sockets carrying the tunnels' own mark.
+    #[cfg(unix)]
+    if open.probe > 0 {
+        enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} accept;", crate::gota::MARK));
+    }
     format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
@@ -134,7 +140,7 @@ mod windows {
     }
     pub(super) fn idle(open: Openings) -> Result<(), String> {
         if let Ok(mut rule) = ARMED_RULE.lock() { *rule = None; }
-        wfp::block_offline(open.tor > 0, open.direct > 0)
+        wfp::block_offline(open.tor > 0, open.direct > 0, open.probe > 0)
     }
     fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
         // WireGuard's transport belongs to the service, as the socket mark does on Linux.
@@ -199,6 +205,28 @@ pub(crate) fn with_control_https<T>(host: &str, request: impl FnOnce(SetupRoute)
         crate::attempt::scoped(-1, || idle(&System, *open))?;
     }
     result
+}
+
+/// Runs `work` (Automatic's comparison, in the service) with the offline block open to the
+/// service's marked sockets, as `with_control_https` does for a setup request.
+pub(crate) fn with_probe_window<T>(work: impl FnOnce() -> T) -> Result<T, String> {
+    if !offline_armed() { return Ok(work()); }
+    {
+        let mut open = firewall_update();
+        if !locked() || !offline_armed() {
+            return Err("Offline VPN comparisons require the kill switch to be idle.".into());
+        }
+        crate::attempt::check()?;
+        let mut wanted = *open;
+        wanted.probe += 1;
+        if open.probe == 0 { crate::attempt::scoped(-1, || idle(&System, wanted))?; }
+        *open = wanted;
+    }
+    let result = work();
+    let mut open = firewall_update();
+    open.probe = open.probe.saturating_sub(1);
+    if open.probe == 0 && locked() && offline_armed() { crate::attempt::scoped(-1, || idle(&System, *open))?; }
+    Ok(result)
 }
 
 #[cfg(unix)]
@@ -367,12 +395,17 @@ mod tests {
     #[test]
     fn setup_exceptions_are_separate_and_limited_to_marked_service_sockets() {
         let offline = idle_rules(Openings::default());
-        let tor = idle_rules(Openings { tor: 1, direct: 0 });
-        let direct = idle_rules(Openings { tor: 0, direct: 2 });
-        let both = idle_rules(Openings { tor: 1, direct: 1 });
+        let tor = idle_rules(Openings { tor: 1, direct: 0, probe: 0 });
+        let direct = idle_rules(Openings { tor: 0, direct: 2, probe: 0 });
+        let both = idle_rules(Openings { tor: 1, direct: 1, probe: 0 });
         assert!(both.contains("meta mark 42428 meta l4proto tcp accept") && both.contains("meta mark 42429 tcp dport { 80, 443 } accept"));
         assert_eq!(both.matches("policy drop").count(), 2);
         assert!(!offline.contains("meta mark"));
+        #[cfg(unix)]
+        {
+            let probe = idle_rules(Openings { probe: 1, ..Openings::default() });
+            assert!(probe.contains("meta skuid 0 meta mark 42427 accept;") && !probe.contains("42428") && !probe.contains("42429"));
+        }
         assert!(tor.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
         assert!(!tor.contains("42429"));
         assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport { 80, 443 } accept"));

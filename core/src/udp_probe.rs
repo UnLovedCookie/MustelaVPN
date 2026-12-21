@@ -97,6 +97,7 @@ fn is_server_reset(reply: &[u8], session: &[u8; 8]) -> bool {
 fn exchange(target: SocketAddr, request: &[u8], budget: Duration, answers: impl Fn(&[u8]) -> bool) -> Option<Duration> {
     let local: SocketAddr = if target.is_ipv4() { ([0, 0, 0, 0], 0).into() } else { (std::net::Ipv6Addr::UNSPECIFIED, 0).into() };
     let socket = UdpSocket::bind(local).ok()?;
+    crate::sys::probe_socket(socket2::SockRef::from(&socket)).ok()?;
     socket.connect(target).ok()?;
     let started = Instant::now();
     socket.send(request).ok()?;

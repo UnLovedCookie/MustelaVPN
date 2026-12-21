@@ -25,7 +25,16 @@ pub(crate) fn request(message: &str) -> Result<(), String> {
     exchange(message, false).map(drop)
 }
 
+/// Set in the service, whose own requests (Automatic's comparison asks for Proton's and WARP's
+/// timings) are answered in process instead of through its socket.
+static IN_SERVICE: AtomicBool = AtomicBool::new(false);
+
 pub(crate) fn read_service_data(request: &str) -> Result<String, String> {
+    if IN_SERVICE.load(Ordering::Relaxed) {
+        if let Some(reply) = crate::service_api::handle(request) {
+            return reply.map(|reply| reply.strip_prefix("data\n").map_or(reply.clone(), str::to_owned));
+        }
+    }
     exchange(request,true)
 }
 
@@ -101,6 +110,7 @@ fn windscribe_routed_request(message: &str) -> bool {
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
     let Some(uid) = owner() else { return Ok(None); };
     let listener = ipc::Listener::bind()?;
+    IN_SERVICE.store(true, Ordering::Relaxed);
     Ok(Some(thread::spawn(move || {
         let mut recovery = None;
         while !stop.load(Ordering::Relaxed) {
@@ -161,6 +171,18 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         thread::spawn(move || {
                             let reply = crate::attempt::scoped(stream.source(), || crate::service_api::download(&message))
                                 .unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
+                    // Automatic's whole comparison, with the offline kill switch open to its probes.
+                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::auto::SERVICE_PICK)) {
+                        let args = args.to_owned();
+                        thread::spawn(move || {
+                            let (region, choice) = args.split_once(' ').unwrap_or((&args, "auto"));
+                            let reply = crate::attempt::scoped(stream.source(), || {
+                                crate::kill_switch::with_probe_window(|| crate::auto::pick(region, choice, &|_, _| None)).and_then(|picked| picked)
+                            }).map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
                         continue;

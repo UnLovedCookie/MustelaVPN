@@ -622,6 +622,9 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "riseup_regions" => riseup::regions(runner, arg1),
         "vpngate_regions" => vpngate::regions(),
         "auto_regions" => auto::regions(),
+        // The service runs the comparison with the offline kill switch open to it; Riseup's
+        // system-tunnel speed test is skipped there, as with any armed kill switch.
+        "auto_pick" if kill_switch::offline_armed() => crate::control::read_service_data(&format!("{}{arg1} {arg2}", auto::SERVICE_PICK)),
         "auto_pick" => auto::pick(arg1, arg2, &riseup_speed::download),
         "reset_cancel" => { attempt::reset(); Ok(success("")) }
         "cancel_connect" => { attempt::cancel(); Ok(success("")) }
