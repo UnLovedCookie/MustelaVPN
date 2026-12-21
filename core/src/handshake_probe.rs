@@ -18,6 +18,10 @@ const BUDGET: Duration = Duration::from_millis(900);
 /// The speed burst: how long it counts, and how long setup and the burst may take.
 const BURST: Duration = Duration::from_millis(400);
 const SPEED_BUDGET: Duration = Duration::from_millis(3000);
+/// How long each further endpoint waits for the ones before it.
+const STAGGER: Duration = Duration::from_millis(300);
+/// How long an unanswered initiation waits before another is sent.
+const RESEND: Duration = Duration::from_millis(500);
 const WAIT_FOR_BURSTS: Duration = Duration::from_secs(8);
 /// Proton's tunnels, over UDP or inside TLS, get a little longer to answer.
 const PROFILE_BUDGET: Duration = Duration::from_millis(1000);
@@ -64,17 +68,23 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
     let cancel = tokio_util::sync::CancellationToken::new();
     let found = runtime.block_on(async {
         let mut probes = tokio::task::JoinSet::new();
-        for &endpoint in endpoints {
+        for (index, &endpoint) in endpoints.iter().enumerate() {
             let (private, public, preshared) = (key.private_key, key.public_key, key.preshared_key);
             let (server, won, cancel) = (server.clone(), won.clone(), cancel.clone());
             probes.spawn(async move {
+                // Each device costs tens of MB of buffers, so the next endpoint starts only when the
+                // ones before it have had a moment: the first usually answers and the rest never start.
+                tokio::select! {
+                    () = tokio::time::sleep(STAGGER * index as u32) => {}
+                    () = cancel.cancelled() => return None,
+                }
                 let (link, deliver, collect) = crate::tunnel_speed::wire();
                 let device = start(private, public, preshared, endpoint, true, stealth, deliver, collect).await?;
                 let started = Instant::now();
                 let peer = PublicKey::from(public);
                 // Each endpoint gives up after `budget`, and all stop once one has won.
                 let answered = tokio::select! {
-                    done = tokio::time::timeout(budget, device.force_handshake(&peer)) => done.is_ok_and(|done| done.is_ok()),
+                    done = handshake_with_resends(&device, &peer, endpoint, preshared, budget) => done,
                     () = cancel.cancelled() => false,
                 };
                 let handshake = started.elapsed();
@@ -124,12 +134,32 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
     found
 }
 
+/// Waits for the handshake, sending a new initiation every `RESEND` when none was answered: a
+/// lost first packet (or a Stealth connection dropped right after TLS) would otherwise cost
+/// the whole wait, as WireGuard resends only after 5 s.
+async fn handshake_with_resends<T: gotatun::device::DeviceTransports>(device: &gotatun::device::Device<T>, peer: &PublicKey,
+    endpoint: SocketAddr, preshared: Option<[u8; 32]>, budget: Duration) -> bool {
+    let deadline = Instant::now() + budget;
+    loop {
+        let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else { return false };
+        if tokio::time::timeout(left.min(RESEND), device.force_handshake(peer)).await.is_ok_and(|done| done.is_ok()) { return true; }
+        // Reset the peer so the next force_handshake sends at once.
+        if device.remove_peer(peer).await.is_err() { return false; }
+        let Some(fresh) = new_peer(*peer, endpoint, preshared) else { return false };
+        if device.add_peer(fresh).await.is_err() { return false; }
+    }
+}
+
+fn new_peer(public: PublicKey, endpoint: SocketAddr, preshared: Option<[u8; 32]>) -> Option<Peer> {
+    // Without allowed IPs the device drops every packet to and from the peer.
+    let mut peer = Peer::new(public).with_endpoint(endpoint).with_allowed_ips(["0.0.0.0/0".parse::<ipnetwork::IpNetwork>().ok()?]);
+    if let Some(psk) = preshared { peer = peer.with_preshared_key(psk); }
+    Some(peer)
+}
+
 async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
     deliver: crate::tunnel_speed::Deliver, collect: crate::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::stealth::Factory, crate::tunnel_speed::Deliver, crate::tunnel_speed::Collect)>> {
-    // Without allowed IPs the device drops every packet to and from the peer.
-    let mut peer = Peer::new(PublicKey::from(public)).with_endpoint(endpoint)
-        .with_allowed_ips(["0.0.0.0/0".parse::<ipnetwork::IpNetwork>().ok()?]);
-    if let Some(psk) = preshared { peer = peer.with_preshared_key(psk); }
+    let peer = new_peer(PublicKey::from(public), endpoint, preshared)?;
     let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) } else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };
     let builder = build().with_udp(outer)
         .with_ip_pair(deliver, collect).with_private_key(StaticSecret::from(private)).with_peer(peer);
@@ -177,5 +207,37 @@ mod tests {
         assert!(ran.unwrap().is_some());
         let none = runtime.block_on(async { tokio::time::timeout(Duration::from_millis(300), handshake(client, server_public, silent)).await });
         assert!(none.is_err() || none.unwrap().is_none());
+    }
+}
+
+#[cfg(test)]
+mod leak {
+    use super::*;
+
+    fn rss_kb() -> u64 {
+        std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l| l.starts_with("VmRSS"))
+            .and_then(|l| l.split_whitespace().nth(1)?.parse().ok()).unwrap()
+    }
+
+    #[test]
+    #[ignore]
+    fn devices_do_not_leak() {
+        let mut private = [0u8; 32];
+        crate::sys::random(&mut private).unwrap();
+        let public = PublicKey::from(&StaticSecret::from(private)).to_bytes();
+        let endpoint: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let before = rss_kb();
+        for round in 0..40 {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+            runtime.block_on(async {
+                let (_link, deliver, collect) = crate::tunnel_speed::wire();
+                let device = start(private, public, None, endpoint, false, false, deliver, collect).await.unwrap();
+                let _ = tokio::time::timeout(Duration::from_millis(30), device.force_handshake(&PublicKey::from(public))).await;
+                device.stop().await;
+            });
+            runtime.shutdown_timeout(Duration::from_millis(300));
+            crate::sys::release_memory();
+            if round % 10 == 9 { eprintln!("round {round}: RSS {} kB (start {before})", rss_kb()); }
+        }
     }
 }

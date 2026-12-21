@@ -390,9 +390,14 @@ fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     let country = reply.get("country").and_then(crate::json::Json::text).unwrap_or("").to_owned();
     if !valid_region(&country) || country == "auto" { return Err("Windscribe named an invalid country.".into()); }
     let detail: String = reply.get("detail").and_then(crate::json::Json::text).unwrap_or("").chars().take(80).collect();
+    let number = |name| match reply.get(name) { Some(crate::json::Json::Number(n)) if n.is_finite() && *n > 0.0 => Some(*n), _ => None };
+    // A completed handshake shows UDP gets through; its burst gives the speed.
+    let shown = number("wireguard_ms").is_some();
+    let mbps = number("wireguard_mbps");
+    let detail = mbps.map_or(detail.clone(), |mbps| format!("{detail}, {mbps:.0} Mbit/s"));
     Ok(Some(Offer {
         provider: "windscribe", protocol: "wireguard", region: if region == "auto" { "auto".into() } else { country },
-        cost: cost.map(|cost| cost * weight("windscribe")), measured, needs_udp: true, udp_answer: None, mbps: None, detail,
+        cost: cost.map(|cost| cost * weight("windscribe")), measured, needs_udp: !shown, udp_answer: shown.then_some(true), mbps, detail,
     }))
 }
 

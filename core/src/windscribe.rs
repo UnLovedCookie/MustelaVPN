@@ -631,7 +631,15 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     let servers = candidates(&list, region);
     let Some(best) = crate::fastest::best(&timing(&servers), probe) else { return none() };
     let server = &servers[best.index];
+    // The chosen server's tunnel is tried in process, with the profile a connect would make.
+    let tunnel = if probe {
+        let found = AUTH.lock().ok().and_then(|_lock| registered_profile(&account, server, false, false).ok())
+            .and_then(|config| crate::handshake_probe::profile(&config, false));
+        found.map(|found| (found.handshake.as_secs_f64() * 1000.0, found.mbps))
+    } else { None };
+    let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
     Ok(object(&[
+        ("wireguard_ms", number(tunnel.map(|(ms, _)| ms))), ("wireguard_mbps", number(tunnel.and_then(|(_, mbps)| mbps))),
         ("cost", best.cost_ms.map_or_else(|| "null".into(), |cost| format!("{cost:.3}"))),
         ("measured", best.time.is_some().to_string()),
         ("country", quote(&server.country)),
@@ -827,20 +835,26 @@ pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, r
     crate::diagnostic("INFO", &format!("Windscribe chose {} ({}, load {:.0}%{}).", server.host, server.country.to_ascii_uppercase(),
         server.load, time.map_or_else(|| ", not timed".to_owned(), |t| format!(", {} ms", t.as_millis()))));
     if let Ok(mut last) = LAST_PICK.lock() { *last = Some(server.host.clone()); }
-    let config = with_key(saved_key(&account), |key, new| {
+    let config = registered_profile(&account, &server, another, replace)?;
+    crate::timing("Windscribe setup", start);
+    Ok(Enrollment::Profile(config))
+}
+
+/// The account's WireGuard profile for `server`: registers its key (a new one when none is
+/// saved or Windscribe rejected it) and builds the profile. The caller holds `AUTH`.
+fn registered_profile(account: &Account, server: &Server, another: bool, replace: bool) -> Result<String, String> {
+    with_key(saved_key(account), |key, new| {
         let public = STANDARD.encode(MontgomeryPoint::mul_base_clamped(key).to_bytes());
         let secret = STANDARD.encode(key);
-        let registration = register(&account, &public, new || another || replace, replace)?;
-        let config = profile(&secret, &public, &registration, &server)?;
+        let registration = register(account, &public, new || another || replace, replace)?;
+        let config = profile(&secret, &public, &registration, server)?;
         if new {
             crate::attempt::check()?;
             let owner = STANDARD.encode(Sha256::digest(account.hash.as_bytes()));
             crate::user::write_private(&directory().join("wireguard-key"), format!("{secret}\n{owner}\n").as_bytes())?;
         }
         Ok(config)
-    })?;
-    crate::timing("Windscribe setup", start);
-    Ok(Enrollment::Profile(config))
+    })
 }
 
 #[cfg(test)]

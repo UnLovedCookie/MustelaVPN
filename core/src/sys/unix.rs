@@ -18,7 +18,12 @@ pub(crate) fn path(path: &str) -> PathBuf { PathBuf::from(path) }
 pub(crate) fn release_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        extern "C" { fn malloc_trim(pad: usize) -> i32; }
+        extern "C" { fn malloc_trim(pad: usize) -> i32; fn mallopt(parameter: i32, value: i32) -> i32; }
+        // glibc raises its mmap threshold as big blocks are freed, after which later big
+        // blocks (a WireGuard device's 26 MB receive buffers) stay in the heap for good.
+        // A fixed threshold keeps them mmapped, so freeing returns them at once.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| { unsafe { mallopt(-3, 128 * 1024) }; });
         unsafe { malloc_trim(0) };
     }
 }
