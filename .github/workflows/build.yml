@@ -15,6 +15,8 @@ env:
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+# Rust caches are saved by main only. Pull requests read them: copies of their own
+# overflowed the repository's 10 GB cache and pushed main's out.
 jobs:
   linux:
     runs-on: ubuntu-24.04
@@ -34,6 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: v1-rust
           # CMake builds and tests the Rust crates in build/cargo.
           workspaces: . -> build/cargo
@@ -52,8 +55,6 @@ jobs:
           test -s build/engines.json
           test -s build/engines.cmake
       - name: Build the application
-        env:
-          CARGO_TERM_VERBOSE: "true"
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4
@@ -185,6 +186,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: v1-rust
           key: check
           workspaces: android/native -> target
@@ -237,6 +239,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: v1-rust
           key: ${{ matrix.name }}
           workspaces: android/native -> target
@@ -384,6 +387,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           # Bump when the cached crates must be rebuilt (v1: short names; v2: Cargo layout).
           prefix-key: v2-rust
           # CMake builds and tests the Rust crates in build/cargo.
