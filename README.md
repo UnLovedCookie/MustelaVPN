@@ -106,7 +106,7 @@ Requirements, building from source, the Windows design, the Android app, updates
 
 `core/` is the Rust controller, `ui/` the egui desktop app, `service/` the privileged service with its OpenVPN 3 adapter, and `packaging/` the build and installer files. WireGuard runs on [GotaTun](https://github.com/mullvad/gotatun), WARP MASQUE on Mustela's own HTTP/3 CONNECT-IP client on quinn, and Riseup and VPN Gate on [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).
 
-CI builds Linux and Windows on every pull request. Every push to `main` with a new version publishes a release.
+CI builds Linux, Windows and Android for code changes. Tests run locally. Every push to `main` with a new version publishes a release.
 
 ## License
 
