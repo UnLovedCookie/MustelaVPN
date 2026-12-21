@@ -32,7 +32,7 @@ pub(crate) fn service() -> Result<String, String> {
 }
 
 async fn run(identity: &Identity) -> Option<(Duration, Option<f64>)> {
-    let server = tokio::task::spawn_blocking(tunnel_speed::server);
+    let servers = tokio::task::spawn_blocking(tunnel_speed::servers);
     let started = Instant::now();
     // No uplink to bind to: nothing is connected while Automatic compares. The
     // service's mark keeps the sockets off any VPN's routes.
@@ -59,8 +59,8 @@ async fn run(identity: &Identity) -> Option<(Duration, Option<f64>)> {
         }
     });
     let local = identity.ipv4;
-    let mbps = match server.await.ok().flatten() {
-        Some(server) => tokio::task::spawn_blocking(move || tunnel_speed::download(link, local, server, BURST, DEADLINE)).await.ok().flatten(),
+    let mbps = match servers.await.ok().filter(|servers| !servers.is_empty()) {
+        Some(servers) => tokio::task::spawn_blocking(move || tunnel_speed::download(link, local, &servers, BURST, DEADLINE)).await.ok().flatten(),
         None => None,
     };
     uplink.abort();

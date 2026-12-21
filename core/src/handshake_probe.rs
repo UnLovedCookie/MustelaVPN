@@ -63,7 +63,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
     let local = key.addresses.iter().find_map(|network| match network.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None });
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok()?;
     // The server's address, looked up beside the handshakes.
-    let server = Arc::new(Mutex::new(speed.then(|| std::thread::spawn(crate::tunnel_speed::server))));
+    let server = Arc::new(Mutex::new(speed.then(|| std::thread::spawn(crate::tunnel_speed::servers))));
     let won = Arc::new(AtomicBool::new(false));
     let cancel = tokio_util::sync::CancellationToken::new();
     let found = runtime.block_on(async {
@@ -99,8 +99,8 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                         Some(local) if speed => {
                             let lookup = server.lock().ok().and_then(|mut lookup| lookup.take());
                             tokio::task::spawn_blocking(move || {
-                                let server = lookup?.join().ok().flatten()?;
-                                crate::tunnel_speed::download(link, local, server, BURST, SPEED_BUDGET)
+                                let servers = lookup?.join().ok()?;
+                                crate::tunnel_speed::download(link, local, &servers, BURST, SPEED_BUDGET)
                             }).await.ok().flatten()
                         }
                         _ => None,

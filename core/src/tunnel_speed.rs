@@ -16,9 +16,11 @@ use tokio::sync::mpsc as async_mpsc;
 /// The tunnel's packet size, and what the stack's segments are cut to.
 const MTU: usize = 1280;
 /// Cloudflare's speed test, which discards uploads and serves any size.
-pub(crate) const HOST: &str = "speed.cloudflare.com";
-/// Bytes asked for: more than a burst moves. Cloudflare refuses 100 MB with a 403; 50 MB is served.
-const ASK_BYTES: u64 = 50_000_000;
+const CLOUDFLARE: (&str, &str) = ("speed.cloudflare.com", "/__down?bytes=50000000");
+/// A second CDN to ask when Cloudflare refuses (it answers 429 to an address that asked
+/// often, as Proton's shared exits do): anycast and served from a nearby edge.
+const FALLBACK: (&str, &str) = ("cachefly.cachefly.net", "/50mb.test");
+/// Cloudflare refuses a request for 100 MB with a 403; 50 MB is served.
 /// A burst counts from this many bytes: less shows a connection, not a speed.
 const MIN_BYTES: u64 = 50_000;
 const BUFFER: usize = 1 << 20;
@@ -46,11 +48,18 @@ impl Collect {
 /// would each measure a share of it. Handshakes and setup still run in parallel.
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The speed test server's IPv4 address, looked up with the system resolver.
-pub(crate) fn server() -> Option<Ipv4Addr> {
-    std::net::ToSocketAddrs::to_socket_addrs(&(HOST, 443)).ok()?
-        .find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None })
+/// The speed test servers in the order to ask them, looked up with the system resolver.
+pub(crate) fn servers() -> Vec<Target> {
+    [CLOUDFLARE, FALLBACK].into_iter().filter_map(|(host, path)| {
+        let ip = std::net::ToSocketAddrs::to_socket_addrs(&(host, 443)).ok()?
+            .find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None })?;
+        Some(Target { host, path, ip })
+    }).collect()
 }
+
+/// A speed test server: its name, the path of a big file and its address.
+#[derive(Clone)]
+pub(crate) struct Target { pub(crate) host: &'static str, pub(crate) path: &'static str, pub(crate) ip: Ipv4Addr }
 
 pub(crate) fn wire() -> (Link, Deliver, Collect) {
     let (deliver, from_tunnel) = mpsc::channel();
@@ -109,17 +118,20 @@ fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapse
 /// `server` through the tunnel: TLS to `HOST`, then a GET. None when the
 /// connection or TLS fails, or the burst moved too little to show a speed.
 /// `local` is the tunnel's address; `deadline` bounds setup and the burst.
-pub(crate) fn download(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline: Duration) -> Option<f64> {
+pub(crate) fn download(link: Link, local: Ipv4Addr, servers: &[Target], burst: Duration, deadline: Duration) -> Option<f64> {
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    match run(link, local, server, burst, deadline) {
-        Ok(mbps) => Some(mbps),
-        Err(why) => { eprintln!("Mustela VPN speed test: {why}"); None }
+    for server in servers {
+        match run(&link, local, server, burst, deadline) {
+            Ok(mbps) => return Some(mbps),
+            Err(why) => eprintln!("Mustela VPN speed test: {} {why}", server.host),
+        }
     }
+    None
 }
 
-fn run(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline: Duration) -> Result<f64, &'static str> {
+fn run(link: &Link, local: Ipv4Addr, server: &Target, burst: Duration, deadline: Duration) -> Result<f64, &'static str> {
     let start = Instant::now();
-    let mut port = Port { incoming: VecDeque::new(), out: link.to_tunnel };
+    let mut port = Port { incoming: VecDeque::new(), out: link.to_tunnel.clone() };
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
     let [a, b, c, d] = local.octets();
     iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::new(IpAddress::v4(a, b, c, d), 32)); });
@@ -130,10 +142,10 @@ fn run(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline:
     let mut port_number = [0u8; 2];
     crate::sys::random(&mut port_number).map_err(|_| "no random")?;
     let local_port = 49152 + u16::from_le_bytes(port_number) % 16000;
-    let [a, b, c, d] = server.octets();
+    let [a, b, c, d] = server.ip.octets();
     sockets.get_mut::<tcp::Socket>(handle).connect(iface.context(), IpEndpoint::new(IpAddress::v4(a, b, c, d), 443), local_port).map_err(|_| "connect refused by the stack")?;
 
-    let mut tls = rustls::ClientConnection::new(tls_config(), rustls::pki_types::ServerName::try_from(HOST).map_err(|_| "bad host")?).map_err(|_| "TLS setup")?;
+    let mut tls = rustls::ClientConnection::new(tls_config(), rustls::pki_types::ServerName::try_from(server.host).map_err(|_| "bad host")?).map_err(|_| "TLS setup")?;
     let mut sent_request = false;
     let mut body = Body::default();
     let mut buffer = vec![0u8; 16 * 1024];
@@ -155,7 +167,7 @@ fn run(link: Link, local: Ipv4Addr, server: Ipv4Addr, burst: Duration, deadline:
             }
         }
         if !tls.is_handshaking() && !sent_request {
-            let request = format!("GET /__down?bytes={ASK_BYTES} HTTP/1.1\r\nHost: {HOST}\r\nConnection: close\r\n\r\n");
+            let request = format!("GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", server.path, server.host);
             tls.writer().write_all(request.as_bytes()).map_err(|_| "request")?;
             sent_request = true;
         }
@@ -226,7 +238,8 @@ mod tests {
     fn a_tunnel_that_never_answers_gives_no_speed_and_returns_at_the_deadline() {
         let (link, _deliver, mut collect) = wire();
         let started = Instant::now();
-        assert!(download(link, Ipv4Addr::new(10, 2, 0, 2), Ipv4Addr::new(104, 18, 0, 1), Duration::from_millis(100), Duration::from_millis(300)).is_none());
+        let target = Target { host: "speed.cloudflare.com", path: "/x", ip: Ipv4Addr::new(104, 18, 0, 1) };
+        assert!(download(link, Ipv4Addr::new(10, 2, 0, 2), &[target], Duration::from_millis(100), Duration::from_millis(300)).is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
         // The stack did send its SYN into the tunnel.
         let syn = collect.packets.try_recv().unwrap();

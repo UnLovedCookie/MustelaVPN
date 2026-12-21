@@ -23,14 +23,20 @@ pub(crate) fn download(region: &str, protocol: &str) -> Option<f64> {
 }
 
 fn burst<R: Runner>(r: &R) -> Option<f64> {
-    let server = crate::tunnel_speed::server()?.to_string();
-    let url = format!("https://{}/__down?bytes=50000000", crate::tunnel_speed::HOST);
-    let resolve = format!("{}:443:{server}", crate::tunnel_speed::HOST);
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let max = format!("{:.1}", BURST.as_secs_f64() + 1.0);
-    let reply = r.run("curl", &["--disable", "--noproxy", "*", "--silent", "--proto", "=https", "--connect-timeout", "3",
-        "--resolve", &resolve, "--max-time", &max, "--output", null, "--write-out", "%{size_download} %{time_total} %{time_starttransfer}", &url], 6).ok()?;
-    speed(&reply.out)
+    for server in crate::tunnel_speed::servers() {
+        let url = format!("https://{}{}", server.host, server.path);
+        let resolve = format!("{}:443:{}", server.host, server.ip);
+        let reply = r.run("curl", &["--disable", "--noproxy", "*", "--silent", "--proto", "=https", "--connect-timeout", "3",
+            "--resolve", &resolve, "--max-time", &max, "--output", null, "--write-out", "%{http_code} %{size_download} %{time_total} %{time_starttransfer}", &url], 6);
+        match reply.as_ref().map(|reply| reply.out.split_once(' ')) {
+            Ok(Some(("200", figures))) => if let Some(mbps) = speed(figures) { return Some(mbps); },
+            Ok(Some((status, _))) => crate::diagnostic("WARN", &format!("Riseup speed test: {} answered {status}", server.host)),
+            _ => crate::diagnostic("WARN", &format!("Riseup speed test: {} did not answer", server.host)),
+        }
+    }
+    None
 }
 
 /// Mbit/s from curl's "size total start", counting from the first byte.
