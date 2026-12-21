@@ -101,6 +101,9 @@ fn overhead(protocol: &str) -> f64 {
 
 /// The most a slow burst multiplies a tunnel's cost.
 const MAX_SLOW: f64 = 3.0;
+/// The least a tunnel with no speed costs extra, so it does not beat a timed one on a
+/// similar round trip even when only one other tunnel was timed.
+const NO_SPEED: f64 = 2.0;
 
 /// One provider's protocol on its best server, as compared.
 #[derive(Clone, Debug)]
@@ -228,7 +231,7 @@ fn settle(offers: &mut [Offer]) {
     let slow_for = |mbps: f64| (best / mbps).clamp(1.0, MAX_SLOW);
     // A burst that did not run (or failed) shows nothing: it counts as the slowest
     // timed one, never as the fastest, so a tunnel that cannot show its speed does not win by it.
-    let slowest = offers.iter().filter_map(|offer| offer.mbps).map(slow_for).fold(1.0, f64::max);
+    let slowest = offers.iter().filter_map(|offer| offer.mbps).map(slow_for).fold(NO_SPEED, f64::max);
     for offer in offers.iter_mut() {
         let slow = offer.mbps.map_or(slowest, slow_for);
         if offer.needs_udp && offer.measured && !udp_answered {
@@ -548,6 +551,10 @@ mod tests {
         assert!((cost("proton") - 40.0).abs() < 1e-9);
         // Capped at MAX_SLOW.
         assert!((cost("riseup") - 60.0).abs() < 1e-9);
+        // With one timed tunnel only, an untimed one still costs double.
+        let mut offers = vec![burst("proton", Some(100.0)), burst("warp", None)];
+        settle(&mut offers);
+        assert!((offers[0].cost.unwrap() - 20.0).abs() < 1e-9 && (offers[1].cost.unwrap() - 40.0).abs() < 1e-9);
     }
 
     #[test]
