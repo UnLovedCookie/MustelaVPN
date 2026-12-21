@@ -37,7 +37,7 @@ Each provider has three settings, all **Automatic** by default: **VPN region**, 
 
 - **Automatic region** times a handshake to servers in several countries, weighs it by load or speed, and picks the best. If it can't measure, it falls back to distance from your time zone.
 - **Automatic protocol** starts with the fastest transport and falls back when a network blocks it (Riseup UDP → TCP, WARP WireGuard → MASQUE, Proton WireGuard → Stealth).
-- **Automatic provider** measures every provider and protocol on your network, then connects to the fastest. It runs a short 10 MB speed test through the tunnel for protocols it hasn't measured in a week, so a throttled protocol stops winning. If one fails, the next fastest takes over.
+- **Automatic provider** tests every provider afresh on every connect and keeps no history. On Linux and Windows, Proton, WARP and Windscribe each run a real tunnel inside the app and time a short download (about 0.4 s), all set up in parallel. Riseup is tested through a system tunnel. The fastest wins, a failed one is skipped, and the whole comparison takes about 4–5 s. On Android it compares round-trip times. VPN Gate is left out.
 
 ### Layered VPN
 

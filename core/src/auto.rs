@@ -55,9 +55,7 @@ const CHOICES: [&str; 6] = ["auto", "wireguard", "stealth", "masque", "udp", "tc
 const WAIT: Duration = Duration::from_secs(8);
 /// Once one provider has a timed offer, how much longer the others get.
 const GRACE: Duration = Duration::from_secs(7);
-/// One comparison at a time: a second one (the connect while a background one
-/// runs) waits and then finds every round trip cached, instead of timing every
-/// server twice at once.
+/// One comparison at a time, so two never time the same servers at once.
 static COMPARING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Cloudflare WARP's anycast entries: its WireGuard endpoint and its MASQUE
@@ -85,8 +83,8 @@ const WARP_UNTIMED_MS: f64 = 15.0;
 ///   only when it is clearly the closest, or is the only one in the region.
 /// - Windscribe runs WireGuard too, but a free account has a small monthly
 ///   data allowance, so it counts a tenth more: on a tie, the providers
-///   without a cap carry the traffic. Its speed is never measured with a
-///   download, which would spend that data.
+///   without a cap carry the traffic. Its short speed burst spends a little
+///   of that data.
 ///   It is compared only with a signed-in account that has data left.
 fn weight(provider: &str) -> f64 {
     match provider { "riseup" => 1.25, "windscribe" => 1.1, _ => 1.0 }
