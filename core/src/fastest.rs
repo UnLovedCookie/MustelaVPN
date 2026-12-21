@@ -295,7 +295,7 @@ fn parse_iso6709(text: &str) -> Option<(f64, f64)> {
 /// time the path from the VPN's exit (a Proton server in the Netherlands
 /// measured 23 ms through WARP and 110 ms without it), and the result is cached.
 pub(crate) fn can_probe(layered: bool) -> bool {
-    !layered && !crate::kill_switch::armed() && !crate::sys::interface_exists(crate::TUNNEL)
+    !layered && !crate::kill_switch::probes_blocked() && !crate::sys::interface_exists(crate::TUNNEL)
 }
 
 /// A region id: "auto" or a lowercase two-letter country code.

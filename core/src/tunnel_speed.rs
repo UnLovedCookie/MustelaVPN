@@ -54,8 +54,10 @@ static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// The speed test servers in the order to ask them, looked up with the system resolver.
 pub(crate) fn servers() -> Vec<Target> {
     [CLOUDFLARE, FALLBACK].into_iter().filter_map(|(host, path)| {
-        let ip = std::net::ToSocketAddrs::to_socket_addrs(&(host, 443)).ok()?
-            .find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None })?;
+        // The system resolver, or the setup resolver when a kill switch holds its traffic (Android's does).
+        let ip = std::net::ToSocketAddrs::to_socket_addrs(&(host, 443)).ok()
+            .and_then(|mut found| found.find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None }))
+            .or_else(|| crate::control_http::resolve_ipv4(host).ok()?.first().copied())?;
         Some(Target { host, path, ip })
     }).collect()
 }
