@@ -17,8 +17,8 @@ use tokio::sync::mpsc as async_mpsc;
 const MTU: usize = 1280;
 /// Cloudflare's speed test, which discards uploads and serves any size.
 pub(crate) const HOST: &str = "speed.cloudflare.com";
-/// Bytes asked for: more than a burst can move, so the server never ends it.
-const ASK_BYTES: u64 = 100_000_000;
+/// Bytes asked for: more than a burst moves. Cloudflare refuses 100 MB with a 403; 50 MB is served.
+const ASK_BYTES: u64 = 50_000_000;
 /// A burst counts from this many bytes: less shows a connection, not a speed.
 const MIN_BYTES: u64 = 50_000;
 const BUFFER: usize = 1 << 20;
