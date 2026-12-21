@@ -94,6 +94,7 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _: bool) -
 
 /// Stealth's watch for a changed network (core/src/stealth.rs) has no path to read here; Android
 /// tells the library itself (`network_changed`).
+#[cfg(target_os = "linux")]
 pub(crate) mod transport {
     pub(crate) fn path(_: std::net::Ipv4Addr) -> Option<(String, String)> { None }
 }

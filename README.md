@@ -70,13 +70,13 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), verify its SHA-256 checksums, and install nothing if they don't match. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
 
-To pick a version, use `... | sh -s -- --version v1.11.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.11.0'` first on Windows.
+To pick a version, use `... | sh -s -- --version v1.11.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.11.1'` first on Windows.
 
-**Android** (10 or later, arm64): download `MustelaVPN-v1.11.0-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
+**Android** (10 or later, arm64): download `MustelaVPN-v1.11.1-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
 
 <a href="obtainium://add/https://github.com/UnLovedCookie/MustelaVPN"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="54"></a>
 
-**Manual install:** download `MustelaVPN-v1.11.0-x86_64.AppImage` (Linux) or `MustelaVPN-v1.11.0-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
+**Manual install:** download `MustelaVPN-v1.11.1-x86_64.AppImage` (Linux) or `MustelaVPN-v1.11.1-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
 
 **Uninstall:**
 
@@ -106,7 +106,7 @@ Requirements, building from source, the Windows design, the Android app, updates
 
 `core/` is the Rust controller, `ui/` the egui desktop app, `service/` the privileged service with its OpenVPN 3 adapter, and `packaging/` the build and installer files. WireGuard runs on [GotaTun](https://github.com/mullvad/gotatun), WARP MASQUE on Mustela's own HTTP/3 CONNECT-IP client on quinn, and Riseup and VPN Gate on [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).
 
-CI builds Linux and Windows on every pull request. Every push to `main` with a new version publishes a release.
+CI builds Linux, Windows and Android for code changes. Tests run locally. Every push to `main` with a new version publishes a release.
 
 ## License
 

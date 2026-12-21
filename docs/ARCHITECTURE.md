@@ -50,7 +50,7 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 | `core/src/connect_ip.rs` | WARP MASQUE: HTTP/3 CONNECT-IP (RFC 9484) on quinn, with the client certificate, key pinning and datagram framing |
 | `core/src/mtu.rs` | Linux: lets a full WARP tunnel (WireGuard or MASQUE) use packets above 1280 bytes once a full-size echo crosses it. The device starts large while the routes hold traffic at 1280, so nothing waits on the probe |
 | `packaging/` | CMake modules (`OpenVPN3*.cmake` for the C++ library, `Rust.cmake` for Cargo), the systemd unit, the AppImage, the Inno Setup installer, and `engines.rs`, which resolves the upstream engine versions for `install.sh` |
-| `.github/workflows/build.yml` | Build, tests and releases |
+| `.github/workflows/build.yml` | Builds and releases |
 
 ## Android
 
@@ -97,14 +97,14 @@ Shared modules reach the system only through `crate::sys::...` and `crate::diagn
 
 1. Write the provider's logic in `core/` as a function that returns data (a profile, a list, a JSON reply), and give a service-side request a handler in `core/src/service_api.rs` when the desktop reaches it through the service. Keep process, firewall and tunnel steps out of it: those go in `lib.rs` (desktop) and `android/native/src/controller.rs` (Android).
 2. Include the module in `android/native/src/lib.rs`. If it names a desktop-only module, add a small shim there rather than a `#[cfg]` in the shared file.
-3. Add the connect arm in `controller.rs` and the same action names the desktop UI sends, then the Kotlin screen. The Android job builds, tests and runs the APK on an emulator for every pull request, so a change in `core/` that breaks Android fails there.
+3. Add the connect arm in `controller.rs` and the same action names the desktop UI sends, then the Kotlin screen. CI compiles the arm64 and x86_64 APKs. Run `.github/scripts/android-emulator-test.sh APK OUTPUT_DIR` locally with an emulator running to exercise the app.
 
 ## Rules of thumb
 
 - Put new logic in Rust in `core/`, not in `ui/`. The interface only shows state and calls actions.
 - Platform differences belong in `core/src/sys/`. Shared modules call `crate::sys::...` and stay free of `#[cfg]` where possible.
 - The service trusts nothing from the desktop: every request is parsed and validated in `control.rs`, `kill_switch.rs` or the module it is handed to.
-- CI always builds both platforms, but each test runs only when files it covers changed. `.github/scripts/changes.sh` maps paths to test areas; update it when you add a test or move code.
+- CI builds Linux, Windows and Android. Pull requests limited to Markdown, `tests/` or the emulator test script skip the workflow. Run tests locally before merging.
 - Releases come from `main`. CI publishes the AppImage, the service tarball, the Windows installer and the arm64 APK together.
 - A change to a shared core module affects the Android app too: run `cargo test --manifest-path android/native/Cargo.toml` as well.
 - Before copying logic into `android/native`, check whether it can move into a shared module instead. Keep only what differs on a phone in `android/native/src/`.
@@ -114,7 +114,7 @@ Shared modules reach the system only through `crate::sys::...` and `crate::diagn
 - The desktop checks the latest release (`check_updates`) and, with Auto update on, offers to install it once per release.
 - On Windows the Inno Setup installer replaces both executables and asks for administrator approval.
 - On Linux the AppImage is replaced in place. The service then updates itself: the desktop sends `service-update vX.Y.Z`, the service downloads `MustelaService-vX.Y.Z-x86_64.tar.gz` from the release, checks GitHub's SHA-256 digest, and starts `/usr/local/mustela/install-service` as a transient systemd unit (`mustela-service-update`). Only newer releases are accepted, and only assets that the release workflow uploaded (`github-actions[bot]`). If any of that fails, the desktop says why and falls back to the Polkit installer.
-- CI tests that path on the runner's systemd: it installs the service, then runs `mustela-service --apply-service-update <package>` inside the unit's sandbox and waits for the service to come back replaced.
+- To exercise the service update path manually, use a disposable systemd machine and run `mustela-service --apply-service-update <package>` inside the unit’s sandbox.
 
 ## Automatic provider
 
