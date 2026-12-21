@@ -46,6 +46,9 @@ impl Collect {
 
 /// One burst at a time: tunnels share the network's one line, so overlapping bursts
 /// would each measure a share of it. Handshakes and setup still run in parallel.
+/// How long a burst waits for the others' turns, and the least time worth a try.
+const TURN_WAIT: Duration = Duration::from_millis(2500);
+const MIN_ATTEMPT: Duration = Duration::from_millis(400);
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The speed test servers in the order to ask them, looked up with the system resolver.
@@ -119,9 +122,21 @@ fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapse
 /// connection or TLS fails, or the burst moved too little to show a speed.
 /// `local` is the tunnel's address; `deadline` bounds setup and the burst.
 pub(crate) fn download(link: Link, local: Ipv4Addr, servers: &[Target], burst: Duration, deadline: Duration) -> Option<f64> {
-    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A burst that cannot take its turn soon gives up: its tunnel still counts, with no speed.
+    let waiting = Instant::now();
+    let _alone = loop {
+        match ONE_AT_A_TIME.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) if waiting.elapsed() < TURN_WAIT => std::thread::sleep(Duration::from_millis(10)),
+            Err(std::sync::TryLockError::WouldBlock) => { eprintln!("Mustela VPN speed test: no turn within {} ms", TURN_WAIT.as_millis()); return None; }
+        }
+    };
+    // `deadline` covers every server asked, so a refusal cannot double the wait.
+    let end = Instant::now() + deadline;
     for server in servers {
-        match run(&link, local, server, burst, deadline) {
+        let Some(left) = end.checked_duration_since(Instant::now()).filter(|left| *left > MIN_ATTEMPT) else { break };
+        match run(&link, local, server, burst, left) {
             Ok(mbps) => return Some(mbps),
             Err(why) => eprintln!("Mustela VPN speed test: {} {why}", server.host),
         }
@@ -239,7 +254,7 @@ mod tests {
         let (link, _deliver, mut collect) = wire();
         let started = Instant::now();
         let target = Target { host: "speed.cloudflare.com", path: "/x", ip: Ipv4Addr::new(104, 18, 0, 1) };
-        assert!(download(link, Ipv4Addr::new(10, 2, 0, 2), &[target], Duration::from_millis(100), Duration::from_millis(300)).is_none());
+        assert!(download(link, Ipv4Addr::new(10, 2, 0, 2), &[target], Duration::from_millis(100), Duration::from_millis(600)).is_none());
         assert!(started.elapsed() < Duration::from_secs(2));
         // The stack did send its SYN into the tunnel.
         let syn = collect.packets.try_recv().unwrap();

@@ -17,7 +17,7 @@ use std::{net::SocketAddr, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, t
 const BUDGET: Duration = Duration::from_millis(900);
 /// The speed burst: how long it counts, and how long setup and the burst may take.
 const BURST: Duration = Duration::from_millis(400);
-const SPEED_BUDGET: Duration = Duration::from_millis(3000);
+const SPEED_BUDGET: Duration = Duration::from_millis(2500);
 /// How long each further endpoint waits for the ones before it.
 const STAGGER: Duration = Duration::from_millis(300);
 /// How long an unanswered initiation waits before another is sent.

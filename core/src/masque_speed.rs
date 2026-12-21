@@ -8,7 +8,7 @@ use std::{sync::Arc, time::{Duration, Instant}};
 /// How long the tunnel gets to open.
 const OPEN: Duration = Duration::from_millis(1500);
 const BURST: Duration = Duration::from_millis(400);
-const DEADLINE: Duration = Duration::from_millis(3000);
+const DEADLINE: Duration = Duration::from_millis(2500);
 /// The whole request, which includes waiting for other tunnels' bursts.
 const TOTAL: Duration = Duration::from_secs(9);
 

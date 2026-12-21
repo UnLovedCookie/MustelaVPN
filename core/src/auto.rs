@@ -52,9 +52,9 @@ const CHOICES: [&str; 6] = ["auto", "wireguard", "stealth", "masque", "udp", "tc
 /// in-process speed burst. Bursts take turns (see `crate::tunnel_speed`), each
 /// about half a second with its setup, so four of them take a few seconds; a
 /// provider still busy after this is left out of this choice.
-const WAIT: Duration = Duration::from_secs(5);
+const WAIT: Duration = Duration::from_secs(8);
 /// Once one provider has a timed offer, how much longer the others get.
-const GRACE: Duration = Duration::from_secs(4);
+const GRACE: Duration = Duration::from_secs(7);
 /// One comparison at a time: a second one (the connect while a background one
 /// runs) waits and then finds every round trip cached, instead of timing every
 /// server twice at once.
