@@ -36,6 +36,8 @@ mod masque;
 // Used by masque.rs outside tests.
 #[cfg_attr(test, allow(dead_code))]
 mod masque_open;
+#[cfg_attr(test, allow(dead_code))]
+mod masque_session;
 #[cfg(unix)]
 mod mtu;
 mod connect_ip;
