@@ -10,7 +10,7 @@ use crate::connect_ip::{session, Identity, Tunnel};
 use crate::masque::{follow_network, open};
 use crate::packet::{udp_packets, udp_payload};
 use crate::tunnel_stream::Dialer;
-use std::{io, net::{Ipv4Addr, SocketAddr, SocketAddrV4}, sync::{mpsc, Arc, Mutex, PoisonError}};
+use std::{io, net::{Ipv4Addr, SocketAddr, SocketAddrV4}, sync::{atomic::{AtomicUsize, Ordering::Relaxed}, mpsc, Arc, Mutex, PoisonError}};
 use tokio::{net::{TcpListener, UdpSocket}, runtime::Handle, sync::{mpsc as async_mpsc, Notify}, task::JoinHandle};
 
 /// OpenVPN's interface MTU inside MASQUE: a full packet, with the most any cipher and digest
@@ -20,6 +20,15 @@ pub(crate) const MTU: u16 = 1148;
 /// Where packets from the entry tunnel go: to the server being tried.
 type Deliver = Box<dyn Fn(&[u8]) + Send>;
 
+/// What the entry tunnel carried one way, to show in the log where a server's traffic stops.
+#[derive(Default)]
+struct Carried { packets: AtomicUsize, largest: AtomicUsize }
+
+impl Carried {
+    fn add(&self, size: usize) { self.packets.fetch_add(1, Relaxed); self.largest.fetch_max(size, Relaxed); }
+    fn take(&self) -> String { format!("{} packets (largest {})", self.packets.swap(0, Relaxed), self.largest.swap(0, Relaxed)) }
+}
+
 /// The entry tunnel. It closes when this is dropped, so stop OpenVPN first.
 pub(crate) struct Entry {
     session: Option<session::Session>,
@@ -28,6 +37,8 @@ pub(crate) struct Entry {
     local: Ipv4Addr,
     up: async_mpsc::UnboundedSender<Vec<u8>>,
     deliver: Arc<Mutex<Option<Deliver>>>,
+    /// Sent and received since the last `carried`.
+    traffic: Arc<[Carried; 2]>,
     /// The relay for the server being tried.
     relay: Mutex<Option<JoinHandle<()>>>,
 }
@@ -37,6 +48,7 @@ struct Device {
     up: tokio::sync::Mutex<async_mpsc::UnboundedReceiver<Vec<u8>>>,
     deliver: Arc<Mutex<Option<Deliver>>>,
     network: Arc<Notify>,
+    traffic: Arc<[Carried; 2]>,
 }
 
 impl session::Host for Device {
@@ -44,9 +56,11 @@ impl session::Host for Device {
     async fn read(&self, packet: &mut [u8]) -> io::Result<usize> {
         let next = self.up.lock().await.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
         packet.get_mut(..next.len()).ok_or(io::ErrorKind::InvalidData)?.copy_from_slice(&next);
+        self.traffic[0].add(next.len());
         Ok(next.len())
     }
     async fn write(&self, packet: &[u8]) -> io::Result<()> {
+        self.traffic[1].add(packet.len());
         if let Some(deliver) = self.deliver.lock().unwrap_or_else(PoisonError::into_inner).as_ref() { deliver(packet); }
         Ok(())
     }
@@ -61,11 +75,11 @@ impl Entry {
         let (runtime, tunnel) = session::connect(open()).map_err(|error|
             if error == crate::attempt::CANCELLED { error } else { format!("Could not start the Warp MASQUE entry layer: {error}") })?;
         let (up, packets) = async_mpsc::unbounded_channel();
-        let (deliver, network) = (Arc::new(Mutex::new(None)), Arc::new(Notify::new()));
+        let (deliver, network, traffic) = (Arc::new(Mutex::new(None)), Arc::new(Notify::new()), Arc::<[Carried; 2]>::default());
         let handle = runtime.handle().clone();
-        let device = Device { up: tokio::sync::Mutex::new(packets), deliver: deliver.clone(), network: network.clone() };
+        let device = Device { up: tokio::sync::Mutex::new(packets), deliver: deliver.clone(), network: network.clone(), traffic: traffic.clone() };
         let session = session::Session::start(runtime, tunnel, device);
-        Ok(Self { session: Some(session), runtime: handle, network, local, up, deliver, relay: Mutex::new(None) })
+        Ok(Self { session: Some(session), runtime: handle, network, local, up, deliver, traffic, relay: Mutex::new(None) })
     }
 
     /// The loopback address that reaches `server` through the entry tunnel, in place of
@@ -78,6 +92,9 @@ impl Entry {
         if let Some(old) = self.relay.lock().unwrap_or_else(PoisonError::into_inner).replace(task) { old.abort(); }
         Ok(address)
     }
+
+    /// What the tunnel sent and received since this was last asked.
+    pub(crate) fn carried(&self) -> String { format!("MASQUE sent {}, received {}", self.traffic[0].take(), self.traffic[1].take()) }
 
     /// The device moved to another network: the entry tunnel follows it.
     pub(crate) fn network_changed(&self) { self.network.notify_one(); }

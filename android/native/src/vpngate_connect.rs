@@ -50,15 +50,18 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool, ent
                 None => endpoint.into(),
             };
             let mut session = crate::openvpn::start(&profile(&body, tcp, address, entry.is_some()), mode, guard, SERVER_WAIT)?;
-            if entry.is_some() {
+            if let Some(entry) = entry {
                 crate::openvpn::connected_through(server.ip);
+                crate::log::info(&format!("OpenVPN {} setup: {}.", server.protocol(), entry.carried()));
                 session.server = Some(server.ip);
             }
             // A volunteer server can finish the handshake and forward nothing. No long
             // wait or retry, which took 13 to 18 s a server: the next one is ready.
-            if let Err(error) = crate::egress::trace_within(EGRESS_WAIT) {
+            // Through MASQUE every round trip is longer.
+            if let Err(error) = crate::egress::trace_within(if entry.is_some() { EGRESS_WAIT * 2 } else { EGRESS_WAIT }) {
                 crate::openvpn::stop();
-                return Err(format!("forwards no traffic ({error})"));
+                let carried = entry.map(|entry| format!("; {}", entry.carried())).unwrap_or_default();
+                return Err(format!("forwards no traffic ({error}{carried})"));
             }
             Ok(session)
         });
