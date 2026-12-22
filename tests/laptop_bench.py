@@ -80,11 +80,17 @@ def service_pid(): return subprocess.run(["systemctl", "show", "-P", "MainPID", 
 def usage(seconds=20):
     pid = service_pid()
     def cpu(): f = open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split(); return int(f[11]) + int(f[12])
-    def switches(): return sum(int(l.split()[1]) for t in os.listdir(f"/proc/{pid}/task") for l in open(f"/proc/{pid}/task/{t}/status") if "ctxt_switches" in l)
+    def switches():
+        # Per thread, so one that ended in between does not count against the rest.
+        out = {}
+        for t in os.listdir(f"/proc/{pid}/task"):
+            try: out[t] = sum(int(l.split()[1]) for l in open(f"/proc/{pid}/task/{t}/status") if "ctxt_switches" in l)
+            except OSError: pass
+        return out
     a, w = cpu(), switches(); time.sleep(seconds)
     text = open(f"/proc/{pid}/status").read()
     g = lambda k: int(re.search(k + r":\s+(\d+)", text)[1])
-    return dict(cpu_pct=round((cpu() - a) / os.sysconf("SC_CLK_TCK") / seconds * 100, 2), wakes_s=round((switches() - w) / seconds, 1),
+    return dict(cpu_pct=round((cpu() - a) / os.sysconf("SC_CLK_TCK") / seconds * 100, 2), wakes_s=round(sum(n - w.get(t, 0) for t, n in switches().items()) / seconds, 1),
                 rss_mb=round(g("VmRSS") / 1024, 1), anon_mb=round(g("RssAnon") / 1024, 1), threads=g("Threads"))
 
 def down(provider="warp"):
