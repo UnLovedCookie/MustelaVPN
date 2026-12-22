@@ -132,15 +132,16 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
 }
 
 /// Both protocols' tunnels to the chosen server, tried in process (see
-/// `crate::auto::handshake_probe`): each one's setup time and speed in ms and Mbit/s, as JSON
-/// numbers or "null". One after the other: both use the guest's one key, and a WireGuard
-/// server answers a key only on its newest session, so a second tunnel cuts off the first.
+/// `crate::auto::handshake_probe`; their speed bursts take turns): each one's setup time and
+/// speed in ms and Mbit/s, as JSON numbers or "null".
 fn tunnels(profiles: &(String, String), probe: bool) -> [String; 4] {
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
     let (wireguard, stealth) = if probe && crate::wireguard::validate(&profiles.0).is_ok() {
-        let wireguard = crate::auto::handshake_probe::profile(&profiles.0, false);
-        let stealth = crate::proton::stealth::AVAILABLE.then(|| crate::auto::handshake_probe::profile(&profiles.1, true)).flatten();
-        (wireguard, stealth)
+        std::thread::scope(|scope| {
+            let wireguard = scope.spawn(|| crate::auto::handshake_probe::profile(&profiles.0, false));
+            let stealth = scope.spawn(|| crate::proton::stealth::AVAILABLE.then(|| crate::auto::handshake_probe::profile(&profiles.1, true)).flatten());
+            (wireguard.join().ok().flatten(), stealth.join().ok().flatten())
+        })
     } else { (None, None) };
     let ms = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().map(|found| found.handshake.as_secs_f64() * 1000.0));
     let mbps = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().and_then(|found| found.mbps));
