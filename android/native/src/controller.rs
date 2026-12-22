@@ -162,7 +162,7 @@ fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
 fn warp_profile() -> Result<(), String> {
     let saved = read_profile("warp").is_ok();
     if saved && profile_path("warp").is_some_and(|path| crate::wireguard::key_current(&path)) { return Ok(()); }
-    crate::warp::keep_old(saved, register_warp())
+    crate::warp::keep_old(saved, register_warp)
 }
 fn register_warp() -> Result<(), String> {
     let directory = crate::sys::path("/usr/local/mustela/state/warp");

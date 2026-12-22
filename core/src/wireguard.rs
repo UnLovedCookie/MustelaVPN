@@ -396,7 +396,7 @@ pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result
         let profile = fs::read_to_string(provider.service_profile()).map_err(|e| e.to_string())?;
         if crate::warp::managed(&profile) {
             crate::attempt::check()?;
-            crate::warp::keep_old(true, save_warp(&service_directory(provider)))?;
+            crate::warp::keep_old(true, || save_warp(&service_directory(provider)))?;
         }
     }
     let config=read_profile(&provider.service_profile())?;
