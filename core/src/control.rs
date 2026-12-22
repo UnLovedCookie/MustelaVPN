@@ -290,5 +290,6 @@ fn tunnel_request(message: &str) -> Option<Result<(), String>> {
 fn after_tunnel_stopped(tunnel: Result<(), String>) -> Result<(), String> {
     let tunnel = tunnel.and_then(|()| crate::layer::stop_service());
     let firewall = crate::kill_switch::after_disconnect_service();
+    crate::wireguard::register_warp_ahead();
     tunnel.and(firewall).and(crate::routing_service::cleanup())
 }

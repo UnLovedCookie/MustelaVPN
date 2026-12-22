@@ -167,10 +167,16 @@ fn warp_profile() -> Result<(), String> {
 fn register_warp() -> Result<(), String> {
     let directory = crate::sys::path("/usr/local/mustela/state/warp");
     crate::user::private_dir(&directory)?;
-    let profile = crate::warp::enroll(&directory)?;
+    let profile = crate::warp::next_key(&directory.join("profile.conf"), || crate::warp::enroll(&directory))?;
     save_profile("warp", &profile)?;
     let _ = std::fs::remove_file(directory.join("wireguard-registration.json"));
     Ok(())
+}
+/// Registers the next WARP keys, for WireGuard and MASQUE, once the VPN is off.
+fn register_warp_ahead() {
+    let directory = crate::sys::path("/usr/local/mustela/state/warp");
+    crate::warp::register_ahead(directory.join("profile.conf"), tunnel_up, move || crate::warp::enroll(&directory));
+    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), tunnel_up, crate::warp::enroll_masque);
 }
 fn windscribe_profile(region: &str) -> Result<(), String> { windscribe_enroll(region, false) }
 fn windscribe_another_server() -> Result<(), String> { windscribe_enroll(&lock(&WINDSCRIBE_REGION).clone(), true) }
@@ -412,6 +418,7 @@ pub(crate) fn disconnect() -> String {
             let provider = active.provider.clone();
             active.stop();
             crate::log::info(&format!("Disconnected {provider}."));
+            register_warp_ahead();
             success("Disconnected.")
         }
         None => success("Not connected."),
