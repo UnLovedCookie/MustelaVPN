@@ -14,7 +14,7 @@ use std::{collections::VecDeque, io::{Read, Write}, net::{Ipv4Addr, SocketAddr, 
 use tokio::sync::mpsc as async_mpsc;
 
 /// The tunnel's packet size, and what the stack's segments are cut to.
-const MTU: usize = 1280;
+pub(crate) const MTU: usize = 1280;
 /// Cloudflare's speed test, which discards uploads and serves any size.
 const CLOUDFLARE: (&str, &str) = ("speed.cloudflare.com", "/__down?bytes=50000000");
 /// A second CDN to ask when Cloudflare refuses (it answers 429 to an address that asked
@@ -28,6 +28,8 @@ const SEND_BUFFER: usize = 16 << 10;
 /// How long one server gets for TCP and TLS, and for its answer and the download once it has its turn.
 const SETUP: Duration = Duration::from_millis(2500);
 const TRANSFER: Duration = Duration::from_millis(2000);
+/// Each direction's buffer for one of `tunnel_stream`'s account calls.
+pub(crate) const BUFFER: usize = 1 << 20;
 
 /// The stack's end of the tunnel: what arrives from it, and where its packets go.
 pub(crate) struct Link {
@@ -122,9 +124,9 @@ impl IpRecv for Collect {
 }
 
 /// The stack's network device: packets in a queue, sent straight to the wire.
-struct Port { incoming: VecDeque<Vec<u8>>, out: async_mpsc::UnboundedSender<Vec<u8>> }
-struct Rx(Vec<u8>);
-struct Tx<'a>(&'a async_mpsc::UnboundedSender<Vec<u8>>);
+pub(crate) struct Port { pub(crate) incoming: VecDeque<Vec<u8>>, pub(crate) out: async_mpsc::UnboundedSender<Vec<u8>> }
+pub(crate) struct Rx(Vec<u8>);
+pub(crate) struct Tx<'a>(&'a async_mpsc::UnboundedSender<Vec<u8>>);
 
 impl RxToken for Rx { fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) } }
 impl TxToken for Tx<'_> {
@@ -148,7 +150,7 @@ impl Device for Port {
     }
 }
 
-fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapsed().as_micros() as i64) }
+pub(crate) fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapsed().as_micros() as i64) }
 
 /// Mbit/s through the tunnel behind `link`, whose address is `local`, or None when no server
 /// answered or too little arrived to show a speed.

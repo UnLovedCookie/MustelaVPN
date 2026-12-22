@@ -283,6 +283,27 @@ pub(crate) fn refuses_tor(host: &str) -> bool {
 }
 
 thread_local! {
+    /// The in-process tunnel a pinned host is reached through, when the entry layer is one
+    /// (the Android app's), instead of the system's routes.
+    static TUNNEL: std::cell::RefCell<Option<std::sync::Arc<crate::tunnel_stream::Dialer>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Reaches pinned hosts through `tunnel` from now on (None: through the system's routes).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn set_tunnel(tunnel: Option<std::sync::Arc<crate::tunnel_stream::Dialer>>) { TUNNEL.with(|slot| *slot.borrow_mut() = tunnel); }
+
+async fn connect_tunnel(tunnel: &crate::tunnel_stream::Dialer, host: &str, addresses: &[std::net::Ipv4Addr]) -> Result<tokio::io::DuplexStream, String> {
+    let mut last = format!("No address to reach {host}.");
+    for address in addresses {
+        match tunnel.dial(*address, 443).await {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = format!("Could not reach {host}: {error}"),
+        }
+    }
+    Err(last)
+}
+
+thread_local! {
     /// Addresses the current thread's setup requests must connect to instead of
     /// looking their host up (see `pinned`).
     static PIN: std::cell::RefCell<Option<(String, Vec<std::net::Ipv4Addr>)>> = const { std::cell::RefCell::new(None) };
@@ -417,7 +438,10 @@ where
             40
         } else { 10 };
         wait(Duration::from_secs(deadline), async {
-            let stream: Box<dyn Io> = if let Some(addresses) = &pinned {
+            let tunnel = TUNNEL.with(|slot| slot.borrow().clone());
+            let stream: Box<dyn Io> = if let (Some(addresses), Some(tunnel)) = (&pinned, &tunnel) {
+                Box::new(connect_tunnel(tunnel, host, addresses).await?)
+            } else if let Some(addresses) = &pinned {
                 Box::new(connect_pinned(host, addresses).await?)
             } else if use_tor {
                 Box::new(crate::tor_setup::connect(host).await?)
