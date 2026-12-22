@@ -8,7 +8,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use quinn::{crypto::rustls::QuicClientConfig, Endpoint};
 use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use std::{collections::HashMap, future::Future, net::{IpAddr, SocketAddr, UdpSocket}, sync::{atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}, Arc}, time::Duration};
-use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpSocket, sync::{mpsc, oneshot, Mutex}};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpSocket, sync::{mpsc, oneshot, Mutex, MutexGuard}};
 use tokio_rustls::TlsConnector;
 
 const LIMIT: usize = u16::MAX as usize;
@@ -243,7 +243,25 @@ impl Dot {
     }
 }
 
-type Pool = Mutex<Option<(u64, Connection)>>;
+/// One protocol's connection, shared by every query.
+#[derive(Default)]
+struct Pool {
+    connection: Mutex<Option<(u64, Connection)>>,
+    /// Held while a query opens the first connection, so a page's burst of
+    /// lookups waits for that one instead of each making its own handshakes.
+    opening: Mutex<()>,
+}
+
+impl Pool {
+    async fn alive(&self) -> Option<(u64, Connection)> {
+        self.connection.lock().await.as_ref().filter(|(_, connection)| connection.alive()).cloned()
+    }
+    /// Forgets connection `id`, unless another query already replaced it.
+    async fn discard(&self, id: u64) {
+        let mut pooled = self.connection.lock().await;
+        if pooled.as_ref().is_some_and(|(current, _)| *current == id) { *pooled = None; }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Query<'a> {
@@ -305,6 +323,9 @@ where
 pub(crate) struct Upstream {
     device: &'static str,
     resolver: Resolver,
+    /// Holds this tunnel session's TLS tickets: a reconnect resumes with them, and
+    /// the resolver cannot link this session to the ones before it by a ticket.
+    tls: rustls::ClientConfig,
     doh_uri: Uri,
     ipv6: bool,
     primary: ProtocolKind,
@@ -322,13 +343,15 @@ impl Upstream {
     pub(crate) fn new(device: &'static str, resolver: Resolver, ipv6: bool, primary: ProtocolKind, alternate: Option<ProtocolKind>) -> Self {
         let doh_uri = format!("https://{}{}", resolver.https_host, resolver.https_path)
             .parse().expect("fixed DoH endpoint");
+        let mut tls = (*crate::control_http::tls()).clone();
+        tls.resumption = rustls::client::Resumption::in_memory_sessions(8);
         let upstream = Self {
-            device, resolver, doh_uri, ipv6, primary,
+            device, resolver, doh_uri, ipv6, primary, tls,
             alternate: AtomicU8::new(0),
             prefer_alternate: AtomicBool::new(false),
             connection_id: AtomicU64::new(0),
-            primary_pool: Mutex::new(None),
-            fallback_pool: Mutex::new(None),
+            primary_pool: Pool::default(),
+            fallback_pool: Pool::default(),
         };
         upstream.set_alternate(alternate);
         upstream
@@ -385,32 +408,39 @@ impl Upstream {
     }
 
     async fn try_protocol(&self, protocol: ProtocolKind, pool: &Pool, query: Query<'_>) -> Result<Vec<u8>, String> {
-        let cached = pool.lock().await.as_ref().filter(|(_, connection)| connection.alive()).cloned();
-        let Some((id, connection)) = cached else { return self.fresh(protocol, pool, query).await };
+        let (id, connection) = match pool.alive().await {
+            Some(pooled) => pooled,
+            None => {
+                // Another query may be opening the connection already. One that
+                // takes long may never open, so do not wait on it for good.
+                let opening = tokio::time::timeout(HEDGE, pool.opening.lock()).await.ok();
+                match pool.alive().await {
+                    Some(pooled) => pooled,
+                    None => return self.fresh(protocol, pool, query, opening).await,
+                }
+            }
+        };
         let reused = tokio::time::timeout(ATTEMPT, self.exchange(connection, query));
         tokio::pin!(reused);
         match tokio::time::timeout(HEDGE, &mut reused).await {
             Ok(Ok(Ok(reply))) => return Ok(reply),
             Ok(Ok(Err(error))) if is_refusal(&error) => return Err(error),
             Ok(_) => {
-                // A different worker might already have replaced this connection.
-                let mut pooled = pool.lock().await;
-                if pooled.as_ref().is_some_and(|(current, _)| *current == id) {
-                    *pooled = None;
-                }
-                drop(pooled);
-                return self.fresh(protocol, pool, query).await;
+                pool.discard(id).await;
+                return self.fresh(protocol, pool, query, None).await;
             }
             Err(_) => {}
         }
         let reused = async { reused.await.unwrap_or_else(|_| Err("Encrypted DNS query timed out.".into())) };
-        let fresh = self.fresh(protocol, pool, query);
+        let fresh = self.fresh(protocol, pool, query, None);
         future::select_ok([Either::Left(Box::pin(reused)), Either::Right(Box::pin(fresh))]).await.map(|(reply, _)| reply)
     }
 
-    /// Opens a new connection (two addresses at a time, IPv6 first), asks it,
-    /// and pools it for the next query once the reply passes validation.
-    async fn fresh(&self, protocol: ProtocolKind, pool: &Pool, query: Query<'_>) -> Result<Vec<u8>, String> {
+    /// Opens a new connection (two addresses at a time, IPv6 first) and asks it.
+    /// An empty pool shares it as soon as it is open, which ends `opening`;
+    /// a pooled one is replaced only once the new one has answered.
+    async fn fresh(&self, protocol: ProtocolKind, pool: &Pool, query: Query<'_>, opening: Option<MutexGuard<'_, ()>>) -> Result<Vec<u8>, String> {
+        let opening = &std::sync::Mutex::new(opening);
         let mut last = String::from("No reachable encrypted DNS address.");
         let addresses = self.resolver.addresses.into_iter().map(|address| {
             address.parse::<IpAddr>().expect("fixed resolver IP")
@@ -421,10 +451,19 @@ impl Upstream {
                 // Give IPv6 a chance without making a broken IPv6 path delay IPv4.
                 if self.ipv6 && ip.is_ipv4() { tokio::time::sleep(Duration::from_millis(30)).await; }
                 let connection = self.connect(ip, protocol).await?;
-                let reply = self.exchange(connection.clone(), query).await?;
                 let id = self.connection_id.fetch_add(1, Ordering::Relaxed);
-                *pool.lock().await = Some((id, connection));
-                Ok(reply)
+                {
+                    let mut pooled = pool.connection.lock().await;
+                    if !pooled.as_ref().is_some_and(|(_, current)| current.alive()) { *pooled = Some((id, connection.clone())); }
+                }
+                drop(opening.lock().unwrap().take());
+                let reply = self.exchange(connection.clone(), query).await;
+                match &reply {
+                    Ok(_) => *pool.connection.lock().await = Some((id, connection)),
+                    Err(error) if is_refusal(error) => {}
+                    Err(_) => pool.discard(id).await,
+                }
+                reply
             }).await
         });
         let mut attempts = Box::pin(stream::iter(attempts).buffer_unordered(2));
@@ -450,7 +489,7 @@ impl Upstream {
             ProtocolKind::H3 | ProtocolKind::H2 => (self.resolver.https_host, 443),
         };
         let peer = SocketAddr::new(ip, port);
-        let mut tls = (*crate::control_http::tls()).clone();
+        let mut tls = self.tls.clone();
         if matches!(protocol, ProtocolKind::Dot) {
             let socket = if ip.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }
                 .map_err(|e| e.to_string())?;
