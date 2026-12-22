@@ -307,6 +307,9 @@ pub(crate) struct Upstream {
     resolver: Resolver,
     doh_uri: Uri,
     ipv6: bool,
+    /// TLS settings with a session store of their own, so a resolver cannot
+    /// link two tunnels (two exits) by a resumed session.
+    tls: rustls::ClientConfig,
     primary: ProtocolKind,
     /// The protocol a query moves to when the primary one stops working
     /// (0: none, else 1 + its index in `ProtocolKind::ALL`), and whether
@@ -322,8 +325,10 @@ impl Upstream {
     pub(crate) fn new(device: &'static str, resolver: Resolver, ipv6: bool, primary: ProtocolKind, alternate: Option<ProtocolKind>) -> Self {
         let doh_uri = format!("https://{}{}", resolver.https_host, resolver.https_path)
             .parse().expect("fixed DoH endpoint");
+        let mut tls = (*crate::control_http::tls()).clone();
+        tls.resumption = rustls::client::Resumption::in_memory_sessions(8);
         let upstream = Self {
-            device, resolver, doh_uri, ipv6, primary,
+            device, resolver, doh_uri, ipv6, tls, primary,
             alternate: AtomicU8::new(0),
             prefer_alternate: AtomicBool::new(false),
             connection_id: AtomicU64::new(0),
@@ -450,7 +455,7 @@ impl Upstream {
             ProtocolKind::H3 | ProtocolKind::H2 => (self.resolver.https_host, 443),
         };
         let peer = SocketAddr::new(ip, port);
-        let mut tls = (*crate::control_http::tls()).clone();
+        let mut tls = self.tls.clone();
         if matches!(protocol, ProtocolKind::Dot) {
             let socket = if ip.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }
                 .map_err(|e| e.to_string())?;

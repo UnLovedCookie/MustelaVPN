@@ -12,6 +12,9 @@ use tokio_rustls::TlsConnector;
 pub(crate) const WARP_HOST: &str = "api.cloudflareclient.com";
 pub(crate) const SETUP_MARK: u32 = 42429;
 pub(crate) const LIMIT: usize = 65_536;
+/// The User-Agent of an Android app that sets none of its own, for requests
+/// to providers. A name of Mustela's would tell its users apart.
+pub(crate) const APP_AGENT: &str = "okhttp/4.12.0";
 
 pub(crate) fn runtime() -> Result<&'static Runtime, String> {
     static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
@@ -89,17 +92,6 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send + 'static> Io for T {}
 /// One request for `request_like_app`.
 struct AppCall { host: String, path: String, method: Method, headers: Vec<(String, String)>, body: String }
 
-/// TLS for `request_like_app`: offers HTTP/2 and HTTP/1.1 as OkHttp does, and
-/// never resumes a session (see `oneshot_tls`).
-fn app_tls() -> Arc<rustls::ClientConfig> {
-    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
-    TLS.get_or_init(|| {
-        let mut config = (*oneshot_tls()).clone();
-        config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-        Arc::new(config)
-    }).clone()
-}
-
 /// The request `call` describes, for HTTP/2 (`:authority` from the URI, no
 /// connection headers) or HTTP/1.1 (a Host header and a closed connection).
 fn app_request(call: &AppCall, http2: bool) -> Result<Request<Full<Bytes>>, String> {
@@ -120,18 +112,10 @@ fn app_request(call: &AppCall, http2: bool) -> Result<Request<Full<Bytes>>, Stri
         .map_err(|_| "Invalid HTTPS setup request headers.".to_owned())
 }
 
-async fn app_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Reply, String> {
-    let name = rustls::pki_types::ServerName::try_from(call.host.clone()).map_err(|_| "Invalid setup host")?;
-    let stream = TlsConnector::from(app_tls()).connect(name, stream).await
-        .map_err(|error| format!("TLS handshake failed: {error}"))?;
-    let http2 = stream.get_ref().1.alpn_protocol() == Some(&b"h2"[..]);
-    app_exchange(stream, http2, call, limit).await
-}
-
-/// `app_send` with curl's TLS handshake on OpenSSL (see
-/// `chrome_tls::connect_like_curl`) instead of rustls'.
-async fn curl_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<Reply, String> {
-    let stream = crate::chrome_tls::connect_like_curl(stream, &call.host).await
+/// Sends `call` after a TLS handshake shaped like the `client` app's (see
+/// `chrome_tls`) instead of rustls'.
+async fn app_send(stream: Box<dyn Io>, client: crate::chrome_tls::Profile, call: AppCall, limit: usize) -> Result<Reply, String> {
+    let stream = crate::chrome_tls::connect_as(client, stream, &call.host).await
         .map_err(|error| format!("TLS handshake failed: {error}"))?;
     let http2 = stream.alpn().as_deref() == Some(&b"h2"[..]);
     app_exchange(stream, http2, call, limit).await
@@ -141,8 +125,10 @@ async fn curl_send(stream: Box<dyn Io>, call: AppCall, limit: usize) -> Result<R
 async fn app_exchange(stream: impl Io, http2: bool, call: AppCall, limit: usize) -> Result<Reply, String> {
     let request = app_request(&call, http2)?;
     let (response, _driver) = if http2 {
-        let (mut sender, connection) = hyper::client::conn::http2::handshake(
-            hyper_util::rt::TokioExecutor::new(), TokioIo::new(stream)).await
+        let (mut sender, connection) = hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+            // OkHttp's window sizes.
+            .initial_stream_window_size(1 << 24).initial_connection_window_size(1 << 24)
+            .handshake(TokioIo::new(stream)).await
             .map_err(|error| format!("HTTPS setup failed: {error}"))?;
         let driver = Driver(tokio::spawn(connection).abort_handle());
         (sender.send_request(request).await.map_err(|_| "HTTPS request failed")?, driver)
@@ -362,13 +348,14 @@ pub(crate) fn request_limited(
 /// sends it rather than as a bare setup request: HTTP/2 when the server offers
 /// it (ALPN h2, falling back to HTTP/1.1), the headers in the order given and
 /// nothing else but the gzip `accept-encoding` OkHttp adds, and a gzipped
-/// reply unpacked here. Used for an API whose own app Mustela speaks like
-/// (Proton), so its requests do not stand out from that app's.
+/// reply unpacked here, over Android's TLS handshake. Used for the providers
+/// with an Android app (Proton, WARP, Riseup), so requests do not stand out
+/// from that app's.
 pub(crate) fn request_like_app(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     let call = app_call(host, path, method, headers, body)?;
-    routed(host, |stream| app_send(stream, call, limit))
+    routed(host, |stream| app_send(stream, crate::chrome_tls::Profile::Android, call, limit))
 }
 
 /// `request_like_app` for an app whose client is curl on OpenSSL
@@ -378,7 +365,7 @@ pub(crate) fn request_like_curl(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     let call = app_call(host, path, method, headers, body)?;
-    routed(host, |stream| curl_send(stream, call, limit))
+    routed(host, |stream| app_send(stream, crate::chrome_tls::Profile::Curl, call, limit))
 }
 
 fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str) -> Result<AppCall, String> {
@@ -447,7 +434,7 @@ pub(crate) fn plain_get(host: &str, path: &str, limit: usize) -> Result<Reply, S
         return Err("Invalid HTTP request.".into());
     }
     let request = Request::get(path).header(header::HOST, host).header(header::CONNECTION, "close")
-        .header(header::USER_AGENT, "Mustela VPN").body(Full::new(Bytes::new()))
+        .header(header::USER_AGENT, APP_AGENT).body(Full::new(Bytes::new()))
         .map_err(|_| "Invalid HTTP request headers.")?;
     crate::kill_switch::with_control_https(host, |route| {
         let use_tor = uses_tor(route, host);
@@ -532,9 +519,11 @@ pub(crate) fn control_get(resource: &str) -> Result<String, String> {
     // list comes over plain HTTP (through Tor when the Tor setting is on).
     let reply = if resource == crate::vpngate::RESOURCE {
         crate::control_http::plain_get(host, &format!("/{path}"), limit)?
+    } else if github_host(host) {
+        // GitHub's API refuses a request without a User-Agent.
+        request_limited(host, &format!("/{path}"), http::Method::GET, &[("user-agent", "Mustela VPN")], "", limit)?
     } else {
-        crate::control_http::request_limited(host, &format!("/{path}"), http::Method::GET,
-            &[("user-agent", "Mustela VPN")], "", limit)?
+        request_like_app(host, &format!("/{path}"), http::Method::GET, &[("user-agent", APP_AGENT)], "", limit)?
     };
     if reply.status != 200 { return Err(format!("VPN control endpoint returned HTTP {}", reply.status)); }
     Ok(reply.body)
@@ -542,6 +531,27 @@ pub(crate) fn control_get(resource: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    /// The providers' real servers answer the Android and curl requests. Direct, without Tor.
+    #[test]
+    #[ignore = "needs the Internet"]
+    fn live_provider_apis_accept_the_app_handshakes() {
+        use crate::chrome_tls::Profile;
+        let status = |host: &str, path: &str, profile| {
+            let call = super::app_call(host, path, http::Method::GET, &[("user-agent", super::APP_AGENT)], "").unwrap();
+            let reply = super::wait(std::time::Duration::from_secs(10), async {
+                super::app_send(Box::new(super::direct_connect(host, false).await?), profile, call, 4 << 20).await
+            }).map(|reply| reply.status);
+            println!("{host} as {profile:?}: {reply:?}");
+            reply.is_ok_and(|status| status == 200)
+        };
+        // VPN Gate is only reported: its list still comes over plain HTTP.
+        status("www.vpngate.net", "/", Profile::Curl);
+        let answers = [status("api.black.riseup.net", "/3/config/eip-service.json", Profile::Android),
+            status("vpn-api.proton.me", "/tests/ping", Profile::Android),
+            status(super::WARP_HOST, "/v0a5641/client_config", Profile::Android)];
+        assert_eq!(answers, [true; 3]);
+    }
+
     #[test]
     fn resolver_answers_keep_public_ipv4_addresses_once() {
         let body = r#"{"Status":0,"Answer":[{"type":5,"data":"alias."},{"type":1,"data":"104.18.1.1"},{"type":1,"data":"104.18.1.1"},{"type":1,"data":"10.0.0.1"},{"type":1,"data":"104.18.1.2"}]}"#;

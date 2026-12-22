@@ -101,10 +101,10 @@ fn request(
     let version = if masque { "a-6.35-4471" } else { "a-6.38.9-5641" };
     let bearer = if token.is_empty() { String::new() } else { format!("Bearer {token}") };
     let content = if payload.is_empty() { "" } else { "application/json; charset=UTF-8" };
-    let reply = crate::control_http::request(crate::control_http::WARP_HOST, path, method, &[
+    let reply = crate::control_http::request_like_app(crate::control_http::WARP_HOST, path, method, &[
         ("user-agent", agent), ("cf-client-version", version),
         ("content-type", content), ("authorization", &bearer),
-    ], payload)?;
+    ], payload, crate::control_http::LIMIT)?;
     if !(200..300).contains(&reply.status) {
         return Err(format!("Cloudflare WARP API returned HTTP {}", reply.status));
     }

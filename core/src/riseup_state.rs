@@ -33,25 +33,31 @@ pub(crate) fn read_credential(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Fetches Riseup's CA (refreshed daily) and a client certificate with
+/// Fetches Riseup's CA and a client certificate, each replaced daily, with
 /// `fetch`, checks both with OpenSSL and saves them in `dir`. With the kill
 /// switch on a saved CA is kept, as nothing may be fetched outside a tunnel.
 pub(crate) fn prepare_credentials(dir: &Path, fetch: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
     use crate::riseup_pem::{validate_ca, validate_client};
     let ca_path = dir.join("ca.pem");
     let client_path = dir.join("client.pem");
-    let fresh_ca = fs::metadata(&ca_path).ok().and_then(|meta| meta.modified().ok())
+    let fresh = |path: &Path| fs::metadata(path).ok().and_then(|meta| meta.modified().ok())
         .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86_400));
-    if (!fresh_ca && !crate::kill_switch::armed()) ||
+    if (!fresh(&ca_path) && !crate::kill_switch::armed()) ||
         read_credential(&ca_path).and_then(|bytes| validate_ca(&bytes)).is_err() {
         let ca = fetch("riseup-ca")?;
         validate_ca(ca.as_bytes())?;
         user::write_private(&ca_path, ca.as_bytes())?;
     }
-    if read_credential(&client_path).and_then(|bytes| validate_client(&bytes)).is_ok() { return Ok(()); }
-    let client = fetch("riseup-cert")?;
-    validate_client(client.as_bytes())?;
-    user::write_private(&client_path, client.as_bytes())
+    // The certificate names no account, but Riseup would see the same one on
+    // every connect. A day-old one is replaced, or kept if that fails.
+    let usable = read_credential(&client_path).and_then(|bytes| validate_client(&bytes)).is_ok();
+    if usable && fresh(&client_path) { return Ok(()); }
+    let renewed = fetch("riseup-cert").and_then(|client| {
+        validate_client(client.as_bytes())?;
+        user::write_private(&client_path, client.as_bytes())
+    });
+    crate::attempt::check()?;
+    if usable { Ok(()) } else { renewed }
 }
 
 /// A directory download: the text, checked to list gateways, or why not.
