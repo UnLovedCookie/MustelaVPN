@@ -350,7 +350,11 @@ impl Health {
         self.failures.store(0, Ordering::Relaxed);
         *self.last_answer.lock().unwrap() = Instant::now();
     }
-    fn failed(&self) { self.failures.fetch_add(1, Ordering::Relaxed); }
+    /// Wakes the loop that compares resolvers once this one counts as stalled.
+    fn failed(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+        if self.stalled() { crate::routing_service::notify_change(); }
+    }
     fn stalled(&self) -> bool {
         self.failures.load(Ordering::Relaxed) >= STALL_FAILURES && self.last_answer.lock().unwrap().elapsed() >= STALL_TIME
     }

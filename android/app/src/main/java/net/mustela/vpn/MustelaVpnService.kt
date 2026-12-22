@@ -361,7 +361,8 @@ class MustelaVpnService : VpnService() {
         foreground(getString(R.string.notification_retrying, reason))
         val retry = Runnable { retryPending = null; background { connect() } }
         retryPending = retry
-        main.postDelayed(retry, delay)
+        // Without any network an attempt only drains the battery: the pending retry runs when one returns (update).
+        if (!offline) main.postDelayed(retry, delay)
     }
 
     private fun cancelRetry() {
