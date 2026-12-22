@@ -98,8 +98,8 @@ else()
 endif()
 file(MAKE_DIRECTORY "${OPENSSL_PREFIX}/include")
 
-# OpenVPN 3 Core: the revision the desktop pins (packaging/cmake/OpenVPN.cmake).
-set(MUSTELA_OPENVPN3_REV "4f3bdef73245d4ee9e8216c5d65baccc9568f6ef")
+# OpenVPN 3 Core, at the revision the desktop builds too.
+include("${CMAKE_CURRENT_LIST_DIR}/../../packaging/cmake/OpenVPN3Revision.cmake")
 FetchContent_Declare(openvpn3
     GIT_REPOSITORY "https://github.com/OpenVPN/openvpn3.git"
     GIT_TAG "${MUSTELA_OPENVPN3_REV}"

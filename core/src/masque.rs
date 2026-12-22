@@ -241,26 +241,11 @@ fn write_status(mode:&str)->Result<(),String>{
 /// The CONNECT-IP transport (see `connect_ip`) and the tun device it feeds.
 #[cfg(not(test))]
 mod native {
-    use crate::connect_ip::{self, Identity, Sent};
-    use std::sync::{mpsc, Mutex};
+    use crate::connect_ip::{self, Identity};
+    use crate::masque_session::{connect, Host, Session};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Duration;
-
-    /// A connected tunnel. Its packet pumps run on the session's runtime and
-    /// end when the connection or the device fails, or when `stop` asks.
-    struct Session {
-        runtime: tokio::runtime::Runtime,
-        stop: Option<tokio::sync::oneshot::Sender<()>>,
-        done: mpsc::Receiver<()>,
-    }
-
-    impl Session {
-        fn finished(&self) -> bool { matches!(self.done.try_recv(), Err(mpsc::TryRecvError::Disconnected)) }
-        fn end(mut self) {
-            if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
-            let _ = self.done.recv_timeout(Duration::from_secs(5));
-            self.runtime.shutdown_timeout(Duration::from_secs(1));
-        }
-    }
 
     static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
@@ -273,21 +258,9 @@ mod native {
     /// being bound to the physical uplink.
     pub fn start(layer: bool, inside: bool) -> Result<(),String> {
         let mut current = SESSION.lock().map_err(|_| "MASQUE state unavailable")?;
-        if current.as_ref().is_some_and(|session| !session.finished()) { return Err("MASQUE is already active".into()); }
-        if let Some(session) = current.take() { session.end(); }
+        if current.is_some() { return Err("MASQUE is already active".into()); }
         let identity = Identity::load()?;
-        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all()
-            .build().map_err(|error| error.to_string())?;
-        // The desktop request that started the handshake can abandon it.
-        let tunnel = runtime.block_on(async {
-            let cancelled = async {
-                while !crate::attempt::cancelled() { tokio::time::sleep(Duration::from_millis(80)).await; }
-            };
-            tokio::select! {
-                result = open(&identity, inside) => result,
-                () = cancelled => Err(crate::attempt::CANCELLED.to_owned()),
-            }
-        })?;
+        let (runtime, tunnel) = connect(open(&identity, inside))?;
         let name = if layer { crate::LAYER_TUNNEL } else { crate::TUNNEL };
         let tun = { let _context = runtime.enter(); crate::sys::transport::open_tun(name)? };
         #[cfg(unix)]
@@ -295,60 +268,48 @@ mod native {
         // Only a full tunnel straight over the network grows past 1280:
         // inside Proton Stealth or as an entry layer, it carries another
         // tunnel whose size is set to fit 1280.
-        #[cfg(unix)]
-        let widens = !layer && !inside;
-        let generation = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        #[cfg(unix)]
-        if widens { runtime.spawn(super::widen(tunnel.room(), name, generation.clone(), 0)); }
-        #[cfg(not(unix))]
-        let widens = false;
-        let (stop, stopped) = tokio::sync::oneshot::channel();
-        let (finished, done) = mpsc::channel::<()>();
-        runtime.spawn(async move {
-            let _finished = finished;
-            let mut tunnel = tunnel;
-            tokio::pin!(stopped);
-            loop {
-                let error = tokio::select! {
-                    Err(error) = upload(&tunnel, &tun) => error,
-                    Err(error) = download(&tunnel, &tun) => error,
-                    error = roam(&tunnel, &identity, inside, name, widens, &generation) => error,
-                    _ = &mut stopped => return,
-                };
-                // WARP closes a connection now and then, and a sleep or a
-                // network change ends one too. The device, its addresses and
-                // routes stay, so only the connection is opened again;
-                // without this the tunnel stayed up carrying nothing.
-                eprintln!("Mustela VPN MASQUE: tunnel ended: {error}; reconnecting");
-                let round = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                #[cfg(unix)]
-                if widens { narrow(name).await; }
-                let mut delay = Duration::from_millis(500);
-                tunnel = loop {
-                    let attempt = async { open(&Identity::load()?, inside).await };
-                    tokio::select! {
-                        result = attempt => match result {
-                            Ok(tunnel) => {
-                                eprintln!("Mustela VPN MASQUE: reconnected over {}", tunnel.transport());
-                                #[cfg(unix)]
-                                if widens { tokio::spawn(super::widen(tunnel.room(), name, generation.clone(), round)); }
-                                let _ = round;
-                                break tunnel;
-                            }
-                            Err(error) => eprintln!("Mustela VPN MASQUE: reconnect failed: {error}"),
-                        },
-                        _ = &mut stopped => return,
-                    }
-                    tokio::select! {
-                        () = tokio::time::sleep(delay) => {}
-                        _ = &mut stopped => return,
-                    }
-                    delay = (delay * 2).min(Duration::from_secs(10));
-                };
-            }
-        });
-        *current = Some(Session { runtime, stop: Some(stop), done });
+        let widens = cfg!(unix) && !layer && !inside;
+        let service = Service { tun, identity, inside, name, widens, generation: Arc::default() };
+        *current = Some(Session::start(runtime, tunnel, service));
         Ok(())
+    }
+
+    /// The service's side of the tunnel. Only Linux widens the device.
+    #[cfg_attr(windows, allow(dead_code))]
+    struct Service {
+        tun: crate::sys::transport::Tun,
+        identity: Identity,
+        inside: bool,
+        name: &'static str,
+        /// Whether the device may grow past 1280 bytes.
+        widens: bool,
+        /// Counts connections and moves, so a raise for an older one is dropped.
+        generation: Arc<AtomicU64>,
+    }
+
+    impl Host for Service {
+        async fn open(&self) -> Result<connect_ip::Tunnel, String> { open(&Identity::load()?, self.inside).await }
+        async fn read(&self, packet: &mut [u8]) -> std::io::Result<usize> { self.tun.device.recv(packet).await }
+        async fn write(&self, packet: &[u8]) -> std::io::Result<()> { self.tun.device.send(packet).await.map(drop) }
+        async fn roam(&self, tunnel: &connect_ip::Tunnel) -> String { roam(tunnel, self).await }
+        /// Raises the device to what this connection's path carries.
+        fn connected(&self, _tunnel: &connect_ip::Tunnel) {
+            #[cfg(unix)]
+            if self.widens {
+                tokio::spawn(super::widen(_tunnel.room(), self.name, self.generation.clone(), self.generation.load(Ordering::SeqCst)));
+            }
+        }
+        /// Puts the device back at 1280 bytes, where the next path starts.
+        async fn lost(&self) {
+            self.generation.fetch_add(1, Ordering::SeqCst);
+            #[cfg(unix)]
+            if self.widens {
+                let name = self.name;
+                if let Err(error) = tokio::task::spawn_blocking(move || super::narrow(name)).await.unwrap_or(Ok(())) {
+                    eprintln!("Mustela VPN MASQUE: could not reset the tunnel MTU: {error}");
+                }
+            }
+        }
     }
 
     /// Opens the CONNECT-IP tunnel (masque_open.rs: HTTP/3 first, HTTP/2 on
@@ -386,10 +347,9 @@ mod native {
     /// connection inside stay, and QUIC validates the new path. An HTTP/2
     /// tunnel's TCP connection cannot move, so it ends at once and reconnects
     /// instead of waiting for PING to time out. Returns only to end the tunnel.
-    async fn roam(tunnel: &connect_ip::Tunnel, identity: &Identity, inside: bool, name: &'static str, widens: bool,
-        generation: &std::sync::Arc<std::sync::atomic::AtomicU64>) -> String {
-        if inside { return std::future::pending().await; }
-        let peer = identity.endpoint;
+    async fn roam(tunnel: &connect_ip::Tunnel, service: &Service) -> String {
+        if service.inside { return std::future::pending().await; }
+        let peer = service.identity.endpoint;
         let path = || async move { tokio::task::spawn_blocking(move || crate::sys::transport::path(peer)).await.ok().flatten() };
         let changes = crate::sys::transport::Changes::watch();
         let mut current = path().await;
@@ -408,50 +368,11 @@ mod native {
                 Ok(attempt) => {
                     eprintln!("Mustela VPN MASQUE: moved the tunnel to {device} ({source}) without reconnecting (attempt {attempt})");
                     // The new path may carry less; measure it again.
-                    if widens {
-                        let round = generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        narrow(name).await;
-                        #[cfg(unix)]
-                        tokio::spawn(super::widen(tunnel.room(), name, generation.clone(), round));
-                        let _ = round;
-                    }
+                    service.lost().await;
+                    service.connected(tunnel);
                 }
                 Err(error) => return format!("could not move to {device}: {error}"),
             }
-        }
-    }
-
-    /// Puts the device back at 1280 bytes (Linux).
-    async fn narrow(name: &'static str) {
-        #[cfg(unix)]
-        if let Err(error) = tokio::task::spawn_blocking(move || super::narrow(name)).await.unwrap_or(Ok(())) {
-            eprintln!("Mustela VPN MASQUE: could not reset the tunnel MTU: {error}");
-        }
-        #[cfg(not(unix))]
-        let _ = name;
-    }
-
-    /// Packets from the device to WARP. A packet too big for the path gets an
-    /// ICMP reply so its sender lowers its size.
-    async fn upload(tunnel: &connect_ip::Tunnel, tun: &crate::sys::transport::Tun) -> Result<(), String> {
-        let mut packet = vec![0u8; 65535];
-        loop {
-            let size = tun.device.recv(&mut packet).await.map_err(|error| error.to_string())?;
-            match tunnel.send(&mut packet[..size]) {
-                Sent::Ok => {}
-                Sent::TooLarge => if let Some(reply) = connect_ip::too_big(&packet[..size], tunnel.largest_packet()) {
-                    tun.device.send(&reply).await.map_err(|error| error.to_string())?;
-                },
-                Sent::Closed(error) => return Err(error),
-            }
-        }
-    }
-
-    /// Packets from WARP to the device.
-    async fn download(tunnel: &connect_ip::Tunnel, tun: &crate::sys::transport::Tun) -> Result<(), String> {
-        loop {
-            let packet = tunnel.receive().await?;
-            tun.device.send(&packet).await.map_err(|error| error.to_string())?;
         }
     }
 

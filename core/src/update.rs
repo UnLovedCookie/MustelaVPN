@@ -104,11 +104,7 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     if !sha256_file(&partial.0)?.eq_ignore_ascii_case(digest) {
         return Err("The release download did not match its SHA-256 digest.".into());
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&partial.0, fs::Permissions::from_mode(0o644)).map_err(|error| error.to_string())?;
-    }
+    sys::set_mode(&partial.0, 0o644).map_err(|error| error.to_string())?;
     fs::rename(&partial.0, &path).map_err(|error| error.to_string())?;
     Ok(path)
 }

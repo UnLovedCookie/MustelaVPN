@@ -211,12 +211,6 @@ impl App {
         }
     }
 
-    /// The "VPN protocol" row. Automatic is first in every provider's list.
-    pub(super) fn protocol_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View, protocols: &[(&str, &str)], current: usize, tip: &str) -> Option<usize> {
-        let labels: Vec<String> = protocols.iter().map(|p| p.1.to_owned()).collect();
-        self.combo_row(ui, panel, y, "VPN protocol", &labels, current, view.protocol_enabled, tip)
-    }
-
     pub(super) fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let (list_top, settings_gap) = self.provider_spacing();
         let mut y = page.min.y + list_top;
@@ -230,71 +224,29 @@ impl App {
         let mut y = panel.min.y;
         // Every provider shows the same rows in the same order: VPN region
         // (where the provider has regions), VPN protocol, Route through.
-        match self.selected_provider.as_str() {
-            "auto" => {
-                let regions: Vec<String> = self.auto_regions.iter().map(|r| r.0.clone()).collect();
-                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.auto_region_index,
-                    view.protocol_enabled && regions.len() > 1,
-                    "Countries any provider serves. Automatic compares every provider's fastest server anywhere. A country leaves out Cloudflare WARP, which has no regions.") {
-                    self.set_auto_region(index);
-                }
-                if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &AUTO_PROTOCOLS, self.auto_protocol_index,
-                    "Automatic times every provider's protocols on this network and connects with the fastest, then moves to the next fastest if it fails. Stealth / MASQUE (Proton Stealth or Warp MASQUE) gets through networks that block VPNs. Choosing a protocol compares only the providers that offer it.") {
-                    self.set_auto_protocol(index);
-                }
-            }
-            "riseup" => {
-                let regions: Vec<String> = self.regions.iter().map(|r| r.0.clone()).collect();
-                let tip = self.region_tip.clone();
-                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.region_index, view.region_enabled, &tip) {
-                    self.set_region(index);
-                }
-                if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &RISEUP_PROTOCOLS, self.protocol_index,
-                    "Automatic uses UDP and retries over TCP when this network blocks UDP. Through Warp MASQUE it keeps to UDP.") {
-                    self.set_protocol(index);
-                }
-                self.route_row(ui, panel, &mut y, view, "Riseup then sees the entry VPN's address instead of yours.");
-            }
-            "vpngate" => {
-                let regions: Vec<String> = self.vpngate_regions.iter().map(|r| r.0.clone()).collect();
-                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.vpngate_region_index,
-                    view.protocol_enabled && regions.len() > 1, "Regions VPN Gate lists servers in right now. Automatic picks the best-rated servers anywhere.") {
-                    self.set_vpngate_region(index);
-                }
-                if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &VPNGATE_PROTOCOLS, self.vpngate_protocol_index,
-                    "Each VPN Gate server offers one protocol. Automatic tries either, or UDP only through Warp MASQUE.") {
-                    self.set_vpngate_protocol(index);
-                }
-                self.route_row(ui, panel, &mut y, view, "Recommended for VPN Gate: the volunteer server then sees the entry VPN's address instead of yours.");
-            }
-            "warp" => {
-                if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &WARP_PROTOCOLS, self.warp_protocol_index,
-                    "Automatic uses WireGuard and retries over MASQUE when this network blocks WireGuard.") {
-                    self.set_warp_protocol(index);
-                }
-                self.route_row(ui, panel, &mut y, view, "WARP already is Cloudflare, and runs on the same WireGuard engine as Proton Stealth, so neither is offered here.");
-            }
-            "windscribe" => {
-                let regions: Vec<String> = self.windscribe_regions.iter().map(|r| r.0.clone()).collect();
-                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.windscribe_region_index,
-                    view.providers_enabled && regions.len() > 1, "Countries your Windscribe account's servers are in. Automatic picks the fastest server anywhere.") {
-                    self.set_windscribe_region(index);
-                }
-                self.route_row(ui, panel, &mut y, view, "Through Warp MASQUE, Windscribe sees Cloudflare's address instead of yours.");
-            }
-            _ => {
-                let regions: Vec<String> = self.proton_regions.iter().map(|r| r.0.clone()).collect();
-                if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, self.proton_region_index,
-                    view.providers_enabled && regions.len() > 1, "Free Proton guest regions. Automatic picks an available server anywhere.") {
-                    self.set_proton_region(index);
-                }
-                if let Some(index) = self.protocol_row(ui, panel, &mut y, view, &PROTON_PROTOCOLS, self.proton_protocol_index,
-                    "Automatic uses WireGuard and retries over Stealth (WireGuard over TLS, which looks like HTTPS) when this network blocks WireGuard.") {
-                    self.set_proton_protocol(index);
-                }
-                self.route_row(ui, panel, &mut y, view, "Through Warp MASQUE, Proton sees Cloudflare's address instead of yours. For Proton Stealth, choose Stealth as the VPN protocol.");
+        let Some(card) = providers::VPN.iter().find(|card| card.id == selected) else { return };
+        if !card.region_note.is_empty() {
+            let (regions, current) = (self.menus(card.id).region_labels(), self.menus(card.id).region_index());
+            if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, current, view.protocol_enabled && regions.len() > 1, card.region_note) {
+                self.set_region(index);
             }
         }
+        if !card.protocols.is_empty() {
+            let labels: Vec<String> = card.protocols.iter().map(|protocol| protocol.1.to_owned()).collect();
+            let current = self.menus(card.id).protocol_index();
+            if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN protocol", &labels, current, view.protocol_enabled, card.protocol_note) {
+                self.set_protocol(index);
+            }
+        }
+        let benefit = match card.id {
+            "riseup" => "Riseup then sees the entry VPN's address instead of yours. Automatic keeps to UDP there.",
+            "vpngate" => "Recommended for VPN Gate: the volunteer server then sees the entry VPN's address instead of yours. Automatic keeps to UDP there.",
+            "warp" => "WARP already is Cloudflare, and runs on the same WireGuard engine as Proton Stealth, so it runs only inside Proton Stealth, over MASQUE.",
+            "windscribe" => "Through Warp MASQUE, Windscribe sees Cloudflare's address instead of yours.",
+            "proton" => "Through Warp MASQUE, Proton sees Cloudflare's address instead of yours. For Proton Stealth, choose Stealth as the VPN protocol.",
+            _ => return,
+        };
+        self.route_row(ui, panel, &mut y, view, benefit);
     }
 
     pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
@@ -308,7 +260,7 @@ impl App {
         if !self.custom_dns() { return; }
         let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
-        let modes = DNS_PROTOCOLS.map(|(_, label)| label.to_owned());
+        let modes: Vec<String> = DNS_PROTOCOLS.iter().map(|(_, label)| (*label).to_owned()).collect();
         let unavailable: Vec<usize> = (0..DNS_PROTOCOLS.len()).filter(|index| !self.dns_protocol_available(*index)).collect();
         if let Some(index) = self.combo_row_with(ui, panel, &mut y, "DNS protocol", &modes, self.dns_protocol_index(), view.dns_editable,
             "Automatic times every protocol the resolver offers on each connection and keeps the fastest, falling back to a TCP protocol if UDP stops working. Over Proton Stealth it only uses DoH2 and DoT. DoQ is unavailable for Cloudflare, and DNSCrypt is only offered by Quad9 and AdGuard.", &unavailable) {

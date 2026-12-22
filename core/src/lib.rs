@@ -1,15 +1,25 @@
 //! A control plane. Established system backends handle encryption and packets.
-mod atomic;
+pub mod atomic;
 mod attempt;
 mod control_http;
 mod dns_transport;
 mod tor_setup;
 mod json;
+use json::{failure, object, quote, success};
 mod dns;
 mod dnscrypt;
-/// The desktop user's private data folder, where the app keeps its log and downloads.
-pub fn data_directory() -> Option<std::path::PathBuf> { user::data_dir().ok() }
-pub use dns::{dns_configurations, valid_mode as valid_dns_mode};
+/// The desktop user's private data folder, where the app keeps its settings, log and
+/// downloads. It is created if needed, and refused if it isn't this user's own.
+pub fn data_directory() -> Option<std::path::PathBuf> {
+    user::data_dir().ok().filter(|directory| user::private_dir(directory).is_ok())
+}
+/// Opens a file in that folder, such as the log, to append to.
+pub fn append_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> { sys::append_private_file(path) }
+/// Whether this process has root or administrator rights.
+pub fn is_admin() -> bool { sys::is_admin() }
+/// A country's English name from its 2-letter code; the code itself when unknown.
+pub fn country_name(code: &str) -> String { proton::country_title(code) }
+pub use dns::{dns_configurations, offered_mode as dns_mode, valid_mode as valid_dns_mode};
 mod session;
 mod dns_setup;
 mod routing_service;
@@ -26,6 +36,8 @@ mod masque;
 // Used by masque.rs outside tests.
 #[cfg_attr(test, allow(dead_code))]
 mod masque_open;
+#[cfg_attr(test, allow(dead_code))]
+mod masque_session;
 #[cfg(unix)]
 mod mtu;
 #[cfg(unix)]
@@ -148,16 +160,14 @@ fn drain<R: Read>(mut stream: R) -> String {
 
 impl Runner for System {
     fn run(&self, program: &str, args: &[&str], timeout: u64) -> Result<Reply, String> {
-        if !["openvpn", "nmcli", "nft", "ip", "curl", "systemctl", "openssl", "ping", "resolvectl", "id", "date", "powershell", "systemd-run"].contains(&program) {
+        if !["nmcli", "nft", "ip", "curl", "systemctl", "ping", "resolvectl", "powershell", "systemd-run"].contains(&program) {
             return Err("Unsupported system program".into());
         }
         let cancellable = matches!(program, "curl" | "ping");
         if cancellable { attempt::check()?; }
         let path = program_path(program).ok_or_else(|| format!("{program} is not installed"))?;
         let started=Instant::now();
-        let journal=
-            (program=="nmcli" && args.iter().any(|v| matches!(*v,"up"|"down"|"modify"|"add"|"delete"))) ||
-            (program=="systemctl" && args.iter().any(|v| matches!(*v,"restart"|"stop"|"daemon-reload")));
+        let journal = program == "systemctl" && args.contains(&"restart");
         let mut command = Command::new(path);
         // Keep console windows from flashing up from the desktop app.
         #[cfg(windows)]
@@ -231,11 +241,11 @@ pub(crate) fn timing(step: &str, since: Instant) {
 
 static LOGGER: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
 
-/// Sends the core's diagnostics to `logger` (the desktop's app.log) instead of standard error.
 /// Whether this computer has a network route (a default gateway; always true on
 /// Windows, which cannot tell). The desktop app uses it to connect when an internet connection comes up (Auto connect).
 pub fn online() -> bool { cfg!(windows) || sys::network_id().is_some() }
 
+/// Sends the core's diagnostics to `logger` (the desktop's app.log) instead of standard error.
 pub fn set_logger(logger: fn(&str, &str)) { let _ = LOGGER.set(logger); }
 
 pub(crate) fn diagnostic(level: &str, message: &str) {
@@ -245,33 +255,6 @@ pub(crate) fn diagnostic(level: &str, message: &str) {
     }
 }
 
-fn quote(value: &str) -> String {
-    let mut result = String::from("\"");
-    for c in value.chars() {
-        match c {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            c if c < ' ' => result.push_str(&format!("\\u{:04x}", c as u32)),
-            c => result.push(c),
-        }
-    }
-    result.push('"');
-    result
-}
-fn object(fields: &[(&str, String)]) -> String {
-    format!("{{{}}}", fields.iter().map(|(k, v)| format!("{}:{v}", quote(k)))
-        .collect::<Vec<_>>().join(","))
-}
-/// A service JSON object reply with `"ok":true` added in front.
-fn failure(message: &str) -> String {
-    object(&[("ok", "false".into()), ("message", quote(message))])
-}
-fn success(message: &str) -> String {
-    object(&[("ok", "true".into()), ("message", quote(message))])
-}
 fn checked<R: Runner>(runner: &R, program: &str, args: &[&str], timeout: u64) -> Result<String, String> {
     let reply = runner.run(program, args, timeout)?;
     if reply.success { Ok(reply.out.trim().into()) }
