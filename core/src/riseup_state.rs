@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 /// Most OpenVPN remotes in one profile; the desktop service refuses more.
 pub(crate) const MAX_ENDPOINTS: usize = 96;
 
-/// The user's Riseup folder, created private.
+/// The user's Riseup folder, created private; the service's own (it runs with no home folder)
+/// when Automatic's comparison runs there.
 pub(crate) fn data_dir() -> Result<PathBuf, String> {
-    let dir = user::data_dir()?.join("riseup");
+    let dir = user::data_dir().map_or_else(|_| crate::sys::path("/usr/local/mustela/state/riseup"), |dir| dir.join("riseup"));
     user::private_dir(&dir)?;
     Ok(dir)
 }

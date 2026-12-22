@@ -448,6 +448,11 @@ pub(crate) const HANDSHAKE_REQUEST: &str = "wireguard-handshake warp";
 /// asked of the service (it holds the key).
 fn warp_handshake() -> Option<(Duration, Option<f64>)> { service_speed(HANDSHAKE_REQUEST) }
 
+/// The service request for the whole comparison, which the desktop sends while the kill switch
+/// is on: only the service can hold the firewall open for its probes (`auto-pick <region> <request>`).
+#[allow(dead_code)]
+pub(crate) const SERVICE_PICK: &str = "auto-pick ";
+
 /// The service request for WARP MASQUE's open time and speed (see `crate::masque_speed`).
 pub(crate) const MASQUE_REQUEST: &str = "masque-speed";
 

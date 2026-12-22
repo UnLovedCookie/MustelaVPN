@@ -106,9 +106,11 @@ pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) { let _ = socket.set_tcp_con
 /// dropped there is a lost tunnel packet. The service runs as root, so the
 /// FORCE options pass net.core.rmem_max; without root the plain options
 /// apply, capped by the kernel. Failure leaves the default.
-/// Server timing (fastest.rs) runs only while no tunnel is up, so its
-/// sockets need nothing to reach the server directly.
-pub(crate) fn probe_socket(_: socket2::SockRef<'_>) -> io::Result<()> { Ok(()) }
+/// Server timing (fastest.rs) runs only while no tunnel is up.
+pub(crate) fn probe_socket(socket: socket2::SockRef<'_>) -> io::Result<()> {
+    // The service's probes carry the tunnels' mark, which the offline kill switch admits for a comparison.
+    if is_admin() { mark_socket(socket, crate::gota::MARK.parse().expect("numeric mark")) } else { Ok(()) }
+}
 
 pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
     extern "C" { fn setsockopt(fd: i32, level: i32, name: i32, value: *const std::ffi::c_void, length: u32) -> i32; }
