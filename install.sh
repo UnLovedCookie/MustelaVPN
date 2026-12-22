@@ -15,7 +15,7 @@ Usage:
       Download the AppImage and service package from GitHub Releases, verify
       their SHA-256 checksums and install them. This is the default when the
       script does not run from a source checkout.
-  ./install.sh [--pinned | --update-engine ENGINE | --update-crate CRATE]
+  ./install.sh
       Build and install from a source checkout.
   install.sh --uninstall [--audit]
       Remove Mustela VPN, or list the installation paths without removing them.
@@ -419,24 +419,7 @@ install_source() {
     binary=build/mustela-service
     desktop=build/mustela
     icon=ui/assets/mustela.png
-    mkdir -p build
-    if [ ! -x build/engine-versions ] || [ packaging/engines.rs -nt build/engine-versions ] ||
-        [ core/src/json.rs -nt build/engine-versions ]; then
-        rustc --edition 2021 packaging/engines.rs -o build/engine-versions.tmp
-        mv -f -- build/engine-versions.tmp build/engine-versions
-    fi
-    unset MUSTELA_UPDATE_CRATE
-    case ${1-} in
-        --update-crate)
-            [ "$#" = 2 ] || { echo 'Specify one dependency to update.' >&2; exit 1; }
-            awk -v name="$2" '/^\[/ { section = ($0 == "[dependencies]") } section && $1 == name && $2 == "=" { found = 1 } END { exit !found }' core/Cargo.toml ||
-                { echo 'Unknown direct Rust dependency.' >&2; exit 1; }
-            MUSTELA_UPDATE_CRATE=$2
-            export MUSTELA_UPDATE_CRATE
-            set -- --pinned
-            ;;
-    esac
-    build/engine-versions "$@"
+    [ "$#" = 0 ] || { usage >&2; exit 2; }
     sh build.sh
     bindir="$HOME/.local/bin"
     apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"

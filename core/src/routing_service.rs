@@ -2,7 +2,7 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, ipv6, kill_switch, System};
-use std::{fs, path::Path, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
+use std::{fs, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
 pub const STATUS: &str = "/run/mustela-dns-status";
 /// The global override that earlier versions wrote. It is only removed now,
@@ -141,7 +141,7 @@ fn legacy_cleanup() -> Result<(),String> {
 fn install_cache_override(r: &System) -> Result<(), String> {
     if fs::read_to_string(CACHE_OVERRIDE).is_ok_and(|config| config == CACHE_CONFIG) { return Ok(()); }
     fs::create_dir_all("/run/systemd/resolved.conf.d").map_err(|e| e.to_string())?;
-    crate::atomic::write(Path::new(CACHE_OVERRIDE), CACHE_CONFIG).map_err(|e| e.to_string())?;
+    crate::atomic::write(std::path::Path::new(CACHE_OVERRIDE), CACHE_CONFIG).map_err(|e| e.to_string())?;
     reload(r)
 }
 /// Removed when the service stops. resolved keeps the setting until its next

@@ -111,32 +111,12 @@ pub fn set_start_at_login(enabled: bool) -> bool {
     let Some(parent) = path.parent() else { return false };
     if fs::create_dir_all(parent).is_err() { return false; }
     let content = format!("[Desktop Entry]\nType=Application\nName=Mustela VPN\nExec={exec}\n");
-    save_file(content.as_bytes(), &path, None)
-}
-
-/// Writes through a temporary file in the same folder and renames it into place.
-pub fn save_file(bytes: &[u8], destination: &Path, mode: Option<u32>) -> bool {
-    let Some(parent) = destination.parent() else { return false };
-    let name = destination.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let temporary = parent.join(format!(".{name}.{}.part", std::process::id()));
-    let result = (|| -> std::io::Result<()> {
-        fs::write(&temporary, bytes)?;
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&temporary, fs::Permissions::from_mode(mode))?;
-        }
-        #[cfg(not(unix))]
-        let _ = mode;
-        fs::rename(&temporary, destination)
-    })();
-    if result.is_err() { let _ = fs::remove_file(&temporary); }
-    result.is_ok()
+    mustela_core::atomic::write(&path, content).is_ok()
 }
 
 /// Copies a downloaded update into place.
 pub fn save_update(source: &Path, destination: &Path, mode: Option<u32>) -> bool {
-    fs::read(source).is_ok_and(|bytes| save_file(&bytes, destination, mode))
+    fs::read(source).and_then(|bytes| mustela_core::atomic::write_with_mode(destination, bytes, mode)).is_ok()
 }
 
 #[cfg(not(windows))]

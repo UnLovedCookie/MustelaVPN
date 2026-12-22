@@ -59,10 +59,10 @@ fn process_token() -> Option<Handle> {
     (unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } != 0).then(|| Handle(token))
 }
 
-/// The identity the service compares with the authorized desktop user.
 /// Windows' heap returns freed memory by itself.
 pub(crate) fn release_memory() {}
 
+/// The identity the service compares with the authorized desktop user.
 pub(crate) fn user_id() -> String { process_token().and_then(|token| token_sid(token.0)).unwrap_or_default() }
 
 pub(crate) fn is_admin() -> bool {
@@ -164,6 +164,9 @@ pub(crate) fn restrict_dir(path: &Path) -> Result<(), String> {
 pub(crate) fn restrict_file(path: &Path) -> Result<(), String> { apply_sddl(path, PRIVATE_FILE_SDDL) }
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> { fs::create_dir(path) }
 pub(crate) fn create_private_file(path: &Path) -> io::Result<File> { OpenOptions::new().create_new(true).write(true).open(path) }
+pub(crate) fn append_private_file(path: &Path) -> io::Result<File> { OpenOptions::new().append(true).create(true).open(path) }
+/// Windows files have no mode; their folder's permissions apply.
+pub(crate) fn set_mode(_: &Path, _: u32) -> io::Result<()> { Ok(()) }
 pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
     let file = OpenOptions::new().create(true).read(true).write(true).open(path).map_err(|e| e.to_string())?;
     let mut overlapped = unsafe { std::mem::zeroed() };
@@ -173,26 +176,26 @@ pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-/// Windows has no socket marks. The kill switch identifies service sockets
-/// by the service executable instead, so marking is not needed.
 /// Windows names its time zones differently and ships no zone table, so
 /// Automatic server choice falls back to timing and provider hints there.
 pub(crate) fn time_zone() -> Option<String> { None }
 /// Windows keeps one set of learned protocol results for every network.
 pub(crate) fn network_id() -> Option<String> { None }
+/// Windows has no socket marks. The kill switch identifies service sockets
+/// by the service executable instead, so marking is not needed.
 pub(crate) fn mark_socket(_: socket2::SockRef<'_>, _: u32) -> io::Result<()> { Ok(()) }
 
 /// Windows chooses congestion control per TCP template for the whole system
 /// (`netsh int tcp set supplemental`), not per socket, so sockets keep it.
 pub(crate) fn use_bbr(_: socket2::SockRef<'_>) {}
 
-/// Gives a tunnel's UDP socket room for bursts. Windows starts UDP sockets
-/// with 64 KiB, which overflows at a few dozen Mbit/s of tunnel traffic.
-/// Failure leaves the default.
 /// Server timing (fastest.rs) runs only while no tunnel is up, so its
 /// sockets need nothing to reach the server directly.
 pub(crate) fn probe_socket(_: socket2::SockRef<'_>) -> io::Result<()> { Ok(()) }
 
+/// Gives a tunnel's UDP socket room for bursts. Windows starts UDP sockets
+/// with 64 KiB, which overflows at a few dozen Mbit/s of tunnel traffic.
+/// Failure leaves the default.
 pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
     let _ = socket.set_recv_buffer_size(super::UDP_BUFFER);
     let _ = socket.set_send_buffer_size(super::UDP_BUFFER);

@@ -12,16 +12,7 @@ case ${1-} in
     "") ;;
     *) printf 'Usage: %s [--test]\n' "$0" >&2; exit 2 ;;
 esac
-if [ -f build/engines.cmake ]; then
-    cmake -C build/engines.cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-else
-    cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-fi
-if [ -n "${MUSTELA_UPDATE_CRATE:-}" ]; then
-    manifest=Cargo.toml
-    if [ "$(cat build/gotatun.revision)" != v0.11.0 ]; then manifest=build/rust-workspace/Cargo.toml; fi
-    cargo update --manifest-path "$manifest" -p "$MUSTELA_UPDATE_CRATE"
-fi
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 if [ -n "${MUSTELA_BUILD_JOBS:-}" ]; then
     cmake --build build --target mustela --parallel "$MUSTELA_BUILD_JOBS"
 else

@@ -148,6 +148,37 @@ impl Parser<'_> {
         if start == self.pos { Err("Missing JSON digits".into()) } else { Ok(()) }
     }
 }
+
+/// `value` as a JSON string.
+pub(crate) fn quote(value: &str) -> String {
+    let mut result = String::with_capacity(value.len() + 2);
+    result.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => result.push_str("\\\""),
+            '\\' => result.push_str("\\\\"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            c if c < ' ' => result.push_str(&format!("\\u{:04x}", c as u32)),
+            c => result.push(c),
+        }
+    }
+    result.push('"');
+    result
+}
+/// A JSON object of `fields`, whose values are already JSON.
+pub(crate) fn object(fields: &[(&str, String)]) -> String {
+    format!("{{{}}}", fields.iter().map(|(k, v)| format!("{}:{v}", quote(k))).collect::<Vec<_>>().join(","))
+}
+/// The reply to a request that failed, with the message the user sees.
+pub(crate) fn failure(message: &str) -> String {
+    object(&[("ok", "false".into()), ("message", quote(message))])
+}
+pub(crate) fn success(message: &str) -> String {
+    object(&[("ok", "true".into()), ("message", quote(message))])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +197,12 @@ break"}"#, "1e999", "[true"] {
     #[test] fn limits_depth_and_size() {
         assert!(parse(&format!("{}0{}", "[".repeat(40), "]".repeat(40))).is_err());
         assert!(parse(&" ".repeat(65537)).is_err());
+    }
+
+    #[test]
+    fn writers_escape_what_the_parser_reads() {
+        assert_eq!(quote("a\"\\\n\u{0}é"), "\"a\\\"\\\\\\n\\u0000é\"");
+        assert_eq!(success("x"), r#"{"ok":true,"message":"x"}"#);
+        assert_eq!(parse(&failure("a\tb")).unwrap().get("message").and_then(Json::text), Some("a\tb"));
     }
 }

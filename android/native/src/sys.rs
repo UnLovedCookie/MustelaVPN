@@ -2,10 +2,14 @@
 //!
 //! Desktop paths name the root-only service state. Android keeps the same
 //! files in the app's private storage, which only this app's user can read.
-use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read};
+#[allow(dead_code)]
+#[path = "../../../core/src/sys/posix.rs"] mod posix;
+pub(crate) use posix::*;
+#[allow(dead_code)]
+#[path = "../../../core/src/sys/limits.rs"] mod limits;
+use std::fs;
+use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -41,39 +45,11 @@ pub(crate) fn path(path: &str) -> PathBuf {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn data_root() -> Result<PathBuf, String> { Ok(root().join("data")) }
 
-pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
-    File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(buffer))
-}
-
-
-fn uid() -> u32 { unsafe { libc::geteuid() } }
-pub(crate) fn owned_by_user(metadata: &Metadata) -> bool { metadata.uid() == uid() }
-pub(crate) fn shared_writable(metadata: &Metadata) -> bool { metadata.mode() & 0o022 != 0 }
-pub(crate) fn restrict_dir(path: &Path) -> Result<(), String> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())
-}
-pub(crate) fn restrict_file(path: &Path) -> Result<(), String> {
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())
-}
-pub(crate) fn create_private_file(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
-}
-#[allow(dead_code)]
-pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> { fs::DirBuilder::new().mode(0o700).create(path) }
-
-/// The desktop marks setup and Tor sockets so its firewall lets them past the
-/// kill switch. On Android the same sockets are excluded from the tunnel.
-/// Serializes the shared code's user::lock, which Android does not call.
-#[allow(dead_code)]
-pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(io::Error::last_os_error().to_string()); }
-    Ok(file)
-}
-
 /// Bionic's allocator returns freed memory itself.
 pub(crate) fn release_memory() {}
 
+/// The desktop marks setup and Tor sockets so its firewall lets them past the
+/// kill switch. On Android the same sockets are excluded from the tunnel.
 pub(crate) fn mark_socket(socket: socket2::SockRef<'_>, _mark: u32) -> io::Result<()> {
     protect(socket.as_raw_fd())
 }
@@ -113,7 +89,6 @@ pub(crate) const TUNNEL_DEVICE: &str = "tun";
 /// BBR suits TCP over long, lossy paths; Android's kernel may not offer
 /// it, and then the default stays.
 pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) {
-    use std::os::fd::AsRawFd;
     // socket2 offers set_tcp_congestion only on desktop Linux, so set it directly.
     const NAME: &[u8] = b"bbr";
     // SAFETY: the descriptor is the borrowed socket's, and the option value
@@ -135,18 +110,14 @@ pub(crate) fn time_zone() -> Option<String> { None }
 
 /// Larger buffers for the tunnel's UDP socket, where Android allows them.
 pub(crate) fn grow_udp_buffers(socket: socket2::SockRef<'_>) {
-    const SIZE: usize = 4 * 1024 * 1024;
-    let _ = socket.set_recv_buffer_size(SIZE);
-    let _ = socket.set_send_buffer_size(SIZE);
+    let _ = socket.set_recv_buffer_size(limits::UDP_BUFFER);
+    let _ = socket.set_send_buffer_size(limits::UDP_BUFFER);
 }
 
 /// Cancellation comes from the app through attempt::cancel. A request on a
 /// socket counts as abandoned once its peer hung up, as on Linux.
 pub(crate) mod ipc {
-    pub(crate) fn abandoned(fd: std::ffi::c_int) -> bool {
-        let mut poll = libc::pollfd { fd, events: 0, revents: 0 };
-        (unsafe { libc::poll(&mut poll, 1, 0) }) > 0 && poll.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
-    }
+    pub(crate) use super::hung_up as abandoned;
 }
 
 #[cfg(test)]

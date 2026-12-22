@@ -29,6 +29,7 @@
 #[path = "../../../core/src/tunnel_speed.rs"] mod tunnel_speed;
 #[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
+pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/fallback.rs"] mod fallback;
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
 #[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
@@ -124,44 +125,7 @@ pub(crate) fn timing(step: &str, since: std::time::Instant) {
 
 pub(crate) fn diagnostic(level: &str, message: &str) { log::write(level, message); }
 
-pub(crate) fn quote(value: &str) -> String {
-    let mut result = String::with_capacity(value.len() + 2);
-    result.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            c if c < ' ' => result.push_str(&format!("\\u{:04x}", c as u32)),
-            c => result.push(c),
-        }
-    }
-    result.push('"');
-    result
-}
-pub(crate) fn object(fields: &[(&str, String)]) -> String {
-    format!("{{{}}}", fields.iter().map(|(k, v)| format!("{}:{v}", quote(k)))
-        .collect::<Vec<_>>().join(","))
-}
-pub(crate) fn failure(message: &str) -> String {
-    object(&[("ok", "false".into()), ("message", quote(message))])
-}
-pub(crate) fn success(message: &str) -> String {
-    object(&[("ok", "true".into()), ("message", quote(message))])
-}
 pub(crate) fn is_timeout(error: &str) -> bool {
     let message = error.to_ascii_lowercase();
     message.contains("timed out") || message.contains("timeout")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn json_helpers_escape_like_the_desktop() {
-        assert_eq!(quote("a\"\\\n\u{0}é"), "\"a\\\"\\\\\\n\\u0000é\"");
-        assert_eq!(success("x"), r#"{"ok":true,"message":"x"}"#);
-    }
 }

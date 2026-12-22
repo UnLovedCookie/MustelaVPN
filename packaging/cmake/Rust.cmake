@@ -2,30 +2,6 @@
 # on the core (core/). One Cargo run builds both executables, so they share a
 # single compiled dependency tree. Include after OpenVPN3.cmake.
 find_program(CARGO_EXECUTABLE cargo REQUIRED)
-set(MUSTELA_GOTATUN_TAG "v0.11.0" CACHE STRING "GotaTun release tag")
-if(NOT MUSTELA_GOTATUN_TAG MATCHES "^v[0-9]+\\.[0-9]+\\.[0-9]+$")
-    message(FATAL_ERROR "Invalid GotaTun release tag")
-endif()
-string(SUBSTRING "${MUSTELA_GOTATUN_TAG}" 1 -1 GOTATUN_VERSION)
-set(RUST_MANIFEST_ROOT "${CMAKE_SOURCE_DIR}")
-if(NOT MUSTELA_GOTATUN_TAG STREQUAL "v0.11.0")
-    # Another GotaTun release: build a copy of the workspace whose core pins it.
-    set(RUST_MANIFEST_ROOT "${CMAKE_BINARY_DIR}/rust-workspace")
-    file(MAKE_DIRECTORY "${RUST_MANIFEST_ROOT}/core")
-    configure_file(Cargo.toml "${RUST_MANIFEST_ROOT}/Cargo.toml" COPYONLY)
-    if(NOT EXISTS "${RUST_MANIFEST_ROOT}/Cargo.lock")
-        configure_file(Cargo.lock "${RUST_MANIFEST_ROOT}/Cargo.lock" COPYONLY)
-    endif()
-    file(READ "${CMAKE_SOURCE_DIR}/core/Cargo.toml" RUST_CORE_MANIFEST)
-    string(REPLACE "version = \"=0.11.0\"" "version = \"=${GOTATUN_VERSION}\"" RUST_CORE_MANIFEST "${RUST_CORE_MANIFEST}")
-    file(CONFIGURE OUTPUT "${RUST_MANIFEST_ROOT}/core/Cargo.toml" CONTENT "${RUST_CORE_MANIFEST}" @ONLY)
-    foreach(link core/src ui service)
-        if(NOT EXISTS "${RUST_MANIFEST_ROOT}/${link}")
-            file(CREATE_LINK "${CMAKE_SOURCE_DIR}/${link}" "${RUST_MANIFEST_ROOT}/${link}" SYMBOLIC)
-        endif()
-    endforeach()
-endif()
-file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/gotatun.revision" CONTENT "${MUSTELA_GOTATUN_TAG}\n" @ONLY)
 set(RUST_TARGET_DIR "${CMAKE_BINARY_DIR}/cargo")
 
 # The core embeds AWS-LC with prefixed symbol names, and OpenVPN 3 is compiled
@@ -53,7 +29,7 @@ set(CARGO_ENV "${CMAKE_COMMAND}" -E env
     AWS_LC_SYS_USE_SYSTEM=0
     AWS_LC_SYS_STATIC=1
     AWS_LC_SYS_NO_PREFIX=0)
-set(CARGO_ARGS --release --manifest-path "${RUST_MANIFEST_ROOT}/Cargo.toml" --target-dir "${RUST_TARGET_DIR}")
+set(CARGO_ARGS --release --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml" --target-dir "${RUST_TARGET_DIR}")
 
 set(DESKTOP_OUTPUT "${CMAKE_BINARY_DIR}/mustela${CMAKE_EXECUTABLE_SUFFIX}")
 set(SERVICE_OUTPUT "${CMAKE_BINARY_DIR}/mustela-service${CMAKE_EXECUTABLE_SUFFIX}")
@@ -69,7 +45,7 @@ add_custom_command(
     ${CARGO_JOBSERVER}
     COMMAND ${CARGO_ENV} "${CARGO_EXECUTABLE}" build ${CARGO_ARGS} --workspace --lib
     COMMAND "${CMAKE_COMMAND}" -E touch_nocreate "${AWSLC_FLAGS_FILE}"
-    DEPENDS "${CMAKE_SOURCE_DIR}/core/build.rs" "${CMAKE_SOURCE_DIR}/core/Cargo.toml" "${RUST_MANIFEST_ROOT}/Cargo.lock"
+    DEPENDS "${CMAKE_SOURCE_DIR}/core/build.rs" "${CMAKE_SOURCE_DIR}/core/Cargo.toml" "${CMAKE_SOURCE_DIR}/Cargo.lock"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM)
 add_custom_command(
@@ -81,10 +57,10 @@ add_custom_command(
             "${RUST_TARGET_DIR}/release/mustela${CMAKE_EXECUTABLE_SUFFIX}"
             "${RUST_TARGET_DIR}/release/mustela-service${CMAKE_EXECUTABLE_SUFFIX}" "${CMAKE_BINARY_DIR}"
     DEPENDS ${RUST_SOURCES} mustela_openvpn3 "${OPENVPN3_LINK_FILE}"
-            "${CMAKE_SOURCE_DIR}/Cargo.toml" "${RUST_MANIFEST_ROOT}/Cargo.lock" "${RUST_MANIFEST_ROOT}/core/Cargo.toml"
+            "${CMAKE_SOURCE_DIR}/Cargo.toml" "${CMAKE_SOURCE_DIR}/Cargo.lock" "${CMAKE_SOURCE_DIR}/core/Cargo.toml"
             "${CMAKE_SOURCE_DIR}/ui/Cargo.toml" "${CMAKE_SOURCE_DIR}/ui/build.rs"
             "${CMAKE_SOURCE_DIR}/service/Cargo.toml" "${CMAKE_SOURCE_DIR}/service/build.rs"
-            "${CMAKE_CURRENT_LIST_FILE}" "${CMAKE_BINARY_DIR}/release-repository.txt" "${CMAKE_BINARY_DIR}/gotatun.revision"
+            "${CMAKE_CURRENT_LIST_FILE}" "${CMAKE_BINARY_DIR}/release-repository.txt"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
     VERBATIM)
 add_custom_target(mustela ALL DEPENDS "${DESKTOP_OUTPUT}" "${SERVICE_OUTPUT}")

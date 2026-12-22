@@ -1,7 +1,7 @@
 //! The desktop's bounded, user-owned log: app.log rotates to app.log.1 at 1 MiB.
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 const LIMIT: u64 = 1024 * 1024;
@@ -13,53 +13,12 @@ struct Logger {
 
 static LOGGER: Mutex<Logger> = Mutex::new(Logger { path: PathBuf::new(), file: None });
 
-/// Linux: $XDG_DATA_HOME/mustela or ~/.local/share/mustela. Windows: %LOCALAPPDATA%\MustelaVPN,
-/// which only the signed-in user can open (the core decides, so both sides agree).
-pub use mustela_core::data_directory;
-
-/// Creates the directory and checks that it is a private directory of this user.
-pub fn prepare_data_directory(dir: &Path) -> bool {
-    if fs::create_dir_all(dir).is_err() { return false; }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let Ok(meta) = fs::symlink_metadata(dir) else { return false };
-        meta.is_dir() && meta.uid() == platform::euid() &&
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).is_ok()
-    }
-    #[cfg(not(unix))]
-    { dir.is_dir() }
-}
-
-#[cfg(unix)]
-mod platform {
-    extern "C" { fn geteuid() -> u32; }
-    pub fn euid() -> u32 { unsafe { geteuid() } }
-}
-
-fn open(path: &Path) -> Option<File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-        const O_NOFOLLOW: i32 = 0o400000;
-        let file = OpenOptions::new().append(true).create(true).mode(0o600)
-            .custom_flags(O_NOFOLLOW).open(path).ok()?;
-        let meta = file.metadata().ok()?;
-        (meta.is_file() && meta.uid() == platform::euid() && meta.nlink() == 1 &&
-            file.set_permissions(fs::Permissions::from_mode(0o600)).is_ok()).then_some(file)
-    }
-    #[cfg(not(unix))]
-    { OpenOptions::new().append(true).create(true).open(path).ok() }
-}
-
 /// Opens app.log in the data directory and returns its path, or None.
 pub fn initialize() -> Option<PathBuf> {
     let mut log = LOGGER.lock().unwrap_or_else(|e| e.into_inner());
     if log.file.is_some() { return Some(log.path.clone()); }
-    let dir = data_directory()?;
-    if !prepare_data_directory(&dir) { return None; }
-    log.path = dir.join("app.log");
-    log.file = open(&log.path);
+    log.path = mustela_core::data_directory()?.join("app.log");
+    log.file = mustela_core::append_private_file(&log.path).ok();
     log.file.is_some().then(|| log.path.clone())
 }
 
@@ -80,7 +39,7 @@ pub fn append(level: &str, message: &str) {
         let mut rotated = log.path.clone().into_os_string();
         rotated.push(".1");
         if fs::rename(&log.path, &rotated).is_err() { return; }
-        log.file = open(&log.path);
+        log.file = mustela_core::append_private_file(&log.path).ok();
     }
     if let Some(file) = log.file.as_mut() { let _ = file.write_all(line.as_bytes()); let _ = file.flush(); }
 }

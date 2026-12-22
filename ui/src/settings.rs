@@ -34,9 +34,7 @@ impl Settings {
     pub fn save(&self) -> bool {
         let mut text = String::from("[General]\n");
         for (key, value) in &self.values { text.push_str(&format!("{key}={}\n", encode(value))); }
-        let mut temporary = self.path.clone().into_os_string();
-        temporary.push(".tmp");
-        fs::write(&temporary, text).and_then(|_| fs::rename(&temporary, &self.path)).is_ok()
+        mustela_core::atomic::write(&self.path, text).is_ok()
     }
 }
 
