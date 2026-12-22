@@ -3,7 +3,7 @@
 //! The desktop runs a loopback forwarder that the system resolver uses.
 //! Android cannot point its resolver at an app's socket, so the tunnel
 //! answers the queries Android sends to [`packet::DNS_V4`] itself. The
-//! answers come from the desktop's own forwarder (core/src/dns.rs, without its
+//! answers come from the desktop's own forwarder (core/src/dns/, without its
 //! listener): the same resolvers, Automatic DNS and DoH3, DoQ and HTTP/2
 //! upstreams, over sockets that Android routes through the tunnel. Answers
 //! too large for UDP are truncated, and the client's retry over TCP is served

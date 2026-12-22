@@ -1,8 +1,9 @@
 //! Times WARP MASQUE in process: the CONNECT-IP tunnel opens on its own sockets
 //! (its own identity, never WireGuard's), and a userspace TCP/IP stack
-//! downloads through it for a moment (see `crate::tunnel_speed`). The service
+//! downloads through it for a moment (see `crate::auto::tunnel_speed`). The service
 //! runs it, since it holds the identity.
-use crate::{connect_ip::{Identity, Sent}, masque_open, tunnel_speed};
+use super::tunnel_speed;
+use crate::connect_ip::{open, Identity, Sent};
 use std::{sync::Arc, time::{Duration, Instant}};
 
 /// How long the tunnel gets to open.
@@ -34,14 +35,14 @@ async fn run(identity: &Identity) -> Option<(Duration, Option<f64>)> {
     let started = Instant::now();
     // No uplink to bind to: nothing is connected while Automatic compares. The
     // service's mark keeps the sockets off any VPN's routes.
-    let exempt = |socket: socket2::SockRef<'_>, _: masque_open::Transport| -> Result<(), String> {
+    let exempt = |socket: socket2::SockRef<'_>, _: open::Transport| -> Result<(), String> {
         #[cfg(unix)]
         crate::sys::mark_socket(socket, crate::gota::MARK.parse().expect("numeric mark")).map_err(|error| error.to_string())?;
         #[cfg(not(unix))]
         let _ = socket;
         Ok(())
     };
-    let tunnel = Arc::new(tokio::time::timeout(OPEN, masque_open::open(identity, true, &exempt)).await.ok()?.ok()?);
+    let tunnel = Arc::new(tokio::time::timeout(OPEN, open::open(identity, true, &exempt)).await.ok()?.ok()?);
     let open = started.elapsed();
     let (link, deliver, mut collect) = tunnel_speed::wire();
     let up = tunnel.clone();

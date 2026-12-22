@@ -5,7 +5,7 @@
 //!
 //! One thread runs the stack for every connection of a tunnel. Each connection is a
 //! `DuplexStream` for the caller and a task that moves its bytes to and from the stack.
-use crate::tunnel_speed::{stack_time, Link, Port, BUFFER};
+use crate::auto::tunnel_speed::{stack_time, Link, Port, BUFFER};
 use smoltcp::{iface::{Config, Interface, SocketHandle, SocketSet}, socket::tcp, wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address}};
 use std::{collections::VecDeque, net::Ipv4Addr, sync::mpsc, time::{Duration, Instant}};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt, DuplexStream}, sync::{mpsc as async_mpsc, oneshot}};
@@ -72,7 +72,7 @@ impl Dialer {
 /// Moves packets between a MASQUE tunnel and a stack's wire (`tunnel_speed::wire`): what the stack
 /// sends goes up the tunnel, what the tunnel delivers goes to the stack. Runs until the tunnel
 /// closes, on the runtime this is spawned from.
-pub(crate) fn pump_masque(tunnel: &std::sync::Arc<crate::connect_ip::Tunnel>, deliver: crate::tunnel_speed::Deliver, mut collect: crate::tunnel_speed::Collect) {
+pub(crate) fn pump_masque(tunnel: &std::sync::Arc<crate::connect_ip::Tunnel>, deliver: crate::auto::tunnel_speed::Deliver, mut collect: crate::auto::tunnel_speed::Collect) {
     let up = tunnel.clone();
     tokio::spawn(async move {
         while let Some(mut packet) = collect.next().await {
@@ -188,7 +188,7 @@ fn stack(link: &Link, local: Ipv4Addr, requests: &mpsc::Receiver<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tunnel_speed::{wire, Collect, Deliver};
+    use crate::auto::tunnel_speed::{wire, Collect, Deliver};
 
     /// An echo server on a stack of its own at 10.0.0.2:443: it reads the packets the client
     /// sends into the "tunnel" (`collect`) and answers through `deliver`.

@@ -3,8 +3,8 @@
 //! the OpenVPN credentials, the gateway directory, the gateways where
 //! encrypted DNS worked, the gateway that last worked with the kill switch
 //! on, and from those the order to try gateways in. Parsing is in
-//! riseup_directory.rs; each app adds only how it fetches and connects.
-use crate::riseup_directory::{current, gateways, now, order_by_dns, parse_verdicts, prefer_saved_gateway,
+//! riseup_servers/directory.rs; each app adds only how it fetches and connects.
+use crate::riseup_servers::directory::{current, gateways, now, order_by_dns, parse_verdicts, prefer_saved_gateway,
     tcp_port_rank, valid_region, Gateway};
 use crate::user;
 use std::fs;
@@ -35,8 +35,8 @@ pub(crate) fn read_credential(path: &Path) -> Result<Vec<u8>, String> {
 
 type Validate = fn(&[u8]) -> Result<(), String>;
 const CREDENTIALS: [(&str, &str, Validate); 2] = [
-    ("riseup-ca", "ca.pem", crate::riseup_pem::validate_ca),
-    ("riseup-cert", "client.pem", crate::riseup_pem::validate_client),
+    ("riseup-ca", "ca.pem", crate::riseup_servers::pem::validate_ca),
+    ("riseup-cert", "client.pem", crate::riseup_servers::pem::validate_client),
 ];
 
 /// Makes sure `dir` holds Riseup's CA and a client certificate, both checked.
@@ -146,34 +146,34 @@ fn refresh_later(refresh: fn() -> Result<String, String>) {
     });
 }
 
-/// Orders gateways fastest first (see `crate::fastest`): each is timed with a
+/// Orders gateways fastest first (see `crate::auto::fastest`): each is timed with a
 /// TCP handshake to its first OpenVPN TCP port, else 443, or, without
 /// `probe`, ordered by distance from this computer's time zone.
 pub(crate) fn rank(list: Vec<Gateway>, tcp: &[Gateway], probe: bool) -> Vec<(Gateway, Option<f64>)> {
-    crate::fastest::order(&timing_choices(&list, tcp), probe).into_iter()
+    crate::auto::fastest::order(&timing_choices(&list, tcp), probe).into_iter()
         .map(|(index, time)| (list[index].clone(), time.map(|time| time.as_secs_f64() * 1000.0))).collect()
 }
-pub(crate) fn timing_choices(list: &[Gateway], tcp: &[Gateway]) -> Vec<crate::fastest::Candidate> {
+pub(crate) fn timing_choices(list: &[Gateway], tcp: &[Gateway]) -> Vec<crate::auto::fastest::Candidate> {
     list.iter().map(|gateway| {
         let port = tcp.iter().find(|other| other.ip == gateway.ip)
             .and_then(|other| other.ports.iter().copied().min_by_key(|port| tcp_port_rank(*port))).unwrap_or(443);
-        crate::fastest::Candidate {
-            place: crate::fastest::country_place(&gateway.country),
-            ..crate::fastest::Candidate::new((gateway.ip, port).into(), gateway.region.clone())
+        crate::auto::fastest::Candidate {
+            place: crate::auto::fastest::country_place(&gateway.country),
+            ..crate::auto::fastest::Candidate::new((gateway.ip, port).into(), gateway.region.clone())
         }
     }).collect()
 }
 /// Riseup's fastest gateway for `protocol` (udp or tcp) in `country` (a
 /// lowercase ISO code, or "auto"), for Automatic: its cost (see
-/// `crate::fastest::best`), the region id to connect to, a description and the
+/// `crate::auto::fastest::best`), the region id to connect to, a description and the
 /// gateway's first OpenVPN address, which Automatic times over UDP.
 pub(crate) fn fastest(data: &str, country: &str, protocol: &str, probe: bool)
-    -> Result<Option<(crate::fastest::Best, String, String, SocketAddr)>, String> {
+    -> Result<Option<(crate::auto::fastest::Best, String, String, SocketAddr)>, String> {
     if !matches!(protocol, "udp" | "tcp") { return Err("Unknown Riseup protocol.".into()); }
     let list: Vec<Gateway> = gateways(data, "auto", protocol)?.into_iter()
         .filter(|gateway| country == "auto" || gateway.country == country).collect();
     let tcp = if protocol == "tcp" { list.clone() } else { gateways(data, "auto", "tcp").unwrap_or_default() };
-    let Some(best) = crate::fastest::best(&timing_choices(&list, &tcp), probe) else { return Ok(None) };
+    let Some(best) = crate::auto::fastest::best(&timing_choices(&list, &tcp), probe) else { return Ok(None) };
     let gateway = &list[best.index];
     let endpoint = (gateway.ip, gateway.ports.first().copied().unwrap_or(1194)).into();
     Ok(Some((best, gateway.region.clone(), format!("{} {}", gateway.ip, gateway.label), endpoint)))

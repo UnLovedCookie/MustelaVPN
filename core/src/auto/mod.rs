@@ -1,14 +1,14 @@
 //! The "Automatic" provider: compares every provider's protocols on their
 //! fastest servers and picks the provider, region and protocol to connect with.
 //!
-//! Each provider ranks its own servers with `crate::fastest` (a TCP handshake
+//! Each provider ranks its own servers with `crate::auto::fastest` (a TCP handshake
 //! to each, weighed by the provider's own hint such as server load or listed
 //! line speed). Automatic runs those side by side and turns each provider's
 //! best server into one offer per protocol, each timed the way that protocol
 //! travels:
 //!
 //! - TCP protocols (Proton Stealth, OpenVPN over TCP) by the TCP handshake.
-//! - WARP MASQUE by a QUIC packet to Cloudflare (see `crate::udp_probe`).
+//! - WARP MASQUE by a QUIC packet to Cloudflare (see `crate::auto::udp_probe`).
 //! - OpenVPN over UDP by an OpenVPN reset packet to the chosen server's UDP port.
 //! - WireGuard answers nothing without a known key, so it takes the server's
 //!   TCP round trip, and counts as measured only once a QUIC or OpenVPN UDP
@@ -18,13 +18,18 @@
 //!
 //!   cost = round trip × provider hint × `weight(provider)` × `overhead(protocol)`
 //!          × how far a short download through the tunnel fell short of the fastest one
-//!            timed now (`crate::tunnel_speed`); a tunnel with no speed counts as the slowest timed
+//!            timed now (`crate::auto::tunnel_speed`); a tunnel with no speed counts as the slowest timed
 //!
 //! Nothing is remembered between connects: every comparison measures afresh.
 //! The desktop connects with exactly the protocol chosen; when it fails, it
 //! asks again with that protocol skipped, so the next fastest protocol or
 //! provider takes over.
-use crate::{fastest::{self, Best, Candidate}, udp_probe};
+pub(crate) mod fastest;
+pub(crate) mod handshake_probe;
+pub(crate) mod masque_speed;
+pub(crate) mod tunnel_speed;
+pub(crate) mod udp_probe;
+use fastest::{Best, Candidate};
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::mpsc,
@@ -49,7 +54,7 @@ const PROVIDERS: [&str; 4] = ["proton", "warp", "windscribe", "riseup"];
 const CHOICES: [&str; 6] = ["auto", "wireguard", "stealth", "masque", "udp", "tcp"];
 
 /// How long Automatic waits for every provider's server list, timing and
-/// in-process speed burst. Bursts take turns (see `crate::tunnel_speed`), each
+/// in-process speed burst. Bursts take turns (see `crate::auto::tunnel_speed`), each
 /// about half a second with its setup, so four of them take a few seconds; a
 /// provider still busy after this is left out of this choice.
 const WAIT: Duration = Duration::from_secs(8);
@@ -135,7 +140,7 @@ fn covers(chosen: &str, protocol: &str) -> bool {
     }
 }
 
-pub(crate) use crate::fastest::{iso, valid_region};
+pub(crate) use crate::auto::fastest::{iso, valid_region};
 
 /// `skip=` entries: a provider ("proton") or one of its protocols
 /// ("proton:wireguard") that failed on this connect.
@@ -155,18 +160,18 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
     let skip: Vec<&str> = words.find_map(|word| word.strip_prefix("skip=")).map(|list| list.split(',').collect()).unwrap_or_default();
     if !valid_region(region) { return Err("Choose an Automatic region.".into()); }
     if !CHOICES.contains(&chosen) { return Err("Unknown Automatic protocol.".into()); }
-    // Nothing is reused from an earlier connect.
-    fastest::forget();
-    udp_probe::forget();
     let probe = fastest::can_probe(false);
     let eligible: Vec<(&'static str, &'static str)> = PAIRS.iter().copied().filter(|(provider, protocol)| covers(chosen, protocol)
         && !skipped(&skip, provider, protocol)
-        && (*protocol != "stealth" || crate::stealth::AVAILABLE)
+        && (*protocol != "stealth" || crate::proton::stealth::AVAILABLE)
         // WARP has no regions: anycast picks the nearest data center.
         && !(*provider == "warp" && region != "auto")).collect();
     if eligible.is_empty() {
         return Err("No other VPN provider can connect with this region and protocol. Choose another in VPN settings.".into());
     }
+    // Nothing is reused from an earlier connect.
+    fastest::forget();
+    udp_probe::forget();
     let start = Instant::now();
     let mut offers = {
         let _one = COMPARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -416,7 +421,7 @@ fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     }))
 }
 
-/// WARP's offers: WireGuard by a real handshake (see `crate::handshake_probe`),
+/// WARP's offers: WireGuard by a real handshake (see `crate::auto::handshake_probe`),
 /// run fresh on every comparison, or by the TCP round trip to its anycast
 /// entries when no handshake could be timed; MASQUE by a QUIC packet to its
 /// endpoint. The QUIC answer is also what shows that UDP gets through to Cloudflare.
@@ -457,7 +462,7 @@ fn warp(protocols: &[&'static str], probe: bool) -> Vec<Offer> {
     }).collect()
 }
 
-/// The service request for WARP's handshake time (see `crate::handshake_probe`); the
+/// The service request for WARP's handshake time (see `crate::auto::handshake_probe`); the
 /// reply is `{"ms":..,"port":..}` or `{"none":true}` (the Android app answers it in
 /// process, and only once WARP has saved a profile; until then it falls back to the TCP round trip).
 pub(crate) const HANDSHAKE_REQUEST: &str = "wireguard-handshake warp";
@@ -471,7 +476,7 @@ fn warp_handshake() -> Option<(Duration, Option<f64>)> { service_speed(HANDSHAKE
 #[allow(dead_code)]
 pub(crate) const SERVICE_PICK: &str = "auto-pick ";
 
-/// The service request for WARP MASQUE's open time and speed (see `crate::masque_speed`).
+/// The service request for WARP MASQUE's open time and speed (see `crate::auto::masque_speed`).
 pub(crate) const MASQUE_REQUEST: &str = "masque-speed";
 
 /// A tunnel's setup time and burst speed from a service request: `{"ms":..,"mbps":..}`.

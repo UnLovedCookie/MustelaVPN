@@ -13,33 +13,21 @@
 
 // Shared with core/ (see docs/ARCHITECTURE.md).
 #[path = "../../../core/src/attempt.rs"] mod attempt;
-#[path = "../../../core/src/connect_ip.rs"] mod connect_ip;
+#[path = "../../../core/src/connect_ip/mod.rs"] mod connect_ip;
 #[path = "../../../core/src/connect_options.rs"] mod connect_options;
-#[path = "../../../core/src/connect_ip_h2.rs"] mod connect_ip_h2;
 // Shared modules carry desktop-only helpers too.
-#[allow(dead_code)] #[path = "../../../core/src/control_http.rs"] mod control_http;
-#[allow(dead_code)] #[path = "../../../core/src/dns.rs"] mod dns;
-#[path = "../../../core/src/dns_transport.rs"] mod dns_transport;
-#[allow(dead_code)] #[path = "../../../core/src/dnscrypt.rs"] mod dnscrypt;
-#[path = "../../../core/src/auto.rs"] mod auto;
+#[allow(dead_code)] #[path = "../../../core/src/control_http/mod.rs"] mod control_http;
+#[allow(dead_code)] #[path = "../../../core/src/dns/mod.rs"] mod dns;
 // Automatic's in-process tunnel tests (handshakes and download bursts) are the desktop's own code;
 // their sockets are excluded from the VPN like the tunnels' (see `sys::mark_socket`).
-#[path = "../../../core/src/handshake_probe.rs"] mod handshake_probe;
-#[path = "../../../core/src/masque_speed.rs"] mod masque_speed;
-#[path = "../../../core/src/tunnel_speed.rs"] mod tunnel_speed;
-#[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
+#[path = "../../../core/src/auto/mod.rs"] mod auto;
 #[path = "../../../core/src/json.rs"] mod json;
 pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/fallback.rs"] mod fallback;
-#[path = "../../../core/src/masque_open.rs"] mod masque_open;
-#[path = "../../../core/src/masque_session.rs"] mod masque_session;
 #[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
 #[path = "../../../core/src/md5.rs"] mod md5;
-#[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
-#[path = "../../../core/src/riseup_pem.rs"] mod riseup_pem;
-#[path = "../../../core/src/riseup_state.rs"] mod riseup_state;
+#[path = "../../../core/src/riseup_servers/mod.rs"] mod riseup_servers;
 #[path = "../../../core/src/openvpn_profile.rs"] mod openvpn_profile;
-#[path = "../../../core/src/tor_setup.rs"] mod tor_setup;
 #[allow(dead_code)] #[path = "../../../core/src/user.rs"] mod user;
 #[allow(dead_code)] #[path = "../../../core/src/warp.rs"] mod warp;
 // The app picks the provider itself, so the ids that name it go unused.
@@ -50,7 +38,7 @@ pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/tunnel_stream.rs"] mod tunnel_stream;
 
 // Android's own layers.
-/// The tunnel's device name for the shared code that asks (fastest.rs).
+/// The tunnel's device name for the shared code that asks (auto/fastest.rs).
 pub(crate) const TUNNEL: &str = sys::TUNNEL_DEVICE;
 
 mod bridge;
@@ -73,13 +61,10 @@ mod tunnel_dns;
 mod vpngate_connect;
 mod wireguard;
 
-#[path = "../../../core/src/chrome_tls.rs"] mod chrome_tls;
 #[path = "../../../core/src/service_api.rs"] mod service_api;
 #[path = "../../../core/src/windscribe.rs"] mod windscribe;
 #[path = "../../../core/src/proton/mod.rs"] mod proton;
 #[path = "../../../core/src/vpngate.rs"] mod vpngate;
-#[path = "../../../core/src/udp_probe.rs"] mod udp_probe;
-#[path = "../../../core/src/stealth.rs"] mod stealth;
 /// Android has no layered connections.
 mod layer { pub(crate) fn layered() -> bool { false } }
 

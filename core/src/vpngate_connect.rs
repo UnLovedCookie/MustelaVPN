@@ -9,7 +9,7 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
     entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Choose a VPN Gate region.".into()); }
     let _lock = user::lock()?;
-    let list = candidates(servers()?, region, protocol, crate::fastest::can_probe(entry.is_some()));
+    let list = candidates(servers()?, region, protocol, crate::auto::fastest::can_probe(entry.is_some()));
     if list.is_empty() { return Err("VPN Gate lists no servers in that region right now. Choose another region.".into()); }
     let mode = mode.unwrap_or("default");
     let exits: Vec<SocketAddr> = list.iter().map(Server::endpoint).collect();

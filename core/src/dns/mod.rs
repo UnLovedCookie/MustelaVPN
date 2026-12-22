@@ -1,5 +1,7 @@
 //! Loopback-only DNS forwarder for systemd-resolved or the Windows DNS client.
-use crate::dns_transport::{ProtocolKind, Resolver, Upstream, RESOLVERS};
+pub(crate) mod dnscrypt;
+pub(crate) mod transport;
+use crate::dns::transport::{ProtocolKind, Resolver, Upstream, RESOLVERS};
 use futures::{stream::FuturesUnordered, StreamExt};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -570,7 +572,7 @@ impl Forwarder {
         let mut refusal_counted = false;
         // A query the refusing resolver turned away is asked again on
         // the resolver Automatic DNS switches to, instead of failing.
-        if result.as_ref().is_err_and(|error| crate::dns_transport::is_refusal(error)) {
+        if result.as_ref().is_err_and(|error| crate::dns::transport::is_refusal(error)) {
             chosen.health.refused();
             refusal_counted = true;
             if let Some(replacement) = replacement(&self.selection, &chosen) {
@@ -603,7 +605,7 @@ impl Forwarder {
                     *last = Some(Instant::now());
                 }
                 self.stats.errors.fetch_add(1, Ordering::Relaxed);
-                if !crate::dns_transport::is_refusal(&error) { chosen.health.failed(); }
+                if !crate::dns::transport::is_refusal(&error) { chosen.health.failed(); }
                 else if !refusal_counted { chosen.health.refused(); }
                 error_reply(query, false)
             }

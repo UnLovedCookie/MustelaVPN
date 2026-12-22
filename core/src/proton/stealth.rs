@@ -133,7 +133,7 @@ fn decoy() -> &'static str {
 }
 
 /// The TLS connection, with Chrome's handshake (see `chrome_tls`).
-type Stream = crate::chrome_tls::ChromeTls;
+type Stream = crate::control_http::chrome_tls::ChromeTls;
 
 /// Open the TCP connection, outside the tunnel, and the TLS session on it.
 async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> {
@@ -158,7 +158,7 @@ async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> 
     tcp.set_nodelay(true)?;
     crate::timing("Stealth TCP connect", start);
     let step = std::time::Instant::now();
-    let tls = tokio::time::timeout(CONNECT_TIMEOUT, crate::chrome_tls::connect(tcp, decoy())).await
+    let tls = tokio::time::timeout(CONNECT_TIMEOUT, crate::control_http::chrome_tls::connect(tcp, decoy())).await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Stealth TLS handshake timed out"))??;
     crate::timing("Stealth TLS handshake", step);
     // Proton's apps wait briefly before the first WireGuard handshake; the

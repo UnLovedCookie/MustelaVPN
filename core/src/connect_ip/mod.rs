@@ -8,6 +8,9 @@
 //! It replaces the Go transport built on usque and connect-ip-go.
 // Unit tests replace the live transport, so only the tests use parts of this.
 #![cfg_attr(test, allow(dead_code))]
+pub(crate) mod h2;
+pub(crate) mod open;
+pub(crate) mod session;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use bytes::{BufMut, Bytes, BytesMut};
 use quinn::{crypto::rustls::QuicClientConfig, Connection, Endpoint, RecvStream, SendStream};
@@ -416,7 +419,7 @@ fn response_status(section: &[u8]) -> Result<u16, String> {
 /// not get through, over HTTP/2 on TCP 443. Dropping it closes the connection.
 pub(crate) enum Tunnel {
     Quic(QuicTunnel),
-    Http2(crate::connect_ip_h2::Http2Tunnel),
+    Http2(crate::connect_ip::h2::Http2Tunnel),
 }
 
 /// CONNECT-IP over HTTP/3.

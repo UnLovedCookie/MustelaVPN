@@ -1,5 +1,5 @@
 //! Builds AWS-LC's libssl with prefixed symbol names, for Proton Stealth's
-//! Chrome-shaped TLS (see `src/chrome_tls.rs`).
+//! Chrome-shaped TLS (see `src/control_http/chrome_tls.rs`).
 //!
 //! `aws-lc-sys` builds AWS-LC's libcrypto with every symbol prefixed by its
 //! version (`aws_lc_0_48_0_...`), but its own libssl (feature "ssl") keeps

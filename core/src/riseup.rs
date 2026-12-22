@@ -1,8 +1,8 @@
 //! Riseup gateway discovery and OpenVPN credentials.
 use crate::{checked, user, Runner, State};
-use crate::riseup_directory::*;
-pub use crate::riseup_directory::valid_region;
-pub(crate) use crate::riseup_directory::public_ipv4;
+use crate::riseup_servers::directory::*;
+pub use crate::riseup_servers::directory::valid_region;
+pub(crate) use crate::riseup_servers::directory::public_ipv4;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
@@ -57,7 +57,7 @@ pub(crate) fn location() -> Option<String> {
     if crate::openvpn::provider().as_deref()!=Some("riseup") { return None; }
     let mut cache=CACHE.lock().ok()?;
     if let Some((key,label))=cache.as_ref() { if *key==uuid { return Some(label.clone()); } }
-    let label=crate::riseup_state::location(crate::openvpn::connected_gateway(&uuid)?)?;
+    let label=crate::riseup_servers::state::location(crate::openvpn::connected_gateway(&uuid)?)?;
     *cache=Some((uuid,label.clone()));
     Some(label)
 }
@@ -75,18 +75,18 @@ fn offload<R:Runner>(r:&R)->String {
     }.to_string();
     remember(cache,key,text.clone()); text
 }
-use crate::riseup_state::rank;
+use crate::riseup_servers::state::rank;
 /// Riseup's fastest gateway for `protocol` (udp or tcp) in `country` (a
 /// lowercase ISO code, or "auto"), for Automatic: its cost (see
-/// `crate::fastest::best`), the region id to connect to and a description.
+/// `crate::auto::fastest::best`), the region id to connect to and a description.
 /// Also returns the gateway's first OpenVPN address for `protocol`, which
-/// Automatic times over UDP (see `crate::udp_probe`).
+/// Automatic times over UDP (see `crate::auto::udp_probe`).
 pub(crate) fn fastest(country:&str, protocol:&str, probe:bool)
-    -> Result<Option<(crate::fastest::Best,String,String,std::net::SocketAddr)>,String> {
-    crate::riseup_state::fastest(&gateway_directory(&crate::System)?, country, protocol, probe)
+    -> Result<Option<(crate::auto::fastest::Best,String,String,std::net::SocketAddr)>,String> {
+    crate::riseup_servers::state::fastest(&gateway_directory(&crate::System)?, country, protocol, probe)
 }
 /// The countries Riseup has gateways in, as lowercase ISO codes.
-pub(crate) fn countries() -> Result<Vec<String>,String> { crate::riseup_state::countries(&gateway_directory(&crate::System)?) }
+pub(crate) fn countries() -> Result<Vec<String>,String> { crate::riseup_servers::state::countries(&gateway_directory(&crate::System)?) }
 fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
     let url = crate::control_http::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
     // The service fetches it while the kill switch blocks traffic, and over Tor
@@ -110,17 +110,17 @@ pub(crate) fn credential_directory() -> std::path::PathBuf {
 }
 
 pub(crate) fn service_credentials() -> Result<(), String> {
-    crate::riseup_state::prepare_credentials(&credential_directory(), crate::control_http::control_get)
+    crate::riseup_servers::state::prepare_credentials(&credential_directory(), crate::control_http::control_get)
 }
 
-/// Riseup's gateway directory (riseup_state.rs), downloaded with `r`.
+/// Riseup's gateway directory (riseup_servers/state.rs), downloaded with `r`.
 fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
-    crate::riseup_state::directory(&|| download(r,"riseup-gateways"), || download(&crate::System,"riseup-gateways"))
+    crate::riseup_servers::state::directory(&|| download(r,"riseup-gateways"), || download(&crate::System,"riseup-gateways"))
 }
 
 pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
     if !matches!(protocol,"udp"|"tcp") { return Err("Unknown Riseup protocol.".into()); }
-    crate::riseup_state::regions(&gateway_directory(r)?, protocol)
+    crate::riseup_servers::state::regions(&gateway_directory(r)?, protocol)
 }
 
 /// Gateways in connect order, each with its measured round trip.
@@ -137,7 +137,7 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)-
     // layered connection hides, and the kill switch blocks it, so those order
     // by geography instead. With Tor on, timing is fine: the tunnel itself
     // connects to the gateway directly, and only Mustela's own fetches use Tor.
-    let probe=crate::fastest::can_probe(layered);
+    let probe=crate::auto::fastest::can_probe(layered);
     let ranked=if let Some(list)=cached(order,&order_key,120).filter(|_| probe) {list} else {
         let list=gateways(&metadata,region,protocol)?;
         let tcp=if protocol=="tcp" { list.clone() } else { gateways(&metadata,region,"tcp").unwrap_or_default() };
@@ -151,18 +151,18 @@ fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)-
 
 pub(crate) fn remember_gateway(uuid: &str, region: &str, protocol: &str, mode: &str) {
     let Some(endpoint) = crate::openvpn::connected_gateway(uuid) else { return; };
-    crate::riseup_state::remember_gateway(endpoint, region, protocol, mode);
+    crate::riseup_servers::state::remember_gateway(endpoint, region, protocol, mode);
 }
 
 /// Records whether encrypted DNS worked through this connection's gateway
-/// (riseup_state.rs). Returns true after a refusal, so another gateway is
+/// (riseup_servers/state.rs). Returns true after a refusal, so another gateway is
 /// worth trying.
 pub(crate) fn record_dns(uuid: &str, worked: bool) -> bool {
     let Some(ip) = crate::openvpn::connected_gateway(uuid) else { return false; };
-    crate::riseup_state::record_dns(ip, worked)
+    crate::riseup_servers::state::record_dns(ip, worked)
 }
 
-pub(crate) use crate::riseup_state::forget_tried;
+pub(crate) use crate::riseup_servers::state::forget_tried;
 
 pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
     entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
@@ -176,7 +176,7 @@ pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mod
         list
     })?;
     crate::attempt::check()?;
-    let endpoints = crate::riseup_state::endpoints(&mut ranked, region, protocol, mode.unwrap_or("default"), guard);
+    let endpoints = crate::riseup_servers::state::endpoints(&mut ranked, region, protocol, mode.unwrap_or("default"), guard);
     crate::layer::open(entry, "riseup", &endpoints, guard)?;
     let remotes = endpoints.iter().map(ToString::to_string).collect::<Vec<_>>().join(",");
     let mode = mode.unwrap_or("default");
@@ -312,28 +312,28 @@ mod tests {
         // Demonstrate that this is a valid client certificate under its own CA.
         run(&["verify", "-purpose", "sslclient", "-CAfile", &path("client.pem"), &path("combined.pem")]);
         // Exercise the actual corrected validation function, not a copy of it.
-        crate::riseup_pem::validate_client(&fs::read(path("combined.pem")).unwrap()).unwrap();
+        crate::riseup_servers::pem::validate_client(&fs::read(path("combined.pem")).unwrap()).unwrap();
         // A reconnect checks the saved credentials without spawning a subprocess.
         let prepared=dir.0.join("prepared"); fs::create_dir(&prepared).unwrap();
         fs::copy(path("server.pem"),prepared.join("ca.pem")).unwrap();
         fs::copy(path("combined.pem"),prepared.join("client.pem")).unwrap();
         let offline = |_: &str| Err("Unexpected network request".to_owned());
-        crate::riseup_state::prepare_credentials(&prepared, offline).unwrap();
+        crate::riseup_servers::state::prepare_credentials(&prepared, offline).unwrap();
         // A day-old certificate is used at once, however slow or blocked its renewal is.
         let slow = |_: &str| { std::thread::sleep(std::time::Duration::from_secs(3)); Err("Blocked".to_owned()) };
         fs::File::options().write(true).open(prepared.join("client.pem")).unwrap()
             .set_modified(SystemTime::now() - std::time::Duration::from_secs(90_000)).unwrap();
         let started = std::time::Instant::now();
-        crate::riseup_state::prepare_credentials(&prepared, slow).unwrap();
+        crate::riseup_servers::state::prepare_credentials(&prepared, slow).unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
         fs::write(prepared.join("client.pem"), "changed").unwrap();
-        assert!(crate::riseup_state::prepare_credentials(&prepared, offline).is_err());
+        assert!(crate::riseup_servers::state::prepare_credentials(&prepared, offline).is_err());
         let wrong_key = fs::read_to_string(path("server.key")).unwrap();
         fs::write(path("mismatch.pem"), format!("{wrong_key}{certificate}")).unwrap();
-        assert!(crate::riseup_pem::validate_client(&fs::read(path("mismatch.pem")).unwrap()).is_err());
+        assert!(crate::riseup_servers::pem::validate_client(&fs::read(path("mismatch.pem")).unwrap()).is_err());
         run(&["x509", "-req", "-in", &path("leaf.csr"), "-CA", &path("client.pem"),
             "-CAkey", &path("client.key"), "-set_serial", "2", "-days", "1", "-out", &path("short.pem")]);
         fs::write(path("renew.pem"), format!("{private_key}{}", fs::read_to_string(path("short.pem")).unwrap())).unwrap();
-        assert!(crate::riseup_pem::validate_client(&fs::read(path("renew.pem")).unwrap()).is_err());
+        assert!(crate::riseup_servers::pem::validate_client(&fs::read(path("renew.pem")).unwrap()).is_err());
     }
 }

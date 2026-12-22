@@ -79,7 +79,7 @@ pub(crate) fn mark_socket(socket: socket2::SockRef<'_>, mark: u32) -> io::Result
 /// module or use an algorithm outside net.ipv4.tcp_allowed_congestion_control),
 /// the socket keeps the default.
 pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) { let _ = socket.set_tcp_congestion(b"bbr"); }
-/// Server timing (fastest.rs) runs only while no tunnel is up.
+/// Server timing (auto/fastest.rs) runs only while no tunnel is up.
 pub(crate) fn probe_socket(socket: socket2::SockRef<'_>) -> io::Result<()> {
     // The service's probes carry the tunnels' mark, which the offline kill switch admits for a comparison.
     if is_admin() { mark_socket(socket, crate::gota::MARK.parse().expect("numeric mark")) } else { Ok(()) }

@@ -9,8 +9,8 @@ mustela (egui desktop, user)  ──mustela_core::invoke()──>  core (Rust, i
 mustela-service (root / LocalSystem)  <── Unix socket (Linux) or named pipe (Windows)
    │ routing_service::serve: firewall, routes, DNS forwarder, tunnels
    ├─ GotaTun (WireGuard: WARP, Proton, Windscribe) core/src/gota.rs
-   │    └─ over TLS for Proton Stealth           core/src/stealth.rs
-   ├─ CONNECT-IP over QUIC (WARP MASQUE)        core/src/connect_ip.rs, masque.rs
+   │    └─ over TLS for Proton Stealth           core/src/proton/stealth.rs
+   ├─ CONNECT-IP over QUIC (WARP MASQUE)        core/src/connect_ip/, masque.rs
    └─ OpenVPN 3 client (Riseup, VPN Gate)        core/src/openvpn.rs, openvpn3_client.rs, service/openvpn3.cpp
 ```
 
@@ -28,26 +28,28 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 
 | Path | What it does |
 |---|---|
-| `core/src/lib.rs` | `invoke` (the desktop's one entry point), `run_service` (the service's modes) and the desktop actions: connect, disconnect, status, updates |
+| `core/src/lib.rs` | The module map, shared constants and small checks, and `run_service` (the service's modes) |
+| `core/src/desktop.rs` | `invoke`, the desktop's one entry point, and its actions: connect, disconnect, status, updates |
+| `core/src/runner.rs` | Runs system programs from fixed paths, with a timeout and an output limit |
 | `core/src/routing_service.rs` | The service loop: accepts requests and owns DNS and tunnel state |
 | `core/src/control.rs` | The request channel between desktop and service: sending requests, the service's listener, and which module handles each request |
 | `core/src/kill_switch.rs` | The firewall rules (nftables, or WFP on Windows) and the kill switch states |
-| `core/src/dns.rs`, `dns_transport.rs`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
-| `core/src/riseup.rs`, `riseup_pem.rs`, `openvpn.rs` | Riseup gateway discovery, credential checks (pure Rust, no OpenSSL) and the OpenVPN lifecycle |
+| `core/src/dns/`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
+| `core/src/riseup.rs`, `riseup_servers/pem.rs`, `openvpn.rs` | Riseup gateway discovery, credential checks (pure Rust, no OpenSSL) and the OpenVPN lifecycle |
 | `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
 | `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE or Proton Stealth entry layer on its own adapter that carries only the exit VPN's connection |
-| `core/src/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |
-| `core/src/auto.rs` | The Automatic provider: compares every provider's protocols on its fastest server and picks the provider, region and protocol |
-| `core/src/udp_probe.rs` | Times UDP protocols with a packet the server answers without credentials: QUIC Version Negotiation (MASQUE), OpenVPN hard reset (OpenVPN UDP) |
-| `core/src/handshake_probe.rs`, `masque_speed.rs`, `tunnel_speed.rs`, `riseup_speed.rs` | Automatic's in-process tests, run by the service on every comparison with nothing cached: a real WireGuard handshake (WARP, and Proton over UDP and inside TLS) or MASQUE tunnel open, each followed by a short download (0.3 to 0.8 s, until TCP stops speeding up) through that tunnel with a userspace TCP/IP stack (smoltcp + rustls) behind a GotaTun device or the MASQUE tunnel, with no adapter. TCP and TLS are set up in parallel; only the downloads take turns, so they do not share the line. OpenVPN cannot run in process, so Riseup is tested last through a real system tunnel (`riseup_speed.rs`: connect, download, disconnect), and only when some speed could still make it win (`auto::beatable`). On Android and under the kill switch it has no speed and counts as the slowest timed. Windscribe's tunnel is tested from `windscribe.rs`, which holds its account |
+| `core/src/auto/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |
+| `core/src/auto/` | The Automatic provider: compares every provider's protocols on its fastest server and picks the provider, region and protocol |
+| `core/src/auto/udp_probe.rs` | Times UDP protocols with a packet the server answers without credentials: QUIC Version Negotiation (MASQUE), OpenVPN hard reset (OpenVPN UDP) |
+| `core/src/auto/handshake_probe.rs`, `auto/masque_speed.rs`, `auto/tunnel_speed.rs`, `riseup_speed.rs` | Automatic's in-process tests, run by the service on every comparison with nothing cached: a real WireGuard handshake (WARP, and Proton over UDP and inside TLS) or MASQUE tunnel open, each followed by a short download (0.3 to 0.8 s, until TCP stops speeding up) through that tunnel with a userspace TCP/IP stack (smoltcp + rustls) behind a GotaTun device or the MASQUE tunnel, with no adapter. TCP and TLS are set up in parallel; only the downloads take turns, so they do not share the line. OpenVPN cannot run in process, so Riseup is tested last through a real system tunnel (`riseup_speed.rs`: connect, download, disconnect), and only when some speed could still make it win (`auto::beatable`). On Android and under the kill switch it has no speed and counts as the slowest timed. Windscribe's tunnel is tested from `windscribe.rs`, which holds its account |
 | `core/src/warp.rs`, `wireguard.rs`, `gota.rs`, `masque.rs` | Cloudflare WARP setup, WireGuard profiles, and the WireGuard and MASQUE tunnels. WARP keys change daily; the next one is registered in the background after a disconnect (`warp::register_ahead`), so a connect does not wait for Tor |
-| `core/src/proton/`, `stealth.rs` | Proton: the API and profiles (`mod.rs`), the cached guest session (`guest.rs`), server choice (`servers.rs`), the local agent sign-in and certificate refresh (`agent.rs`), and Stealth (WireGuard over TLS, TunSafe framing) as GotaTun's outer transport |
+| `core/src/proton/` | Proton: the API and profiles (`mod.rs`), the cached guest session (`guest.rs`), server choice (`servers.rs`), the local agent sign-in and certificate refresh (`agent.rs`), and Stealth (WireGuard over TLS, TunSafe framing) as GotaTun's outer transport |
 | `core/src/windscribe.rs` | Windscribe: the hashed (anonymous) account and its captcha, data use, the free server list and port map, and WireGuard profiles (key registration with `WgConfigs/init`, addresses derived from the key as Windscribe's apps do). Requests follow Windscribe's desktop client (fields, order, headers, platform and version) and use `control_http::request_like_curl`, whose TLS handshake (`chrome_tls`, curl profile) copies the curl-on-OpenSSL one Windscribe's apps send, with the certificate checked. The desktop side is `ui/src/app/windscribe.rs` |
-| `core/src/tor_setup.rs`, `control_http.rs`, `chrome_tls.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not, except hosts that refuse Tor (`refuses_tor`): GitHub update checks and downloads, and Windscribe's API. Direct requests look hosts up over HTTPS first, then with system DNS. Providers are asked the way their own apps ask: Proton, WARP and Riseup with Android's TLS handshake, Windscribe with curl's, and never with Mustela's name |
+| `core/src/control_http/tor.rs`, `control_http/mod.rs`, `control_http/chrome_tls.rs` | HTTPS for everything the app fetches itself (provider setup, server and region lists, updates). With the Tor setting on, all of it uses Tor, kill switch or not, except hosts that refuse Tor (`refuses_tor`): GitHub update checks and downloads, and Windscribe's API. Direct requests look hosts up over HTTPS first, then with system DNS. Providers are asked the way their own apps ask: Proton, WARP and Riseup with Android's TLS handshake, Windscribe with curl's, and never with Mustela's name |
 | `core/src/sys/unix.rs`, `core/src/sys/windows/` | The operating-system layer. Keep platform code here, behind the same function names |
 | `ui/src/` | The egui desktop app. `app/` is the window and holds no VPN logic: everything goes through `invoke()`. `app/mod.rs` has the state, `view.rs` what the settings select, `choices.rs` changing them, `connection.rs` connecting and its fallbacks, `updates.rs` app updates, `window.rs` the window, tray and timers, and `pages.rs` the drawing. `widgets.rs` and `theme.rs` draw the controls, `tray.rs` the tray icon, `wake.rs` wakes the app from background threads, `platform.rs` login items and updates, `smoke.rs` the headless `--smoke-test` |
 | `core/src/openvpn3_client.rs`, `service/openvpn3.cpp` | The `--openvpn3-client` process. Rust reads the profile, handles stopping (standard input closed, or SIGTERM on Linux) and writes the ready file; the C++ file, shared by both platforms, only drives OpenVPN 3 Core and reports the tunnel |
-| `core/src/connect_ip.rs` | WARP MASQUE: HTTP/3 CONNECT-IP (RFC 9484) on quinn, with the client certificate, key pinning and datagram framing |
+| `core/src/connect_ip/` | WARP MASQUE: HTTP/3 CONNECT-IP (RFC 9484) on quinn, with the client certificate, key pinning and datagram framing |
 | `core/src/route_guard.rs` | Linux: a policy rule (priority 11028, table 42425) that keeps OpenVPN and MASQUE traffic in the tunnel when a network's DHCP server pushes more specific routes (TunnelVision). Private addresses still follow the main table |
 | `core/src/firewall_watch.rs` | Linux: puts the kill switch and the IPv6 block back when another program removes them, as `nft flush ruleset` does |
 | `core/src/mtu.rs` | Linux: lets a full WARP tunnel (WireGuard or MASQUE) use packets above 1280 bytes once a full-size echo crosses it. The device starts large while the routes hold traffic at 1280, so nothing waits on the probe |
@@ -62,13 +64,13 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 MainActivity / MustelaVpnService (Kotlin)  ──JNI──>  libmustela.so (android/native, Rust + OpenVPN 3)
         ▲ establishTunnel, blockTraffic, protect          ├─ GotaTun (WARP, Proton)     src/wireguard.rs
         └──────────────────────────────────────────────── ├─ OpenVPN 3 TunBuilder       openvpn/client.cpp, src/openvpn.rs
-                                                          ├─ MASQUE (CONNECT-IP)        core connect_ip*.rs, src/masque.rs
+                                                          ├─ MASQUE (CONNECT-IP)        core connect_ip/, src/masque.rs
                                                           └─ tunnel DNS (UDP and TCP)   core dns.rs, src/tunnel_dns.rs, src/tcp_dns.rs, src/packet.rs
 ```
 
 | Path | What it does |
 |---|---|
-| `android/native/src/controller.rs` | Connect, disconnect, status and setup requests; the Android form of `change()` in `core/src/lib.rs` |
+| `android/native/src/controller.rs` | Connect, disconnect, status and setup requests; the Android form of `change()` in `core/src/desktop.rs` |
 | `android/native/src/tun.rs` | The VPN interface. With the kill switch on, closing it puts the blocking interface in its place first |
 | `android/native/src/bridge.rs` | JNI: the natives on `net.mustela.vpn.Native` and the calls back into the service |
 | `android/native/CMakeLists.txt` | Builds OpenVPN 3 (on the core's AWS-LC, as on the desktop) and the Rust library for one ABI; Gradle runs it |
@@ -80,19 +82,19 @@ Both apps build the same files from `core/src/`: a fix there reaches the desktop
 
 | Shared module (`core/src/`) | What both apps get from it | Android's own part |
 |---|---|---|
-| `riseup_directory.rs`, `riseup_pem.rs`, `riseup_state.rs` | Riseup gateway list, credential checks, the cached directory with stale-while-revalidate, location, DNS verdicts, endpoint ranking and the remembered gateway | `src/riseup.rs`: which data directory, and the profile header |
+| `riseup_servers/directory.rs`, `riseup_servers/pem.rs`, `riseup_servers/state.rs` | Riseup gateway list, credential checks, the cached directory with stale-while-revalidate, location, DNS verdicts, endpoint ranking and the remembered gateway | `src/riseup.rs`: which data directory, and the profile header |
 | `openvpn_profile.rs` | The OpenVPN profile's credential block and `remote` lines | `src/openvpn.rs`: OpenVPN 3's TunBuilder on `VpnService` |
-| `fastest.rs` | Server timing (TCP handshakes) and the nearest-by-time-zone fallback | `sys::probe_socket` protects each probe from the tunnel |
+| `auto/fastest.rs` | Server timing (TCP handshakes) and the nearest-by-time-zone fallback | `sys::probe_socket` protects each probe from the tunnel |
 | `wireguard_profile.rs` | Profile validation, parsing (`parse`, `dns`), the Cloudflare trace reader and egress check | `src/wireguard.rs`: GotaTun on the VPN interface, MTU capped at 1500 |
-| `connect_ip.rs`, `connect_ip_h2.rs`, `masque_open.rs`, `masque_session.rs` | WARP MASQUE: CONNECT-IP over HTTP/3 or HTTP/2, opening it (QUIC first, TCP after a head start), and carrying packets and reconnecting | `src/masque.rs`: the `exempt` hook is `protect()`, and `App` is the session's `Host` |
-| `dns.rs`, `dns_transport.rs` | The encrypted DNS `Forwarder` (DoH3, DoH2, DoQ), server choice, health and refusal retries | `src/tunnel_dns.rs`, `tcp_dns.rs`, `packet.rs`: answering the tunnel's own resolver address |
+| `connect_ip/` | WARP MASQUE: CONNECT-IP over HTTP/3 or HTTP/2, opening it (QUIC first, TCP after a head start), and carrying packets and reconnecting | `src/masque.rs`: the `exempt` hook is `protect()`, and `App` is the session's `Host` |
+| `dns/` | The encrypted DNS `Forwarder` (DoH3, DoH2, DoQ), server choice, health and refusal retries | `src/tunnel_dns.rs`, `tcp_dns.rs`, `packet.rs`: answering the tunnel's own resolver address |
 | `windscribe.rs`, `proton/`, `vpngate.rs` | Windscribe's hashed account, captcha and WireGuard profiles; Proton's guest sign-in, server choice and local-agent sign-in; VPN Gate's list, checks, server choice and failure memory | `src/controller.rs` connects them; `src/vpngate_connect.rs` connects a listed VPN Gate server through OpenVPN 3 |
 | `connect_options.rs`, `service_api.rs`, `md5.rs` | The connect request's form and DNS-failure advice; what the service answers about providers (account, region lists, timings), which the desktop serves over its socket and Android calls in its own process (`src/control.rs`); Windscribe's request hash | none |
 | `providers.rs` | The provider and DNS cards (names, tags, notes, privacy links), their protocol menus (request `providers`), the transport each choice starts with (`first_transport`) and the route summary text (`route_summary`); both UIs draw from it, so a new protocol or wording is one edit here | none |
 | `setup_hops.rs`, `tunnel_stream.rs` | How Windscribe's account calls avoid the user's address: the hops (WARP MASQUE, then Proton Stealth servers) and their order, shared by the desktop service (`setup_route.rs`, real entry layers) and Android (`android/native/src/setup_route.rs`), which opens an in-process tunnel and carries the one HTTPS exchange over a userspace TCP/IP stack (`tunnel_stream.rs`, a `DuplexStream` per connection) with no VPN interface | none |
-| `auto.rs`, `handshake_probe.rs`, `masque_speed.rs`, `tunnel_speed.rs` | Automatic: compares every provider's protocols afresh on every connect, remembering nothing, with in-process tunnels and download bursts (Android skips only Riseup's system-tunnel test). Android runs it in `controller.rs` (`start_auto`), with the network id from the app (`network` request) | none |
+| `auto/` | Automatic: compares every provider's protocols afresh on every connect, remembering nothing, with in-process tunnels and download bursts (Android skips only Riseup's system-tunnel test). Android runs it in `controller.rs` (`start_auto`), with the network id from the app (`network` request) | none |
 | `fallback.rs` | `next(&Failure)`: what to try after a failed connect (Riseup TCP, Proton Stealth or another server, Windscribe another server, WARP MASQUE); the desktop and `android/native/src/controller.rs` both ask it | none |
-| `warp.rs`, `control_http.rs`, `tor_setup.rs`, `json.rs`, `user.rs`, `attempt.rs` | WARP registration, the app's own HTTPS (with Tor), JSON, settings files, connect attempts | none |
+| `warp.rs`, `control_http.rs`, `control_http/tor.rs`, `json.rs`, `user.rs`, `attempt.rs` | WARP registration, the app's own HTTPS (with Tor), JSON, settings files, connect attempts | none |
 
 Shared modules reach the system only through `crate::sys::...` and `crate::diagnostic`: each crate supplies its own `sys` (`core/src/sys/` on the desktop, `android/native/src/sys.rs` on Android) with the same function names. When a shared module needs a new system call, add it to both, with a no-op where a platform has nothing to do. Small shims (`android/native/src/routing_service.rs`, `gota.rs`, `control.rs`, and the `chrome_tls`, `layer` and `stealth` stubs in `lib.rs`) stand in for desktop modules that shared code names.
 

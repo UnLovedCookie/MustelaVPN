@@ -83,7 +83,7 @@ async fn open_tcp(identity: &Identity, exempt: Exempt<'_>) -> Result<connect_ip:
         loop {
             attempt += 1;
             match open_tcp_once(identity, exempt).await {
-                Err(error) if crate::connect_ip_h2::other_server(&error) && attempt < crate::connect_ip_h2::ATTEMPTS => {
+                Err(error) if crate::connect_ip::h2::other_server(&error) && attempt < crate::connect_ip::h2::ATTEMPTS => {
                     crate::diagnostic("INFO", &format!(
                         "MASQUE: HTTP/2 attempt {attempt} reached a server without MASQUE ({error}), trying another."));
                 }
@@ -100,5 +100,5 @@ async fn open_tcp_once(identity: &Identity, exempt: Exempt<'_>) -> Result<connec
     let peer = identity.tcp_peer();
     let tcp = tokio::time::timeout(TCP_CONNECT, socket.connect(peer)).await
         .map_err(|_| format!("TCP connect to {peer} timed out"))?.map_err(|error| format!("TCP connect to {peer}: {error}"))?;
-    crate::connect_ip_h2::connect(identity, tcp).await
+    crate::connect_ip::h2::connect(identity, tcp).await
 }
