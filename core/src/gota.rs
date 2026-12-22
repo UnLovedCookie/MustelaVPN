@@ -24,7 +24,7 @@ const PROBE: [std::net::Ipv4Addr; 2] = crate::wireguard_profile::TRACE_ADDRESSES
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
 /// The outer transport is plain UDP, or Proton Stealth (WireGuard over TLS).
-type Transports = (crate::stealth::Factory, TunDevice, TunDevice);
+type Transports = (crate::proton::stealth::Factory, TunDevice, TunDevice);
 
 struct Session {
     runtime: tokio::runtime::Runtime,
@@ -298,8 +298,8 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         if tun.name().map_err(|error| error.to_string())? != iface {
             return Err("GotaTun returned an unexpected interface name".into());
         }
-        let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) }
-            else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };
+        let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint) }
+            else { crate::proton::stealth::Factory::Udp(crate::proton::stealth::Udp::default()) };
         let builder = gotatun::device::build().with_udp(outer);
         let builder = builder.with_ip(tun).with_private_key(private_key)
             .with_peer(peer.clone());

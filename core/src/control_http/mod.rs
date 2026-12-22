@@ -1,4 +1,6 @@
 //! Fixed HTTPS endpoints used by the privileged service for setup and metadata.
+pub(crate) mod chrome_tls;
+pub(crate) mod tor;
 use crate::kill_switch::SetupRoute;
 use bytes::Bytes;
 use http::{Request, Method, header};
@@ -114,8 +116,8 @@ fn app_request(call: &AppCall, http2: bool) -> Result<Request<Full<Bytes>>, Stri
 
 /// Sends `call` after a TLS handshake shaped like the `client` app's (see
 /// `chrome_tls`) instead of rustls'.
-async fn app_send(stream: Box<dyn Io>, client: crate::chrome_tls::Profile, call: AppCall, limit: usize) -> Result<Reply, String> {
-    let stream = crate::chrome_tls::connect_as(client, stream, &call.host).await
+async fn app_send(stream: Box<dyn Io>, client: crate::control_http::chrome_tls::Profile, call: AppCall, limit: usize) -> Result<Reply, String> {
+    let stream = crate::control_http::chrome_tls::connect_as(client, stream, &call.host).await
         .map_err(|error| format!("TLS handshake failed: {error}"))?;
     let http2 = stream.alpn().as_deref() == Some(&b"h2"[..]);
     app_exchange(stream, http2, call, limit).await
@@ -345,7 +347,7 @@ fn answers(body: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
         if !matches!(answer.get("type"), Some(crate::json::Json::Number(kind)) if *kind == 1.0) { continue; }
         let Some(address) = answer.get("data").and_then(crate::json::Json::text)
             .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
-        if crate::riseup_directory::public_ipv4(address) && !found.contains(&address) { found.push(address); }
+        if crate::riseup_servers::directory::public_ipv4(address) && !found.contains(&address) { found.push(address); }
     }
     Ok(found)
 }
@@ -396,7 +398,7 @@ pub(crate) fn request_like_app(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     let call = app_call(host, path, method, headers, body)?;
-    routed(host, limit, |stream| app_send(stream, crate::chrome_tls::Profile::Android, call, limit))
+    routed(host, limit, |stream| app_send(stream, crate::control_http::chrome_tls::Profile::Android, call, limit))
 }
 
 /// `request_like_app` for an app whose client is curl on OpenSSL
@@ -406,7 +408,7 @@ pub(crate) fn request_like_curl(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     let call = app_call(host, path, method, headers, body)?;
-    routed(host, limit, |stream| app_send(stream, crate::chrome_tls::Profile::Curl, call, limit))
+    routed(host, limit, |stream| app_send(stream, crate::control_http::chrome_tls::Profile::Curl, call, limit))
 }
 
 fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str) -> Result<AppCall, String> {
@@ -442,7 +444,7 @@ where
             } else if let Some(addresses) = &pinned {
                 Box::new(connect_pinned(host, addresses).await?)
             } else if use_tor {
-                Box::new(crate::tor_setup::connect(host).await?)
+                Box::new(crate::control_http::tor::connect(host).await?)
             } else {
                 Box::new(direct_connect(host, matches!(route, SetupRoute::Direct)).await
                     .map_err(|error| format!("Could not reach {host}: {error}"))?)
@@ -540,7 +542,7 @@ mod tests {
     #[test]
     #[ignore = "needs the Internet"]
     fn live_provider_apis_accept_the_app_handshakes() {
-        use crate::chrome_tls::Profile;
+        use crate::control_http::chrome_tls::Profile;
         let status = |host: &str, path: &str, profile| {
             let call = super::app_call(host, path, http::Method::GET, &[("user-agent", super::APP_AGENT)], "").unwrap();
             let reply = super::wait(std::time::Duration::from_secs(10), async {

@@ -6,9 +6,9 @@ use std::path::Path;
 /// The `<ca>`, `<cert>` and `<key>` blocks of an OpenVPN profile, from the
 /// credentials saved in `dir`.
 pub(crate) fn riseup_credentials(dir: &Path) -> Result<String, String> {
-    use crate::riseup_directory::pem_blocks;
-    let ca = pem_blocks(&crate::riseup_state::read_credential(&dir.join("ca.pem"))?, &["CERTIFICATE"])?;
-    let client = crate::riseup_state::read_credential(&dir.join("client.pem"))?;
+    use crate::riseup_servers::directory::pem_blocks;
+    let ca = pem_blocks(&crate::riseup_servers::state::read_credential(&dir.join("ca.pem"))?, &["CERTIFICATE"])?;
+    let client = crate::riseup_servers::state::read_credential(&dir.join("client.pem"))?;
     let key = pem_blocks(&client, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
     let cert = pem_blocks(&client, &["CERTIFICATE"])?;
     Ok(format!("remote-cert-tls server\ntls-version-min 1.2\n<ca>\n{ca}</ca>\n<cert>\n{cert}</cert>\n<key>\n{key}</key>\n"))

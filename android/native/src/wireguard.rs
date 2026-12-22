@@ -14,7 +14,7 @@ use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-type Transports = (crate::stealth::Factory, Tun, Tun);
+type Transports = (crate::proton::stealth::Factory, Tun, Tun);
 
 /// GotaTun's UDP sockets, excluded from the tunnel they carry. Larger socket
 /// buffers keep bursts at high throughput from being dropped.
@@ -45,7 +45,7 @@ pub(crate) fn key_current(path: &std::path::Path) -> bool {
         .is_some_and(|age| age < Duration::from_secs(86_400))
 }
 
-/// The saved profile and its endpoint, for Automatic's handshake test (core/src/handshake_probe.rs).
+/// The saved profile and its endpoint, for Automatic's handshake test (core/src/auto/handshake_probe.rs).
 /// None until the provider has connected once and saved a profile.
 pub(crate) fn pinned_profile(provider: Provider, _: bool) -> Result<(String, SocketAddr), String> {
     crate::controller::pinned(provider.id())
@@ -112,7 +112,7 @@ impl Profile {
 }
 
 /// Starts the tunnel, waits for a handshake and checks its egress. With
-/// `stealth` the WireGuard packets travel over TLS (core/src/stealth.rs).
+/// `stealth` the WireGuard packets travel over TLS (core/src/proton/stealth.rs).
 /// `mode` is "default" for the provider's resolvers, or an encrypted mode.
 pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface: &Interface, stealth: bool) -> Result<Session, String> {
     let encrypted = mode != "default";
@@ -132,7 +132,7 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
     let device = {
         let _context = runtime.enter();
         Tun::new(fd, profile.mtu, resolver.clone()).map_err(|error| format!("Could not open the VPN interface: {error}"))
-    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(if stealth { crate::stealth::Factory::Stealth(profile.endpoint) } else { crate::stealth::Factory::Udp(ProtectedUdp::default()) }).with_ip(tun)
+    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(if stealth { crate::proton::stealth::Factory::Stealth(profile.endpoint) } else { crate::proton::stealth::Factory::Udp(ProtectedUdp::default()) }).with_ip(tun)
         .with_private_key(profile.private_key).with_peer(peer.clone()).build())
         .map_err(|error| format!("Could not start GotaTun: {error}")));
     let device = match device {

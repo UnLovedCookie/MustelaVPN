@@ -11,6 +11,7 @@
 //! response shapes here follow Proton's open-source clients
 //! (github.com/ProtonVPN) and are exercised by the unit tests below rather
 //! than against the network.
+pub(crate) mod stealth;
 use crate::{json::{self, Json}, quote};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use curve25519_dalek::edwards::EdwardsPoint;
@@ -229,7 +230,7 @@ fn stealth_entry(server: &Json, entry: std::net::Ipv4Addr) -> std::net::SocketAd
     let port = tls.and_then(|tls| tls.get("Ports")).and_then(Json::array).and_then(|ports| ports.first())
         .and_then(|port| if let Json::Number(n) = port { Some(*n) } else { None })
         .filter(|n| *n >= 1.0 && *n <= 65535.0 && n.fract() == 0.0)
-        .map_or(crate::stealth::DEFAULT_PORT, |n| n as u16);
+        .map_or(crate::proton::stealth::DEFAULT_PORT, |n| n as u16);
     std::net::SocketAddrV4::new(address, port)
 }
 
@@ -342,7 +343,7 @@ pub(crate) fn enroll(region: &str, stealth: bool, another: bool) -> Result<Strin
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
     if another { skip_last_pick(); }
     let start = Instant::now();
-    let server = pick_server(&list, region, crate::fastest::can_probe(false))?;
+    let server = pick_server(&list, region, crate::auto::fastest::can_probe(false))?;
     crate::timing("Proton server choice", start);
     crate::wireguard::validate(&config_profile(&guest.secret, &server, stealth))
 }

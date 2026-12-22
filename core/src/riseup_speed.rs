@@ -1,7 +1,7 @@
 //! Speed-tests Riseup the one way OpenVPN allows: a real system tunnel. It
 //! connects like any Riseup connect, downloads for a moment through the
 //! tunnel and disconnects, so Automatic can weigh Riseup beside the tunnels
-//! it runs in process (`crate::tunnel_speed`). When Riseup wins, the desktop
+//! it runs in process (`crate::auto::tunnel_speed`). When Riseup wins, the desktop
 //! connects it again. Desktop only.
 use crate::{change, json::Json, System};
 
@@ -21,6 +21,6 @@ pub(crate) fn download(region: &str, protocol: &str) -> Option<f64> {
 
 /// The service measures it, so the desktop needs no TLS of its own.
 fn speed() -> Option<f64> {
-    let reply = crate::control::read_service_data(crate::tunnel_speed::SYSTEM_REQUEST).ok()?;
+    let reply = crate::control::read_service_data(crate::auto::tunnel_speed::SYSTEM_REQUEST).ok()?;
     match crate::json::parse(&reply).ok()?.get("mbps") { Some(Json::Number(mbps)) => Some(*mbps), _ => None }
 }

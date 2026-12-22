@@ -71,7 +71,7 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _: bool) -
     else { Err(io::Error::other("The tunnel's network is not ready")) }
 }
 
-/// Stealth's watch for a changed network (core/src/stealth.rs) has no path to read here; Android
+/// Stealth's watch for a changed network (core/src/proton/stealth.rs) has no path to read here; Android
 /// tells the library itself (`network_changed`).
 #[cfg(target_os = "linux")]
 pub(crate) mod transport {
@@ -103,7 +103,7 @@ pub(crate) fn use_bbr(socket: socket2::SockRef<'_>) {
         NAME.as_ptr().cast(), NAME.len() as libc::socklen_t) };
 }
 
-/// Server timing (fastest.rs) reaches servers directly, outside the VPN.
+/// Server timing (auto/fastest.rs) reaches servers directly, outside the VPN.
 pub(crate) fn probe_socket(socket: socket2::SockRef<'_>) -> io::Result<()> { protect(socket.as_raw_fd()) }
 
 /// Server timing asks whether a tunnel is up, as its probes would otherwise

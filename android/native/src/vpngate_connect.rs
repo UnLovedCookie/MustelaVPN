@@ -19,7 +19,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> 
     if !valid_region(region) || !matches!(protocol, "auto" | "udp" | "tcp") {
         return Err("Choose a VPN Gate region and protocol.".into());
     }
-    let list = candidates(servers()?, region, protocol, crate::fastest::can_probe(false));
+    let list = candidates(servers()?, region, protocol, crate::auto::fastest::can_probe(false));
     if list.is_empty() { return Err("VPN Gate lists no servers in that region right now. Choose another region.".into()); }
     let started = Instant::now();
     let mut last = String::new();

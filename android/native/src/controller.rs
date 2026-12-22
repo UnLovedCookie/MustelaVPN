@@ -1,5 +1,5 @@
 //! Connections: the Android form of the desktop's change(), status and
-//! request (core/src/lib.rs), for one tunnel at a time.
+//! request (core/src/desktop.rs), for one tunnel at a time.
 //!
 //! Options use the desktop's form, "region/transport/dns" with "/guard"
 //! when the kill switch is on: "auto/udp/default" for Riseup,
@@ -208,7 +208,7 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
         let step = next(&Failure {
             provider, transport: value.split('/').nth(1).unwrap_or(""), message: &error,
             fallback_allowed,
-            automatic_provider: false, stealth_available: crate::stealth::AVAILABLE,
+            automatic_provider: false, stealth_available: crate::proton::stealth::AVAILABLE,
             proton_retries, proton_dns_retried, windscribe_retries,
         });
         another = false;
@@ -224,7 +224,7 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
     }
 }
 
-/// Automatic: asks the shared comparison (core/src/auto.rs) for a provider,
+/// Automatic: asks the shared comparison (core/src/auto/) for a provider,
 /// region and protocol, and connects with it. A provider or protocol that
 /// fails is skipped and the comparison runs again, up to four times, as the
 /// desktop's Automatic does. The value is "region/protocol/dns[/guard]" with
@@ -496,7 +496,7 @@ fn route(active: &Active) -> String {
 
 pub(crate) fn status() -> String {
     // The app polls status, which is a cheap moment to free an idle Tor client.
-    crate::tor_setup::release_idle();
+    crate::control_http::tor::release_idle();
     let mut fields = vec![("ok", "true".to_owned())];
     let connecting = lock(&CONNECTING).clone();
     let active = lock(&ACTIVE);

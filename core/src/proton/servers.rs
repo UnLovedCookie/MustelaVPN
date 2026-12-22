@@ -74,7 +74,7 @@ pub(super) fn pick_server(logicals: &Json, region: &str, probe: bool) -> Result<
         });
     }
     let choices = timing_choices(&servers);
-    let ranked = crate::fastest::order(&choices, probe);
+    let ranked = crate::auto::fastest::order(&choices, probe);
     let (index, time) = ranked.first().copied().ok_or(ERR)?;
     let server = servers.swap_remove(index);
     crate::diagnostic("INFO", &format!("Proton chose {} ({}, load {:.0}%{}) from {} servers.",
@@ -94,10 +94,10 @@ pub(super) fn working_candidates(logicals: &Json, region: &str) -> Vec<Server> {
     servers
 }
 
-/// Each server as `crate::fastest` times it: a TCP handshake to its Stealth
+/// Each server as `crate::auto::fastest` times it: a TCP handshake to its Stealth
 /// port, counting a busy server's round trip for more.
-pub(super) fn timing_choices(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
-    servers.iter().map(|server| crate::fastest::Candidate {
+pub(super) fn timing_choices(servers: &[Server]) -> Vec<crate::auto::fastest::Candidate> {
+    servers.iter().map(|server| crate::auto::fastest::Candidate {
         probe: server.stealth.into(),
         group: server.country.clone(),
         place: server.place,
@@ -132,32 +132,32 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
 }
 
 /// Both protocols' tunnels to the chosen server, tried in process (see
-/// `crate::handshake_probe`; their speed bursts take turns): each one's setup time and
+/// `crate::auto::handshake_probe`; their speed bursts take turns): each one's setup time and
 /// speed in ms and Mbit/s, as JSON numbers or "null".
 fn tunnels(profiles: &(String, String), probe: bool) -> [String; 4] {
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
     let (wireguard, stealth) = if probe && crate::wireguard::validate(&profiles.0).is_ok() {
         std::thread::scope(|scope| {
-            let wireguard = scope.spawn(|| crate::handshake_probe::profile(&profiles.0, false));
-            let stealth = scope.spawn(|| crate::stealth::AVAILABLE.then(|| crate::handshake_probe::profile(&profiles.1, true)).flatten());
+            let wireguard = scope.spawn(|| crate::auto::handshake_probe::profile(&profiles.0, false));
+            let stealth = scope.spawn(|| crate::proton::stealth::AVAILABLE.then(|| crate::auto::handshake_probe::profile(&profiles.1, true)).flatten());
             (wireguard.join().ok().flatten(), stealth.join().ok().flatten())
         })
     } else { (None, None) };
-    let ms = |found: &Option<crate::handshake_probe::Found>| number(found.as_ref().map(|found| found.handshake.as_secs_f64() * 1000.0));
-    let mbps = |found: &Option<crate::handshake_probe::Found>| number(found.as_ref().and_then(|found| found.mbps));
+    let ms = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().map(|found| found.handshake.as_secs_f64() * 1000.0));
+    let mbps = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().and_then(|found| found.mbps));
     [ms(&wireguard), mbps(&wireguard), ms(&stealth), mbps(&stealth)]
 }
 /// Proton's fastest free server in `region`: its cost (see
-/// `crate::fastest::best`), a description, and the server's country as Proton
+/// `crate::auto::fastest::best`), a description, and the server's country as Proton
 /// names it, the region to enroll in when one was asked for (Proton has used
 /// "uk" for the ISO code "gb"). None when no guest session is warm yet or no
 /// server is free there.
-pub(super) fn fastest(region: &str, probe: bool) -> Option<(crate::fastest::Best, String, String, (String, String))> {
+pub(super) fn fastest(region: &str, probe: bool) -> Option<(crate::auto::fastest::Best, String, String, (String, String))> {
     let guest = warm_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).ok()?;
     let mut servers = working_candidates(&list, region);
     if servers.is_empty() && region == "gb" { servers = working_candidates(&list, "uk"); }
-    let best = crate::fastest::best(&timing_choices(&servers), probe)?;
+    let best = crate::auto::fastest::best(&timing_choices(&servers), probe)?;
     let server = &servers[best.index];
     let profiles = (super::config_profile(&guest.secret, server, false), super::config_profile(&guest.secret, server, true));
     Some((best, format!("{} {} load {:.0}%", server.entry, server.country.to_ascii_uppercase(), server.load), server.country.clone(), profiles))
