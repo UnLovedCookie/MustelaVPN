@@ -23,6 +23,15 @@ concurrency:
 # overflowed the repository's 10 GB cache and pushed main's out.
 jobs:
   linux:
+    # Whole-program optimization adds minutes, so pull requests build without it. main builds both ways:
+    # the optimized build is released, and the plain one refreshes the cache that pull requests read.
+    name: linux${{ matrix.lto == 'fat' && ' (optimized)' || '' }}
+    strategy:
+      matrix:
+        lto: ${{ fromJSON(github.event_name == 'pull_request' && '["false"]' || '["false", "fat"]') }}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.lto == 'fat' && 1 || 16 }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -40,7 +49,7 @@ jobs:
       - name: Install build dependencies
         run: |
           packages=(cmake g++ pkg-config patch libasio-dev libjsoncpp-dev libnl-genl-3-dev)
-          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+          if [[ $CARGO_PROFILE_RELEASE_LTO == fat ]]; then
             packages+=(appstream squashfs-tools zsync)
           fi
           # Hosted images often have usable indexes. Refresh on a miss.
@@ -58,12 +67,12 @@ jobs:
             exit 1
           fi
       - name: Package the AppImage
-        if: github.event_name != 'pull_request'
+        if: matrix.lto == 'fat'
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh packaging/appimage/package.sh --package-only
       - name: Upload AppImage
-        if: github.event_name != 'pull_request'
+        if: matrix.lto == 'fat'
         uses: actions/upload-artifact@v7
         with:
           compression-level: 0
@@ -205,11 +214,18 @@ jobs:
             MustelaVPN-android-*.apk.sha256
           if-no-files-found: error
   windows:
-    runs-on: windows-latest
+    # Built both ways on main, like linux.
+    name: windows${{ matrix.lto == 'fat' && ' (optimized)' || '' }}
+    strategy:
+      matrix:
+        lto: ${{ fromJSON(github.event_name == 'pull_request' && '["false"]' || '["false", "fat"]') }}
     env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.lto == 'fat' && 1 || 16 }}
       # Wintun 0.14.1 from https://www.wintun.net, signed by WireGuard LLC.
       WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
       WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - name: Keep Cargo paths stable
@@ -258,6 +274,7 @@ jobs:
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
       - name: Stage the installation
+        if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         shell: pwsh
         run: |
           Invoke-WebRequest $env:WINTUN_URL -OutFile wintun.zip
@@ -268,12 +285,14 @@ jobs:
           if (-not (Test-Path stage\mustela-service.exe)) { throw 'Missing service executable' }
           if (-not (Test-Path stage\vcruntime140.dll)) { throw 'Missing Visual C++ runtime' }
       - name: Build the installer
+        if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         shell: pwsh
         run: |
           $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(MustelaVPN VERSION ([\d.]+)').Groups[1].Value
           if (-not $version) { throw 'Could not read the version from CMakeLists.txt' }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" "/DVersion=$version" packaging\windows\mustela.iss
       - name: Upload the unsigned installer
+        if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           compression-level: 0

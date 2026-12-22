@@ -76,6 +76,10 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _: bool) -
 #[cfg(target_os = "linux")]
 pub(crate) mod transport {
     pub(crate) fn path(_: std::net::Ipv4Addr) -> Option<(String, String)> { None }
+<<<<<<< HEAD
+=======
+
+>>>>>>> 31045357c7fe9f1af0429cece71c23b7558abd07
     pub(crate) struct Changes;
     impl Changes {
         pub(crate) fn watch() -> Self { Self }

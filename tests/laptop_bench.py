@@ -142,9 +142,10 @@ def kill_switch():
              on_ms=on, off_ms=off, connect_ms=ms, disconnect_ms=d, blocked=blocked, dns_blocked=dns_blocked, through=through,
              blocked_after_disconnect=still, dns_blocked_after_disconnect=still_dns, back=back, error=None if c.get("ok") else str(c)[:200])
     ms, c, _ = req("connect", "warp", "endpoint/wireguard/default")
-    for run in range(RUNS):
-        on, a, _ = req("lock_on"); up = reachable(); off, b, _ = req("lock_off")
-        emit(case="kill-switch-connected", run=run, ok=bool(a.get("ok") and b.get("ok")) and up, on_ms=on, off_ms=off)
+    for run in range(max(RUNS, 10)):
+        on, a, _ = req("lock_on"); up = reachable(); named = curl("-I", "https://example.com/", t=4).returncode == 0
+        off, b, _ = req("lock_off")
+        emit(case="kill-switch-connected", run=run, ok=bool(a.get("ok") and b.get("ok")) and up and named, on_ms=on, off_ms=off, by_address=up, by_name=named)
     down()
     req("lock_on")
     for run in range(RUNS):
