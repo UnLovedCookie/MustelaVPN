@@ -80,7 +80,7 @@ fn pseudo_header(source: Ipv4Addr, destination: Ipv4Addr, protocol: u8, length: 
     total + u32::from(protocol) + length as u32
 }
 
-fn ipv4_header(destination: Ipv4Addr, protocol: u8, length: usize, id: u16, fragment: u16) -> [u8; 20] {
+fn ipv4_header(source: Ipv4Addr, destination: Ipv4Addr, protocol: u8, length: usize, id: u16, fragment: u16) -> [u8; 20] {
     let mut header = [0u8; 20];
     header[0] = 0x45;
     header[2..4].copy_from_slice(&(length as u16).to_be_bytes());
@@ -88,7 +88,7 @@ fn ipv4_header(destination: Ipv4Addr, protocol: u8, length: usize, id: u16, frag
     header[6..8].copy_from_slice(&fragment.to_be_bytes());
     header[8] = 64;
     header[9] = protocol;
-    header[12..16].copy_from_slice(&DNS_V4.octets());
+    header[12..16].copy_from_slice(&source.octets());
     header[16..20].copy_from_slice(&destination.octets());
     let checksum = fold(sum(&header, 0));
     header[10..12].copy_from_slice(&checksum.to_be_bytes());
@@ -103,14 +103,19 @@ pub(crate) const MAX_REPLY: usize = 4096;
 /// reassembles before Android's resolver reads it.
 pub(crate) fn udp_reply(client: SocketAddrV4, payload: &[u8], mtu: usize, id: u16) -> Vec<Vec<u8>> {
     if payload.len() > MAX_REPLY { return Vec::new(); }
+    udp_packets(SocketAddrV4::new(DNS_V4, 53), client, payload, mtu, id)
+}
+
+/// The IPv4 packets of one UDP datagram, in fragments when it is larger than `mtu`.
+pub(crate) fn udp_packets(source: SocketAddrV4, destination: SocketAddrV4, payload: &[u8], mtu: usize, id: u16) -> Vec<Vec<u8>> {
     let length = 8 + payload.len();
     let mut datagram = Vec::with_capacity(length);
-    datagram.extend_from_slice(&53u16.to_be_bytes());
-    datagram.extend_from_slice(&client.port().to_be_bytes());
+    datagram.extend_from_slice(&source.port().to_be_bytes());
+    datagram.extend_from_slice(&destination.port().to_be_bytes());
     datagram.extend_from_slice(&(length as u16).to_be_bytes());
     datagram.extend_from_slice(&[0, 0]);
     datagram.extend_from_slice(payload);
-    let checksum = match fold(sum(&datagram, pseudo_header(DNS_V4, *client.ip(), 17, length))) { 0 => 0xffff, value => value };
+    let checksum = match fold(sum(&datagram, pseudo_header(*source.ip(), *destination.ip(), 17, length))) { 0 => 0xffff, value => value };
     datagram[6..8].copy_from_slice(&checksum.to_be_bytes());
     // 576 is the smallest MTU every IPv4 host must accept.
     let room = (mtu.clamp(576, 65535) - 20) / 8 * 8;
@@ -120,12 +125,21 @@ pub(crate) fn udp_reply(client: SocketAddrV4, payload: &[u8], mtu: usize, id: u1
         let end = (offset + room).min(length);
         let more = if end < length { 0x2000 } else { 0 };
         let mut packet = Vec::with_capacity(20 + end - offset);
-        packet.extend_from_slice(&ipv4_header(*client.ip(), 17, 20 + end - offset, id, more | (offset / 8) as u16));
+        packet.extend_from_slice(&ipv4_header(*source.ip(), *destination.ip(), 17, 20 + end - offset, id, more | (offset / 8) as u16));
         packet.extend_from_slice(&datagram[offset..end]);
         packets.push(packet);
         offset = end;
     }
     packets
+}
+
+/// The payload of an unfragmented UDP packet from `source` to `destination`.
+pub(crate) fn udp_payload(packet: &[u8], source: SocketAddrV4, destination: SocketAddrV4) -> Option<&[u8]> {
+    if packet.len() < 28 || packet[0] >> 4 != 4 || packet[9] != 17 || u16_at(packet, 6) & 0x3fff != 0
+        || packet[12..16] != source.ip().octets() || packet[16..20] != destination.ip().octets() { return None; }
+    let datagram = packet.get(usize::from(packet[0] & 15) * 4..).filter(|datagram| datagram.len() >= 8)?;
+    if (u16_at(datagram, 0), u16_at(datagram, 2)) != (source.port(), destination.port()) { return None; }
+    datagram.get(8..usize::from(u16_at(datagram, 4)))
 }
 
 pub(crate) const SYN: u8 = 0x02;
@@ -165,7 +179,7 @@ pub(crate) fn tcp_packet(client: SocketAddrV4, port: u16, sequence: u32, acknowl
     let header = if mss.is_some() { 24 } else { 20 };
     let length = header + payload.len();
     let mut packet = Vec::with_capacity(20 + length);
-    packet.extend_from_slice(&ipv4_header(*client.ip(), 6, 20 + length, 0, 0x4000));
+    packet.extend_from_slice(&ipv4_header(DNS_V4, *client.ip(), 6, 20 + length, 0, 0x4000));
     packet.extend_from_slice(&port.to_be_bytes());
     packet.extend_from_slice(&client.port().to_be_bytes());
     packet.extend_from_slice(&sequence.to_be_bytes());
@@ -210,7 +224,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn udp_query(client: SocketAddrV4, port: u16, payload: &[u8]) -> Vec<u8> {
-        let mut packet = ipv4_header(DNS_V4, 17, 28 + payload.len(), 7, 0).to_vec();
+        let mut packet = ipv4_header(DNS_V4, DNS_V4, 17, 28 + payload.len(), 7, 0).to_vec();
         // Swap addresses: the query travels from the client to the resolver.
         packet[12..16].copy_from_slice(&client.ip().octets());
         packet[16..20].copy_from_slice(&DNS_V4.octets());
@@ -281,7 +295,7 @@ pub(crate) mod tests {
 
     #[test]
     fn refuses_tcp_connections_with_a_valid_reset() {
-        let mut syn = ipv4_header(DNS_V4, 6, 40, 3, 0).to_vec();
+        let mut syn = ipv4_header(DNS_V4, DNS_V4, 6, 40, 3, 0).to_vec();
         syn[12..16].copy_from_slice(&[10, 0, 0, 2]);
         syn[16..20].copy_from_slice(&DNS_V4.octets());
         let mut segment = [0u8; 20];

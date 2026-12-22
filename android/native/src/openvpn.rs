@@ -164,6 +164,9 @@ pub(crate) fn active() -> Option<()> {
 /// The server of the session that is up, which the shared code asks for by session id.
 pub(crate) fn connected_gateway(_session: &str) -> Option<Ipv4Addr> { state().server }
 
+/// Names the server behind the loopback relay that the session connected to.
+pub(crate) fn connected_through(server: Ipv4Addr) { state().server = Some(server); }
+
 pub(crate) fn alive() -> bool { state().phase == Phase::Connected }
 
 /// True while a session that had connected is reconnecting or paused.
@@ -193,7 +196,7 @@ fn interface_config(text: &str, encrypted: bool) -> Result<Config, String> {
             }
             "gateway" => gateway = value.parse::<Ipv4Addr>().ok(),
             "dns" => if let Ok(IpAddr::V4(server)) = value.parse() { dns.push(IpAddr::V4(server)); },
-            "mtu" => mtu = value.parse::<u16>().map_err(|_| "OpenVPN reported an invalid MTU.")?.clamp(1280, 1500),
+            "mtu" => mtu = value.parse::<u16>().map_err(|_| "OpenVPN reported an invalid MTU.")?.clamp(crate::masque_entry::MTU, 1500),
             _ => {}
         }
     }
@@ -246,10 +249,11 @@ pub extern "C" fn mustela_ovpn_protect(fd: c_int) -> c_int { c_int::from(crate::
 
 #[no_mangle]
 pub extern "C" fn mustela_ovpn_connected(server: *const c_char) {
-    let server = text(server).parse().ok();
+    // Through an entry layer the core sees only the loopback relay; `connected_through` names the server.
+    let server = text(server).parse().ok().filter(|server: &Ipv4Addr| !server.is_loopback());
     let mut shared = state();
     if shared.phase == Phase::Connecting || shared.phase == Phase::Connected {
-        shared.server = server;
+        shared.server = server.or(shared.server);
         shared.phase = Phase::Connected;
         shared.reconnecting = false;
     }

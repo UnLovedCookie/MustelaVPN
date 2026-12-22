@@ -49,6 +49,7 @@ mod gota;
 mod kill_switch;
 mod log;
 mod masque;
+mod masque_entry;
 mod openvpn;
 mod packet;
 mod riseup;
@@ -65,7 +66,7 @@ mod wireguard;
 #[path = "../../../core/src/windscribe.rs"] mod windscribe;
 #[path = "../../../core/src/proton/mod.rs"] mod proton;
 #[path = "../../../core/src/vpngate.rs"] mod vpngate;
-/// Android has no layered connections.
+/// Android's one layered connection runs in process (masque_entry.rs), with no adapter to report.
 mod layer { pub(crate) fn layered() -> bool { false } }
 
 /// What the app's Kotlin code can call, through the JNI functions in

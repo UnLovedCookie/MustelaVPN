@@ -357,10 +357,10 @@ fn country_name(code: &str) -> String {
         "ca" => "Canada", "ch" => "Switzerland", "cz" => "Czechia", "de" => "Germany",
         "dk" => "Denmark", "es" => "Spain", "fi" => "Finland", "fr" => "France",
         "hk" => "Hong Kong", "ie" => "Ireland", "il" => "Israel", "in" => "India",
-        "it" => "Italy", "jp" => "Japan", "mx" => "Mexico", "nl" => "Netherlands", "no" => "Norway",
-        "pl" => "Poland", "pt" => "Portugal", "ro" => "Romania", "rs" => "Serbia",
+        "it" => "Italy", "jp" => "Japan", "kr" => "South Korea", "mx" => "Mexico", "nl" => "Netherlands", "no" => "Norway",
+        "pl" => "Poland", "pt" => "Portugal", "ro" => "Romania", "rs" => "Serbia", "ru" => "Russia",
         "se" => "Sweden", "sg" => "Singapore", "sk" => "Slovakia", "tr" => "Türkiye",
-        "ua" => "Ukraine", "uk" | "gb" => "United Kingdom", "us" => "United States",
+        "ua" => "Ukraine", "uk" | "gb" => "United Kingdom", "us" => "United States", "vn" => "Vietnam",
         _ => return code.to_ascii_uppercase(),
     };
     name.to_owned()
