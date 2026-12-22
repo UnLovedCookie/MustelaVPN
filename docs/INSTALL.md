@@ -8,8 +8,8 @@ Details moved out of the README. Quick install commands are in the [README](../R
 Download the prebuilt x86-64 AppImage from [GitHub Releases](https://github.com/UnLovedCookie/MustelaVPN/releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.13.0-x86_64.AppImage
-./MustelaVPN-v1.13.0-x86_64.AppImage
+chmod +x MustelaVPN-v1.14.0-x86_64.AppImage
+./MustelaVPN-v1.14.0-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
