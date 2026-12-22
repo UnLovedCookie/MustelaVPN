@@ -72,9 +72,19 @@ rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "
 jni = { version = "0.22.5", default-features = false }
 
 [profile.release]
-# Speed matters more than size for packet processing.
-opt-level = 3
-lto = "thin"
+# Small by default; the crates that every tunnelled packet passes through stay fast.
+opt-level = "s"
+lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
 panic = "unwind"
+
+[profile.release.package]
+gotatun.opt-level = 3
+quinn.opt-level = 3
+quinn-proto.opt-level = 3
+quinn-udp.opt-level = 3
+chacha20.opt-level = 3
+poly1305.opt-level = 3
+tokio.opt-level = 3
+bytes.opt-level = 3

@@ -3,11 +3,12 @@
 # so OpenVPN 3 adds no TLS library of its own. core/build.rs writes the include
 # directories and prefix to AWSLC_FLAGS_FILE (the rule is in Rust.cmake) and the
 # compiler reads them from there with @file.
-# Include after the platform file (OpenVPN3Linux/Windows.cmake) has set OPENVPN3_OVERLAY_DIR.
+# The desktop and Android builds both include this, after they set OPENVPN3_OVERLAY_DIR and
+# OPENVPN3_TARGET, the target that compiles OpenVPN 3 Core.
 set(AWSLC_FLAGS_FILE "${CMAKE_BINARY_DIR}/awslc-flags.txt")
-target_compile_options(mustela_openvpn3 PRIVATE "@${AWSLC_FLAGS_FILE}")
-set_source_files_properties(service/openvpn3.cpp "${openvpn3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp"
-    PROPERTIES OBJECT_DEPENDS "${AWSLC_FLAGS_FILE}")
+target_compile_options(${OPENVPN3_TARGET} PRIVATE "@${AWSLC_FLAGS_FILE}")
+get_target_property(openvpn3_sources ${OPENVPN3_TARGET} SOURCES)
+set_source_files_properties(${openvpn3_sources} PROPERTIES OBJECT_DEPENDS "${AWSLC_FLAGS_FILE}")
 
 # Overlay copies of the headers AWS-LC needs changed; a header another overlay
 # already wrote (sslctx.hpp on Linux) is patched in place.
