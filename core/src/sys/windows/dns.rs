@@ -2,22 +2,23 @@
 //! domain that Mustela VPN gives the tunnel in systemd-resolved.
 //!
 //! The tunnel adapter carries the chosen resolvers and a firewall filter
-//! keeps queries from leaving through any other adapter. A catch-all Name
-//! Resolution Policy rule would do the same, but every change to that policy
+//! keeps queries, and other apps' traffic, from leaving through any other
+//! adapter. A catch-all Name Resolution Policy rule would do the same for
+//! queries, but every change to that policy
 //! makes the DNS client reread the hosts file, and all lookups wait for
 //! seconds when it holds a large blocklist. Adapter resolvers do not.
-use super::{net, wfp::DnsGuard};
+use super::{net, wfp::TunnelGuard};
 use crate::{checked, System, TUNNEL};
 use std::{net::IpAddr, sync::Mutex};
 
-static GUARD: Mutex<Option<DnsGuard>> = Mutex::new(None);
+static GUARD: Mutex<Option<TunnelGuard>> = Mutex::new(None);
 
-/// Sends all name resolution to `servers`.
+/// Sends all name resolution to `servers` and keeps other traffic in the tunnel too.
 pub(crate) fn route_all(servers: &[IpAddr]) -> Result<(), String> {
     if servers.is_empty() { return Err("No DNS servers to apply.".into()); }
     let mut guard = GUARD.lock().map_err(|_| "DNS filter state unavailable")?;
     // Filters name the adapter, which is new for every connection.
-    *guard = Some(DnsGuard::new(TUNNEL)?);
+    *guard = Some(TunnelGuard::new(TUNNEL)?);
     net::set_dns(TUNNEL, servers).inspect_err(|_| *guard = None)
 }
 
