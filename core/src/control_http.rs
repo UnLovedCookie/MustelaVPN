@@ -207,40 +207,64 @@ async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> 
 }
 
 async fn direct_connect_port(host: &str, port: u16, guarded: bool) -> Result<TcpStream, String> {
-    // Use HTTPS bootstrap when system DNS is blocked or WARP is being enrolled.
-    if !guarded && host != WARP_HOST {
-        let stream = TcpStream::connect((host, port)).await.map_err(|error| error.to_string())?;
-        // Linux switches an open connection's congestion control too.
-        crate::sys::use_bbr(socket2::SockRef::from(&stream));
-        return Ok(stream);
-    }
-    const RESOLVER: &str = "cloudflare-dns.com";
-    let query = Request::get(format!("/dns-query?name={host}&type=A"))
-        .header(header::HOST, RESOLVER).header(header::CONNECTION, "close")
-        .header(header::ACCEPT, "application/dns-json")
-        .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-    let stream = connect_ipv4(std::net::Ipv4Addr::new(1, 1, 1, 1), 443, guarded).await
-        .map_err(|error| format!("Could not reach the setup resolver: {error}"))?;
-    let response = send(stream, RESOLVER, query, LIMIT).await?;
-    if response.status != 200 {
-        return Err(format!("Setup resolver returned HTTP {}.", response.status));
-    }
-    let data = crate::json::parse(&response.body)?;
-    if !matches!(data.get("Status"), Some(crate::json::Json::Number(code)) if *code == 0.0) {
-        return Err("Setup resolver could not resolve the API host.".into());
-    }
-    let addresses = data.get("Answer").and_then(crate::json::Json::array).unwrap_or_default();
-    for answer in addresses {
-        if !matches!(answer.get("type"), Some(crate::json::Json::Number(kind)) if *kind == 1.0) { continue; }
-        let Some(address) = answer.get("data").and_then(crate::json::Json::text)
-            .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
-        if address.is_private() || address.is_loopback() || address.is_link_local() ||
-            address.is_unspecified() || address.is_multicast() || address.is_broadcast() { continue; }
-        if let Ok(Ok(stream)) = tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, port, guarded)).await {
-            return Ok(stream);
+    let mut last = match lookup(host, guarded).await {
+        Ok(addresses) => {
+            let mut last = String::from("it has no public address");
+            for address in addresses {
+                match tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, port, guarded)).await {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(error)) => last = error.to_string(),
+                    Err(_) => last = "timed out".into(),
+                }
+            }
+            last
+        }
+        Err(error) => error,
+    };
+    // A network can block both resolvers. The kill switch blocks system DNS.
+    if !guarded {
+        match TcpStream::connect((host, port)).await {
+            Ok(stream) => {
+                // Linux switches an open connection's congestion control too.
+                crate::sys::use_bbr(socket2::SockRef::from(&stream));
+                return Ok(stream);
+            }
+            Err(error) => last = error.to_string(),
         }
     }
-    Err("Could not connect to any address returned by the setup resolver.".into())
+    Err(last)
+}
+
+/// DNS over HTTPS resolvers with a JSON API, asked in this order.
+const RESOLVERS: [(std::net::Ipv4Addr, &str, &str); 2] = [
+    (std::net::Ipv4Addr::new(1, 1, 1, 1), "cloudflare-dns.com", "/dns-query"),
+    (std::net::Ipv4Addr::new(8, 8, 8, 8), "dns.google", "/resolve"),
+];
+/// How long a resolver gets before the next one is asked.
+const RESOLVER_WAIT: Duration = Duration::from_millis(1500);
+
+/// The public IPv4 addresses of `host`, asked directly over HTTPS: censoring
+/// networks forge answers to plain DNS, and the kill switch blocks it.
+async fn lookup(host: &str, guarded: bool) -> Result<Vec<std::net::Ipv4Addr>, String> {
+    let mut last = String::new();
+    for (address, resolver, path) in RESOLVERS {
+        let answer = tokio::time::timeout(RESOLVER_WAIT, async {
+            let query = Request::get(format!("{path}?name={host}&type=A"))
+                .header(header::HOST, resolver).header(header::CONNECTION, "close")
+                .header(header::ACCEPT, "application/dns-json")
+                .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
+            let stream = connect_ipv4(address, 443, guarded).await.map_err(|error| error.to_string())?;
+            let reply = send(stream, resolver, query, LIMIT).await?;
+            if reply.status != 200 { return Err(format!("HTTP {}", reply.status)); }
+            answers(&reply.body)
+        }).await.unwrap_or_else(|_| Err("timed out".into()));
+        match answer {
+            Ok(addresses) if !addresses.is_empty() => return Ok(addresses),
+            Ok(_) => last = format!("{resolver} found no address for it"),
+            Err(error) => last = format!("the setup resolver {resolver} failed: {error}"),
+        }
+    }
+    Err(last)
 }
 
 /// GitHub blocks Tor exit relays, so update checks and release downloads
@@ -404,7 +428,8 @@ where
             send(stream).await
         }).map_err(|error| {
             if use_tor && error != crate::attempt::CANCELLED {
-                format!("Tor setup for {host}: {error}")
+                format!("Tor setup for {host}: {error}. This network may block Tor; \
+                    the Tor setting can be turned off, and {host} then sees your address.")
             } else { error }
         })
     })
