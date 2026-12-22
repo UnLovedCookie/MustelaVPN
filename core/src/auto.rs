@@ -170,7 +170,7 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
     let start = Instant::now();
     let mut offers = {
         let _one = COMPARING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        collect(&eligible, region, probe)
+        collect(&eligible, region, probe)?
     };
     crate::timing("Automatic provider comparison", start);
     // OpenVPN cannot run in process, so Riseup is speed-tested last through a real
@@ -182,12 +182,15 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
             offers.retain(|offer| !(offer.provider == "riseup" && offer.protocol == "tcp"));
         }
         let riseup_start = Instant::now();
-        if let Some(offer) = offers.iter_mut().filter(|offer| offer.provider == "riseup" && offer.measured).min_by_key(|offer| offer.protocol != "udp") {
+        let beat = beatable(&offers);
+        if let Some(offer) = offers.iter_mut().filter(|offer| offer.provider == "riseup" && offer.measured && base(offer) < beat)
+            .min_by_key(|offer| offer.protocol != "udp") {
             offer.mbps = tunnel_speed(&offer.region, offer.protocol);
             if let Some(mbps) = offer.mbps { offer.detail.push_str(&format!(", {mbps:.0} Mbit/s")); }
         }
         crate::timing("Automatic Riseup tunnel speed", riseup_start);
     }
+    crate::attempt::check()?;
     settle(&mut offers);
     let choice = match choose(&offers) {
         Some(choice) => choice.clone(),
@@ -220,6 +223,16 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
     ]))
 }
 
+/// An offer's cost before its speed counts: the least it can end up costing.
+fn base(offer: &Offer) -> f64 { offer.cost.map_or(f64::INFINITY, |cost| cost * overhead(offer.protocol)) }
+
+/// The most the best tunnel tested in process can end up costing. A Riseup server whose base
+/// cost is above this loses at any speed, so its test (seconds, in a real tunnel) is skipped.
+fn beatable(offers: &[Offer]) -> f64 {
+    offers.iter().filter(|offer| offer.provider != "riseup" && offer.measured && !offer.needs_udp)
+        .map(|offer| base(offer) * MAX_SLOW).fold(f64::INFINITY, f64::min)
+}
+
 /// Applies what is known once every offer is in: WireGuard counts as measured
 /// only if some UDP probe answered (and not at all if UDP probes were sent and
 /// none answered), and every cost takes the protocol's overhead and how far its
@@ -240,7 +253,7 @@ fn settle(offers: &mut [Offer]) {
             offer.measured = false;
             if udp_silent { offer.detail.push_str(", UDP did not answer"); }
         }
-        offer.cost = offer.cost.map(|cost| cost * overhead(offer.protocol) * slow);
+        offer.cost = offer.cost.map(|_| base(offer) * slow);
     }
 }
 
@@ -263,7 +276,7 @@ fn choose(offers: &[Offer]) -> Option<&Offer> {
 
 /// Asks every provider with an eligible protocol for its offers at once, and
 /// keeps the answers that come within `WAIT`.
-fn collect(eligible: &[(&'static str, &'static str)], region: &str, probe: bool) -> Vec<Offer> {
+fn collect(eligible: &[(&'static str, &'static str)], region: &str, probe: bool) -> Result<Vec<Offer>, String> {
     let (sender, receiver) = mpsc::channel();
     let providers: Vec<&'static str> = PROVIDERS.iter().copied().filter(|p| eligible.iter().any(|(e, _)| e == p)).collect();
     for &provider in &providers {
@@ -280,19 +293,24 @@ fn collect(eligible: &[(&'static str, &'static str)], region: &str, probe: bool)
     drop(sender);
     let mut deadline = Instant::now() + WAIT;
     let mut offers: Vec<Offer> = Vec::new();
-    for _ in &providers {
+    let mut waiting = providers.len();
+    while waiting > 0 {
+        crate::attempt::check()?;
         let Some(left) = deadline.checked_duration_since(Instant::now()) else { break };
-        match receiver.recv_timeout(left) {
+        // Short waits, so a cancelled connect stops at once.
+        match receiver.recv_timeout(left.min(Duration::from_millis(50))) {
             Ok(list) => {
                 if list.iter().any(|offer| offer.measured) && !offers.iter().any(|known| known.measured) {
                     deadline = deadline.min(Instant::now() + GRACE);
                 }
                 offers.extend(list);
+                waiting -= 1;
             }
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    offers
+    Ok(offers)
 }
 
 /// How long to wait for a UDP answer from a server whose TCP round trip is
@@ -567,6 +585,21 @@ mod tests {
         let mut offers = vec![burst("proton", Some(100.0)), burst("warp", None)];
         settle(&mut offers);
         assert!((offers[0].cost.unwrap() - 20.0).abs() < 1e-9 && (offers[1].cost.unwrap() - 40.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn riseup_is_tested_only_when_some_speed_could_make_it_win() {
+        let warp = Offer { mbps: Some(50.0), ..offer("warp", "wireguard", Some(15.0), true) };
+        for (cost, tested) in [(40.0, true), (50.0, false)] {
+            let riseup = Offer { mbps: Some(1000.0), ..offer("riseup", "udp", Some(cost), true) };
+            let mut offers = vec![warp.clone(), riseup];
+            assert_eq!(base(&offers[1]) < beatable(&offers), tested);
+            // Even far faster, the skipped one would have lost.
+            settle(&mut offers);
+            assert_eq!(choose(&offers).unwrap().provider == "riseup", tested);
+        }
+        // Nothing else timed: always tested.
+        assert!(beatable(&[offer("warp", "wireguard", Some(15.0), false)]).is_infinite());
     }
 
     #[test]

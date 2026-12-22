@@ -15,13 +15,11 @@ use std::{net::SocketAddr, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, t
 
 /// How long the endpoints get to answer.
 const BUDGET: Duration = Duration::from_millis(900);
-/// The speed burst: how long it counts, and how long setup and the burst may take.
-const BURST: Duration = Duration::from_millis(400);
-const SPEED_BUDGET: Duration = Duration::from_millis(2500);
 /// How long each further endpoint waits for the ones before it.
 const STAGGER: Duration = Duration::from_millis(300);
 /// How long an unanswered initiation waits before another is sent.
 const RESEND: Duration = Duration::from_millis(500);
+/// How long a tunnel's download may take with its wait for the others' (see `crate::tunnel_speed`).
 const WAIT_FOR_BURSTS: Duration = Duration::from_secs(8);
 /// Proton's tunnels, over UDP or inside TLS, get a little longer to answer.
 const PROFILE_BUDGET: Duration = Duration::from_millis(1000);
@@ -100,7 +98,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                             let lookup = server.lock().ok().and_then(|mut lookup| lookup.take());
                             tokio::task::spawn_blocking(move || {
                                 let servers = lookup?.join().ok()?;
-                                crate::tunnel_speed::download(link, local, &servers, BURST, SPEED_BUDGET)
+                                crate::tunnel_speed::download(link, local, &servers)
                             }).await.ok().flatten()
                         }
                         _ => None,
