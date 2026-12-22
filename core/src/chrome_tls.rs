@@ -459,8 +459,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AppTls<S> {
         Poll::Ready(Ok(()))
     }
 
+    /// Send all of `out`. The flush matters: a Tor stream keeps a small write
+    /// back until then, so a handshake without it waits for ever.
     async fn flush_all(&mut self) -> io::Result<()> {
         self.tcp.write_all(&self.out[self.sent..]).await?;
+        self.tcp.flush().await?;
         self.out.clear();
         self.sent = 0;
         Ok(())
@@ -490,7 +493,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for AppTls<S> {
             let error = unsafe { ssl::SSL_get_error(this.ssl, read) };
             // Reading can produce records to send (alerts, key updates).
             this.drain();
-            if let Poll::Ready(Err(error)) = this.poll_send(cx) { return Poll::Ready(Err(error)); }
+            if !this.out.is_empty() {
+                if let Poll::Ready(Err(error)) = Pin::new(&mut *this).poll_flush(cx) { return Poll::Ready(Err(error)); }
+            }
             if error == ssl::SSL_ERROR_ZERO_RETURN as c_int { this.eof = true; return Poll::Ready(Ok(())); }
             if error != ssl::SSL_ERROR_WANT_READ as c_int {
                 return Poll::Ready(Err(failed(this.profile, &format!("read failed ({})", last_error()))));
@@ -735,7 +740,10 @@ mod tests {
                     }
                 }
             });
-            let mut tls = connect_verified(Profile::Curl, TcpStream::connect(address).await.unwrap(), "localhost", trusting.clone()).await.unwrap();
+            // Like a Tor stream, this one keeps small writes back until it is flushed.
+            let stream = tokio::io::BufStream::new(TcpStream::connect(address).await.unwrap());
+            let connecting = connect_verified(Profile::Curl, stream, "localhost", trusting.clone());
+            let mut tls = tokio::time::timeout(std::time::Duration::from_secs(5), connecting).await.expect("the handshake stalled").unwrap();
             assert_eq!(tls.alpn().as_deref(), Some(&b"h2"[..]));
             tls.write_all(b"hello").await.unwrap();
             tls.flush().await.unwrap();
