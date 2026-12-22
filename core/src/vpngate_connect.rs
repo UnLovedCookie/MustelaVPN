@@ -1,7 +1,7 @@
 //! VPN Gate on the desktop: connecting through the service's OpenVPN client,
 //! and the status of that connection. The list, its checks and the server
 //! choice are in vpngate.rs, which the Android app shares.
-use crate::vpngate::{candidates, parse_summary, remember_failure, servers, valid_region, Server, BUDGET, RESOURCE};
+use crate::vpngate::{answering, nearest, parse_summary, remember_failure, servers, to_try, valid_region, Server, ANSWERING, BUDGET, RESOURCE};
 use crate::{user, Runner, State};
 use std::net::SocketAddr;
 
@@ -9,14 +9,26 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
     entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Choose a VPN Gate region.".into()); }
     let _lock = user::lock()?;
-    let list = candidates(servers()?, region, protocol, crate::auto::fastest::can_probe(entry.is_some()));
-    if list.is_empty() { return Err("VPN Gate lists no servers in that region right now. Choose another region.".into()); }
     let mode = mode.unwrap_or("default");
-    let exits: Vec<SocketAddr> = list.iter().map(Server::endpoint).collect();
-    crate::layer::open(entry, "vpngate", &exits, guard)?;
+    let answered = if entry.is_none() {
+        parse_summary(&crate::control::read_service_data(&format!("{ANSWERING}{region} {protocol}"))?)
+    } else {
+        // Asked through the entry layer, which hides this computer from them.
+        let asked = nearest(servers()?, region, protocol)?;
+        let exits: Vec<SocketAddr> = asked.iter().map(Server::endpoint).collect();
+        crate::layer::open(entry, "vpngate", &exits, guard)?;
+        match answering(asked) {
+            Ok(answered) => answered,
+            Err(error) => {
+                crate::layer::close();
+                crate::kill_switch::after_disconnect()?;
+                return Err(error);
+            }
+        }
+    };
     let mut last = String::new();
     let started = std::time::Instant::now();
-    for server in list {
+    for server in to_try(answered) {
         if let Err(error) = crate::attempt::check() { crate::layer::close(); return Err(error); }
         if started.elapsed() >= BUDGET { break; }
         let attempt = crate::layer::firewall(entry, "vpngate", server.protocol(), &[server.endpoint()], guard)
@@ -40,7 +52,7 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
     }
     crate::layer::close();
     crate::kill_switch::after_disconnect()?;
-    Err(format!("No VPN Gate server in that region answered. Last error: {last}"))
+    Err(format!("Every VPN Gate server that answered refused or failed; they are often full, so try again. Last error: {last}"))
 }
 
 pub(crate) fn status() -> (State, String) {

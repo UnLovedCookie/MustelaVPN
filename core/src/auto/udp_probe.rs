@@ -8,12 +8,13 @@
 //! - OpenVPN over UDP (Riseup, VPN Gate): P_CONTROL_HARD_RESET_CLIENT_V2,
 //!   which a server without tls-auth or tls-crypt answers with
 //!   P_CONTROL_HARD_RESET_SERVER_V2. That opens no session: the server drops
-//!   it when no TLS follows.
+//!   it when no TLS follows. VPN Gate's TCP servers are asked the same way.
 //!
 //! WireGuard answers nothing without a key the server knows, so it cannot be
 //! timed this way; Automatic uses the QUIC answer from Cloudflare as the sign
 //! that UDP gets through this network (see `crate::auto`).
 use std::{
+    io::{Read, Write},
     net::{SocketAddr, UdpSocket},
     sync::Mutex,
     time::{Duration, Instant},
@@ -48,11 +49,28 @@ pub(crate) fn quic(target: SocketAddr, budget: Duration) -> Option<Duration> {
 /// The round trip to an OpenVPN server on UDP `target`, or None when nothing
 /// answered within `budget`.
 pub(crate) fn openvpn(target: SocketAddr, budget: Duration) -> Option<Duration> {
-    cached_or(Kind::OpenVpn, target, || {
-        let mut session = [0u8; 8];
-        crate::sys::random(&mut session).ok()?;
-        exchange(target, &openvpn_request(&session), budget, |reply| is_server_reset(reply, &session))
-    })
+    cached_or(Kind::OpenVpn, target, || openvpn_now(target, false, budget))
+}
+
+/// The round trip to an OpenVPN server on UDP or TCP `target`, asked afresh.
+/// Over TCP the time leaves out connecting, so the two compare.
+pub(crate) fn openvpn_now(target: SocketAddr, tcp: bool, budget: Duration) -> Option<Duration> {
+    let mut session = [0u8; 8];
+    crate::sys::random(&mut session).ok()?;
+    let request = openvpn_request(&session);
+    if !tcp { return exchange(target, &request, budget, |reply| is_server_reset(reply, &session)); }
+    let started = Instant::now();
+    let mut stream = super::fastest::connect(target, budget).ok()?;
+    let left = budget.checked_sub(started.elapsed()).filter(|left| !left.is_zero())?;
+    stream.set_read_timeout(Some(left)).ok()?;
+    let sent = Instant::now();
+    // Over TCP each OpenVPN packet follows its length.
+    stream.write_all(&[&(request.len() as u16).to_be_bytes()[..], &request].concat()).ok()?;
+    let mut length = [0u8; 2];
+    stream.read_exact(&mut length).ok()?;
+    let mut reply = vec![0u8; usize::from(u16::from_be_bytes(length)).min(1500)];
+    stream.read_exact(&mut reply).ok()?;
+    is_server_reset(&reply, &session).then(|| sent.elapsed())
 }
 
 fn quic_request(destination: &[u8], source: &[u8]) -> Vec<u8> {

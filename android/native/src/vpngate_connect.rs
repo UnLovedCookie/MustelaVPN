@@ -2,12 +2,15 @@
 //! the failure memory are the desktop's own code (core/src/vpngate.rs); this
 //! module only connects a listed server through OpenVPN 3 in the app, as
 //! core/src/vpngate_connect.rs does through the desktop's service.
-use crate::vpngate::{candidates, parse_summary, remember_failure, servers, service_profile, valid_region, BUDGET, RESOURCE, SERVER_WAIT};
 use crate::masque_entry::{self, Entry};
+use crate::vpngate::{answering, nearest, parse_summary, remember_failure, servers, service_profile, to_try, valid_region, ANSWER_WAIT, BUDGET, RESOURCE, SERVER_WAIT};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) use crate::openvpn::Connected;
+
+/// How long a connected server gets to show that it forwards traffic.
+const EGRESS_WAIT: Duration = Duration::from_secs(5);
 
 /// The OpenVPN 3 profile for a listed server: the desktop's checked
 /// directives (`body`), Android's tun builder and no IPv6. A `layered` session's
@@ -23,25 +26,37 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool, ent
     if !valid_region(region) || !matches!(protocol, "auto" | "udp" | "tcp") {
         return Err("Choose a VPN Gate region and protocol.".into());
     }
-    // Timing the servers would show them the address the entry layer hides.
-    let mut list = candidates(servers()?, region, protocol, crate::auto::fastest::can_probe(entry.is_some()));
-    // Inside MASQUE, UDP avoids TCP over TCP.
-    if entry.is_some() { list.sort_by_key(|server| server.tcp); }
-    if list.is_empty() { return Err("VPN Gate lists no servers in that region right now. Choose another region.".into()); }
+    let mut listed = nearest(servers()?, region, protocol)?;
+    let answered = if entry.is_some() {
+        // Asking them all at once would go straight from the phone and show them the address
+        // the entry layer hides, so each is asked through it in turn. UDP avoids TCP over TCP.
+        listed.sort_by_key(|server| server.tcp);
+        listed
+    } else { answering(listed)? };
     let started = Instant::now();
     let mut last = String::new();
-    for server in list {
+    for server in to_try(answered) {
         crate::attempt::check()?;
         if started.elapsed() >= BUDGET { break; }
         let attempt = service_profile(server.ip).and_then(|(endpoint, tcp, body)| {
-            let address = entry.map_or(Ok(endpoint.into()), |entry| entry.relay(endpoint, tcp))?;
+            let address = match entry {
+                Some(entry) => {
+                    let asked = entry.relay(endpoint, tcp)?;
+                    // A second try covers a lost packet.
+                    if !(0..2).any(|_| crate::auto::udp_probe::openvpn_now(asked, tcp, ANSWER_WAIT).is_some()) { return Err("did not answer".into()); }
+                    // A fresh relay for OpenVPN's own connection.
+                    entry.relay(endpoint, tcp)?
+                }
+                None => endpoint.into(),
+            };
             let mut session = crate::openvpn::start(&profile(&body, tcp, address, entry.is_some()), mode, guard, SERVER_WAIT)?;
             if entry.is_some() {
                 crate::openvpn::connected_through(server.ip);
                 session.server = Some(server.ip);
             }
-            // A volunteer server can finish the handshake and forward nothing.
-            if let Err(error) = crate::egress::trace_with_retry() {
+            // A volunteer server can finish the handshake and forward nothing. No long
+            // wait or retry, which took 13 to 18 s a server: the next one is ready.
+            if let Err(error) = crate::egress::trace_within(EGRESS_WAIT) {
                 crate::openvpn::stop();
                 return Err(format!("forwards no traffic ({error})"));
             }
@@ -59,7 +74,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool, ent
             }
         }
     }
-    Err(format!("No VPN Gate server in that region answered. Last error: {last}"))
+    Err(format!("Every VPN Gate server that answered refused or failed; they are often full, so try again. Last error: {last}"))
 }
 
 /// The connected server's country, from the list the app last read.
