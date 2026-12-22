@@ -51,8 +51,11 @@ fn output_interface(reply: &[u8]) -> Option<u32> {
 
 /// Whether traffic to `target` leaves through `interface`.
 pub(crate) fn routes_via(interface: &str, target: Ipv4Addr) -> bool {
-    let index = std::fs::read_to_string(format!("/sys/class/net/{interface}/ifindex")).ok().and_then(|index| index.trim().parse().ok());
-    index.is_some() && route_index(target).ok().flatten() == index
+    extern "C" { fn if_nametoindex(name: *const std::ffi::c_char) -> u32; }
+    let Ok(name) = std::ffi::CString::new(interface) else { return false };
+    // Zero when there is no such interface.
+    let index = unsafe { if_nametoindex(name.as_ptr()) };
+    index != 0 && route_index(target).ok().flatten() == Some(index)
 }
 
 /// Wakes when a link, an IPv4 address or an IPv4 route changes. Create it inside a Tokio runtime.
