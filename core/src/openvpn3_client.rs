@@ -73,6 +73,7 @@ unsafe extern "C" fn on_ready(context: *mut c_void, report: *const c_char) {
     }
     #[cfg(unix)]
     {
+        if let Err(error) = crate::openvpn::restore_dns() { eprintln!("OpenVPN 3: could not restore the tunnel's DNS: {error}"); }
         static FOLLOWING: std::sync::Once = std::sync::Once::new();
         let server = report.lines().find_map(|line| line.strip_prefix("remote ")?.parse::<std::net::Ipv4Addr>().ok());
         SERVER.store(server.map_or(0, u32::from), Ordering::Relaxed);

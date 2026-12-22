@@ -223,7 +223,8 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dn
         }
         // The dedicated tunnel link is ours. Clear its automatic DNS scope
         // before publishing the loopback forwarder as the sole catch-all.
-        if catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)? {
+        let ours = link_values(&checked(r, "resolvectl", &["dns"], 5)?, choice.device) == [dns::ADDRESS];
+        if catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)? && !ours {
             checked(r, "resolvectl", &["revert", choice.device], 5)?;
             if catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)? {
                 return Err("The tunnel's automatic DNS routing domain could not be cleared.".into());

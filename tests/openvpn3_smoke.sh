@@ -108,6 +108,12 @@ if [[ ${MUSTELA_REQUIRE_OVPN:-0} == 1 ]]; then
     ip netns exec mustela-smoke ping -w 4 -c 1 10.67.0.2
 fi
 stage=network-return
+# A stand-in resolvectl records what the client sets on the recreated link.
+mkdir "$work/bin"
+printf '#!/bin/sh\necho "$@" >> %s\n' "$work/resolvectl.log" > "$work/bin/resolvectl"
+chmod +x "$work/bin/resolvectl"
+mount --bind "$work/bin/resolvectl" "$(command -v resolvectl)"
+echo '00000000-0000-4000-8000-000000000000 default' > /run/mustela-openvpn-status
 # The link going down takes the server's host route with it. The client must notice the
 # network's return and reconnect, long before OpenVPN's own ping timeout.
 connections=$(grep -c 'CONNECTED' "$work/client.log")
@@ -122,6 +128,13 @@ done
 (( $(grep -c 'CONNECTED' "$work/client.log") > connections ))
 ip route get 203.0.113.1 | grep -F 'dev smoke-in'
 ip route get 198.51.100.1 | grep -F 'dev mustela0'
+stage=dns-return
+for _ in $(seq 1 20); do
+    if grep -q domain "$work/resolvectl.log" 2>/dev/null; then break; fi
+    sleep .1
+done
+grep -Fx 'dns mustela0 10.67.0.1' "$work/resolvectl.log"
+grep -Fx 'domain mustela0 ~.' "$work/resolvectl.log"
 stage=graceful-stop
 # Closing standard input asks the client to disconnect.
 kill "$feeder"

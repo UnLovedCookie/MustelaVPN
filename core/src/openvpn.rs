@@ -130,8 +130,18 @@ fn adopt_link(mode: &str, servers: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Sets up the link again after OpenVPN reconnected on a new one. Without this, lookups went to the
-/// local network's DNS server from then on.
+/// Gives a link that a reconnect just recreated its DNS settings back. The client process calls it
+/// at once, because until then lookups go to the local network's DNS server. The first connect
+/// has no `STATUS` yet, and `launch` sets that one up.
+#[cfg(unix)]
+pub(crate) fn restore_dns() -> Result<(), String> {
+    let (Some((_, mode)), Ok(servers)) = (active(), fs::read_to_string(crate::sys::path(READY))) else { return Ok(()); };
+    if mode == "default" { return provider_dns(&servers); }
+    checked(&System, "resolvectl", &["dns", DEVICE, dns::ADDRESS], 5)?;
+    checked(&System, "resolvectl", &["domain", DEVICE, "~."], 5).map(drop)
+}
+
+/// Adopts the new link after OpenVPN reconnected, so encrypted DNS is set up on it again too.
 #[cfg(unix)]
 fn follow_link() -> Result<(), String> {
     if crate::sys::netlink::link_index(DEVICE) == link() || !crate::tunnel_has_ipv4_route(DEVICE) { return Ok(()); }
