@@ -438,6 +438,7 @@ pub(crate) fn cancel() { crate::attempt::cancel(); }
 /// Set when Android reports no usable network at all, so the app shows the
 /// tunnel as reconnecting at once; OpenVPN itself only notices later.
 static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn offline() -> bool { OFFLINE.load(std::sync::atomic::Ordering::Acquire) }
 
 pub(crate) fn network_changed() {
     OFFLINE.store(false, std::sync::atomic::Ordering::Release);
@@ -493,7 +494,7 @@ pub(crate) fn status() -> String {
     let connecting = lock(&CONNECTING).clone();
     let active = lock(&ACTIVE);
     if let Some(active) = active.as_ref() {
-        let reconnecting = OFFLINE.load(std::sync::atomic::Ordering::Acquire)
+        let reconnecting = offline()
             || matches!(active.engine, Engine::OpenVpn) && crate::openvpn::reconnecting();
         fields.push(("state", quote(if reconnecting { "reconnecting" } else { "connected" })));
         fields.push(("provider", quote(&active.provider)));

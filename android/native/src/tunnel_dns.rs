@@ -43,8 +43,8 @@ pub(crate) struct Resolver {
     stopped: Arc<AtomicBool>,
 }
 
-/// Set when Automatic DNS should look at its resolver now rather than at the
-/// next check: dns.rs asks when a resolver starts refusing queries.
+/// Set when Automatic DNS should look at its resolver: dns.rs asks when it
+/// stops answering or starts refusing queries, and `stop` when it ends.
 static CHANGED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
 
 pub(crate) fn notify_change() {
@@ -94,7 +94,8 @@ impl Resolver {
         let _ = std::thread::Builder::new().name("mustela-dns-health".into()).spawn(move || {
             let mut compared: Option<Instant> = None;
             while !stopped.load(Ordering::Acquire) {
-                wait_for_change(Duration::from_secs(2));
+                // Failed queries wake this, so an idle phone does not. The limit is only a safety net.
+                wait_for_change(Duration::from_secs(600));
                 let Some(resolver) = resolver.upgrade() else { break };
                 if !resolver.forwarder.stalled() || compared.is_some_and(|time| time.elapsed() < crate::dns::RESELECT_INTERVAL) { continue; }
                 compared = Some(Instant::now());
@@ -187,6 +188,7 @@ impl Resolver {
     /// it waits a moment for them.
     pub(crate) fn stop(&self) {
         if self.stopped.swap(true, Ordering::AcqRel) { return; }
+        notify_change();
         if let Ok(mut sender) = self.sender.lock() { *sender = None; }
         self.forwarder.clear();
         self.tcp.clear();

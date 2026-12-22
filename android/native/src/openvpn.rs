@@ -273,7 +273,8 @@ pub extern "C" fn mustela_ovpn_event(name: *const c_char, info: *const c_char, e
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(20));
             let shared = state();
-            if shared.generation == generation && shared.phase == Phase::Connected && !shared.stopping {
+            // Without any network, its return resumes the session (`network_changed`).
+            if shared.generation == generation && shared.phase == Phase::Connected && !shared.stopping && !crate::controller::offline() {
                 drop(shared);
                 unsafe { native::mustela_ovpn_resume() };
             }
