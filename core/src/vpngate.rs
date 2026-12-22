@@ -11,7 +11,7 @@
 //! sees a short summary of each server and asks for one by address.
 use crate::user;
 use base64::Engine as _;
-use std::{fs, net::{Ipv4Addr, SocketAddr, SocketAddrV4}, time::Duration};
+use std::{fs, net::{Ipv4Addr, SocketAddr, SocketAddrV4}, time::{Duration, Instant}};
 
 /// The list is about 1 MB: each row carries a whole OpenVPN profile.
 pub(crate) const LIST_LIMIT: usize = 4 * 1024 * 1024;
@@ -186,8 +186,12 @@ fn refresh_list() -> Result<(), String> {
 
 /// The service's answer to `vpngate-servers`: one tab-separated line per server.
 pub(crate) fn service_summary() -> Result<String, String> {
-    Ok(service_list()?.iter().map(|(server, _)| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-        server.ip, server.port, server.protocol(), server.country, server.score, server.speed, server.country_name)).collect())
+    Ok(summary(&service_list()?.into_iter().map(|(server, _)| server).collect::<Vec<_>>()))
+}
+
+fn summary(servers: &[Server]) -> String {
+    servers.iter().map(|server| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        server.ip, server.port, server.protocol(), server.country, server.score, server.speed, server.country_name)).collect()
 }
 
 /// The endpoint, transport and profile body of a listed server, for the service.
@@ -246,20 +250,29 @@ pub(crate) fn regions() -> Result<String, String> {
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
-/// Most of VPN Gate's list is servers that are full, gone, or forward
-/// nothing: on the laptop three servers in a row failed in half the connects.
-/// So a connect tries up to this many, fastest first, until `BUDGET` is spent.
-const MAX_TRIES: usize = 8;
-pub(crate) const BUDGET: Duration = Duration::from_secs(40);
+/// How many answering servers one connect tries, until `BUDGET` is spent.
+/// Of 99 listed servers, 29 never answered and about half of the others
+/// refused at any one moment (AUTH_FAILED), so several refusals in a row are normal.
+pub(crate) const MAX_TRIES: usize = 12;
+pub(crate) const BUDGET: Duration = Duration::from_secs(60);
 /// How long one server gets to connect.
-pub(crate) const SERVER_WAIT: Duration = Duration::from_secs(12);
+pub(crate) const SERVER_WAIT: Duration = Duration::from_secs(10);
+/// Most servers asked at once, which an entry layer has to route one by one.
+const MAX_ASKED: usize = 48;
+/// How long servers get to answer: a far TCP server takes two round trips.
+const ANSWER_WAIT: Duration = Duration::from_millis(1500);
+/// How much longer to listen once `MAX_TRIES` servers have answered.
+const LAST_CALL: Duration = Duration::from_millis(200);
+/// The service request for `answering`, followed by a region and a protocol.
+/// The service asks, as it can open the kill switch for its own packets.
+pub(crate) const ANSWERING: &str = "vpngate-answering ";
 
 /// Servers that failed recently: encrypted DNS did not work through them
 /// (some block the encrypted resolvers), or they did not connect or forward
-/// traffic. Later connects, and Automatic, skip them for a while, so a retry
-/// does not spend another 10 s or more on the same dead server.
-static FAILED: std::sync::Mutex<Vec<(Ipv4Addr, std::time::Instant)>> = std::sync::Mutex::new(Vec::new());
-const RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+/// traffic. Later connects try them last for a while. Not for long: a server
+/// that refuses is often just full, and takes the next connection.
+static FAILED: std::sync::Mutex<Vec<(Ipv4Addr, Instant)>> = std::sync::Mutex::new(Vec::new());
+const RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
 /// Remembers that `ip` failed. Returns true when it was not already known to
 /// fail, so another server is worth trying.
@@ -267,7 +280,7 @@ pub(crate) fn remember_failure(ip: Ipv4Addr) -> bool {
     let Ok(mut failed) = FAILED.lock() else { return false; };
     failed.retain(|(_, when)| when.elapsed() < RETRY_AFTER);
     if failed.iter().any(|(known, _)| *known == ip) { return false; }
-    failed.push((ip, std::time::Instant::now()));
+    failed.push((ip, Instant::now()));
     true
 }
 
@@ -277,7 +290,7 @@ pub(crate) fn remember_failure(ip: Ipv4Addr) -> bool {
 pub(crate) fn record_dns_failure(uuid: &str) -> bool {
     let Some(ip) = crate::openvpn::connected_gateway(uuid) else { return false; };
     let first = remember_failure(ip);
-    if first { crate::diagnostic("WARN", &format!("Encrypted DNS failed on VPN Gate server {ip}; skipping it for 30 minutes.")); }
+    if first { crate::diagnostic("WARN", &format!("Encrypted DNS failed on VPN Gate server {ip}; trying it last for 10 minutes.")); }
     first
 }
 
@@ -285,34 +298,70 @@ fn recently_failed(ip: Ipv4Addr) -> bool {
     FAILED.lock().is_ok_and(|failed| failed.iter().any(|(known, when)| *known == ip && when.elapsed() < RETRY_AFTER))
 }
 
-/// Servers to try for a region and protocol (udp, tcp or auto), fastest
-/// first, leaving out servers where encrypted DNS recently failed unless no
-/// others are left. With `probe`, servers are timed with a TCP handshake (to
-/// their OpenVPN port over TCP, else to 443, where VPN Gate's SoftEther
-/// servers also listen); otherwise they are ordered by distance from this
-/// computer's time zone. A slow listed line speed counts against a server,
-/// and the list's own score breaks ties.
-pub(crate) fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> Vec<Server> {
-    let servers = working(list, region, protocol);
-    crate::auto::fastest::order(&timing_choices(&servers), probe).into_iter().take(MAX_TRIES).map(|(index, _)| servers[index].clone()).collect()
-}
-
-/// The servers matching a region and protocol, leaving out servers where
-/// encrypted DNS recently failed unless no others are left.
-fn working(list: Vec<Server>, region: &str, protocol: &str) -> Vec<Server> {
-    let matching: Vec<Server> = list.into_iter().filter(|server| (region == "auto" || server.country == region)
+/// The servers worth asking for a region and protocol (udp, tcp or auto),
+/// nearest first by this computer's time zone, a slow line counting as further.
+pub(crate) fn nearest(list: Vec<Server>, region: &str, protocol: &str) -> Result<Vec<Server>, String> {
+    let servers: Vec<Server> = list.into_iter().filter(|server| (region == "auto" || server.country == region)
         && (protocol == "auto" || server.protocol() == protocol)).collect();
-    let working: Vec<Server> = matching.iter().filter(|server| !recently_failed(server.ip)).cloned().collect();
-    if working.is_empty() { matching } else { working }
-}
-
-fn timing_choices(servers: &[Server]) -> Vec<crate::auto::fastest::Candidate> {
-    servers.iter().map(|server| crate::auto::fastest::Candidate {
-        probe: if server.tcp { server.endpoint() } else { SocketAddrV4::new(server.ip, 443).into() },
-        group: server.country.clone(),
+    if servers.is_empty() { return Err("VPN Gate lists no servers for that region and protocol right now. Choose another region.".into()); }
+    let choices: Vec<_> = servers.iter().map(|server| crate::auto::fastest::Candidate {
         place: crate::auto::fastest::country_place(&server.country),
         factor: speed_factor(server.speed),
-    }).collect()
+        ..crate::auto::fastest::Candidate::new(server.endpoint(), server.country.clone())
+    }).collect();
+    Ok(crate::auto::fastest::order(&choices, false).into_iter().take(MAX_ASKED).map(|(index, _)| servers[index].clone()).collect())
+}
+
+/// The servers that answer OpenVPN's opening packet now, fastest first. All
+/// are asked at once, so the many dead ones in the list cost nothing.
+pub(crate) fn answering(servers: Vec<Server>) -> Result<Vec<Server>, String> {
+    // A second round covers lost packets.
+    for _ in 0..2 {
+        crate::attempt::check()?;
+        let answered = ask(&servers);
+        if !answered.is_empty() {
+            crate::diagnostic("INFO", &format!("{} of {} VPN Gate servers answered.", answered.len(), servers.len()));
+            return Ok(answered);
+        }
+    }
+    Err(format!("None of the {} VPN Gate servers for that region and protocol answered. Choose another region or protocol.", servers.len()))
+}
+
+fn ask(servers: &[Server]) -> Vec<Server> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    for (index, server) in servers.iter().enumerate() {
+        let (sender, endpoint, tcp) = (sender.clone(), server.endpoint(), server.tcp);
+        // Detached: each ends by itself within `ANSWER_WAIT`.
+        let spawned = std::thread::Builder::new().name("mustela-probe".into()).spawn(move || {
+            let _ = sender.send((index, crate::auto::udp_probe::openvpn_now(endpoint, tcp, ANSWER_WAIT)));
+        });
+        if spawned.is_err() { break; }
+    }
+    drop(sender);
+    let mut deadline = Instant::now() + ANSWER_WAIT;
+    let mut answered = Vec::new();
+    while let Ok((index, time)) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        let Some(time) = time else { continue };
+        answered.push((time.mul_f64(speed_factor(servers[index].speed)), index));
+        if answered.len() == MAX_TRIES { deadline = deadline.min(Instant::now() + LAST_CALL); }
+    }
+    answered.sort_unstable();
+    answered.into_iter().map(|(_, index)| servers[index].clone()).collect()
+}
+
+/// The service's answer to `ANSWERING`, in the form of `service_summary`.
+pub(crate) fn service_answering(args: &str) -> Result<String, String> {
+    let (region, protocol) = args.split_once(' ').filter(|(region, protocol)| valid_region(region) && matches!(*protocol, "auto" | "udp" | "tcp"))
+        .ok_or("Invalid VPN Gate request.")?;
+    let list = service_list()?.into_iter().map(|(server, _)| server).collect();
+    Ok(summary(&answering(nearest(list, region, protocol)?)?))
+}
+
+/// The answering servers one connect tries, those that failed recently last.
+pub(crate) fn to_try(mut answered: Vec<Server>) -> Vec<Server> {
+    answered.sort_by_key(|server| recently_failed(server.ip));
+    answered.truncate(MAX_TRIES);
+    answered
 }
 
 /// 1.0 for a line of 50 Mbit/s or more, up to 1.5 for an unknown or very slow one.
@@ -374,17 +423,62 @@ mod tests {
             Server { ip: "219.100.37.1".parse().unwrap(), port: 1194, tcp: false, country: "jp".into(), country_name: "Japan".into(), score: 9, speed: 80_000_000 },
             Server { ip: "198.51.100.2".parse().unwrap(), port: 443, tcp: true, country: "kr".into(), country_name: "Korea Republic of".into(), score: 5, speed: 0 },
         ];
-        let text: String = servers.iter().map(|server| format!("{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            server.ip, server.port, server.protocol(), server.country, server.score, server.speed, server.country_name)).collect();
-        assert_eq!(parse_summary(&text), servers);
+        assert_eq!(parse_summary(&summary(&servers)), servers);
         // A service from before the speed column.
         let old = parse_summary("219.100.37.1\t1194\tudp\tjp\t9\tJapan\n");
         assert_eq!((old[0].speed, old[0].country_name.as_str()), (0, "Japan"));
-        assert_eq!(candidates(servers.clone(), "kr", "auto", false), vec![servers[1].clone()]);
-        assert_eq!(candidates(servers.clone(), "auto", "auto", false).len(), 2);
-        assert_eq!(candidates(servers.clone(), "auto", "udp", false), vec![servers[0].clone()]);
+        assert_eq!(nearest(servers.clone(), "kr", "auto").unwrap(), vec![servers[1].clone()]);
+        assert_eq!(nearest(servers.clone(), "auto", "auto").unwrap().len(), 2);
+        assert_eq!(nearest(servers.clone(), "auto", "udp").unwrap(), vec![servers[0].clone()]);
+        assert!(nearest(servers.clone(), "us", "auto").is_err());
         assert!(speed_factor(80_000_000) < speed_factor(10_000_000) && speed_factor(0) == 1.5);
         assert!(valid_region("jp") && valid_region("auto"));
         assert!(!valid_region("JP") && !valid_region("--config") && !valid_region("j"));
+    }
+
+    /// A local OpenVPN server that answers one opening packet over TCP or UDP.
+    fn local(tcp: bool) -> Server {
+        use std::io::{Read, Write};
+        const RESET: [u8; 14] = [8 << 3, 9, 9, 9, 9, 9, 9, 9, 9, 0, 0, 0, 0, 0];
+        let port = if tcp {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 16];
+                stream.read_exact(&mut request).unwrap();
+                assert_eq!(request[..3], [0, 14, 7 << 3]);
+                stream.write_all(&[&[0, 14], &RESET[..]].concat()).unwrap();
+            });
+            port
+        } else {
+            let socket = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = socket.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (_, peer) = socket.recv_from(&mut [0u8; 64]).unwrap();
+                socket.send_to(&RESET, peer).unwrap();
+            });
+            port
+        };
+        Server { ip: Ipv4Addr::LOCALHOST, port, tcp, country: "jp".into(), country_name: "Japan".into(), score: 1, speed: 80_000_000 }
+    }
+
+    #[test]
+    fn only_servers_that_answer_openvpn_are_tried() {
+        // Open, but not an OpenVPN server: it accepts and says nothing.
+        let mute = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let silent = Server { port: mute.local_addr().unwrap().port(), ..local(true) };
+        let (udp, tcp) = (local(false), local(true));
+        let answered = answering(vec![silent.clone(), udp.clone(), tcp.clone()]).unwrap();
+        assert!(answered.len() == 2 && answered.contains(&udp) && answered.contains(&tcp), "{answered:?}");
+        assert!(answering(vec![silent]).is_err());
+    }
+
+    #[test]
+    fn servers_that_failed_recently_are_tried_last() {
+        let server = |ip: &str| Server { ip: ip.parse().unwrap(), port: 443, tcp: true, country: "jp".into(), country_name: "Japan".into(), score: 1, speed: 0 };
+        let (failed, good) = (server("198.51.100.77"), server("198.51.100.78"));
+        assert!(remember_failure(failed.ip) && !remember_failure(failed.ip));
+        assert_eq!(to_try(vec![failed.clone(), good.clone()]), [good, failed]);
     }
 }

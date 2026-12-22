@@ -14,8 +14,11 @@ const HOST: &str = "www.cloudflare.com";
 const ADDRESSES: [Ipv4Addr; 2] = crate::wireguard_profile::TRACE_ADDRESSES;
 
 /// Cloudflare's trace page, fetched through the tunnel.
-pub(crate) fn trace() -> Result<String, String> {
-    crate::control_http::wait(Duration::from_secs(8), async {
+pub(crate) fn trace() -> Result<String, String> { trace_within(Duration::from_secs(8)) }
+
+/// `trace` with its own time limit, for a caller that has other servers to try.
+pub(crate) fn trace_within(limit: Duration) -> Result<String, String> {
+    crate::control_http::wait(limit, async {
         let mut last = String::from("No route through the tunnel.");
         for address in ADDRESSES {
             let stream = match tokio::time::timeout(Duration::from_secs(3),

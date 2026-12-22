@@ -160,8 +160,8 @@ pub(crate) fn measure(targets: &[SocketAddr], budget: Duration, spread: f64, kno
         // ends by itself within the budget.
         let spawned = std::thread::Builder::new().name("mustela-probe".into()).spawn(move || {
             let began = Instant::now();
-            let answered = match handshake(target, budget) {
-                Ok(()) => true,
+            let answered = match connect(target, budget) {
+                Ok(_) => true,
                 Err(error) => error.kind() == std::io::ErrorKind::ConnectionRefused,
             };
             let _ = sender.send((index, answered.then(|| began.elapsed())));
@@ -189,12 +189,13 @@ pub(crate) fn measure(targets: &[SocketAddr], budget: Duration, spread: f64, kno
     results
 }
 
-/// One TCP handshake to `target`, from a socket that reaches it directly
+/// A TCP connection to `target`, from a socket that reaches it directly
 /// (on Android, outside the app's own VPN: sys::probe_socket).
-fn handshake(target: SocketAddr, budget: Duration) -> std::io::Result<()> {
+pub(crate) fn connect(target: SocketAddr, budget: Duration) -> std::io::Result<std::net::TcpStream> {
     let socket = socket2::Socket::new(socket2::Domain::for_address(target), socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
     crate::sys::probe_socket(socket2::SockRef::from(&socket))?;
-    socket.connect_timeout(&target.into(), budget)
+    socket.connect_timeout(&target.into(), budget)?;
+    Ok(socket.into())
 }
 
 /// Forgets measured round trips, which belong to the network they were
