@@ -258,6 +258,8 @@ jobs:
             ${{ github.workspace }}\vcpkg-cache
             C:\vcpkg\installed
           key: vcpkg-x64-windows-static-md-asio-jsoncpp-tap-windows6-v3
+      - name: Try the tunnel guard on the real firewall
+        run: cargo test -p mustela-core --lib other_apps_stay_in_the_tunnel -- --ignored --nocapture
       - name: Install OpenVPN 3 dependencies
         shell: pwsh
         env:

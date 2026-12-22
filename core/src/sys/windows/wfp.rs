@@ -10,15 +10,16 @@
 //! Filters are not persistent: after a reboot the service re-applies the
 //! saved kill switch state when it starts.
 use super::net::{luid, wide};
-use std::net::{IpAddr, SocketAddr};
+use ipnetwork::IpNetwork;
+use std::net::SocketAddr;
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 
 const PROVIDER: GUID = GUID::from_u128(0x6f1e1a4e_5b0c_4c2e_9a51_52757374564e);
 const SUBLAYER: GUID = GUID::from_u128(0x6f1e1a4f_5b0c_4c2e_9a51_52757374564e);
-/// Filters that keep DNS inside the tunnel, separate from the kill switch.
-const DNS: Scope = Scope { provider: GUID::from_u128(0x6f1e1a50_5b0c_4c2e_9a51_52757374564e),
+/// Filters that keep traffic inside the tunnel, separate from the kill switch.
+const TUNNEL: Scope = Scope { provider: GUID::from_u128(0x6f1e1a50_5b0c_4c2e_9a51_52757374564e),
     sublayer: GUID::from_u128(0x6f1e1a51_5b0c_4c2e_9a51_52757374564e) };
 const KILL_SWITCH: Scope = Scope { provider: PROVIDER, sublayer: SUBLAYER };
 #[derive(Clone, Copy)]
@@ -66,11 +67,13 @@ impl AppId {
 impl Drop for AppId { fn drop(&mut self) { unsafe { FwpmFreeMemory0((&mut self.0 as *mut *mut FWP_BYTE_BLOB).cast()) }; } }
 
 /// One condition, with owned storage for values passed by pointer.
-enum Condition { Loopback, Interface(u64), Protocol(u8), RemotePort(u16), LocalPort(u16), Remote(IpAddr), App }
+enum Condition { Loopback, Interface(u64), Protocol(u8), RemotePort(u16), LocalPort(u16), Remote(IpNetwork), App }
 
 struct Rule { permit: bool, weight: u8, conditions: Vec<Condition> }
 
 fn permit(weight: u8, conditions: Vec<Condition>) -> Rule { Rule { permit: true, weight, conditions } }
+
+fn block(weight: u8, conditions: Vec<Condition>) -> Rule { Rule { permit: false, weight, conditions } }
 
 fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> Result<(), String> {
     let mut wide_values: Vec<Box<u64>> = Vec::new();
@@ -102,13 +105,13 @@ fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> 
                 value.r#type = FWP_UINT16; value.Anonymous.uint16 = *port;
                 (FWPM_CONDITION_IP_LOCAL_PORT, FWP_MATCH_EQUAL)
             }
-            Condition::Remote(IpAddr::V4(ip)) => {
-                v4.push(Box::new(FWP_V4_ADDR_AND_MASK { addr: u32::from(*ip), mask: u32::MAX }));
+            Condition::Remote(IpNetwork::V4(network)) => {
+                v4.push(Box::new(FWP_V4_ADDR_AND_MASK { addr: u32::from(network.ip()), mask: u32::from(network.mask()) }));
                 value.r#type = FWP_V4_ADDR_MASK; value.Anonymous.v4AddrMask = &mut **v4.last_mut().unwrap();
                 (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL)
             }
-            Condition::Remote(IpAddr::V6(ip)) => {
-                v6.push(Box::new(FWP_V6_ADDR_AND_MASK { addr: ip.octets(), prefixLength: 128 }));
+            Condition::Remote(IpNetwork::V6(network)) => {
+                v6.push(Box::new(FWP_V6_ADDR_AND_MASK { addr: network.ip().octets(), prefixLength: network.prefix() }));
                 value.r#type = FWP_V6_ADDR_MASK; value.Anonymous.v6AddrMask = &mut **v6.last_mut().unwrap();
                 (FWPM_CONDITION_IP_REMOTE_ADDRESS, FWP_MATCH_EQUAL)
             }
@@ -132,6 +135,21 @@ fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> 
     filter.filterCondition = if conditions.is_empty() { std::ptr::null_mut() } else { conditions.as_mut_ptr() };
     filter.action.r#type = if rule.permit { FWP_ACTION_PERMIT } else { FWP_ACTION_BLOCK };
     check(unsafe { FwpmFilterAdd0(engine.0, &filter, std::ptr::null_mut(), std::ptr::null_mut()) }, "Adding a firewall filter")
+}
+
+/// Adds every rule to the `layers` of its address family.
+fn add_all(engine: &Engine, scope: Scope, layers: &[(GUID, bool)], rules: &[Rule], app: &AppId) -> Result<(), String> {
+    for rule in rules {
+        for (layer, ipv6) in layers {
+            let family_matches = rule.conditions.iter().all(|condition| match condition {
+                Condition::Remote(network) => network.is_ipv6() == *ipv6,
+                Condition::Protocol(ICMPV6) => *ipv6,
+                _ => true,
+            });
+            if family_matches { add(engine, scope, *layer, rule, app)?; }
+        }
+    }
+    Ok(())
 }
 
 fn ensure_sublayer(engine: &Engine, scope: Scope) -> Result<(), String> {
@@ -188,17 +206,7 @@ fn replace(rules: &[Rule]) -> Result<(), String> {
         for id in owned(&engine)? {
             check(unsafe { FwpmFilterDeleteById0(engine.0, id) }, "Removing a kill switch filter")?;
         }
-        for rule in rules {
-            for (layer, ipv6) in LAYERS {
-                let family_matches = rule.conditions.iter().all(|condition| match condition {
-                    Condition::Remote(ip) => ip.is_ipv6() == ipv6,
-                    Condition::Protocol(ICMPV6) => ipv6,
-                    _ => true,
-                });
-                if family_matches { add(&engine, KILL_SWITCH, layer, rule, &app)?; }
-            }
-        }
-        Ok(())
+        add_all(&engine, KILL_SWITCH, &LAYERS, rules, &app)
     })();
     match result {
         Ok(()) => check(unsafe { FwpmTransactionCommit0(engine.0) }, "Applying the kill switch"),
@@ -206,9 +214,10 @@ fn replace(rules: &[Rule]) -> Result<(), String> {
     }
 }
 
+/// Blocks every connection but the loopback's and DHCP's.
 fn base_rules() -> Vec<Rule> {
     vec![
-        Rule { permit: false, weight: 0, conditions: Vec::new() },
+        block(0, Vec::new()),
         permit(15, vec![Condition::Loopback]),
         // DHCP and DHCPv6, so the physical network stays configured.
         permit(14, vec![Condition::Protocol(UDP), Condition::LocalPort(68), Condition::RemotePort(67)]),
@@ -245,7 +254,7 @@ pub(crate) fn block_except_tunnel(tunnels: &[&str], endpoints: &[Endpoint]) -> R
     }
     for endpoint in endpoints {
         // Every transport, OpenVPN's included, runs in the service process.
-        rules.push(permit(13, vec![Condition::App, Condition::Remote(endpoint.address.ip()),
+        rules.push(permit(13, vec![Condition::App, Condition::Remote(endpoint.address.ip().into()),
             Condition::Protocol(if endpoint.tcp { TCP } else { UDP }), Condition::RemotePort(endpoint.address.port())]));
     }
     replace(&rules)
@@ -254,29 +263,36 @@ pub(crate) fn block_except_tunnel(tunnels: &[&str], endpoints: &[Endpoint]) -> R
 /// Removes every Mustela VPN filter.
 pub(crate) fn clear() -> Result<(), String> { replace(&[]) }
 
-/// Blocks DNS queries that would leave outside the tunnel. Windows asks the
-/// resolvers of every adapter, so the tunnel's own must be the only reachable
-/// ones. The filters belong to a dynamic session: they disappear when this
-/// value is dropped or the service exits for any reason.
-pub(crate) struct DnsGuard(#[allow(dead_code)] Engine);
-// The engine handle is not tied to a thread.
-unsafe impl Send for DnsGuard {}
+/// Networks that stay reachable beside a tunnel: private, link-local, multicast and broadcast addresses.
+const LOCAL: [&str; 9] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4",
+    "255.255.255.255/32", "fc00::/7", "fe80::/10", "ff00::/8"];
 
-impl DnsGuard {
+/// Keeps other apps' connections in the tunnel while one is up, also with the
+/// kill switch off. A DHCP server can push routes more specific than the
+/// tunnel's (TunnelVision, CVE-2024-3661), and Windows asks the resolvers of
+/// every adapter, local ones included. Only the service, which carries the
+/// tunnel, and local addresses other than DNS servers are reached outside it.
+/// The filters belong to a dynamic session: they disappear when this value is
+/// dropped or the service exits for any reason.
+pub(crate) struct TunnelGuard(#[allow(dead_code)] Engine);
+// The engine handle is not tied to a thread.
+unsafe impl Send for TunnelGuard {}
+
+impl TunnelGuard {
     pub(crate) fn new(tunnel: &str) -> Result<Self, String> {
         let id = luid(tunnel).ok_or_else(|| format!("Tunnel adapter {tunnel} is missing."))?;
-        let rules = [
-            permit(15, vec![Condition::Loopback]),
+        let mut rules = base_rules();
+        rules.extend([
             permit(15, vec![Condition::Interface(unsafe { id.Value })]),
-            Rule { permit: false, weight: 0, conditions: vec![Condition::Protocol(UDP), Condition::RemotePort(53)] },
-            Rule { permit: false, weight: 0, conditions: vec![Condition::Protocol(TCP), Condition::RemotePort(53)] },
-        ];
+            block(14, vec![Condition::Protocol(UDP), Condition::RemotePort(53)]),
+            block(14, vec![Condition::Protocol(TCP), Condition::RemotePort(53)]),
+            permit(13, vec![Condition::App]),
+        ]);
+        rules.extend(LOCAL.map(|network| permit(13, vec![Condition::Remote(network.parse().expect("fixed network"))])));
         let engine = Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
         let app = AppId::current()?;
-        ensure_sublayer(&engine, DNS)?;
-        for rule in &rules {
-            for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] { add(&engine, DNS, layer, rule, &app)?; }
-        }
+        ensure_sublayer(&engine, TUNNEL)?;
+        add_all(&engine, TUNNEL, &LAYERS[..2], &rules, &app)?;
         Ok(Self(engine))
     }
 }
@@ -286,7 +302,7 @@ const IPV6: Scope = Scope { provider: GUID::from_u128(0x6f1e1a52_5b0c_4c2e_9a51_
     sublayer: GUID::from_u128(0x6f1e1a53_5b0c_4c2e_9a51_52757374564e) };
 
 /// Blocks every IPv6 connection except loopback, the Windows form of the
-/// Linux `mustela_ipv6` nftables table. Like `DnsGuard`, the filters belong
+/// Linux `mustela_ipv6` nftables table. Like `TunnelGuard`, the filters belong
 /// to a dynamic session and disappear with this value or the service.
 pub(crate) struct Ipv6Guard(#[allow(dead_code)] Engine);
 // The engine handle is not tied to a thread.
@@ -294,7 +310,7 @@ unsafe impl Send for Ipv6Guard {}
 
 impl Ipv6Guard {
     pub(crate) fn new() -> Result<Self, String> {
-        let rules = [permit(15, vec![Condition::Loopback]), Rule { permit: false, weight: 0, conditions: Vec::new() }];
+        let rules = [permit(15, vec![Condition::Loopback]), block(0, Vec::new())];
         let engine = Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
         let app = AppId::current()?;
         ensure_sublayer(&engine, IPV6)?;
@@ -302,5 +318,26 @@ impl Ipv6Guard {
             for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6] { add(&engine, IPV6, layer, rule, &app)?; }
         }
         Ok(Self(engine))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Changes the firewall for a few seconds, so run it as administrator, with Internet access.
+    #[test]
+    #[ignore]
+    fn other_apps_stay_in_the_tunnel() {
+        let other_app = || std::process::Command::new("curl.exe").args(["-s", "-o", "NUL", "-m", "5", "https://1.1.1.1/"])
+            .status().unwrap().success();
+        let service = || std::net::TcpStream::connect_timeout(&"1.1.1.1:443".parse().unwrap(), std::time::Duration::from_secs(5)).is_ok();
+        assert!(other_app() && service());
+        // Any adapter other than the one that carries traffic stands in for the tunnel.
+        let guard = TunnelGuard::new("Loopback Pseudo-Interface 1").unwrap();
+        assert!(!other_app(), "another app left the tunnel");
+        assert!(service(), "the service could not reach its server");
+        drop(guard);
+        assert!(other_app(), "the filters outlived the guard");
     }
 }
