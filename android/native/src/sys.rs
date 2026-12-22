@@ -76,6 +76,11 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _: bool) -
 #[cfg(target_os = "linux")]
 pub(crate) mod transport {
     pub(crate) fn path(_: std::net::Ipv4Addr) -> Option<(String, String)> { None }
+    pub(crate) struct Changes;
+    impl Changes {
+        pub(crate) fn watch() -> Self { Self }
+        pub(crate) async fn next(&self) { std::future::pending().await }
+    }
 }
 
 /// The plain UDP transport the shared Stealth factory falls back to.
