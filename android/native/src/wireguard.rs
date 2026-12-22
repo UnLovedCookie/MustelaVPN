@@ -157,6 +157,7 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
         if !crate::wireguard_profile::confirms_egress(provider, &trace) {
             return Err("Could not verify egress through the WireGuard tunnel.".into());
         }
+        if provider == Provider::Proton && !encrypted { crate::proton::check_dns(crate::sys::TUNNEL_DEVICE)?; }
         Ok(trace)
     }) {
         Ok(trace) => {

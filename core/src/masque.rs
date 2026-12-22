@@ -245,7 +245,6 @@ mod native {
     use crate::masque_session::{connect, Host, Session};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
 
     static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 

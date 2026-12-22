@@ -229,7 +229,7 @@ impl App {
             windscribe_retries: self.windscribe_retries,
         }) else {
             // One other Proton server for a DNS failure; the next connect may try again.
-            if provider == "proton" && message.contains("so your DNS lookups stay private") { self.proton_dns_retried = false; }
+            if provider == "proton" && mustela_core::fallback::dns_failed(message) { self.proton_dns_retried = false; }
             return false;
         };
         match step {
@@ -266,7 +266,7 @@ impl App {
                 if self.provider() != provider { return false; }
                 if dns {
                     self.proton_dns_retried = true;
-                    info("Encrypted DNS failed on this Proton server; trying another");
+                    info("DNS failed on this Proton server; trying another");
                 } else {
                     self.proton_retries += 1;
                     info(&format!("Proton server failed the connectivity check; trying another ({}/{})",

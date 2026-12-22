@@ -423,6 +423,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             }
         })?;
         crate::timing("WireGuard egress verification", verifying);
+        if provider == Provider::Proton && mode == "default" && layer.is_none() { crate::proton::check_dns(iface)?; }
         crate::attempt::check()?;
         #[cfg(unix)]
         if layer.is_some() { routes.remove_layer(&probe_only())?; }

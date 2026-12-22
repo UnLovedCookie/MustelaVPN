@@ -39,6 +39,11 @@ pub enum Next {
 pub const PROTON_RETRIES: u32 = 3;
 pub const WINDSCRIBE_RETRIES: u32 = 2;
 const DNS_PRIVATE: &str = "so your DNS lookups stay private";
+/// How `proton::check_dns` starts its error.
+pub(crate) const PROTON_DNS: &str = "This Proton server drops DNS lookups";
+
+/// Whether DNS, encrypted or Proton's own, is what failed.
+pub fn dns_failed(message: &str) -> bool { message.contains(DNS_PRIVATE) || message.contains(PROTON_DNS) }
 
 fn no_traffic(message: &str) -> bool { message.contains("egress") || message.contains("handshake") }
 
@@ -61,8 +66,8 @@ pub fn next(failure: &Failure) -> Option<Next> {
         if failure.automatic_provider && transport == "wireguard" && message.contains("handshake") { return None; }
         return Some(Next::ProtonAnotherServer { dns: false });
     }
-    // Encrypted DNS can fail on one Proton server and work on the next.
-    if provider == "proton" && message.contains(DNS_PRIVATE) {
+    // DNS can fail on one Proton server and work on the next.
+    if provider == "proton" && dns_failed(message) {
         return (!failure.proton_dns_retried).then_some(Next::ProtonAnotherServer { dns: true });
     }
     // A Windscribe server that does not answer: up to two others.
@@ -105,6 +110,7 @@ mod tests {
         let message = "Encrypted DNS failed. Mustela VPN disconnected so your DNS lookups stay private.";
         assert_eq!(next(&failure("proton", "wireguard", message)), Some(Next::ProtonAnotherServer { dns: true }));
         assert_eq!(next(&Failure { proton_dns_retried: true, ..failure("proton", "wireguard", message) }), None);
+        assert_eq!(next(&failure("proton", "stealth", PROTON_DNS)), Some(Next::ProtonAnotherServer { dns: true }));
     }
     #[test]
     fn windscribe_tries_two_other_servers() {
