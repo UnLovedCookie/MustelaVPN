@@ -67,7 +67,7 @@ pub(crate) fn servers() -> Vec<Target> {
 
 /// The speed test servers by the system resolver alone. The desktop uses this one: `servers`' setup
 /// resolver would link Tor into it, and the desktop's test never runs with a kill switch on.
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[allow(dead_code)]
 pub(crate) fn servers_by_system() -> Vec<Target> { resolve(system_lookup) }
 
 fn resolve(lookup: fn(&str) -> Option<Ipv4Addr>) -> Vec<Target> {
