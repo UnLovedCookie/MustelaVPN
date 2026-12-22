@@ -90,7 +90,7 @@ pub(crate) enum SetupRoute { Normal, Tor, Direct }
 fn idle_rules(open: Openings) -> String {
     let mut enrollment = String::new();
     if open.tor > 0 {
-        enrollment.push_str(&format!("meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK));
+        enrollment.push_str(&format!("meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::control_http::tor::RELAY_MARK));
     }
     if open.direct > 0 {
         enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} tcp dport 443 accept;", crate::control_http::SETUP_MARK));

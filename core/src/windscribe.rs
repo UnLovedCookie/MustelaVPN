@@ -527,7 +527,7 @@ fn servers_from(locations: &Json, servers: &Json, portmap: &Json) -> Vec<Server>
     // Datacenter id → (country, WireGuard key).
     let mut datacenters: Vec<(f64, String, String)> = Vec::new();
     for location in locations.get("locations").and_then(Json::array).unwrap_or_default() {
-        let country = crate::fastest::iso(text(location, "country_code"));
+        let country = crate::auto::fastest::iso(text(location, "country_code"));
         if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_lowercase()) { continue; }
         for dc in location.get("datacenters").and_then(Json::array).unwrap_or_default() {
             let (Some(id), key) = (number(dc, "id"), text(dc, "wg_pubkey")) else { continue };
@@ -593,10 +593,10 @@ fn candidates(list: &[Server], region: &str) -> Vec<Server> {
     servers
 }
 
-/// Each server as `crate::fastest` times it: a busy server counts for more.
-fn timing(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
-    servers.iter().map(|server| crate::fastest::Candidate {
-        probe: server.probe, group: server.country.clone(), place: crate::fastest::country_place(&server.country),
+/// Each server as `crate::auto::fastest` times it: a busy server counts for more.
+fn timing(servers: &[Server]) -> Vec<crate::auto::fastest::Candidate> {
+    servers.iter().map(|server| crate::auto::fastest::Candidate {
+        probe: server.probe, group: server.country.clone(), place: crate::auto::fastest::country_place(&server.country),
         factor: 1.0 + server.load / 200.0,
     }).collect()
 }
@@ -620,7 +620,7 @@ pub(crate) fn regions() -> Result<String, String> {
 /// server list is not in memory yet (it is then fetched in the background).
 pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     let (region, probe) = request.split_once(' ').ok_or("Invalid Windscribe comparison request.")?;
-    if !crate::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    if !crate::auto::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Windscribe comparison request.".into()) };
     let none = || Ok(object(&[("none", "true".into())]));
     let Ok(account) = signed_in() else { return none() };
@@ -632,12 +632,12 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
         return none();
     }
     let servers = candidates(&list, region);
-    let Some(best) = crate::fastest::best(&timing(&servers), probe) else { return none() };
+    let Some(best) = crate::auto::fastest::best(&timing(&servers), probe) else { return none() };
     let server = &servers[best.index];
     // The chosen server's tunnel is tried in process, with the profile a connect would make.
     let tunnel = if probe {
         let found = AUTH.lock().ok().and_then(|_lock| registered_profile(&account, server, false, false).ok())
-            .and_then(|config| crate::handshake_probe::profile(&config, false));
+            .and_then(|config| crate::auto::handshake_probe::profile(&config, false));
         found.map(|found| (found.handshake.as_secs_f64() * 1000.0, found.mbps))
     } else { None };
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
@@ -799,7 +799,7 @@ pub(crate) enum Enrollment { Profile(String), Rotation(String) }
 /// in `region` ("auto" for any). `another` skips the server handed out last.
 pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, reauthenticated: bool) -> Result<Enrollment, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
-    if !crate::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
+    if !crate::auto::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let account = load_account().ok_or("No Windscribe account is saved.")?;
     if account.session.is_empty() && !resume && !reauthenticated {
         return authenticate(&account.hash).map(Enrollment::Rotation);
@@ -832,7 +832,7 @@ pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, r
         return Err(if region == "auto" { "Windscribe has no server available right now.".into() }
             else { "Windscribe has no free server in that region. Choose another region.".into() });
     }
-    let ranked = crate::fastest::order(&timing(&servers), crate::fastest::can_probe(false));
+    let ranked = crate::auto::fastest::order(&timing(&servers), crate::auto::fastest::can_probe(false));
     let (index, time) = ranked.first().copied().ok_or(ERR)?;
     let server = servers.swap_remove(index);
     crate::diagnostic("INFO", &format!("Windscribe chose {} ({}, load {:.0}%{}).", server.host, server.country.to_ascii_uppercase(),

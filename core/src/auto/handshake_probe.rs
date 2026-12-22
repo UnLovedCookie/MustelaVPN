@@ -19,7 +19,7 @@ const BUDGET: Duration = Duration::from_millis(900);
 const STAGGER: Duration = Duration::from_millis(300);
 /// How long an unanswered initiation waits before another is sent.
 const RESEND: Duration = Duration::from_millis(500);
-/// How long a tunnel's download may take with its wait for the others' (see `crate::tunnel_speed`).
+/// How long a tunnel's download may take with its wait for the others' (see `crate::auto::tunnel_speed`).
 const WAIT_FOR_BURSTS: Duration = Duration::from_secs(8);
 /// Proton's tunnels, over UDP or inside TLS, get a little longer to answer.
 const PROFILE_BUDGET: Duration = Duration::from_millis(1000);
@@ -61,7 +61,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
     let local = key.addresses.iter().find_map(|network| match network.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None });
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok()?;
     // The server's address, looked up beside the handshakes.
-    let server = Arc::new(Mutex::new(speed.then(|| std::thread::spawn(crate::tunnel_speed::servers))));
+    let server = Arc::new(Mutex::new(speed.then(|| std::thread::spawn(crate::auto::tunnel_speed::servers))));
     let won = Arc::new(AtomicBool::new(false));
     let cancel = tokio_util::sync::CancellationToken::new();
     let found = runtime.block_on(async {
@@ -76,7 +76,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                     () = tokio::time::sleep(STAGGER * index as u32) => {}
                     () = cancel.cancelled() => return None,
                 }
-                let (link, deliver, collect) = crate::tunnel_speed::wire();
+                let (link, deliver, collect) = crate::auto::tunnel_speed::wire();
                 let device = start(private, public, preshared, endpoint, true, stealth, deliver, collect).await?;
                 let started = Instant::now();
                 let peer = PublicKey::from(public);
@@ -98,7 +98,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                             let lookup = server.lock().ok().and_then(|mut lookup| lookup.take());
                             tokio::task::spawn_blocking(move || {
                                 let servers = lookup?.join().ok()?;
-                                crate::tunnel_speed::download(link, local, &servers)
+                                crate::auto::tunnel_speed::download(link, local, &servers)
                             }).await.ok().flatten()
                         }
                         _ => None,
@@ -157,9 +157,9 @@ fn new_peer(public: PublicKey, endpoint: SocketAddr, preshared: Option<[u8; 32]>
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
-    deliver: crate::tunnel_speed::Deliver, collect: crate::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::stealth::Factory, crate::tunnel_speed::Deliver, crate::tunnel_speed::Collect)>> {
+    deliver: crate::auto::tunnel_speed::Deliver, collect: crate::auto::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::proton::stealth::Factory, crate::auto::tunnel_speed::Deliver, crate::auto::tunnel_speed::Collect)>> {
     let peer = new_peer(PublicKey::from(public), endpoint, preshared)?;
-    let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) } else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };
+    let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint) } else { crate::proton::stealth::Factory::Udp(crate::proton::stealth::Udp::default()) };
     let builder = build().with_udp(outer)
         .with_ip_pair(deliver, collect).with_private_key(StaticSecret::from(private)).with_peer(peer);
     // The service's own mark (which needs root) keeps the probe off the VPN's routes
@@ -184,7 +184,7 @@ mod tests {
     }
 
     async fn handshake(private: [u8; 32], public: [u8; 32], endpoint: SocketAddr) -> Option<Duration> {
-        let (_link, deliver, collect) = crate::tunnel_speed::wire();
+        let (_link, deliver, collect) = crate::auto::tunnel_speed::wire();
         let device = start(private, public, None, endpoint, false, false, deliver, collect).await?;
         let started = Instant::now();
         device.force_handshake(&PublicKey::from(public)).await.ok()?;
@@ -197,7 +197,7 @@ mod tests {
         let port = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         let (tun_tx, tun_rx, _udp) = new_udp_tun_channel(1, Ipv4Addr::UNSPECIFIED, Ipv6Addr::UNSPECIFIED, MtuWatcher::new(1280));
-        let _peer = runtime.block_on(build().with_udp(crate::stealth::Factory::Udp(crate::stealth::Udp::default()))
+        let _peer = runtime.block_on(build().with_udp(crate::proton::stealth::Factory::Udp(crate::proton::stealth::Udp::default()))
             .with_ip_pair(tun_tx, tun_rx).with_private_key(StaticSecret::from(server)).with_listen_port(port)
             .with_peer(Peer::new(PublicKey::from(client_public))).build()).unwrap();
         let there = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
@@ -229,7 +229,7 @@ mod leak {
         for round in 0..40 {
             let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
             runtime.block_on(async {
-                let (_link, deliver, collect) = crate::tunnel_speed::wire();
+                let (_link, deliver, collect) = crate::auto::tunnel_speed::wire();
                 let device = start(private, public, None, endpoint, false, false, deliver, collect).await.unwrap();
                 let _ = tokio::time::timeout(Duration::from_millis(30), device.force_handshake(&PublicKey::from(public))).await;
                 device.stop().await;

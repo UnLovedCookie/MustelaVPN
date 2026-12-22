@@ -61,7 +61,7 @@ fn parse_row(line: &str) -> Result<(Server, String), String> {
     let fields: Vec<&str> = head.splitn(13, ',').collect();
     if fields.len() < 12 { return Err("Incomplete VPN Gate server row".into()); }
     let ip: Ipv4Addr = fields[1].trim().parse().map_err(|_| "Invalid VPN Gate address")?;
-    if !crate::riseup_directory::public_ipv4(ip) { return Err("VPN Gate listed a non-public address".into()); }
+    if !crate::riseup_servers::directory::public_ipv4(ip) { return Err("VPN Gate listed a non-public address".into()); }
     let score = fields[2].trim().parse::<u64>().map_err(|_| "Invalid VPN Gate score")?;
     let speed = fields[4].trim().parse::<u64>().unwrap_or(0);
     let country_name = printable(fields[5], 48).ok_or("Invalid VPN Gate country")?.to_owned();
@@ -119,7 +119,7 @@ fn profile_body(profile: &str, listed: Ipv4Addr) -> Result<(u16, bool, String), 
     let inline = |tag: &str, labels: &[&str]| -> Result<Option<String>, String> {
         let Some((_, rest)) = profile.split_once(&format!("<{tag}>")) else { return Ok(None); };
         let (block, _) = rest.split_once(&format!("</{tag}>")).ok_or("Incomplete VPN Gate profile")?;
-        crate::riseup_directory::pem_blocks(block.as_bytes(), labels).map(Some)
+        crate::riseup_servers::directory::pem_blocks(block.as_bytes(), labels).map(Some)
     };
     let ca = inline("ca", &["CERTIFICATE"])?.ok_or("VPN Gate profile has no certificate authority")?;
     let cert = inline("cert", &["CERTIFICATE"])?;
@@ -292,7 +292,7 @@ fn recently_failed(ip: Ipv4Addr) -> bool {
 /// and the list's own score breaks ties.
 pub(crate) fn candidates(list: Vec<Server>, region: &str, protocol: &str, probe: bool) -> Vec<Server> {
     let servers = working(list, region, protocol);
-    crate::fastest::order(&timing_choices(&servers), probe).into_iter().take(MAX_TRIES).map(|(index, _)| servers[index].clone()).collect()
+    crate::auto::fastest::order(&timing_choices(&servers), probe).into_iter().take(MAX_TRIES).map(|(index, _)| servers[index].clone()).collect()
 }
 
 /// The servers matching a region and protocol, leaving out servers where
@@ -304,11 +304,11 @@ fn working(list: Vec<Server>, region: &str, protocol: &str) -> Vec<Server> {
     if working.is_empty() { matching } else { working }
 }
 
-fn timing_choices(servers: &[Server]) -> Vec<crate::fastest::Candidate> {
-    servers.iter().map(|server| crate::fastest::Candidate {
+fn timing_choices(servers: &[Server]) -> Vec<crate::auto::fastest::Candidate> {
+    servers.iter().map(|server| crate::auto::fastest::Candidate {
         probe: if server.tcp { server.endpoint() } else { SocketAddrV4::new(server.ip, 443).into() },
         group: server.country.clone(),
-        place: crate::fastest::country_place(&server.country),
+        place: crate::auto::fastest::country_place(&server.country),
         factor: speed_factor(server.speed),
     }).collect()
 }

@@ -242,7 +242,7 @@ fn write_status(mode:&str)->Result<(),String>{
 #[cfg(not(test))]
 mod native {
     use crate::connect_ip::{self, Identity};
-    use crate::masque_session::{connect, Host, Session};
+    use crate::connect_ip::session::{connect, Host, Session};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -311,25 +311,25 @@ mod native {
         }
     }
 
-    /// Opens the CONNECT-IP tunnel (masque_open.rs: HTTP/3 first, HTTP/2 on
+    /// Opens the CONNECT-IP tunnel (connect_ip/open.rs: HTTP/3 first, HTTP/2 on
     /// TCP 443 after a head start). Outside an entry layer the sockets are
     /// bound to the physical uplink, found again on each connect since a
     /// network change can move it. Inside Proton Stealth the layer carries
     /// only the HTTP/3 endpoint, so HTTP/2 is not tried.
     async fn open(identity: &Identity, inside: bool) -> Result<connect_ip::Tunnel, String> {
         let uplink = if inside { None } else { Some(crate::sys::transport::uplink(identity.endpoint)?) };
-        crate::masque_open::open(identity, !inside, &exempt(uplink)).await
+        crate::connect_ip::open::open(identity, !inside, &exempt(uplink)).await
     }
 
     /// Binds MASQUE's sockets to `uplink`, when there is one, so they reach
     /// WARP outside the tunnel.
-    fn exempt(uplink: Option<String>) -> impl Fn(socket2::SockRef<'_>, crate::masque_open::Transport) -> Result<(), String> + Sync {
+    fn exempt(uplink: Option<String>) -> impl Fn(socket2::SockRef<'_>, crate::connect_ip::open::Transport) -> Result<(), String> + Sync {
         move |socket, transport| {
             let Some(uplink) = uplink.as_deref() else { return Ok(()) };
             match transport {
-                crate::masque_open::Transport::Quic =>
+                crate::connect_ip::open::Transport::Quic =>
                     crate::sys::transport::bind_uplink(socket, uplink).map_err(|error| error.to_string()),
-                crate::masque_open::Transport::Tcp => {
+                crate::connect_ip::open::Transport::Tcp => {
                     #[cfg(unix)]
                     crate::sys::mark_socket(socket2::SockRef::from(&*socket), crate::gota::MARK.parse().expect("numeric mark"))
                         .map_err(|error| error.to_string())?;
@@ -363,7 +363,7 @@ mod native {
                 return format!("the network changed to {device} ({source})");
             }
             let exempt = exempt(Some(device.clone()));
-            match tunnel.migrate(|| crate::masque_open::quic_socket(&exempt)).await {
+            match tunnel.migrate(|| crate::connect_ip::open::quic_socket(&exempt)).await {
                 Ok(attempt) => {
                     eprintln!("Mustela VPN MASQUE: moved the tunnel to {device} ({source}) without reconnecting (attempt {attempt})");
                     // The new path may carry less; measure it again.

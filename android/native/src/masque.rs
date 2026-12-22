@@ -1,11 +1,11 @@
 //! Cloudflare WARP over MASQUE (CONNECT-IP), on the transport and tunnel loop
-//! the desktop uses (core/src/masque_open.rs and masque_session.rs).
+//! the desktop uses (core/src/connect_ip/open.rs and connect_ip/session.rs).
 //!
 //! The desktop feeds the tunnel from a tun device; here it is the VPN
 //! interface Android gave the app, and the transport's sockets are protected,
 //! so they reach WARP directly.
 use crate::connect_ip::{self, Identity, Tunnel};
-use crate::masque_session::{connect, Host};
+use crate::connect_ip::session::{connect, Host};
 use crate::tun::{Config, FdSink, Interface};
 use crate::tunnel_dns::Resolver;
 use std::io;
@@ -34,16 +34,16 @@ pub(crate) fn interface(encrypted: bool) -> Result<Config, String> {
 }
 
 pub(crate) struct Session {
-    tunnel: crate::masque_session::Session,
+    tunnel: crate::connect_ip::session::Session,
     network: Arc<Notify>,
     pub(crate) resolver: Option<Arc<Resolver>>,
     pub(crate) exit: (String, String),
 }
 
 /// Opens the tunnel with its sockets protected, so they reach WARP outside the VPN.
-async fn open() -> Result<Tunnel, String> { crate::masque_open::open(&Identity::load()?, true, &exempt).await }
+async fn open() -> Result<Tunnel, String> { crate::connect_ip::open::open(&Identity::load()?, true, &exempt).await }
 
-fn exempt(socket: socket2::SockRef<'_>, _: crate::masque_open::Transport) -> Result<(), String> {
+fn exempt(socket: socket2::SockRef<'_>, _: crate::connect_ip::open::Transport) -> Result<(), String> {
     crate::sys::protect(socket.as_raw_fd()).map_err(|error| error.to_string())
 }
 
@@ -70,7 +70,7 @@ impl Host for App {
         loop {
             self.network.notified().await;
             if matches!(tunnel, Tunnel::Http2(_)) { return "the network changed".into(); }
-            match tunnel.migrate(|| crate::masque_open::quic_socket(&exempt)).await {
+            match tunnel.migrate(|| crate::connect_ip::open::quic_socket(&exempt)).await {
                 Ok(attempt) => crate::log::info(&format!("MASQUE moved to the new network without reconnecting (attempt {attempt}).")),
                 Err(error) => return format!("could not move to the new network: {error}"),
             }
@@ -120,7 +120,7 @@ pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String
     let fd = { let _context = runtime.enter(); unsafe { AsyncFd::register(fd) }.map_err(|e| e.to_string())? };
     let network = Arc::new(Notify::new());
     let app = App { fd, resolver: resolver.clone(), network: network.clone() };
-    let tunnel = crate::masque_session::Session::start(runtime, tunnel, app);
+    let tunnel = crate::connect_ip::session::Session::start(runtime, tunnel, app);
     let mut session = Session { tunnel, network, resolver, exit: Default::default() };
     let verified = crate::egress::trace_with_retry()
         .and_then(|trace| if crate::wireguard_profile::confirms_egress(crate::wireguard_profile::Provider::Warp, &trace) { Ok(trace) }

@@ -65,7 +65,7 @@ pub(crate) struct Resolver {
     https_host: &'static str,
     https_path: &'static str,
     quic_host: Option<&'static str>,
-    dnscrypt: Option<crate::dnscrypt::Provider>,
+    dnscrypt: Option<crate::dns::dnscrypt::Provider>,
     addresses: [&'static str; 4],
 }
 
@@ -82,7 +82,7 @@ impl Resolver {
 
     /// The resolver also answers DNSCrypt on `port` of the same addresses.
     const fn dnscrypt(mut self, name: &'static str, port: u16, key: [u8; 32]) -> Self {
-        self.dnscrypt = Some(crate::dnscrypt::Provider { name, port, key });
+        self.dnscrypt = Some(crate::dns::dnscrypt::Provider { name, port, key });
         self
     }
 
@@ -161,7 +161,7 @@ enum Connection {
     H2(http2::SendRequest<Full<Bytes>>),
     Dot(Dot),
     Doq(quinn::Connection, Arc<Endpoint>),
-    DnsCrypt(Arc<crate::dnscrypt::Session>),
+    DnsCrypt(Arc<crate::dns::dnscrypt::Session>),
 }
 
 impl Connection {
@@ -483,7 +483,7 @@ impl Upstream {
             ProtocolKind::Dot => (self.resolver.tls_host(), 853),
             ProtocolKind::DnsCrypt => {
                 let provider = self.resolver.dnscrypt.ok_or("Resolver does not support DNSCrypt.")?;
-                let session = crate::dnscrypt::Session::open(SocketAddr::new(ip, provider.port), self.device, &provider).await?;
+                let session = crate::dns::dnscrypt::Session::open(SocketAddr::new(ip, provider.port), self.device, &provider).await?;
                 return Ok(Connection::DnsCrypt(Arc::new(session)));
             }
             ProtocolKind::H3 | ProtocolKind::H2 => (self.resolver.https_host, 443),

@@ -189,7 +189,7 @@ pub(crate) fn mark_socket(_: socket2::SockRef<'_>, _: u32) -> io::Result<()> { O
 /// (`netsh int tcp set supplemental`), not per socket, so sockets keep it.
 pub(crate) fn use_bbr(_: socket2::SockRef<'_>) {}
 
-/// Server timing (fastest.rs) runs only while no tunnel is up, so its
+/// Server timing (auto/fastest.rs) runs only while no tunnel is up, so its
 /// sockets need nothing to reach the server directly.
 pub(crate) fn probe_socket(_: socket2::SockRef<'_>) -> io::Result<()> { Ok(()) }
 

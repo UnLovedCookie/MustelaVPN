@@ -5,9 +5,9 @@
 //! The tunnel has no VPN interface: a userspace TCP/IP stack (`tunnel_stream`) carries the
 //! one HTTPS exchange, and the tunnel's own sockets are protected from the app's VPN.
 use crate::connect_ip::Identity;
-use crate::handshake_probe::{handshake_with_resends, start};
+use crate::auto::handshake_probe::{handshake_with_resends, start};
 use crate::setup_hops::{Entry, Hop};
-use crate::tunnel_speed::wire;
+use crate::auto::tunnel_speed::wire;
 use crate::tunnel_stream::{pump_masque, Dialer};
 use std::{net::{Ipv4Addr, SocketAddr}, os::fd::AsRawFd, sync::Arc, time::Duration};
 use gotatun::x25519::PublicKey;
@@ -40,10 +40,10 @@ impl Entry for Service {
             Hop::Masque => {
                 crate::masque::prepare()?;
                 let identity = Identity::load()?;
-                let exempt = |socket: socket2::SockRef<'_>, _: crate::masque_open::Transport| -> Result<(), String> {
+                let exempt = |socket: socket2::SockRef<'_>, _: crate::connect_ip::open::Transport| -> Result<(), String> {
                     crate::sys::protect(socket.as_raw_fd()).map_err(|error| error.to_string())
                 };
-                let tunnel = runtime.block_on(async { tokio::time::timeout(OPEN, crate::masque_open::open(&identity, true, &exempt)).await })
+                let tunnel = runtime.block_on(async { tokio::time::timeout(OPEN, crate::connect_ip::open::open(&identity, true, &exempt)).await })
                     .map_err(|_| "the MASQUE tunnel did not open in time".to_owned())??;
                 let tunnel = Arc::new(tunnel);
                 let _enter = runtime.enter();
