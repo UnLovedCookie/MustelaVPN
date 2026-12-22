@@ -98,7 +98,8 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                             let lookup = server.lock().ok().and_then(|mut lookup| lookup.take());
                             tokio::task::spawn_blocking(move || {
                                 let servers = lookup?.join().ok()?;
-                                crate::auto::tunnel_speed::download(link, local, &servers)
+                                let tunnel = format!("{} to {endpoint}", if stealth { "Stealth" } else { "WireGuard" });
+                                crate::auto::tunnel_speed::download(&tunnel, link, local, &servers)
                             }).await.ok().flatten()
                         }
                         _ => None,
