@@ -96,7 +96,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                     cancel.cancel();
                     let tunnel = format!("{} to {endpoint}", if stealth { "Stealth" } else { "WireGuard" });
                     let link = match (agent, local) {
-                        (Some(agent), Some(local)) => crate::proton::agent_signin_in_process(agent, link, local).await
+                        (Some(agent), Some(local)) => crate::proton::agent_signin_in_process(&tunnel, agent, link, local).await
                             .inspect_err(|why| eprintln!("Mustela VPN speed test over {tunnel}: no speed, {why}")).ok(),
                         _ => Some(link),
                     };

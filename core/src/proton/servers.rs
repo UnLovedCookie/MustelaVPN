@@ -106,7 +106,8 @@ pub(super) fn timing_choices(servers: &[Server]) -> Vec<crate::auto::fastest::Ca
     }).collect()
 }
 
-/// The service request for Automatic's Proton offer: "proton-fastest <region> <probe 0|1>".
+/// The service request for Automatic's Proton offer: "proton-fastest <region> <probe 0|1> <protocols>",
+/// with the protocols to try tunnels of, such as "wireguard,stealth".
 /// The guest session and its server list live in the service's state, which
 /// only the service can read, so the comparison runs there.
 pub(crate) const FASTEST: &str = "proton-fastest ";
@@ -116,11 +117,12 @@ pub(crate) const FASTEST: &str = "proton-fastest ";
 /// or `{"none":true}` when no guest session is warm yet (one is then started
 /// in the background) or no server is free there.
 pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
-    let (region, probe) = request.split_once(' ').ok_or("Invalid Proton comparison request.")?;
+    let mut words = request.splitn(3, ' ');
+    let (Some(region), Some(probe), Some(protocols)) = (words.next(), words.next(), words.next()) else { return Err("Invalid Proton comparison request.".into()) };
     if !valid_region(region) || region.is_empty() { return Err("Choose a Proton region.".into()); }
     let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Proton comparison request.".into()) };
     let Some((best, detail, country, trial)) = fastest(region, probe) else { return Ok(crate::object(&[("none", "true".into())])) };
-    let tunnels = tunnels(&trial, probe);
+    let tunnels = tunnels(&trial, if probe { protocols } else { "" });
     Ok(crate::object(&[
         ("wireguard_ms", tunnels[0].clone()), ("wireguard_mbps", tunnels[1].clone()),
         ("stealth_ms", tunnels[2].clone()), ("stealth_mbps", tunnels[3].clone()),
@@ -134,18 +136,22 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
 /// What a test of Proton's tunnels needs: a profile per protocol and the local agent's sign-in.
 pub(super) struct Trial { wireguard: String, stealth: String, agent: std::sync::Arc<rustls::ClientConfig> }
 
-/// Both protocols' tunnels to the chosen server, tried in process (see
-/// `crate::auto::handshake_probe`; their speed bursts take turns): each one's setup time and
-/// speed in ms and Mbit/s, as JSON numbers or "null".
-fn tunnels(trial: &Trial, probe: bool) -> [String; 4] {
+/// Below this many Mbit/s over WireGuard the network may be slowing UDP down, so Stealth is tried too.
+const SLOW_UDP: f64 = 10.0;
+
+/// The tunnels to the chosen server, tried in process (see `crate::auto::handshake_probe`): each
+/// one's setup time and speed in ms and Mbit/s, as JSON numbers or "null".
+///
+/// Never both at once: they share one key, and a server answers only the tunnel that shook hands
+/// last. Stealth reaches the same server with more overhead, so it is tried only when WireGuard is
+/// not wanted, gives no speed or is slow.
+fn tunnels(trial: &Trial, protocols: &str) -> [String; 4] {
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
-    let (wireguard, stealth) = if probe && crate::wireguard::validate(&trial.wireguard).is_ok() {
-        std::thread::scope(|scope| {
-            let wireguard = scope.spawn(|| crate::auto::handshake_probe::profile(&trial.wireguard, false, Some(trial.agent.clone())));
-            let stealth = scope.spawn(|| crate::proton::stealth::AVAILABLE.then(|| crate::auto::handshake_probe::profile(&trial.stealth, true, Some(trial.agent.clone()))).flatten());
-            (wireguard.join().ok().flatten(), stealth.join().ok().flatten())
-        })
-    } else { (None, None) };
+    let wants = |protocol| protocols.split(',').any(|wanted| wanted == protocol) && crate::wireguard::validate(&trial.wireguard).is_ok();
+    let test = |profile: &str, stealth| crate::auto::handshake_probe::profile(profile, stealth, Some(trial.agent.clone()));
+    let wireguard = wants("wireguard").then(|| test(&trial.wireguard, false)).flatten();
+    let fast = wireguard.as_ref().and_then(|found| found.mbps).is_some_and(|mbps| mbps >= SLOW_UDP);
+    let stealth = (!fast && wants("stealth") && crate::proton::stealth::AVAILABLE).then(|| test(&trial.stealth, true)).flatten();
     let ms = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().map(|found| found.handshake.as_secs_f64() * 1000.0));
     let mbps = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().and_then(|found| found.mbps));
     [ms(&wireguard), mbps(&wireguard), ms(&stealth), mbps(&stealth)]

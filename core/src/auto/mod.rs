@@ -353,11 +353,13 @@ fn openvpn_offer(provider: &'static str, protocol: &'static str, best: Best, reg
 fn offers(provider: &'static str, protocols: &[&'static str], region: &str, probe: bool) -> Result<Vec<Offer>, String> {
     let mut out = Vec::new();
     match provider {
-        "proton" => if let Some((base, tunnels)) = proton(region, probe)? {
+        "proton" => if let Some((base, tunnels)) = proton(region, protocols, probe)? {
             for &protocol in protocols {
                 let (shown, mbps) = match protocol { "wireguard" => (tunnels.wireguard, tunnels.wireguard.flatten()), _ => (tunnels.stealth, tunnels.stealth.flatten()) };
                 // A tunnel that came up shows UDP (or TLS) passes; WireGuard silent while
                 // Stealth answered shows UDP does not reach Proton here.
+                // A good speed over WireGuard made a test of Stealth pointless, and so an offer of it.
+                if protocol == "stealth" && tunnels.stealth.is_none() && tunnels.wireguard.flatten().is_some() { continue; }
                 let udp_answer = match protocol { "wireguard" => if shown.is_some() { Some(true) } else { tunnels.stealth.map(|_| false) }, _ => None };
                 let detail = match (shown, mbps) { (Some(_), Some(mbps)) => format!("{}, {mbps:.0} Mbit/s", base.detail), _ => base.detail.clone() };
                 out.push(Offer { protocol, needs_udp: protocol == "wireguard" && shown.is_none(), udp_answer, mbps, detail, ..base.clone() });
@@ -382,8 +384,8 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
 #[derive(Default)]
 struct Tunnels { wireguard: Option<Option<f64>>, stealth: Option<Option<f64>> }
 
-fn proton(region: &str, probe: bool) -> Result<Option<(Offer, Tunnels)>, String> {
-    let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::proton::FASTEST, u8::from(probe)))?;
+fn proton(region: &str, protocols: &[&str], probe: bool) -> Result<Option<(Offer, Tunnels)>, String> {
+    let reply = crate::control::read_service_data(&format!("{}{region} {} {}", crate::proton::FASTEST, u8::from(probe), protocols.join(",")))?;
     let reply = crate::json::parse(&reply)?;
     if reply.get("none").is_some() { return Ok(None); }
     let cost = match reply.get("cost") { Some(crate::json::Json::Number(cost)) if cost.is_finite() && *cost >= 0.0 => Some(*cost), _ => None };
