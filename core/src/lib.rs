@@ -333,7 +333,7 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
         "warp" if masque::active().is_some() => (State::Connected,"MASQUE · verified WARP egress".into()),
         "riseup" => riseup::status(runner)?,
         "vpngate" => vpngate_connect::status(),
-        id => wireguard::status(runner, wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
+        id => wireguard::status(wireguard::Provider::from_id(id).ok_or("Unknown provider")?),
     };
     let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
     if state == State::Connected {
@@ -361,16 +361,12 @@ fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, String> {
     }
     Ok(object(&fields))
 }
-#[cfg(windows)]
-fn tunnel_has_ipv4_route<R: Runner>(_: &R, interface: &str) -> bool {
-    sys::net::routes_via(interface, std::net::Ipv4Addr::new(1, 1, 1, 1).into())
-}
-#[cfg(unix)]
-fn tunnel_has_ipv4_route<R: Runner>(runner: &R, interface: &str) -> bool {
-    checked(runner,"ip",&["-4","route","get","1.1.1.1"],5)
-        .map(|route| route.split_whitespace().zip(route.split_whitespace().skip(1))
-            .any(|(key,value)| key=="dev" && value==interface))
-        .unwrap_or(false)
+fn tunnel_has_ipv4_route(interface: &str) -> bool {
+    let target = std::net::Ipv4Addr::new(1, 1, 1, 1);
+    #[cfg(windows)]
+    return sys::net::routes_via(interface, target.into());
+    #[cfg(unix)]
+    sys::netlink::routes_via(interface, target)
 }
 fn ensure_nm_clear<R: Runner>(runner: &R) -> Result<(), String> {
     let active = profiles(runner)?;
@@ -568,7 +564,7 @@ fn snapshot<R: Runner + Sync>(r: &R) -> String {
 /// kill switch's scoped setup exceptions.
 fn enable_lock<R:Runner>(r:&R)->Result<String,String>{
     let device = TUNNEL;
-    if tunnel_has_ipv4_route(r,device) {
+    if tunnel_has_ipv4_route(device) {
         // Inside an entry layer, the recorded rule admits the layer's server instead.
         if masque::active().is_some() && !layer::layered() {crate::control::request(&format!("live-masque {device}"))?;}
         else {

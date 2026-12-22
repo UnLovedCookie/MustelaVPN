@@ -307,7 +307,7 @@ pub(crate) fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let open = firewall_update();
     if let Some(rule) = message.strip_prefix("live ") {
         let device = rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
-        if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r, device) {
+        if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(device) {
             return Err("VPN route changed while enabling the kill switch".into());
         }
         return enable(r, || arm(r, rule));

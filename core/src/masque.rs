@@ -162,7 +162,7 @@ pub fn start(mode:&str,guard:bool) -> Result<(),String> {
         #[cfg(unix)]
         {
         checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN MASQUE"], 4)?;
-        if !crate::tunnel_has_ipv4_route(&System,DEVICE) {return Err("Missing MASQUE IPv4 route.".into());}
+        if !crate::tunnel_has_ipv4_route(DEVICE) {return Err("Missing MASQUE IPv4 route.".into());}
         let v6=checked(&System,"ip",&["-6","route","get","2620:fe::fe"],4)?;
         if !v6.split_whitespace().zip(v6.split_whitespace().skip(1)).any(|p|p==("dev",DEVICE)){
             return Err("Missing MASQUE IPv6 route.".into());
@@ -388,9 +388,10 @@ mod native {
         if inside { return std::future::pending().await; }
         let peer = identity.endpoint;
         let path = || async move { tokio::task::spawn_blocking(move || crate::sys::transport::path(peer)).await.ok().flatten() };
+        let changes = crate::sys::transport::Changes::watch();
         let mut current = path().await;
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            changes.next().await;
             let Some(next) = path().await else { continue };
             if current.as_ref() == Some(&next) { continue; }
             let (device, source) = &next;
