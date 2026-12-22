@@ -172,12 +172,14 @@ pub(crate) fn endpoints(provider: Provider, endpoint: std::net::SocketAddr) -> V
 /// laptop), so first try each endpoint briefly, resending to the next one (or
 /// again to the only one), then wait longer for a slow network. Right after a
 /// disconnect WARP sometimes ignores the first two ports' initiations while
-/// the third answers at once, so its ports get 500 ms each, then 1 s each: a
-/// second round of 2.5 s held the fallback to MASQUE back for 12 s in all.
+/// the third answers at once, so its ports get 300 ms each, then 1 s each: a
+/// first port that stays silent (3 to 4 of 10 connects on the laptop) costs
+/// little, and MASQUE takes over after 5 s when none answers.
 pub(crate) fn handshake_attempts(endpoints: &[SocketAddr]) -> Vec<(SocketAddr, Duration)> {
     if let [only] = endpoints {
-        return vec![(*only, Duration::from_millis(800)), (*only, Duration::from_millis(1500)), (*only, Duration::from_secs(6))];
+        // A Stealth server can reset the connection several times first, and each reset loses the initiation on it.
+        return [800, 1500, 2000, 4000].map(|wait| (*only, Duration::from_millis(wait))).into();
     }
-    endpoints.iter().map(|e| (*e, Duration::from_millis(500)))
+    endpoints.iter().map(|e| (*e, Duration::from_millis(300)))
         .chain(endpoints.iter().map(|e| (*e, Duration::from_millis(1000)))).collect()
 }

@@ -95,11 +95,25 @@ fn within_day(age: std::time::Duration) -> bool {
 }
 
 fn save_warp(dir: &std::path::Path) -> Result<(), String> {
-    let config = crate::warp::enroll(dir)?;
+    let config = crate::warp::next_key(&Provider::Warp.service_profile(), || crate::warp::enroll(dir))?;
     crate::attempt::check()?;
     user::write_private(&Provider::Warp.service_profile(), config.as_bytes())?;
     let _ = fs::remove_file(dir.join("wireguard-registration.json"));
     Ok(())
+}
+
+/// Registers the next WARP keys, for WireGuard and MASQUE, once the VPN is off.
+pub(crate) fn register_warp_ahead() {
+    fn busy() -> bool {
+        crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL)
+            || (crate::kill_switch::armed() && !crate::kill_switch::offline_armed())
+    }
+    let profile = Provider::Warp.service_profile();
+    // An imported profile keeps its key.
+    if fs::read_to_string(&profile).is_ok_and(|text| crate::warp::managed(&text)) {
+        crate::warp::register_ahead(profile, busy, || crate::warp::enroll(&service_directory(Provider::Warp)));
+    }
+    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), busy, crate::warp::enroll_masque);
 }
 
 pub(crate) fn recover_warp() -> Result<bool, String> {
