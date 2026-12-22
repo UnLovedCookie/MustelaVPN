@@ -255,11 +255,19 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 /// `windscribe-signup`: makes a new hashed account. Replies with the captcha
 /// to solve, or, when Windscribe asks for none, with the finished account.
+/// The app may ask again before it has heard that the account exists (Connect
+/// pressed right after the sign-up): that carries on with the saved account.
 pub(crate) fn signup() -> Result<String, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
-    if load_account().is_some() { return Err("A Windscribe account is already saved.".into()); }
-    begin(true, &new_hash()?, false)
+    match load_account() {
+        None => begin(true, &new_hash()?, false),
+        Some(account) if account.session.is_empty() => authenticate(&account.hash),
+        Some(_) => Ok(done(false)),
+    }
 }
+
+/// The reply once an account is signed in; `rotated` when it is a new one.
+fn done(rotated: bool) -> String { object(&[("done", "true".into()), ("rotated", rotated.to_string())]) }
 
 /// `windscribe-login <hash>`: signs in with an existing account hash, or with
 /// the saved one when `hash` is empty.
@@ -349,7 +357,7 @@ fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<Strin
         if let Ok(mut failed) = FAILED.lock() { failed.clear(); }
     }
     if let Ok(mut status) = STATUS.lock() { *status = parse_status(&data).map(|status| (status, Instant::now())); }
-    Ok(object(&[("done", "true".into()), ("rotated", signup.to_string())]))
+    Ok(done(signup))
 }
 
 /// `windscribe-forget`: signs out and removes the saved account and key.
