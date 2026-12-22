@@ -26,6 +26,7 @@ pub(crate) fn check_dns(device: &str) -> Result<(), String> {
         return Ok(());
     }
     *refused = Some(Instant::now());
+    super::servers::skip_last_pick();
     Err(error)
 }
 
