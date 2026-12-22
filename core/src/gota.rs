@@ -233,7 +233,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     let addresses = parsed.addresses;
     // As an entry layer, use the MASQUE layer's 1280. The exit VPN's own
     // packets then stay small: through Proton Stealth, OpenVPN over TCP kept
-    // 1420-byte segments that never arrived, while UDP (mssfix 1200) worked.
+    // 1420-byte segments that never arrived, while UDP worked.
     // A MASQUE exit (WARP inside Proton Stealth) is the exception: its QUIC
     // packets are up to 1378 bytes (1350 of UDP payload), which a 1280 layer
     // dropped, so the connect timed out at WARP's egress check. Over Stealth

@@ -125,6 +125,8 @@ struct Plan {
     wait: Duration,
 }
 
+/// A 1280-byte entry layer less the IP and UDP headers (28) and OpenVPN's (24), with some room.
+const LAYERED_MTU: u16 = 1220;
 /// A comment line that tells the OpenVPN 3 client (openvpn3_client.rs) not to
 /// use the kernel offload (DCO) for this profile.
 pub(crate) const NO_OFFLOAD: &str = "# mustela: no-dco";
@@ -199,9 +201,10 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     let id = crate::sys::random_uuid()?;
     let id = id.as_str();
     let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nredirect-gateway def1\n{body}");
-    // Inside a layer, keep OpenVPN's packets small enough for the entry
-    // tunnel's 1280-byte MTU (MASQUE or Proton Stealth) so they are not fragmented.
-    if crate::layer::layered() { config.push_str("mssfix 1200\n"); }
+    // Inside a layer, OpenVPN's packets must fit the entry tunnel's 1280-byte MTU
+    // (MASQUE or Proton Stealth). The adapter's MTU does that whoever moves the packets;
+    // `mssfix` is not applied when the kernel offload carries them.
+    if crate::layer::layered() { config.push_str(&format!("tun-mtu {LAYERED_MTU}\npull-filter ignore \"tun-mtu\"\n")); }
     // The service sets the resolvers and blocks IPv6 itself, as on Linux.
     // block-ipv6 also keeps the client from routing IPv6 to the adapter.
     #[cfg(windows)]

@@ -130,7 +130,7 @@ Route through runs the exit VPN inside an entry layer. **Warp MASQUE** carries R
 
 1. The desktop resolves the exit's servers, then asks the service for `masque-layer <addresses>` (or opens a Proton guest Stealth layer for them).
 2. The service starts the MASQUE transport on a second adapter (`mustela1`, or `MustelaVPN-Entry` on Windows) that routes only those addresses and the Cloudflare egress probe: policy rules at priority 11026 (table 42426) on Linux, host routes on Windows. It verifies the layer with the WARP egress probe. The transport's QUIC socket carries the service's routing mark, 42427.
-3. The exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer. OpenVPN adds `mssfix 1200` to fit the entry's MTU. A WireGuard exit's own rules (priority 11027) come after the layer's, so its packets to its server take the layer too.
+3. The exit then connects as usual on `mustela0` and takes the default route. Its connection to the server leaves through the entry layer. OpenVPN's adapter uses an MTU of 1220 to fit the entry's 1280. A WireGuard exit's own rules (priority 11027) come after the layer's, so its packets to its server take the layer too.
 4. With the kill switch on, the firewall admits both adapters and only the entry layer's server directly (`arm <tunnel> layer ...`).
 
 Stopping the exit stops its entry layer too, and DNS follows the exit's session. The service starts a Proton Stealth entry with `wireguard-layer proton <addresses>`.
