@@ -379,6 +379,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
     *lock(&LAST_ERROR) = None;
     // A connect that succeeds had a network, whatever was reported before.
     OFFLINE.store(false, std::sync::atomic::Ordering::Release);
+    NO_NETWORK.store(false, std::sync::atomic::Ordering::Release);
     crate::log::info(&format!("Connecting {provider} ({value})."));
     let result = crate::attempt::scoped(crate::attempt::DESKTOP, || if provider == "auto" { start_auto(value) } else { start(provider, value) });
     *lock(&CONNECTING) = None;
@@ -440,8 +441,14 @@ pub(crate) fn cancel() { crate::attempt::cancel(); }
 static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub(crate) fn offline() -> bool { OFFLINE.load(std::sync::atomic::Ordering::Acquire) }
 
+/// Set while there is no network at all. It ends as soon as one appears, when
+/// OFFLINE waits for the networks to settle.
+static NO_NETWORK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn no_network() -> bool { NO_NETWORK.load(std::sync::atomic::Ordering::Acquire) }
+
 pub(crate) fn network_changed() {
     OFFLINE.store(false, std::sync::atomic::Ordering::Release);
+    NO_NETWORK.store(false, std::sync::atomic::Ordering::Release);
     crate::riseup::network_changed();
     if let Some(active) = lock(&ACTIVE).as_ref() {
         match &active.engine {
@@ -553,7 +560,12 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
         // Android lost its last network; network_changed clears this.
         "network_lost" => {
             OFFLINE.store(true, std::sync::atomic::Ordering::Release);
+            NO_NETWORK.store(true, std::sync::atomic::Ordering::Release);
             Ok(success("Network lost."))
+        }
+        "network_found" => {
+            NO_NETWORK.store(false, std::sync::atomic::Ordering::Release);
+            Ok(success("Network found."))
         }
         // The desktop's filtering choices for one DNS provider, in its order, and
         // the DNS protocols that the filtering choice `second` does not offer.

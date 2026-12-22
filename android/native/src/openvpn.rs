@@ -89,9 +89,10 @@ pub(crate) struct Connected {
     pub(crate) message: String,
 }
 
-/// Starts OpenVPN 3 with `profile` and waits until it is connected.
+/// Starts OpenVPN 3 with `profile` and waits up to `wait` until it is connected.
+/// The core itself gives up after 30 s.
 /// `mode` is "default" for Riseup's resolver, or an encrypted DNS mode.
-pub(crate) fn start(profile: &str, mode: &str, guard: bool) -> Result<Session, String> {
+pub(crate) fn start(profile: &str, mode: &str, guard: bool, wait: Duration) -> Result<Session, String> {
     let profile = CString::new(profile).map_err(|_| "Invalid OpenVPN profile.")?;
     let generation = {
         let mut shared = state();
@@ -112,8 +113,7 @@ pub(crate) fn start(profile: &str, mode: &str, guard: bool) -> Result<Session, S
         stop();
         return Err(message);
     }
-    // The core gives up on its own after its 30-second connection timeout.
-    let deadline = Instant::now() + Duration::from_secs(35);
+    let deadline = Instant::now() + wait;
     let mut shared = state();
     let result = loop {
         if shared.generation != generation { break Err("Another connection replaced this one.".to_owned()); }
@@ -124,7 +124,7 @@ pub(crate) fn start(profile: &str, mode: &str, guard: bool) -> Result<Session, S
             Phase::Connecting => {}
         }
         if crate::attempt::cancelled() { break Err(crate::attempt::CANCELLED.into()); }
-        if Instant::now() >= deadline { break Err("OpenVPN did not connect within 30 seconds.".into()); }
+        if Instant::now() >= deadline { break Err(format!("OpenVPN did not connect within {} seconds.", wait.as_secs())); }
         shared = CHANGED.wait_timeout(shared, Duration::from_millis(100))
             .unwrap_or_else(std::sync::PoisonError::into_inner).0;
     };

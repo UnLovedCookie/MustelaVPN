@@ -206,7 +206,7 @@ pub fn start_vpngate(request: &str) -> Result<(), String> {
     // (UDP polls it for 5 s at a time) is usually gone, and the desktop has
     // other servers to try. A working one connected in 0.6 to 10.6 s.
     launch(mode, Plan { provider: "vpngate", protocol: if tcp { "tcp" } else { "udp" }, endpoints: vec![endpoint], body,
-        wait: Duration::from_secs(12) })?;
+        wait: crate::vpngate::SERVER_WAIT })?;
     // A volunteer server can finish the OpenVPN handshake and then forward
     // nothing (one did on the laptop, and Automatic kept choosing it), so
     // check that sites answer before the desktop calls it connected. On
