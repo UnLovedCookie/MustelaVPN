@@ -93,7 +93,7 @@ fn idle_rules(open: Openings) -> String {
         enrollment.push_str(&format!("meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK));
     }
     if open.direct > 0 {
-        enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} tcp dport {{ 80, 443 }} accept;", crate::control_http::SETUP_MARK));
+        enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} tcp dport 443 accept;", crate::control_http::SETUP_MARK));
     }
     // Automatic's timing and speed tests: the service's sockets carrying the tunnels' own mark.
     #[cfg(unix)]
@@ -408,7 +408,7 @@ mod tests {
         let tor = idle_rules(Openings { tor: 1, direct: 0, probe: 0 });
         let direct = idle_rules(Openings { tor: 0, direct: 2, probe: 0 });
         let both = idle_rules(Openings { tor: 1, direct: 1, probe: 0 });
-        assert!(both.contains("meta mark 42428 meta l4proto tcp accept") && both.contains("meta mark 42429 tcp dport { 80, 443 } accept"));
+        assert!(both.contains("meta mark 42428 meta l4proto tcp accept") && both.contains("meta mark 42429 tcp dport 443 accept"));
         assert_eq!(both.matches("policy drop").count(), 2);
         assert!(!offline.contains("meta mark"));
         #[cfg(unix)]
@@ -418,7 +418,7 @@ mod tests {
         }
         assert!(tor.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
         assert!(!tor.contains("42429"));
-        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport { 80, 443 } accept"));
+        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport 443 accept"));
         assert!(!direct.contains("42428"));
         for rules in [offline, tor, direct] {
             assert_eq!(rules.matches("policy drop").count(), 2);
