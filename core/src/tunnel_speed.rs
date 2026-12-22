@@ -145,9 +145,15 @@ pub(crate) fn download(link: Link, local: Ipv4Addr, servers: &[Target]) -> Optio
     first_speed(servers, |server| run(&link, local, server))
 }
 
-/// The same measurement through the system's own route, for a tunnel that needs an adapter (Riseup).
-#[allow(dead_code)] // Android has no system tunnel to test.
-pub(crate) fn download_system(servers: &[Target]) -> Option<f64> { first_speed(servers, run_system) }
+/// The service request for the speed of the system's own route, for a tunnel that needs an
+/// adapter (Riseup): `{"mbps":..}` or `{"none":true}`.
+pub(crate) const SYSTEM_REQUEST: &str = "system-speed";
+pub(crate) fn service_system() -> Result<String, String> {
+    Ok(crate::object(&[match first_speed(&servers(), run_system) {
+        Some(mbps) => ("mbps", format!("{mbps:.1}")),
+        None => ("none", "true".into()),
+    }]))
+}
 
 fn first_speed(servers: &[Target], run: impl Fn(&Target) -> Result<f64, &'static str>) -> Option<f64> {
     servers.iter().find_map(|server| run(server)
