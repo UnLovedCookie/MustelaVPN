@@ -220,19 +220,14 @@ fn base_rules() -> Vec<Rule> {
 pub(crate) fn installed() -> Result<bool, String> { Ok(!owned(&Engine::open()?)?.is_empty()) }
 
 /// Blocks everything except loopback, DHCP and the open setup routes: the
-/// service's Tor relay connections, its direct HTTPS (or HTTP) requests and, for Automatic's comparison, anything it sends.
+/// service's Tor relay connections, its direct HTTPS requests and, for Automatic's comparison, anything it sends.
 pub(crate) fn block_offline(tor: bool, direct: bool, probe: bool) -> Result<(), String> {
     let mut rules = base_rules();
     // Automatic's comparison runs in the service, which may send anything for its moment.
     if probe { rules.push(permit(13, vec![Condition::App])); }
     if tor { rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP)])); }
-    // Port 80 is for VPN Gate's list, which its HTTPS server cannot serve to rustls.
     // Tor's rule already admits every TCP port of the service.
-    if direct && !tor {
-        for port in [443, 80] {
-            rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP), Condition::RemotePort(port)]));
-        }
-    }
+    if direct && !tor { rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP), Condition::RemotePort(443)])); }
     replace(&rules)
 }
 
