@@ -8,7 +8,7 @@
 //! the stack sends go to the tunnel's `IpRecv`, packets the tunnel decrypts come
 //! back through its `IpSend`.
 use gotatun::{packet::{Ip, Packet, PacketBufPool}, tun::{IpRecv, IpSend, MtuWatcher}};
-use smoltcp::{iface::{Config, Interface, SocketSet}, phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
+use smoltcp::{iface::{Config, Interface, SocketHandle, SocketSet}, phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp, time::Instant as StackTime, wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address}};
 use std::{collections::VecDeque, io::{Read, Write}, net::{Ipv4Addr, SocketAddr, TcpStream}, sync::{mpsc, Arc, Mutex, MutexGuard, TryLockError}, time::{Duration, Instant}};
 use tokio::sync::mpsc as async_mpsc;
@@ -32,9 +32,11 @@ const MIN_BYTES: u64 = 50_000;
 /// The receive window: 4 MB carries 320 Mbit/s over a 100 ms round trip. Untouched pages take no memory.
 const RECEIVE_BUFFER: usize = 4 << 20;
 const SEND_BUFFER: usize = 16 << 10;
-/// How long one server gets for TCP and TLS, and for its answer and the download once it has its turn.
-const SETUP: Duration = Duration::from_millis(2500);
-const TRANSFER: Duration = Duration::from_millis(2000);
+/// How long the servers get for TCP and TLS, and for an answer and the download once a tunnel has its turn.
+const SETUP: Duration = Duration::from_millis(2000);
+const TRANSFER: Duration = Duration::from_millis(1800);
+/// A server that has sent less than `MIN_BYTES` after this long has stalled, so the next is asked too.
+const PATIENCE: Duration = Duration::from_millis(500);
 /// Each direction's buffer for one of `tunnel_stream`'s account calls.
 pub(crate) const BUFFER: usize = 1 << 20;
 
@@ -146,28 +148,15 @@ impl Device for Port {
 pub(crate) fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapsed().as_micros() as i64) }
 
 /// Mbit/s through the tunnel behind `link`, whose address is `local`, or None when no server
-/// answered or too little arrived to show a speed.
-/// `tunnel` names it in the log.
+/// answered or too little arrived to show a speed. `tunnel` names it in the log.
+///
+/// All servers are connected to at once and the first one ready is asked for its file. Another is
+/// asked as soon as that one refuses or stalls, and the first to deliver is the one measured.
 pub(crate) fn download(tunnel: &str, link: Link, local: Ipv4Addr, servers: &[Target]) -> Option<f64> {
-    first_speed(tunnel, servers, |server| run(&link, local, server))
+    race(tunnel, &link, local, servers).inspect_err(|why| eprintln!("Mustela VPN speed test over {tunnel}: no speed, {why}")).ok()
 }
 
-/// The service request for the speed of the system's own route, for a tunnel that needs an
-/// adapter (Riseup): `{"mbps":..}` or `{"none":true}`.
-pub(crate) const SYSTEM_REQUEST: &str = "system-speed";
-pub(crate) fn service_system() -> Result<String, String> {
-    Ok(crate::object(&[match first_speed("the system's route", &servers(), run_system) {
-        Some(mbps) => ("mbps", format!("{mbps:.1}")),
-        None => ("none", "true".into()),
-    }]))
-}
-
-fn first_speed(tunnel: &str, servers: &[Target], run: impl Fn(&Target) -> Result<f64, &'static str>) -> Option<f64> {
-    servers.iter().find_map(|server| run(server)
-        .inspect_err(|why| eprintln!("Mustela VPN speed test over {tunnel}: {} {why}", server.host)).ok())
-}
-
-fn run(link: &Link, local: Ipv4Addr, server: &Target) -> Result<f64, &'static str> {
+fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target]) -> Result<f64, &'static str> {
     let start = Instant::now();
     let mut port = Port { incoming: VecDeque::new(), out: link.to_tunnel.clone() };
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
@@ -176,45 +165,51 @@ fn run(link: &Link, local: Ipv4Addr, server: &Target) -> Result<f64, &'static st
     // A gateway is not resolved on an IP medium, any address does.
     iface.routes_mut().add_default_ipv4_route(Ipv4Address::new(a, b, c, d)).map_err(|_| "no route")?;
     let mut sockets = SocketSet::new(Vec::new());
-    let handle = sockets.add(tcp::Socket::new(tcp::SocketBuffer::new(vec![0; RECEIVE_BUFFER]), tcp::SocketBuffer::new(vec![0; SEND_BUFFER])));
-    let mut port_number = [0u8; 2];
-    crate::sys::random(&mut port_number).map_err(|_| "no random")?;
-    let local_port = 49152 + u16::from_le_bytes(port_number) % 16000;
-    let [a, b, c, d] = server.ip.octets();
-    sockets.get_mut::<tcp::Socket>(handle).connect(iface.context(), IpEndpoint::new(IpAddress::v4(a, b, c, d), 443), local_port).map_err(|_| "connect refused by the stack")?;
+    let mut lanes = servers.iter().map(|server| Lane::open(server, &mut iface, &mut sockets)).collect::<Result<Vec<_>, _>>()?;
 
-    let mut fetch = Fetch::new(server)?;
     let mut turn: Option<MutexGuard<'static, ()>> = None;
+    // When a server was last asked, unless it has failed since.
+    let mut asked: Option<Instant> = None;
     let mut limit = start + SETUP;
-    let mut buffer = vec![0u8; 16 * 1024];
     while Instant::now() < limit {
         while let Ok(packet) = link.from_tunnel.try_recv() { port.incoming.push_back(packet); }
         iface.poll(stack_time(start), &mut port, &mut sockets);
-        let socket = sockets.get_mut::<tcp::Socket>(handle);
-        if !socket.is_active() && start.elapsed() > Duration::from_millis(50) { return Err("TCP connection failed"); }
-        while socket.can_recv() {
-            let read = socket.recv_slice(&mut buffer).map_err(|_| "TCP read failed")?;
-            if fetch.feed(&buffer[..read])? { return fetch.speed(); }
-        }
-        // Ready to download: keep the connection open until the line is free.
-        if turn.is_none() && fetch.ready() {
-            if limit < start + SETUP + TURN_WAIT { limit = start + SETUP + TURN_WAIT; }
-            turn = match ONE_AT_A_TIME.try_lock() {
-                Ok(guard) => Some(guard),
-                Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-                Err(TryLockError::WouldBlock) => None,
-            };
-            if turn.is_some() {
-                fetch.request()?;
-                limit = Instant::now() + TRANSFER;
+        let mut at = 0;
+        while let Some(lane) = lanes.get_mut(at) {
+            match lane.advance(sockets.get_mut(lane.socket), start) {
+                Ok(Some(speed)) => return Ok(speed),
+                Ok(None) => at += 1,
+                Err(why) => {
+                    eprintln!("Mustela VPN speed test over {tunnel}: {} {why}", lane.fetch.server.host);
+                    if lane.fetch.requested.is_some() { asked = None; }
+                    sockets.remove(lanes.remove(at).socket);
+                }
             }
         }
-        // The stack refuses data until TCP is up, so TLS's first message waits in `fetch` until then.
-        if socket.can_send() {
-            let out = fetch.output()?;
-            if socket.send_slice(&out).map_err(|_| "TCP write")? < out.len() { return Err("TCP write was short"); }
+        if lanes.is_empty() { return Err("every server failed"); }
+        if let Some(first) = lanes.iter().position(|lane| lane.fetch.delivers()) {
+            // The others would only take a share of the line.
+            let first = lanes.swap_remove(first);
+            for lane in lanes.drain(..) { sockets.remove(lane.socket); }
+            lanes.push(first);
+        } else if asked.is_none_or(|at| at.elapsed() > PATIENCE) {
+            if let Some(lane) = lanes.iter_mut().find(|lane| lane.fetch.ready()) {
+                // Ready to download: keep the connections open until the line is free.
+                if turn.is_none() {
+                    turn = match ONE_AT_A_TIME.try_lock() {
+                        Ok(guard) => Some(guard),
+                        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+                        Err(TryLockError::WouldBlock) => None,
+                    };
+                    limit = if turn.is_some() { Instant::now() + TRANSFER } else { start + SETUP + TURN_WAIT };
+                }
+                if turn.is_some() {
+                    lane.fetch.request()?;
+                    asked = Some(Instant::now());
+                    continue;
+                }
+            }
         }
-        if fetch.measured() { return fetch.speed(); }
         // Sleep until the stack wants to run or a packet arrives.
         let wait = iface.poll_delay(stack_time(start), &sockets).map_or(Duration::from_millis(5), |delay| Duration::from_micros(delay.total_micros()));
         match link.from_tunnel.recv_timeout(wait.min(Duration::from_millis(5))) {
@@ -224,7 +219,48 @@ fn run(link: &Link, local: Ipv4Addr, server: &Target) -> Result<f64, &'static st
             Err(mpsc::RecvTimeoutError::Disconnected) => return Err("the tunnel closed"),
         }
     }
-    fetch.speed()
+    // One that delivers is alone by now; otherwise the first server says how far it got.
+    lanes[0].fetch.speed()
+}
+
+/// One server's download in the race, on its own TCP connection.
+struct Lane { fetch: Fetch, socket: SocketHandle }
+
+impl Lane {
+    fn open(server: &Target, iface: &mut Interface, sockets: &mut SocketSet) -> Result<Self, &'static str> {
+        let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; RECEIVE_BUFFER]), tcp::SocketBuffer::new(vec![0; SEND_BUFFER]));
+        let mut port_number = [0u8; 2];
+        crate::sys::random(&mut port_number).map_err(|_| "no random")?;
+        let local_port = 49152 + u16::from_le_bytes(port_number) % 16000;
+        let [a, b, c, d] = server.ip.octets();
+        socket.connect(iface.context(), IpEndpoint::new(IpAddress::v4(a, b, c, d), 443), local_port).map_err(|_| "connect refused by the stack")?;
+        Ok(Self { fetch: Fetch::new(server)?, socket: sockets.add(socket) })
+    }
+    /// Moves bytes between the connection and the download, and gives the speed once it is known.
+    fn advance(&mut self, socket: &mut tcp::Socket, start: Instant) -> Result<Option<f64>, &'static str> {
+        if !socket.is_active() && start.elapsed() > Duration::from_millis(50) { return Err("TCP connection failed"); }
+        while socket.can_recv() {
+            let ended = socket.recv(|bytes| (bytes.len(), self.fetch.feed(bytes))).map_err(|_| "TCP read failed")??;
+            if ended { return self.fetch.speed().map(Some); }
+        }
+        // The stack refuses data until TCP is up, so TLS's first message waits in `fetch` until then.
+        if socket.can_send() {
+            let out = self.fetch.output()?;
+            if socket.send_slice(&out).map_err(|_| "TCP write")? < out.len() { return Err("TCP write was short"); }
+        }
+        if self.fetch.measured() { self.fetch.speed().map(Some) } else { Ok(None) }
+    }
+}
+
+/// The service request for the speed of the system's own route, for a tunnel that needs an
+/// adapter (Riseup): `{"mbps":..}` or `{"none":true}`.
+pub(crate) const SYSTEM_REQUEST: &str = "system-speed";
+pub(crate) fn service_system() -> Result<String, String> {
+    Ok(crate::object(&[match servers().iter().find_map(|server| run_system(server)
+        .inspect_err(|why| eprintln!("Mustela VPN speed test over the system's route: {} {why}", server.host)).ok()) {
+        Some(mbps) => ("mbps", format!("{mbps:.1}")),
+        None => ("none", "true".into()),
+    }]))
 }
 
 fn run_system(server: &Target) -> Result<f64, &'static str> {
@@ -328,6 +364,8 @@ impl Fetch {
         }
         Ok(false)
     }
+    /// Enough has come to show a speed, so this server has not stalled.
+    fn delivers(&self) -> bool { self.meter.as_ref().is_some_and(|meter| meter.total() >= MIN_BYTES) }
     fn measured(&self) -> bool { self.meter.as_ref().is_some_and(|meter| meter.settled(meter.slot())) }
     fn speed(&self) -> Result<f64, &'static str> {
         let meter = self.meter.as_ref().ok_or(if self.requested.is_some() { "timed out before the download began" }
@@ -394,24 +432,29 @@ mod tests {
     pub(super) static CERTIFICATE: std::sync::LazyLock<rcgen::CertifiedKey<rcgen::KeyPair>> =
         std::sync::LazyLock::new(|| rcgen::generate_simple_self_signed(["speed.test".to_owned()]).unwrap());
 
-    /// An HTTPS server at the far end of the wire, which sends a 1 MB file per request, until the client leaves.
-    fn serve(ip: Ipv4Addr, deliver: Deliver, mut collect: Collect) {
+    const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 2, 0, 2);
+
+    /// HTTPS servers at the far end of the wire, until the client leaves. The path says what one
+    /// does when asked: "/file" sends a 1 MB file per request, "/refuse" answers 429, "/stall" nothing.
+    fn serve(servers: &[Target], deliver: Deliver, mut collect: Collect) {
+        struct Client { socket: SocketHandle, tls: rustls::ServerConnection, path: &'static str, asked: usize, left: usize }
         let key = rustls::pki_types::PrivateKeyDer::try_from(CERTIFICATE.signing_key.serialize_der()).unwrap();
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        let config = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
-            .with_single_cert(vec![CERTIFICATE.cert.der().clone()], key).unwrap();
-        let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+            .with_single_cert(vec![CERTIFICATE.cert.der().clone()], key).unwrap());
         let start = Instant::now();
         let (out, mut sent) = async_mpsc::unbounded_channel();
         let mut port = Port { incoming: VecDeque::new(), out };
         let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
-        iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(ip.into(), 32)).unwrap());
-        iface.routes_mut().add_default_ipv4_route(ip).unwrap();
-        let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 64 << 10]), tcp::SocketBuffer::new(vec![0; 1 << 20]));
-        socket.listen(443).unwrap();
+        iface.update_ip_addrs(|addrs| for server in servers { addrs.push(IpCidr::new(server.ip.into(), 32)).unwrap(); });
+        iface.routes_mut().add_default_ipv4_route(servers[0].ip).unwrap();
         let mut sockets = SocketSet::new(Vec::new());
-        let handle = sockets.add(socket);
-        let (mut buffer, mut asked, mut left) = ([0u8; 16 << 10], 0, 0usize);
+        let mut clients: Vec<Client> = servers.iter().map(|server| {
+            let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 64 << 10]), tcp::SocketBuffer::new(vec![0; 1 << 20]));
+            socket.listen((IpAddress::from(server.ip), 443)).unwrap();
+            Client { socket: sockets.add(socket), tls: rustls::ServerConnection::new(config.clone()).unwrap(), path: server.path, asked: 0, left: 0 }
+        }).collect();
+        let mut buffer = [0u8; 16 << 10];
         while start.elapsed() < Duration::from_secs(10) {
             loop {
                 match collect.packets.try_recv() {
@@ -421,25 +464,32 @@ mod tests {
                 }
             }
             iface.poll(stack_time(start), &mut port, &mut sockets);
-            let socket = sockets.get_mut::<tcp::Socket>(handle);
-            while socket.can_recv() {
-                let read = socket.recv_slice(&mut buffer).unwrap();
-                let mut received = &buffer[..read];
-                while !received.is_empty() { tls.read_tls(&mut received).unwrap(); tls.process_new_packets().unwrap(); }
-            }
-            if let Ok(read) = tls.reader().read(&mut buffer) { asked += buffer[..read].windows(4).filter(|end| end == b"\r\n\r\n").count(); }
-            while socket.can_send() && socket.send_capacity() - socket.send_queue() > 32 << 10 {
-                if left == 0 && asked > 0 {
-                    tls.writer().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n").unwrap();
-                    (asked, left) = (asked - 1, 1_000_000);
+            for Client { socket, tls, path, asked, left } in &mut clients {
+                let socket = sockets.get_mut::<tcp::Socket>(*socket);
+                while socket.can_recv() {
+                    let read = socket.recv_slice(&mut buffer).unwrap();
+                    let mut received = &buffer[..read];
+                    while !received.is_empty() { tls.read_tls(&mut received).unwrap(); tls.process_new_packets().unwrap(); }
                 }
-                let piece = left.min(buffer.len());
-                tls.writer().write_all(&buffer[..piece]).unwrap();
-                left -= piece;
-                let mut bytes = Vec::new();
-                while tls.wants_write() { tls.write_tls(&mut bytes).unwrap(); }
-                if bytes.is_empty() { break; }
-                assert_eq!(socket.send_slice(&bytes).unwrap(), bytes.len());
+                if let Ok(read) = tls.reader().read(&mut buffer) { *asked += buffer[..read].windows(4).filter(|end| end == b"\r\n\r\n").count(); }
+                while socket.can_send() && socket.send_capacity() - socket.send_queue() > 32 << 10 {
+                    if *left == 0 && *asked > 0 && *path != "/stall" {
+                        *asked -= 1;
+                        if *path == "/refuse" {
+                            tls.writer().write_all(b"HTTP/1.1 429 Too Many Requests\r\n\r\n").unwrap();
+                        } else {
+                            tls.writer().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n").unwrap();
+                            *left = 1_000_000;
+                        }
+                    }
+                    let piece = (*left).min(buffer.len());
+                    tls.writer().write_all(&buffer[..piece]).unwrap();
+                    *left -= piece;
+                    let mut bytes = Vec::new();
+                    while tls.wants_write() { tls.write_tls(&mut bytes).unwrap(); }
+                    if bytes.is_empty() { break; }
+                    assert_eq!(socket.send_slice(&bytes).unwrap(), bytes.len());
+                }
             }
             let mut idle = true;
             while let Ok(packet) = sent.try_recv() { idle = false; if !deliver.push(packet) { return; } }
@@ -447,15 +497,32 @@ mod tests {
         }
     }
 
-    #[test]
-    fn downloads_over_https_through_the_stack() {
+    /// The race's result and duration against servers that do what `paths` say.
+    fn race_against(paths: &[&'static str]) -> (Result<f64, &'static str>, Duration) {
+        let servers: Vec<Target> = paths.iter().zip(1..).map(|(path, last)| Target { host: "speed.test", path, ip: Ipv4Addr::new(192, 0, 2, last) }).collect();
         let (link, deliver, collect) = wire();
-        let ip = Ipv4Addr::new(192, 0, 2, 1);
-        let server = std::thread::spawn(move || serve(ip, deliver, collect));
-        let speed = run(&link, Ipv4Addr::new(10, 2, 0, 2), &Target { host: "speed.test", path: "/x", ip });
-        drop(link);
-        server.join().unwrap();
-        assert!(speed.unwrap() > 1.0);
+        std::thread::scope(|scope| {
+            scope.spawn(|| serve(&servers, deliver, collect));
+            let started = Instant::now();
+            let speed = race("a test", &link, LOCAL, &servers);
+            let took = started.elapsed();
+            drop(link);
+            (speed, took)
+        })
+    }
+
+    #[test]
+    fn a_refusal_or_a_stall_passes_the_download_on() {
+        for paths in [&["/file"][..], &["/file", "/file"], &["/refuse", "/file"], &["/stall", "/file"]] {
+            let (speed, took) = race_against(paths);
+            assert!(speed.unwrap() > 1.0, "{paths:?}");
+            // Connecting and up to 0.8 s of download, after waiting out a stalled server.
+            let wait = if paths[0] == "/stall" { PATIENCE } else { Duration::ZERO };
+            assert!(took >= wait && took < wait + Duration::from_millis(1300), "{paths:?} took {took:?}");
+        }
+        assert_eq!(race_against(&["/refuse", "/refuse"]).0, Err("every server failed"));
+        let (speed, took) = race_against(&["/stall", "/stall"]);
+        assert!(speed.is_err() && took < TRANSFER + Duration::from_millis(500), "took {took:?}");
     }
 
     #[test]
@@ -490,7 +557,7 @@ mod tests {
         let (link, _deliver, mut collect) = wire();
         let started = Instant::now();
         let target = Target { host: "speed.cloudflare.com", path: "/x", ip: Ipv4Addr::new(104, 18, 0, 1) };
-        assert!(download("a test", link, Ipv4Addr::new(10, 2, 0, 2), &[target]).is_none());
+        assert!(download("a test", link, LOCAL, &[target]).is_none());
         assert!(started.elapsed() < SETUP + Duration::from_secs(1));
         // The stack did send its SYN into the tunnel.
         let syn = collect.packets.try_recv().unwrap();
