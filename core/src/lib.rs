@@ -28,6 +28,10 @@ mod masque;
 mod masque_open;
 #[cfg(unix)]
 mod mtu;
+#[cfg(unix)]
+mod route_guard;
+#[cfg(unix)]
+mod firewall_watch;
 mod connect_ip;
 mod connect_ip_h2;
 mod openvpn;

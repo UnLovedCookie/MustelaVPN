@@ -98,7 +98,6 @@ extern "C" int mustela_openvpn3_run(const char *profile, int dco, MustelaReady r
     try {
         Config config;
         config.content = profile;
-        config.guiVersion = "Mustela VPN";
         config.connTimeout = 30;
         config.dco = dco != 0;
 #ifdef _WIN32

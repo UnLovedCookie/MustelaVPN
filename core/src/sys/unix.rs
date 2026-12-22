@@ -216,10 +216,10 @@ pub(crate) mod ipc {
     }
 
     pub(crate) struct Listener(UnixListener);
-    pub(crate) struct Connection(UnixStream);
+    pub(crate) struct Connection(pub(super) UnixStream);
 
     impl Listener {
-        pub(crate) fn bind() -> Result<Self, String> {
+        pub(crate) fn bind(_owner: &str) -> Result<Self, String> {
             match fs::remove_file(SOCKET) {
                 Ok(()) => {},
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {},
@@ -238,7 +238,7 @@ pub(crate) mod ipc {
 
     impl Connection {
         /// Linux SO_PEERCRED provides the UID assigned by the kernel.
-        pub(crate) fn peer(&self) -> Option<String> {
+        fn peer(&self) -> Option<String> {
             #[repr(C)]
             struct Credentials { pid: i32, uid: u32, gid: u32 }
             extern "C" { fn getsockopt(fd: i32, level: i32, name: i32,
@@ -248,7 +248,13 @@ pub(crate) mod ipc {
             let rc = unsafe { getsockopt(self.0.as_raw_fd(), 1, 17, &mut credentials, &mut size) };
             (rc == 0 && size as usize == std::mem::size_of::<Credentials>()).then(|| credentials.uid.to_string())
         }
-        pub(crate) fn read_request(&mut self, limit: u64) -> Option<String> {
+        /// The request, or None when someone other than `owner` sent it. The peer is checked before
+        /// anything is read: the socket is open to every local user, and one who sends slowly would
+        /// otherwise hold up the owner's requests. The inner None is a malformed request.
+        pub(crate) fn request_from(&mut self, owner: &str, limit: u64) -> Option<Option<String>> {
+            (self.peer().as_deref() == Some(owner)).then(|| self.read_request(limit))
+        }
+        fn read_request(&mut self, limit: u64) -> Option<String> {
             self.0.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
             self.0.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
             let mut message = String::new();
@@ -336,6 +342,20 @@ pub(crate) mod transport {
 
 #[cfg(test)]
 mod tests {
+    /// Another user's request is dropped unread, so sending it slowly holds nothing up.
+    #[test]
+    fn only_the_owner_is_read() {
+        use std::{io::Write, os::unix::net::UnixStream, time::{Duration, Instant}};
+        let (_silent, service) = UnixStream::pair().unwrap();
+        let started = Instant::now();
+        assert_eq!(super::ipc::Connection(service).request_from("not-a-user", 64), None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let (mut client, service) = UnixStream::pair().unwrap();
+        client.write_all(b"sync").unwrap();
+        drop(client);
+        assert_eq!(super::ipc::Connection(service).request_from(&super::user_id(), 64), Some(Some("sync".into())));
+    }
+
     #[test]
     fn network_is_the_physical_default_gateway() {
         let routes = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\

@@ -85,10 +85,8 @@ fn save_profile(provider: &str, text: &str) -> Result<(), String> {
 }
 
 /// The profile with its Endpoint as an address. A host name is resolved
-/// once and remembered, so a reconnect with the kill switch on needs no
-/// lookup, as on the desktop.
+/// over the setup route and remembered for when that fails, as on the desktop.
 pub(crate) fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
-    use std::net::ToSocketAddrs;
     let profile = read_profile(provider)?;
     let cache = profile_path(provider).ok_or("Unknown WireGuard provider")?.with_file_name("endpoint");
     let mut text = String::new();
@@ -102,12 +100,7 @@ pub(crate) fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
                 });
                 let address = match value.parse::<SocketAddr>() {
                     Ok(address) => address,
-                    Err(_) if crate::kill_switch::armed() => cached.ok_or("No saved address for this VPN endpoint. Connect once with the kill switch off.")?,
-                    Err(_) => {
-                        let mut found: Vec<_> = value.to_socket_addrs().into_iter().flatten().collect();
-                        found.sort_by_key(|address| !address.is_ipv4());
-                        found.first().copied().or(cached).ok_or("Could not resolve the WireGuard endpoint.")?
-                    }
+                    Err(_) => crate::wireguard_profile::resolve(value).or_else(|error| cached.ok_or(error))?,
                 };
                 crate::user::write_private(&cache, format!("{value}\n{address}").as_bytes())?;
                 text.push_str(&format!("Endpoint = {address}\n"));
@@ -164,10 +157,14 @@ fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
         crate::windscribe::Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
     }
 }
-/// Registers the free WARP device when none is saved, as the desktop does on first use.
-/// The caller holds BUSY.
+/// Registers a free WARP device when none is saved or its key is over a day old, as the
+/// desktop does, so connections on different days are not linked by one key. The caller holds BUSY.
 fn warp_profile() -> Result<(), String> {
-    if read_profile("warp").is_ok() { return Ok(()); }
+    let saved = read_profile("warp").is_ok();
+    if saved && profile_path("warp").is_some_and(|path| crate::wireguard::key_current(&path)) { return Ok(()); }
+    crate::warp::keep_old(saved, register_warp)
+}
+fn register_warp() -> Result<(), String> {
     let directory = crate::sys::path("/usr/local/mustela/state/warp");
     crate::user::private_dir(&directory)?;
     let profile = crate::warp::enroll(&directory)?;

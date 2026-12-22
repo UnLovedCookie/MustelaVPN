@@ -41,7 +41,8 @@ pub fn stop() -> Result<(),String> {
     if !layered {
         if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS cleanup: {error}"); }
     }
-    let _ = layered;
+    #[cfg(unix)]
+    if !layered { crate::route_guard::release(); }
     drop(ROUTES.lock().map_err(|_| "MASQUE route state unavailable")?.take());
     native::stop();
     match fs::remove_file(crate::sys::path(STATUS)) {
@@ -75,6 +76,7 @@ fn configure(identity: &crate::connect_ip::Identity, name: &str, layer: bool) ->
     checked(&System, "ip", &["-6", "address", "add", &format!("{}/128", identity.ipv6), "dev", name, "nodad"], 4)?;
     checked(&System, "ip", &["link", "set", "dev", name, "up"], 4)?;
     if layer { return Ok(()); }
+    for family in ["-4", "-6"] { crate::route_guard::prepare(family, &[])?; }
     hold_routes(name, Some(crate::connect_ip::MTU))
 }
 
@@ -83,6 +85,7 @@ fn configure(identity: &crate::connect_ip::Identity, name: &str, layer: bool) ->
 #[cfg(all(unix, not(test)))]
 fn hold_routes(name: &str, limit: Option<u16>) -> Result<(),String> {
     let limit = limit.map(|limit| limit.to_string());
+    for family in ["-4", "-6"] { crate::route_guard::carry(family, name, limit.as_deref())?; }
     for (family, network) in [("-4", "0.0.0.0/1"), ("-4", "128.0.0.0/1"), ("-6", "::/1"), ("-6", "8000::/1")] {
         let mut args = vec![family, "route", "replace", network, "dev", name];
         if let Some(limit) = &limit { args.extend(["mtu", limit.as_str()]); }

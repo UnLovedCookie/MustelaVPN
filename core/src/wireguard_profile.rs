@@ -68,6 +68,15 @@ pub(crate) fn validate(config: &str) -> Result<String, String> {
     Ok(result)
 }
 
+/// The address of an Endpoint that names a host. The setup resolver finds it,
+/// so the network does not learn which VPN is used.
+pub(crate) fn resolve(endpoint: &str) -> Result<std::net::SocketAddr, String> {
+    let (host, port) = endpoint.rsplit_once(':').ok_or("Invalid WireGuard endpoint.")?;
+    let port: u16 = port.parse().map_err(|_| "Invalid WireGuard endpoint.")?;
+    let addresses = crate::control_http::resolve_ipv4(host)?;
+    Ok((*addresses.first().ok_or("Could not resolve the WireGuard endpoint.")?, port).into())
+}
+
 /// One field of a profile, such as "Endpoint".
 pub(crate) fn field<'a>(profile: &'a str, name: &str) -> Option<&'a str> {
     profile.lines().filter_map(|line| line.split_once('='))

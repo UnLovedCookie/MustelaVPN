@@ -388,7 +388,7 @@ pub(crate) fn exit_location(device: &str) -> Option<(String, String)> {
     Some((keep(fields.next()?), keep(fields.next()?)))
 }
 pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result<(String,std::net::SocketAddr), String> {
-    use std::net::{SocketAddr, ToSocketAddrs};
+    use std::net::SocketAddr;
     // Resolve the new endpoint before installing any firewall or layer rules.
     // GotaTun's second read must use the exact same registration.
     if provider == Provider::Warp && !reuse_endpoint && !key_current(&provider.service_profile())
@@ -396,7 +396,7 @@ pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result
         let profile = fs::read_to_string(provider.service_profile()).map_err(|e| e.to_string())?;
         if crate::warp::managed(&profile) {
             crate::attempt::check()?;
-            save_warp(&service_directory(provider))?;
+            crate::warp::keep_old(true, || save_warp(&service_directory(provider)))?;
         }
     }
     let config=read_profile(&provider.service_profile())?;
@@ -412,14 +412,8 @@ pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result
                 (original == value).then(|| address.trim().parse::<SocketAddr>().ok()).flatten()
             });
             let address = if let Ok(address) = value.parse::<SocketAddr>() { address }
-                else if crate::kill_switch::armed() || reuse_endpoint {
-                    cached.ok_or("No cached address for this VPN endpoint.")?
-                }
-                else {
-                    let mut addresses: Vec<_> = value.to_socket_addrs().into_iter().flatten().collect();
-                    addresses.sort_by_key(|address| !address.is_ipv4());
-                    addresses.first().copied().or(cached).ok_or("Could not resolve the WireGuard endpoint.")?
-                };
+                else if reuse_endpoint { cached.ok_or("No cached address for this VPN endpoint.")? }
+                else { crate::wireguard_profile::resolve(value).or_else(|error| cached.ok_or(error))? };
             user::write_private(&cache, format!("{value}\n{address}").as_bytes())?;
             pinned.push_str(&format!("Endpoint = {address}\n"));
             endpoint = Some(address);

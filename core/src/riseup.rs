@@ -320,6 +320,13 @@ mod tests {
         fs::copy(path("combined.pem"),prepared.join("client.pem")).unwrap();
         let offline = |_: &str| Err("Unexpected network request".to_owned());
         crate::riseup_state::prepare_credentials(&prepared, offline).unwrap();
+        // A day-old certificate is used at once, however slow or blocked its renewal is.
+        let slow = |_: &str| { std::thread::sleep(std::time::Duration::from_secs(3)); Err("Blocked".to_owned()) };
+        fs::File::options().write(true).open(prepared.join("client.pem")).unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(90_000)).unwrap();
+        let started = std::time::Instant::now();
+        crate::riseup_state::prepare_credentials(&prepared, slow).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         fs::write(prepared.join("client.pem"), "changed").unwrap();
         assert!(crate::riseup_state::prepare_credentials(&prepared, offline).is_err());
         let wrong_key = fs::read_to_string(path("server.key")).unwrap();

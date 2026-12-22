@@ -33,25 +33,46 @@ pub(crate) fn read_credential(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Fetches Riseup's CA (refreshed daily) and a client certificate with
-/// `fetch`, checks both with OpenSSL and saves them in `dir`. With the kill
-/// switch on a saved CA is kept, as nothing may be fetched outside a tunnel.
-pub(crate) fn prepare_credentials(dir: &Path, fetch: impl Fn(&str) -> Result<String, String>) -> Result<(), String> {
-    use crate::riseup_pem::{validate_ca, validate_client};
-    let ca_path = dir.join("ca.pem");
-    let client_path = dir.join("client.pem");
-    let fresh_ca = fs::metadata(&ca_path).ok().and_then(|meta| meta.modified().ok())
-        .and_then(|modified| modified.elapsed().ok()).is_some_and(|age| age < Duration::from_secs(86_400));
-    if (!fresh_ca && !crate::kill_switch::armed()) ||
-        read_credential(&ca_path).and_then(|bytes| validate_ca(&bytes)).is_err() {
-        let ca = fetch("riseup-ca")?;
-        validate_ca(ca.as_bytes())?;
-        user::write_private(&ca_path, ca.as_bytes())?;
+type Validate = fn(&[u8]) -> Result<(), String>;
+const CREDENTIALS: [(&str, &str, Validate); 2] = [
+    ("riseup-ca", "ca.pem", crate::riseup_pem::validate_ca),
+    ("riseup-cert", "client.pem", crate::riseup_pem::validate_client),
+];
+
+/// Makes sure `dir` holds Riseup's CA and a client certificate, both checked.
+/// Only a missing or unusable one is fetched while the caller waits. Day-old
+/// ones are used once more and replaced in the background: the certificate
+/// names no account, but Riseup would see the same one on every connect.
+pub(crate) fn prepare_credentials(dir: &Path, fetch: fn(&str) -> Result<String, String>) -> Result<(), String> {
+    let mut old = Vec::new();
+    for credential in CREDENTIALS {
+        let (_, file, validate) = credential;
+        let path = dir.join(file);
+        if read_credential(&path).and_then(|bytes| validate(&bytes)).is_err() { save_credential(dir, credential, fetch)?; }
+        else if !crate::wireguard::key_current(&path) { old.push(credential); }
     }
-    if read_credential(&client_path).and_then(|bytes| validate_client(&bytes)).is_ok() { return Ok(()); }
-    let client = fetch("riseup-cert")?;
-    validate_client(client.as_bytes())?;
-    user::write_private(&client_path, client.as_bytes())
+    if !old.is_empty() { renew_later(dir.to_owned(), old, fetch); }
+    Ok(())
+}
+
+fn save_credential(dir: &Path, (resource, file, validate): (&str, &str, Validate), fetch: fn(&str) -> Result<String, String>) -> Result<(), String> {
+    let text = fetch(resource)?;
+    validate(text.as_bytes())?;
+    user::write_private(&dir.join(file), text.as_bytes())
+}
+
+/// Replaces `old` credentials in the background, at most once an hour, so a
+/// network that blocks Riseup's API is not asked again on every connect.
+fn renew_later(dir: PathBuf, old: Vec<(&'static str, &'static str, Validate)>, fetch: fn(&str) -> Result<String, String>) {
+    static TRIED: Mutex<Option<Instant>> = Mutex::new(None);
+    let Ok(mut tried) = TRIED.lock() else { return };
+    if tried.is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) { return; }
+    *tried = Some(Instant::now());
+    std::thread::spawn(move || for credential in old {
+        if let Err(error) = save_credential(&dir, credential, fetch) {
+            crate::diagnostic("WARN", &format!("Could not renew {}, so the saved one stays: {error}", credential.0));
+        }
+    });
 }
 
 /// A directory download: the text, checked to list gateways, or why not.

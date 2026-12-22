@@ -1,5 +1,6 @@
 //! TLS clients whose handshakes look like a known app's, on AWS-LC's libssl:
-//! Chrome's for Proton Stealth, and curl with OpenSSL's for Windscribe's API.
+//! Chrome's for Proton Stealth, curl with OpenSSL's for Windscribe's API, and
+//! Android's for the APIs of Proton, WARP and Riseup.
 //!
 //! Handshake fingerprints (JA3, JA4) tell a Rust TLS library apart from a
 //! browser at a glance, even when the server name and port look like ordinary
@@ -19,7 +20,7 @@
 //! The handshake signature is still checked. Sessions are never resumed, since
 //! a ticket would link connections.
 //!
-//! The curl profile ([`connect_like_curl`]) is what Windscribe's own apps
+//! The curl profile ([`connect_as`]) is what Windscribe's own apps
 //! send: their wsnet library is curl on OpenSSL, with its own signature
 //! algorithm and group lists. Mustela copies those lists and OpenSSL's cipher
 //! suites in OpenSSL's order, with no GREASE, no shuffling and none of
@@ -143,6 +144,18 @@ const CURL_SIGALGS: &str = concat!(
 /// wsnet's groups (CURLOPT_SSL_EC_CURVES "X25519MLKEM768:x448:secp384r1:
 /// secp521r1"), without x448, which AWS-LC lacks.
 const CURL_GROUPS: &str = "X25519MLKEM768:P-384:P-521";
+/// OkHttp's TLS 1.2 suites in the order Android's BoringSSL offers them.
+const ANDROID_CIPHERS: &str = concat!(
+    "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:",
+    "ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:",
+    "ECDHE-RSA-AES128-SHA:ECDHE-RSA-AES256-SHA:AES128-GCM-SHA256:AES256-GCM-SHA384:AES128-SHA:AES256-SHA",
+);
+/// BoringSSL's default signature algorithms, which Android keeps.
+const ANDROID_SIGALGS: &str = concat!(
+    "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:ecdsa_secp384r1_sha384:",
+    "rsa_pss_rsae_sha384:rsa_pkcs1_sha384:rsa_pss_rsae_sha512:rsa_pkcs1_sha512:rsa_pkcs1_sha1",
+);
+const ANDROID_GROUPS: &str = "X25519:P-256:P-384";
 /// Ciphertext waiting for the socket, past which a write waits for it.
 const BACKLOG: usize = 64 * 1024;
 
@@ -153,11 +166,13 @@ pub(crate) enum Profile {
     Chrome,
     /// curl with OpenSSL's, as Windscribe's apps send it, verified.
     Curl,
+    /// An Android app's (OkHttp on the system's BoringSSL), verified.
+    Android,
 }
 
 impl Profile {
     fn label(self) -> &'static str {
-        match self { Profile::Chrome => "Stealth TLS", Profile::Curl => "TLS" }
+        match self { Profile::Chrome => "Stealth TLS", Profile::Curl | Profile::Android => "TLS" }
     }
 }
 
@@ -173,61 +188,46 @@ fn context(profile: Profile) -> io::Result<*mut ffi::SSL_CTX> {
     type Made = std::sync::OnceLock<Result<Context_, String>>;
     static CHROME: Made = Made::new();
     static CURL: Made = Made::new();
-    let made = match profile {
-        Profile::Chrome => CHROME.get_or_init(|| unsafe { make_context() }),
-        Profile::Curl => CURL.get_or_init(|| unsafe { make_curl_context() }),
-    };
+    static ANDROID: Made = Made::new();
+    let made = match profile { Profile::Chrome => &CHROME, Profile::Curl => &CURL, Profile::Android => &ANDROID }
+        .get_or_init(|| unsafe { make_context(profile) });
     made.as_ref().map(|context| context.0).map_err(|error| failed(profile, error))
 }
 
-unsafe fn make_context() -> Result<Context_, String> {
+unsafe fn make_context(profile: Profile) -> Result<Context_, String> {
     let context = ssl::SSL_CTX_new(ssl::TLS_method());
     if context.is_null() { return Err("could not create the context".into()); }
     let text = |value: &str| CString::new(value).expect("constant has no NUL");
+    let (ciphers, sigalgs, groups) = match profile {
+        Profile::Chrome => (CIPHERS, SIGALGS, GROUPS),
+        Profile::Curl => (CURL_CIPHERS, CURL_SIGALGS, CURL_GROUPS),
+        Profile::Android => (ANDROID_CIPHERS, ANDROID_SIGALGS, ANDROID_GROUPS),
+    };
     let checks = [
         ("TLS versions", ssl::SSL_CTX_set_min_proto_version(context, ssl::TLS1_2_VERSION as u16) == 1
             && ssl::SSL_CTX_set_max_proto_version(context, ssl::TLS1_3_VERSION as u16) == 1),
-        ("cipher suites", ssl::SSL_CTX_set_strict_cipher_list(context, text(CIPHERS).as_ptr()) == 1),
-        ("signature algorithms", ssl::SSL_CTX_set1_sigalgs_list(context, text(SIGALGS).as_ptr()) == 1),
-        ("groups", ssl::SSL_CTX_set1_curves_list(context, text(GROUPS).as_ptr()) == 1),
+        ("TLS 1.3 suites", profile != Profile::Curl || ssl::SSL_CTX_set_ciphersuites(context, text(CURL_TLS13).as_ptr()) == 1),
+        ("cipher suites", ssl::SSL_CTX_set_strict_cipher_list(context, text(ciphers).as_ptr()) == 1),
+        ("signature algorithms", ssl::SSL_CTX_set1_sigalgs_list(context, text(sigalgs).as_ptr()) == 1),
+        ("groups", ssl::SSL_CTX_set1_curves_list(context, text(groups).as_ptr()) == 1),
         // Unlike OpenSSL, ALPN setters return 0 on success.
         ("ALPN", ssl::SSL_CTX_set_alpn_protos(context, ALPN.as_ptr(), ALPN.len()) == 0),
-        ("certificate compression", ssl::SSL_CTX_add_cert_compression_alg(context, BROTLI, None, Some(brotli)) == 1),
+        ("certificate compression", profile != Profile::Chrome
+            || ssl::SSL_CTX_add_cert_compression_alg(context, BROTLI, None, Some(brotli)) == 1),
     ];
     if let Some((what, _)) = checks.iter().find(|(_, ok)| !ok) {
         ssl::SSL_CTX_free(context);
         return Err(format!("could not set the {what}"));
     }
-    ssl::SSL_CTX_set_grease_enabled(context, 1);
-    ssl::SSL_CTX_enable_ocsp_stapling(context);
-    ssl::SSL_CTX_enable_signed_cert_timestamps(context);
-    ssl::SSL_CTX_set_session_cache_mode(context, ssl::SSL_SESS_CACHE_OFF as c_int);
-    ssl::SSL_CTX_set_verify(context, ssl::SSL_VERIFY_NONE as c_int, None);
-    Ok(Context_(context))
-}
-
-/// The curl profile: OpenSSL's suites in its order, wsnet's signature
-/// algorithms and groups, ALPN h2 then HTTP/1.1 (curl with HTTP/2), and the
-/// certificate checked by [`verify`].
-unsafe fn make_curl_context() -> Result<Context_, String> {
-    let context = ssl::SSL_CTX_new(ssl::TLS_method());
-    if context.is_null() { return Err("could not create the context".into()); }
-    let text = |value: &str| CString::new(value).expect("constant has no NUL");
-    let checks = [
-        ("TLS versions", ssl::SSL_CTX_set_min_proto_version(context, ssl::TLS1_2_VERSION as u16) == 1
-            && ssl::SSL_CTX_set_max_proto_version(context, ssl::TLS1_3_VERSION as u16) == 1),
-        ("TLS 1.3 suites", ssl::SSL_CTX_set_ciphersuites(context, text(CURL_TLS13).as_ptr()) == 1),
-        ("cipher suites", ssl::SSL_CTX_set_strict_cipher_list(context, text(CURL_CIPHERS).as_ptr()) == 1),
-        ("signature algorithms", ssl::SSL_CTX_set1_sigalgs_list(context, text(CURL_SIGALGS).as_ptr()) == 1),
-        ("groups", ssl::SSL_CTX_set1_curves_list(context, text(CURL_GROUPS).as_ptr()) == 1),
-        ("ALPN", ssl::SSL_CTX_set_alpn_protos(context, ALPN.as_ptr(), ALPN.len()) == 0),
-    ];
-    if let Some((what, _)) = checks.iter().find(|(_, ok)| !ok) {
-        ssl::SSL_CTX_free(context);
-        return Err(format!("could not set the {what}"));
+    if profile != Profile::Curl { ssl::SSL_CTX_enable_ocsp_stapling(context); }
+    if profile == Profile::Chrome {
+        ssl::SSL_CTX_set_grease_enabled(context, 1);
+        ssl::SSL_CTX_enable_signed_cert_timestamps(context);
+        ssl::SSL_CTX_set_verify(context, ssl::SSL_VERIFY_NONE as c_int, None);
+    } else {
+        ssl::SSL_CTX_set_custom_verify(context, ssl::SSL_VERIFY_PEER as c_int, Some(verify));
     }
     ssl::SSL_CTX_set_session_cache_mode(context, ssl::SSL_SESS_CACHE_OFF as c_int);
-    ssl::SSL_CTX_set_custom_verify(context, ssl::SSL_VERIFY_PEER as c_int, Some(verify));
     Ok(Context_(context))
 }
 
@@ -329,17 +329,17 @@ pub(crate) async fn connect(tcp: TcpStream, server_name: &str) -> io::Result<Chr
     handshake(AppTls::new(tcp, server_name, Profile::Chrome, None)?).await
 }
 
-/// Open TLS to `host` on `stream` with curl's handshake on OpenSSL, as
-/// Windscribe's apps send it, checking the certificate against the web roots.
-pub(crate) async fn connect_like_curl<S: AsyncRead + AsyncWrite + Unpin>(stream: S, host: &str) -> io::Result<AppTls<S>> {
-    connect_like_curl_with(stream, host, web_verifier()?).await
+/// Open TLS to `host` on `stream` with the handshake of `profile` (curl's or
+/// Android's), checking the certificate against the web roots.
+pub(crate) async fn connect_as<S: AsyncRead + AsyncWrite + Unpin>(profile: Profile, stream: S, host: &str) -> io::Result<AppTls<S>> {
+    connect_verified(profile, stream, host, web_verifier()?).await
 }
 
-async fn connect_like_curl_with<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: S, host: &str, verifier: Arc<rustls::client::WebPkiServerVerifier>,
+async fn connect_verified<S: AsyncRead + AsyncWrite + Unpin>(
+    profile: Profile, stream: S, host: &str, verifier: Arc<rustls::client::WebPkiServerVerifier>,
 ) -> io::Result<AppTls<S>> {
-    let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| failed(Profile::Curl, "invalid server name"))?;
-    handshake(AppTls::new(stream, host, Profile::Curl, Some(Box::new(Checker { verifier, name })))?).await
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| failed(profile, "invalid server name"))?;
+    handshake(AppTls::new(stream, host, profile, Some(Box::new(Checker { verifier, name })))?).await
 }
 
 async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(mut tls: AppTls<S>) -> io::Result<AppTls<S>> {
@@ -578,7 +578,7 @@ mod tests {
                 let tcp = TcpStream::connect(address).await.unwrap();
                 let _ = match profile {
                     Profile::Chrome => connect(tcp, "www.gstatic.com").await.map(drop),
-                    Profile::Curl => connect_like_curl(tcp, "api.windscribe.com").await.map(drop),
+                    _ => connect_as(profile, tcp, "api.windscribe.com").await.map(drop),
                 };
             });
             let (mut socket, _) = listener.accept().await.unwrap();
@@ -689,6 +689,19 @@ mod tests {
         assert_eq!(orders.len(), 1);
     }
 
+    /// The JA3 of OkHttp on Android, as published for impersonation
+    /// (curl_cffi's documentation), less its padding extension (21).
+    #[test]
+    fn android_hello_follows_okhttp() {
+        let hello = parse(&captured(Profile::Android));
+        assert_eq!(hello.ciphers, [4865, 4866, 4867, 49195, 49196, 52393, 49199, 49200, 52392, 49171, 49172, 156, 157, 47, 53]);
+        let extensions: Vec<u16> = hello.extensions.iter().copied().filter(|kind| *kind != 21).collect();
+        assert_eq!(extensions, [0, 23, 65281, 10, 11, 35, 16, 5, 13, 51, 45, 43]);
+        assert_eq!(hello.groups, [29, 23, 24]);
+        assert_eq!(hello.sigalgs, [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501, 0x0806, 0x0601, 0x0201]);
+        assert_eq!(hello.alpn, ["h2", "http/1.1"]);
+    }
+
     /// A local rustls server for `localhost` with a fresh self-signed
     /// certificate, and that certificate.
     fn local_server() -> (tokio_rustls::TlsAcceptor, rustls::pki_types::CertificateDer<'static>) {
@@ -722,7 +735,7 @@ mod tests {
                     }
                 }
             });
-            let mut tls = connect_like_curl_with(TcpStream::connect(address).await.unwrap(), "localhost", trusting.clone()).await.unwrap();
+            let mut tls = connect_verified(Profile::Curl, TcpStream::connect(address).await.unwrap(), "localhost", trusting.clone()).await.unwrap();
             assert_eq!(tls.alpn().as_deref(), Some(&b"h2"[..]));
             tls.write_all(b"hello").await.unwrap();
             tls.flush().await.unwrap();
@@ -730,9 +743,9 @@ mod tests {
             tls.read_exact(&mut back).await.unwrap();
             assert_eq!(&back, b"hello");
             // Trusted root, wrong name.
-            assert!(connect_like_curl_with(TcpStream::connect(address).await.unwrap(), "example.com", trusting).await.is_err());
+            assert!(connect_verified(Profile::Curl, TcpStream::connect(address).await.unwrap(), "example.com", trusting).await.is_err());
             // The web roots do not trust a self-signed certificate.
-            assert!(connect_like_curl(TcpStream::connect(address).await.unwrap(), "localhost").await.is_err());
+            assert!(connect_as(Profile::Curl, TcpStream::connect(address).await.unwrap(), "localhost").await.is_err());
             server.await.unwrap();
         });
     }

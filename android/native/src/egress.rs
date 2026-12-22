@@ -25,7 +25,7 @@ pub(crate) fn trace() -> Result<String, String> {
                 Err(_) => { last = "Connection through the tunnel timed out.".into(); continue; }
             };
             let request = Request::get("/cdn-cgi/trace").header(header::HOST, HOST)
-                .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
+                .header(header::CONNECTION, "close").header(header::USER_AGENT, crate::control_http::APP_AGENT)
                 .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
             match tokio::time::timeout(Duration::from_secs(4), crate::control_http::send(stream, HOST, request, crate::control_http::LIMIT)).await {
                 Ok(Ok(reply)) if reply.status == 200 => return Ok(reply.body),

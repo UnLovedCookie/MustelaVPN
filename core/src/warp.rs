@@ -101,10 +101,10 @@ fn request(
     let version = if masque { "a-6.35-4471" } else { "a-6.38.9-5641" };
     let bearer = if token.is_empty() { String::new() } else { format!("Bearer {token}") };
     let content = if payload.is_empty() { "" } else { "application/json; charset=UTF-8" };
-    let reply = crate::control_http::request(crate::control_http::WARP_HOST, path, method, &[
+    let reply = crate::control_http::request_like_app(crate::control_http::WARP_HOST, path, method, &[
         ("user-agent", agent), ("cf-client-version", version),
         ("content-type", content), ("authorization", &bearer),
-    ], payload)?;
+    ], payload, crate::control_http::LIMIT)?;
     if !(200..300).contains(&reply.status) {
         return Err(format!("Cloudflare WARP API returned HTTP {}", reply.status));
     }
@@ -215,7 +215,25 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     // the key under a tunnel or after a layer has pinned the exit address.
     if path.is_file() && (crate::wireguard::key_current(path) || crate::masque::active().is_some()
         || crate::layer::layered()) { return Ok(()); }
-    replace_masque()
+    keep_old(path.is_file(), replace_masque)
+}
+
+/// Runs a daily key change. A network that blocks registration must not also
+/// stop a `saved` key that still works, so then the old one stays, and connects
+/// in the next hour do not wait for another try.
+pub(crate) fn keep_old(saved: bool, renew: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use std::{sync::Mutex, time::{Duration, Instant}};
+    static FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+    let failed = || FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if saved && failed().is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) { return Ok(()); }
+    match renew() {
+        Err(error) if saved && !crate::attempt::cancelled() => {
+            *failed() = Some(Instant::now());
+            crate::diagnostic("WARN", &format!("Could not renew the WARP key, so the saved one stays: {error}"));
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn replace_masque() -> Result<(), String> {
