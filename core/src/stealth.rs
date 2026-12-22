@@ -301,23 +301,6 @@ pub(crate) enum Factory {
 /// The platform's plain UDP transport (`sys::udp::Factory`).
 pub(crate) type Udp = crate::sys::udp::Factory;
 
-/// Packets of random size and content to send ahead of `packet` when it is a
-/// WireGuard handshake initiation (type 1, always 148 bytes); none otherwise.
-/// Filters recognise WireGuard by a flow that opens with that packet. Servers
-/// silently drop packets that are not WireGuard, so any server works with this.
-fn decoys(packet: &[u8]) -> Vec<Packet> {
-    if packet.len() != 148 || packet[0] != 1 { return Vec::new(); }
-    let mut noise = [0u8; 6 * 512];
-    if crate::sys::random(&mut noise).is_err() { return Vec::new(); }
-    let count = 3 + usize::from(noise[1] % 4);
-    noise.chunks_exact_mut(512).take(count).map(|decoy| {
-        let size = 40 + usize::from(u16::from_be_bytes([decoy[2], decoy[3]])) % 430;
-        // Not one of WireGuard's own packet types, 1 to 4.
-        if decoy[0] < 5 { decoy[0] += 5; }
-        Packet::from_bytes(bytes::BytesMut::from(&decoy[..size]))
-    }).collect()
-}
-
 #[derive(Clone)]
 pub(crate) enum Send { Udp(UdpSocket), Stealth(Sender) }
 pub(crate) enum Recv { Udp(UdpSocket), Stealth(Receiver) }
@@ -356,11 +339,7 @@ impl UdpSend for Send {
 
     async fn send_to(&self, packet: Packet, destination: SocketAddr) -> io::Result<()> {
         match self {
-            Self::Udp(udp) => {
-                // A decoy that cannot be sent must not cost the handshake.
-                for decoy in decoys(&packet) { let _ = UdpSend::send_to(udp, decoy, destination).await; }
-                UdpSend::send_to(udp, packet, destination).await
-            }
+            Self::Udp(udp) => UdpSend::send_to(udp, packet, destination).await,
             // Like UDP, a packet that finds the queue full is lost; WireGuard retries.
             Self::Stealth(Sender(queue)) => match queue.try_send(packet.to_vec()) {
                 Err(mpsc::error::TrySendError::Closed(_)) =>
@@ -376,12 +355,7 @@ impl UdpSend for Send {
 
     async fn send_many_to(&self, buffer: &mut Self::SendManyBuf, packets: &mut Vec<(Packet, SocketAddr)>) -> io::Result<()> {
         match self {
-            Self::Udp(udp) => {
-                for (packet, destination) in packets.iter() {
-                    for decoy in decoys(packet) { let _ = UdpSend::send_to(udp, decoy, *destination).await; }
-                }
-                UdpSend::send_many_to(udp, buffer, packets).await
-            }
+            Self::Udp(udp) => UdpSend::send_many_to(udp, buffer, packets).await,
             Self::Stealth(_) => {
                 for (packet, destination) in packets.drain(..) { self.send_to(packet, destination).await?; }
                 Ok(())
@@ -482,19 +456,6 @@ mod tests {
         let mut decoder = Decoder::default();
         let decoded: Vec<_> = framed.iter().map(|(kind, payload)| decoder.decode(*kind, payload).unwrap()).collect();
         assert_eq!(decoded, packets);
-    }
-
-    #[test]
-    fn only_a_handshake_initiation_gets_decoys() {
-        let mut initiation = [0u8; 148];
-        initiation[0] = 1;
-        for _ in 0..50 {
-            let decoys = decoys(&initiation);
-            assert!((3..=6).contains(&decoys.len()));
-            assert!(decoys.iter().all(|decoy| (40..470).contains(&decoy.len()) && !(1..=4).contains(&decoy[0])));
-        }
-        assert!(decoys(&data(7, 1, &[0; 132])).is_empty());
-        assert!(decoys(&[]).is_empty());
     }
 
     #[test]
