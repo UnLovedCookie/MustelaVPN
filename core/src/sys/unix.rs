@@ -185,11 +185,21 @@ pub(crate) fn start_service_update(package: &Path, owner: &str) -> Result<(), St
         INSTALLER, package, UNIT, owner, "disconnect"], 10).map(drop)
 }
 
-/// Ends the service loop on SIGTERM.
-pub(crate) fn install_stop_handler(handler: extern "C" fn(i32)) -> Result<(), String> {
-    extern "C" { fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize; }
-    if unsafe { signal(15, handler) } == usize::MAX {
-        return Err("Could not install the DNS service shutdown handler.".into());
+/// Calls `on_stop` once, on a thread of its own, when SIGTERM arrives.
+pub(crate) fn install_stop_handler(on_stop: fn()) -> Result<(), String> {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+        fn write(fd: i32, buffer: *const std::ffi::c_void, length: usize) -> isize;
+    }
+    static WAKE: AtomicI32 = AtomicI32::new(-1);
+    // A signal handler may not take locks or wake a condition variable, but it may write.
+    extern "C" fn stop(_: i32) { unsafe { write(WAKE.load(Ordering::Relaxed), [1u8].as_ptr().cast(), 1) }; }
+    let (mut woken, wake) = UnixStream::pair().map_err(|error| error.to_string())?;
+    WAKE.store(std::os::fd::IntoRawFd::into_raw_fd(wake), Ordering::Relaxed);
+    std::thread::spawn(move || if woken.read_exact(&mut [0]).is_ok() { on_stop() });
+    if unsafe { signal(15, stop) } == usize::MAX {
+        return Err("Could not install the shutdown handler.".into());
     }
     Ok(())
 }
@@ -286,6 +296,7 @@ pub(crate) mod udp { pub(crate) type Factory = gotatun::udp::socket::UdpSocketFa
 #[cfg_attr(test, allow(dead_code))]
 pub(crate) mod transport {
     use std::{io, net::Ipv4Addr};
+    pub(crate) use crate::sys::netlink::Changes;
 
     pub(crate) struct Tun { pub(crate) device: tun::AsyncDevice }
 

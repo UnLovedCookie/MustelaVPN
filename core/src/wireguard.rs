@@ -228,11 +228,11 @@ pub(crate) const PROTON_LAYER_ROUTES: [std::net::Ipv4Addr; 6] = [
     std::net::Ipv4Addr::new(1, 0, 0, 1),
 ];
 
-pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
+pub(crate) fn status(provider: Provider) -> (State, String) {
     if crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
         // As an entry layer it carries another VPN, which reports the connection.
         if crate::gota::layered() { return (State::Disconnected, "In use as the entry layer of a layered VPN.".into()); }
-        return if crate::tunnel_has_ipv4_route(r, provider.interface()) {
+        return if crate::tunnel_has_ipv4_route(provider.interface()) {
             (State::Connected, "WireGuard · GotaTun".into())
         } else {
             (State::Connecting, "Waiting for the WireGuard route.".into())
@@ -260,7 +260,7 @@ pub(crate) fn verify<R: Runner>(r: &R, provider: Provider) -> Result<(), String>
 }
 
 pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
-    if !crate::tunnel_has_ipv4_route(r,device) {
+    if !crate::tunnel_has_ipv4_route(device) {
         return Err("The system IPv4 route did not switch to the WireGuard tunnel.".into());
     }
     if !ipv6_routes_via(r, device)? {

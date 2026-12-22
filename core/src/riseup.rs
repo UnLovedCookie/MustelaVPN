@@ -44,7 +44,7 @@ pub const IFACE: &str = crate::TUNNEL;
 pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
     if crate::openvpn::provider().as_deref() == Some("vpngate") { return Ok((State::Disconnected,"Ready".into())); }
     if let Some((uuid, _)) = crate::openvpn::active() {
-        if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(r, IFACE) {
+        if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(IFACE) {
             return Ok((State::Connected,offload(r)));
         }
         return Ok((State::Connecting,"Waiting for the OpenVPN route.".into()));

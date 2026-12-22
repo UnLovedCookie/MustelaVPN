@@ -46,7 +46,7 @@ pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mod
 pub(crate) fn status() -> (State, String) {
     if crate::openvpn::provider().as_deref() != Some("vpngate") { return (State::Disconnected, "Ready".into()); }
     match crate::openvpn::active() {
-        Some((uuid, _)) if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(&crate::System, crate::TUNNEL) =>
+        Some((uuid, _)) if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(crate::TUNNEL) =>
             (State::Connected, "OpenVPN · community-run server".into()),
         Some(_) => (State::Connecting, "Waiting for the OpenVPN route.".into()),
         None => (State::Disconnected, "Ready".into()),

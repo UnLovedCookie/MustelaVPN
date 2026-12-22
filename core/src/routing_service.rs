@@ -2,8 +2,6 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, ipv6, kill_switch, System};
-#[cfg(unix)]
-use std::path::Path;
 use std::{fs, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
 pub const STATUS: &str = "/run/mustela-dns-status";
@@ -40,7 +38,7 @@ fn wait_for_change(limit: Duration) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Selection { uuid: String, device: &'static str, mode: String }
 
-fn selected(r: &System) -> Option<Selection> {
+fn selected() -> Option<Selection> {
     // An entry layer carries only the next VPN, whose session owns DNS.
     let wireguard = crate::gota::active().filter(|_| !crate::gota::layered()).map(|(provider, uuid, mode)| {
         Selection { uuid, mode, device: provider.interface() }
@@ -49,7 +47,7 @@ fn selected(r: &System) -> Option<Selection> {
         Selection { uuid, mode, device: crate::masque::DEVICE }
     })).or_else(|| crate::openvpn::active().map(|(uuid, mode)| {
         Selection { uuid, mode, device: crate::riseup::IFACE }
-    })).filter(|choice| choice.mode != "default" && crate::tunnel_has_ipv4_route(r, choice.device))
+    })).filter(|choice| choice.mode != "default" && crate::tunnel_has_ipv4_route(choice.device))
 }
 #[cfg(unix)]
 fn reload(r:&System) -> Result<(),String> {
@@ -143,7 +141,7 @@ fn legacy_cleanup() -> Result<(),String> {
 fn install_cache_override(r: &System) -> Result<(), String> {
     if fs::read_to_string(CACHE_OVERRIDE).is_ok_and(|config| config == CACHE_CONFIG) { return Ok(()); }
     fs::create_dir_all("/run/systemd/resolved.conf.d").map_err(|e| e.to_string())?;
-    crate::atomic::write(Path::new(CACHE_OVERRIDE), CACHE_CONFIG).map_err(|e| e.to_string())?;
+    crate::atomic::write(std::path::Path::new(CACHE_OVERRIDE), CACHE_CONFIG).map_err(|e| e.to_string())?;
     reload(r)
 }
 /// Removed when the service stops. resolved keeps the setting until its next
@@ -220,7 +218,7 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dn
     let result=(|| {
         let upstream = resolver.select(choice.device, &choice.mode)?;
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
-        if selected(r).as_ref() != Some(choice) {
+        if selected().as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
         }
         // The dedicated tunnel link is ours. Clear its automatic DNS scope
@@ -282,11 +280,11 @@ pub fn cleanup() -> Result<(),String> {
 }
 
 #[cfg(windows)]
-fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dns::UpstreamStatus, String> {
+fn activate(_:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dns::UpstreamStatus, String> {
     let result=(|| {
         let upstream = resolver.select(choice.device, &choice.mode)?;
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
-        if selected(r).as_ref() != Some(choice) {
+        if selected().as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
         }
         crate::sys::dns::route_all(&[forwarder_ip()])?;
@@ -344,14 +342,14 @@ pub fn recover_network() -> Result<(), String> {
     links.and(tunnels).and(dns).and(firewall)
 }
 
+/// How often the service loop wakes with no tunnel up.
+const IDLE_WAKE: Duration = Duration::from_secs(30);
 static STOP: AtomicBool = AtomicBool::new(false);
-extern "C" fn stop(_:i32) {STOP.store(true,Ordering::Relaxed);}
-/// Asks the service loop to finish, as SIGTERM does on Linux.
-#[cfg_attr(unix, allow(dead_code))]
+/// Asks the service loop to finish: on SIGTERM, or when Windows stops the service.
 pub fn request_stop() { STOP.store(true,Ordering::Relaxed); notify_change(); }
 
 pub fn serve() -> Result<(),String> {
-    crate::sys::install_stop_handler(stop)?;
+    crate::sys::install_stop_handler(request_stop)?;
     #[cfg(windows)]
     crate::sys::secure_state_dirs()?;
     let r=System;
@@ -391,7 +389,7 @@ pub fn serve() -> Result<(),String> {
         let mut last_report=Instant::now();
         while !STOP.load(Ordering::Relaxed) {
             crate::openvpn::reap()?;
-            let requested=selected(&r);
+            let requested=selected();
             if active!=requested {
                 if let Err(error) = cleanup() {
                     if cfg!(unix) { return Err(error); }
@@ -422,7 +420,7 @@ pub fn serve() -> Result<(),String> {
                         // connect follows a disconnect at once: set up for the
                         // new one on the next pass instead of reporting an
                         // error and pausing 2 s.
-                        Err(_) if selected(&r) != Some(choice.clone()) => continue,
+                        Err(_) if selected() != Some(choice.clone()) => continue,
                         Err(error) => {
                             fs::write(crate::sys::path(DNS_ERROR),format!("{}\n{}\n{}",choice.uuid,choice.mode,error)).map_err(|e|e.to_string())?;
                             // The next pass cleans up again before retrying.
@@ -459,7 +457,10 @@ pub fn serve() -> Result<(),String> {
                 if let Some(resolver) = &resolver { resolver.report_stats(&mut reported_queries); }
                 last_report=Instant::now();
             }
-            wait_for_change(Duration::from_millis(400));
+            // Requests, a refusing resolver and SIGTERM wake the loop. The timer only notices a tunnel
+            // that ended by itself, so without one it rarely runs.
+            let tunnel = crate::sys::interface_exists(crate::TUNNEL);
+            wait_for_change(if tunnel { Duration::from_secs(1) } else { IDLE_WAKE });
         }
         Ok::<(),String>(())
     })();

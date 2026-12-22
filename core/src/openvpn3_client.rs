@@ -8,8 +8,7 @@
 //! the service executable, which passes its two entry points in as `Engine`.
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::BufRead;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
 
 pub(crate) const PROFILE_END: &str = "</mustela-profile>";
 pub(crate) const READY: &str = "/run/mustela-openvpn/core-ready";
@@ -27,8 +26,13 @@ pub struct Engine {
 }
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
+static ENGINE_STOP: OnceLock<unsafe extern "C" fn()> = OnceLock::new();
 
-extern "C" fn stop_signal(_: i32) { STOPPING.store(true, Ordering::Relaxed); }
+/// Asks the session to end, on SIGTERM or when standard input closes.
+fn request_stop() {
+    STOPPING.store(true, Ordering::Relaxed);
+    if let Some(stop) = ENGINE_STOP.get() { unsafe { stop() }; }
+}
 
 /// The engine's report is `tun <name>`, `remote <address>`, `gateway <address>`
 /// and one `dns <address>` per pushed resolver. The service reads `READY` as
@@ -95,16 +99,12 @@ pub fn run(engine: Engine) -> i32 {
     // Servers that push no peer-id (VPN Gate's SoftEther) cannot use it.
     let dco = cfg!(unix) && !profile.lines().any(|line| line == crate::openvpn::NO_OFFLOAD);
     let Ok(profile) = CString::new(profile) else { return 1; };
-    if crate::sys::install_stop_handler(stop_signal).is_err() { return 1; }
+    let _ = ENGINE_STOP.set(engine.stop);
+    if crate::sys::install_stop_handler(request_stop).is_err() { return 1; }
     // Standard input reaches its end when the service disconnects or exits.
     std::thread::spawn(|| {
         std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).ok();
-        STOPPING.store(true, Ordering::Relaxed);
-    });
-    let stop = engine.stop;
-    std::thread::spawn(move || {
-        while !STOPPING.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(100)); }
-        unsafe { stop() };
+        request_stop();
     });
     let context = (&engine as *const Engine).cast_mut().cast();
     let failed = unsafe { (engine.run)(profile.as_ptr(), c_int::from(dco), on_ready, context) } != 0;

@@ -49,6 +49,11 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4
+          # One direct call from desktop code into service code links Tor and doubles the desktop.
+          if grep -qa tor_proto build/mustela; then
+            echo '::error::The desktop links the service (Tor). See IN_PROCESS in core/src/control.rs.'
+            exit 1
+          fi
       - name: Package the AppImage
         if: github.event_name != 'pull_request'
         env:

@@ -4,7 +4,7 @@
 //! comes from the authorized user and answers `ok`, `data\n...` or an error.
 use crate::System;
 use crate::sys::{self, ipc};
-use std::{fs, io, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
+use std::{fs, io, sync::{atomic::{AtomicBool, Ordering}, OnceLock}, thread, time::{Duration, Instant}};
 
 pub(crate) const OWNER_FILE: &str = "/usr/local/mustela/owner";
 const MAX_REQUEST: u64 = 32_768;
@@ -25,15 +25,16 @@ pub(crate) fn request(message: &str) -> Result<(), String> {
     exchange(message, false).map(drop)
 }
 
-/// Set in the service, whose own requests (Automatic's comparison asks for Proton's and WARP's
-/// timings) are answered in process instead of through its socket.
-static IN_SERVICE: AtomicBool = AtomicBool::new(false);
+type Handler = fn(&str) -> Option<Result<String, String>>;
+
+/// The service's own request handler, set by `start`: its requests (Automatic's comparison asks for
+/// Proton's and WARP's timings) are answered in process instead of through its socket. Only `start`
+/// may name the handler, or the desktop links the service's Tor, SQLite and tunnels (15 MB).
+static IN_PROCESS: OnceLock<Handler> = OnceLock::new();
 
 pub(crate) fn read_service_data(request: &str) -> Result<String, String> {
-    if IN_SERVICE.load(Ordering::Relaxed) {
-        if let Some(reply) = crate::service_api::handle(request) {
-            return reply.map(|reply| reply.strip_prefix("data\n").map_or(reply.clone(), str::to_owned));
-        }
+    if let Some(reply) = IN_PROCESS.get().and_then(|handle| handle(request)) {
+        return reply.map(|reply| reply.strip_prefix("data\n").map_or(reply.clone(), str::to_owned));
     }
     exchange(request,true)
 }
@@ -110,7 +111,7 @@ fn windscribe_routed_request(message: &str) -> bool {
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
     let Some(uid) = owner() else { return Ok(None); };
     let listener = ipc::Listener::bind(&uid)?;
-    IN_SERVICE.store(true, Ordering::Relaxed);
+    let _ = IN_PROCESS.set(crate::service_api::handle);
     Ok(Some(thread::spawn(move || {
         let mut recovery = None;
         while !stop.load(Ordering::Relaxed) {

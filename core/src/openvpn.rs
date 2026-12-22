@@ -244,7 +244,7 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
                     else { format!("OpenVPN exited with {exit}. See the Mustela VPN service journal.") });
             }
             if let Ok(servers) = fs::read_to_string(crate::sys::path(READY)) {
-                if crate::tunnel_has_ipv4_route(&System, DEVICE) {
+                if crate::tunnel_has_ipv4_route(DEVICE) {
                     #[cfg(unix)]
                     checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN OpenVPN 3"], 4)?;
                     // The adapter now exists, so an armed kill switch can admit it.

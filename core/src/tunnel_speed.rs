@@ -63,23 +63,34 @@ pub(crate) fn servers() -> Vec<Target> {
     if let Some((_, servers)) = found.as_ref().filter(|(at, servers)| at.elapsed() < Duration::from_secs(30) && !servers.is_empty()) {
         return servers.clone();
     }
-    let servers: Vec<Target> = std::thread::scope(|scope| {
-        let lookups: Vec<_> = [CLOUDFLARE, FALLBACK].map(|(host, path)| scope.spawn(move || Some(Target { host, path, ip: lookup(host)? }))).into();
-        lookups.into_iter().filter_map(|lookup| lookup.join().ok().flatten()).collect()
-    });
+    let servers = resolve(lookup);
     *found = Some((Instant::now(), servers.clone()));
     servers
+}
+
+/// The speed test servers by the system resolver alone. The desktop uses this one: `servers`' setup
+/// resolver would link Tor into it, and the desktop's test never runs with a kill switch on.
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn servers_by_system() -> Vec<Target> { resolve(system_lookup) }
+
+fn resolve(lookup: fn(&str) -> Option<Ipv4Addr>) -> Vec<Target> {
+    std::thread::scope(|scope| {
+        let lookups = [CLOUDFLARE, FALLBACK].map(|(host, path)| scope.spawn(move || Some(Target { host, path, ip: lookup(host)? })));
+        lookups.into_iter().filter_map(|lookup| lookup.join().ok().flatten()).collect()
+    })
 }
 
 /// A host's IPv4 address: by the setup resolver when a kill switch holds the system
 /// resolver's traffic (a lookup would hang for seconds), else by the system resolver.
 fn lookup(host: &str) -> Option<Ipv4Addr> {
-    if crate::kill_switch::armed() {
-        return crate::control_http::resolve_ipv4(host).ok()?.first().copied();
-    }
+    let setup = || crate::control_http::resolve_ipv4(host).ok()?.first().copied();
+    if crate::kill_switch::armed() { return setup(); }
+    system_lookup(host).or_else(setup)
+}
+
+fn system_lookup(host: &str) -> Option<Ipv4Addr> {
     std::net::ToSocketAddrs::to_socket_addrs(&(host, 443)).ok()?
         .find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None })
-        .or_else(|| crate::control_http::resolve_ipv4(host).ok()?.first().copied())
 }
 
 /// A speed test server: its name, the path of a big file and its address.

@@ -217,6 +217,7 @@ async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: mpsc::Recei
         // after `opened` plus one, or 0 when nothing waits.
         let opened = tokio::time::Instant::now();
         let waiting = std::sync::atomic::AtomicU64::new(0);
+        let sent = tokio::sync::Notify::new();
         let now = || opened.elapsed().as_millis() as u64 + 1;
         let receive = async {
             let mut decoder = Decoder::default();
@@ -238,18 +239,18 @@ async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: mpsc::Recei
                 buffer.clear();
                 if let Err(error) = encoder.encode(&packet, &mut buffer) { eprintln!("Mustela VPN Stealth: {error}"); continue; }
                 if let Err(error) = writer.write_all(&buffer).await { return Ended::Failed(error); }
-                let _ = waiting.compare_exchange(0, now(), Ordering::Relaxed, Ordering::Relaxed);
+                if waiting.compare_exchange(0, now(), Ordering::Relaxed, Ordering::Relaxed).is_ok() { sent.notify_one(); }
             }
             Ended::Closed
         };
+        // Sleeps while nothing waits for an answer, then until the oldest packet's time is up.
         let watchdog = async {
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
                 let since = waiting.load(Ordering::Relaxed);
-                if since != 0 && now().saturating_sub(since) >= SILENCE.as_millis() as u64 {
-                    return Ended::Failed(io::Error::new(io::ErrorKind::TimedOut,
-                        format!("no answer for {} s", SILENCE.as_secs())));
-                }
+                if since == 0 { sent.notified().await; continue; }
+                let left = SILENCE.saturating_sub(Duration::from_millis(now().saturating_sub(since)));
+                if !left.is_zero() { tokio::time::sleep(left).await; continue; }
+                return Ended::Failed(io::Error::new(io::ErrorKind::TimedOut, format!("no answer for {} s", SILENCE.as_secs())));
             }
         };
         // On another network (other Wi-Fi, Ethernet plugged in) the TCP
@@ -264,9 +265,10 @@ async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: mpsc::Recei
             {
             let peer = *v4.ip();
             let path = || async move { tokio::task::spawn_blocking(move || crate::sys::transport::path(peer)).await.ok().flatten() };
+            let changes = crate::sys::transport::Changes::watch();
             let mut first = path().await;
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                changes.next().await;
                 let Some(next) = path().await else { continue };
                 match &first {
                     Some(old) if *old != next =>

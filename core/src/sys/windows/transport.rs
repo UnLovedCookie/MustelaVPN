@@ -34,6 +34,13 @@ pub(crate) fn uplink(peer: Ipv4Addr) -> Result<String, String> {
 /// dead connection is noticed by its idle timeout and opened again.
 pub(crate) fn path(_peer: Ipv4Addr) -> Option<(String, std::net::IpAddr)> { None }
 
+/// Never wakes, because `path` reports nothing to compare.
+pub(crate) struct Changes;
+impl Changes {
+    pub(crate) fn watch() -> Self { Self }
+    pub(crate) async fn next(&self) { std::future::pending().await }
+}
+
 /// IP_UNICAST_IF keeps the socket on the physical interface. Windows would
 /// also report an ICMP unreachable for an earlier datagram as a reset on the
 /// next receive, which would end the QUIC connection, so that is turned off.
