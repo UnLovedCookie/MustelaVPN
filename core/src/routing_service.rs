@@ -36,17 +36,17 @@ fn wait_for_change(limit: Duration) {
     if let Ok((mut guard, _)) = wake.wait_timeout_while(guard, limit, |changed| !*changed) { *guard = false; }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Selection { uuid: String, device: &'static str, mode: String }
+struct Selection { uuid: String, device: &'static str, mode: String, link: u32 }
 
 fn selected() -> Option<Selection> {
     // An entry layer carries only the next VPN, whose session owns DNS.
     let wireguard = crate::gota::active().filter(|_| !crate::gota::layered()).map(|(provider, uuid, mode)| {
-        Selection { uuid, mode, device: provider.interface() }
+        Selection { uuid, mode, device: provider.interface(), link: 0 }
     });
     wireguard.or_else(|| crate::masque::active().map(|(uuid, mode)| {
-        Selection { uuid, mode, device: crate::masque::DEVICE }
+        Selection { uuid, mode, device: crate::masque::DEVICE, link: 0 }
     })).or_else(|| crate::openvpn::active().map(|(uuid, mode)| {
-        Selection { uuid, mode, device: crate::riseup::IFACE }
+        Selection { uuid, mode, device: crate::riseup::IFACE, link: crate::openvpn::link() }
     })).filter(|choice| choice.mode != "default" && crate::tunnel_has_ipv4_route(choice.device))
 }
 #[cfg(unix)]

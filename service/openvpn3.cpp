@@ -11,6 +11,7 @@
 #include <openvpn/tun/builder/capture.hpp>
 
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -26,6 +27,9 @@ extern "C" typedef void (*MustelaReady)(void *context, const char *report);
 namespace {
 using namespace openvpn::ClientAPI;
 openvpn::Stop stopper;
+// The running client, for a reconnect asked for by another thread.
+std::mutex running_lock;
+OpenVPNClient *running = nullptr;
 
 class Client final : public OpenVPNClient {
     std::vector<std::string> dnsServers;
@@ -94,6 +98,11 @@ public:
 
 extern "C" void mustela_openvpn3_stop() noexcept { stopper.stop(); }
 
+extern "C" void mustela_openvpn3_reconnect() noexcept {
+    std::lock_guard guard(running_lock);
+    if (running) running->reconnect(0);
+}
+
 extern "C" int mustela_openvpn3_run(const char *profile, int dco, MustelaReady ready, void *context) noexcept {
     try {
         Config config;
@@ -112,7 +121,10 @@ extern "C" int mustela_openvpn3_run(const char *profile, int dco, MustelaReady r
             std::cerr << "OpenVPN 3 profile rejected: " << evaluation.message << '\n';
             return 1;
         }
+        const auto run_as = [](OpenVPNClient *current) { std::lock_guard guard(running_lock); running = current; };
+        run_as(&client);
         const auto result = client.connect();
+        run_as(nullptr);
         if (result.error)
             std::cerr << "OpenVPN 3 connection failed: " << result.status << ' ' << result.message << '\n';
         std::cerr.flush();

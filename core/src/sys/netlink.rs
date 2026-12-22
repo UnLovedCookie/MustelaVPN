@@ -49,12 +49,15 @@ fn output_interface(reply: &[u8]) -> Option<u32> {
     None
 }
 
+/// The interface's index, which a recreated interface of the same name does not keep. 0 when there is none.
+pub(crate) fn link_index(interface: &str) -> u32 {
+    extern "C" { fn if_nametoindex(name: *const std::ffi::c_char) -> u32; }
+    std::ffi::CString::new(interface).map_or(0, |name| unsafe { if_nametoindex(name.as_ptr()) })
+}
+
 /// Whether traffic to `target` leaves through `interface`.
 pub(crate) fn routes_via(interface: &str, target: Ipv4Addr) -> bool {
-    extern "C" { fn if_nametoindex(name: *const std::ffi::c_char) -> u32; }
-    let Ok(name) = std::ffi::CString::new(interface) else { return false };
-    // Zero when there is no such interface.
-    let index = unsafe { if_nametoindex(name.as_ptr()) };
+    let index = link_index(interface);
     index != 0 && route_index(target).ok().flatten() == Some(index)
 }
 

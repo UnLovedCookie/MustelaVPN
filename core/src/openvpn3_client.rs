@@ -23,6 +23,8 @@ pub struct Engine {
     pub run: unsafe extern "C" fn(profile: *const c_char, dco: c_int, ready: Ready, context: *mut c_void) -> c_int,
     /// Asks a running session to disconnect. Safe from any thread.
     pub stop: unsafe extern "C" fn(),
+    /// Drops the connection and makes it again, from any thread.
+    pub reconnect: unsafe extern "C" fn(),
 }
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -67,7 +69,40 @@ unsafe extern "C" fn on_ready(context: *mut c_void, report: *const c_char) {
     if let Err(error) = written {
         eprintln!("OpenVPN 3: {error}");
         unsafe { (engine.stop)() };
+        return;
     }
+    #[cfg(unix)]
+    {
+        static FOLLOWING: std::sync::Once = std::sync::Once::new();
+        let server = report.lines().find_map(|line| line.strip_prefix("remote ")?.parse::<std::net::Ipv4Addr>().ok());
+        SERVER.store(server.map_or(0, u32::from), Ordering::Relaxed);
+        let reconnect = engine.reconnect;
+        FOLLOWING.call_once(|| { std::thread::spawn(move || follow_network(reconnect)); });
+    }
+}
+
+/// The connected server's IPv4 address, or 0 while there is none.
+#[cfg(unix)]
+static SERVER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Reconnects when the network comes back. A lost link takes the server's host route with it, so
+/// OpenVPN's own packets would then enter the tunnel, and nothing arrives until its ping timeout
+/// minutes later. Inside an entry layer the server's packets have a route of their own.
+#[cfg(unix)]
+fn follow_network(reconnect: unsafe extern "C" fn()) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    runtime.block_on(async {
+        let changes = crate::sys::transport::Changes::watch();
+        loop {
+            changes.next().await;
+            let server = SERVER.load(Ordering::Relaxed);
+            if server != 0 && crate::sys::network_id().is_some() && crate::sys::netlink::routes_via(crate::TUNNEL, server.into()) {
+                SERVER.store(0, Ordering::Relaxed);
+                eprintln!("OpenVPN 3: the network changed; reconnecting");
+                unsafe { reconnect() };
+            }
+        }
+    });
 }
 
 /// Reads the profile, up to its end marker, from standard input.
