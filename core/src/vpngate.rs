@@ -251,6 +251,8 @@ pub(crate) fn regions() -> Result<String, String> {
 /// So a connect tries up to this many, fastest first, until `BUDGET` is spent.
 const MAX_TRIES: usize = 8;
 pub(crate) const BUDGET: Duration = Duration::from_secs(40);
+/// How long one server gets to connect.
+pub(crate) const SERVER_WAIT: Duration = Duration::from_secs(12);
 
 /// Servers that failed recently: encrypted DNS did not work through them
 /// (some block the encrypted resolvers), or they did not connect or forward

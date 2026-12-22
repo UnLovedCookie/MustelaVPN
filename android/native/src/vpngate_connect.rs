@@ -2,7 +2,7 @@
 //! the failure memory are the desktop's own code (core/src/vpngate.rs); this
 //! module only connects a listed server through OpenVPN 3 in the app, as
 //! core/src/vpngate_connect.rs does through the desktop's service.
-use crate::vpngate::{candidates, parse_summary, remember_failure, servers, service_profile, valid_region, BUDGET, RESOURCE};
+use crate::vpngate::{candidates, parse_summary, remember_failure, servers, service_profile, valid_region, BUDGET, RESOURCE, SERVER_WAIT};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
@@ -27,7 +27,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> 
         crate::attempt::check()?;
         if started.elapsed() >= BUDGET { break; }
         let attempt = service_profile(server.ip).and_then(|(endpoint, tcp, body)| {
-            let session = crate::openvpn::start(&profile(&body, tcp, endpoint.into()), mode, guard)?;
+            let session = crate::openvpn::start(&profile(&body, tcp, endpoint.into()), mode, guard, SERVER_WAIT)?;
             // A volunteer server can finish the handshake and forward nothing.
             if let Err(error) = crate::egress::trace_with_retry() {
                 crate::openvpn::stop();

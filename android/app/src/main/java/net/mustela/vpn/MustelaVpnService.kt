@@ -443,8 +443,10 @@ class MustelaVpnService : VpnService() {
             networkSettled = null
             offline = true
             Native.request("network_lost", "", "")
+            if (settings.wanted) foreground(getString(R.string.notification_offline))
             return
         }
+        if (offline) Native.request("network_found", "", "")
         val returned = android.os.SystemClock.elapsedRealtime()
         val settled = object : Runnable {
             override fun run() {
@@ -457,6 +459,7 @@ class MustelaVpnService : VpnService() {
                 return
             }
             networkSettled = null
+            val returning = offline
             offline = false
             // A paused OpenVPN session resumes, MASQUE restarts, gateway
             // rankings are measured again; a pending retry runs now.
@@ -464,6 +467,9 @@ class MustelaVpnService : VpnService() {
             if (retryPending != null) {
                 cancelRetry()
                 background { connect() }
+            } else if (returning) background {
+                // The tunnel was kept, so its notification comes back.
+                if (settings.wanted && JSONObject(Native.status()).optString("state") in setOf("connected", "reconnecting")) showConnected()
             }
             }
         }

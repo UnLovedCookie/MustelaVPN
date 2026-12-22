@@ -97,7 +97,7 @@ impl Resolver {
                 // Failed queries wake this, so an idle phone does not. The limit is only a safety net.
                 wait_for_change(Duration::from_secs(600));
                 let Some(resolver) = resolver.upgrade() else { break };
-                if !resolver.forwarder.stalled() || compared.is_some_and(|time| time.elapsed() < crate::dns::RESELECT_INTERVAL) { continue; }
+                if crate::controller::no_network() || !resolver.forwarder.stalled() || compared.is_some_and(|time| time.elapsed() < crate::dns::RESELECT_INTERVAL) { continue; }
                 compared = Some(Instant::now());
                 let name = |status: UpstreamStatus| status.resolver.unwrap_or("the same resolver");
                 match resolver.forwarder.reselect(DEVICE, &resolver.mode) {
@@ -149,8 +149,10 @@ impl Resolver {
 
     fn stopped(&self) -> bool { self.stopped.load(Ordering::Acquire) }
 
-    /// Queues a query for the workers, or answers SERVFAIL when they are behind.
+    /// Queues a query for the workers, or answers SERVFAIL when they are behind
+    /// or the phone has no network: waiting queries would delay the first ones after it returns.
     fn submit(&self, job: Job) {
+        if crate::controller::no_network() { return self.deliver(&job, &error_reply(&job.query, false)); }
         let sent = self.sender.lock().ok().and_then(|sender| sender.as_ref().map(|sender| sender.try_send(job)));
         if let Some(Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job))) = sent {
             self.deliver(&job, &error_reply(&job.query, false));
