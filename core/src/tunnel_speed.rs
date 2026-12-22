@@ -14,7 +14,7 @@ use std::{collections::VecDeque, io::{Read, Write}, net::Ipv4Addr, sync::{mpsc, 
 use tokio::sync::mpsc as async_mpsc;
 
 /// The tunnel's packet size, and what the stack's segments are cut to.
-const MTU: usize = 1280;
+pub(crate) const MTU: usize = 1280;
 /// Cloudflare's speed test, which discards uploads and serves any size.
 const CLOUDFLARE: (&str, &str) = ("speed.cloudflare.com", "/__down?bytes=50000000");
 /// A second CDN to ask when Cloudflare refuses (it answers 429 to an address that asked
@@ -23,7 +23,7 @@ const FALLBACK: (&str, &str) = ("cachefly.cachefly.net", "/50mb.test");
 /// Cloudflare refuses a request for 100 MB with a 403; 50 MB is served.
 /// A burst counts from this many bytes: less shows a connection, not a speed.
 const MIN_BYTES: u64 = 50_000;
-const BUFFER: usize = 1 << 20;
+pub(crate) const BUFFER: usize = 1 << 20;
 
 /// The stack's end of the tunnel: what arrives from it, and where its packets go.
 pub(crate) struct Link {
@@ -108,9 +108,9 @@ impl IpRecv for Collect {
 }
 
 /// The stack's network device: packets in a queue, sent straight to the wire.
-struct Port { incoming: VecDeque<Vec<u8>>, out: async_mpsc::UnboundedSender<Vec<u8>> }
-struct Rx(Vec<u8>);
-struct Tx<'a>(&'a async_mpsc::UnboundedSender<Vec<u8>>);
+pub(crate) struct Port { pub(crate) incoming: VecDeque<Vec<u8>>, pub(crate) out: async_mpsc::UnboundedSender<Vec<u8>> }
+pub(crate) struct Rx(Vec<u8>);
+pub(crate) struct Tx<'a>(&'a async_mpsc::UnboundedSender<Vec<u8>>);
 
 impl RxToken for Rx { fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R { f(&self.0) } }
 impl TxToken for Tx<'_> {
@@ -134,7 +134,7 @@ impl Device for Port {
     }
 }
 
-fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapsed().as_micros() as i64) }
+pub(crate) fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(start.elapsed().as_micros() as i64) }
 
 /// Mbit/s over `burst`, counting from the first body byte, downloading from
 /// `server` through the tunnel: TLS to `HOST`, then a GET. None when the

@@ -137,7 +137,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
 /// Waits for the handshake, sending a new initiation every `RESEND` when none was answered: a
 /// lost first packet (or a Stealth connection dropped right after TLS) would otherwise cost
 /// the whole wait, as WireGuard resends only after 5 s.
-async fn handshake_with_resends<T: gotatun::device::DeviceTransports>(device: &gotatun::device::Device<T>, peer: &PublicKey,
+pub(crate) async fn handshake_with_resends<T: gotatun::device::DeviceTransports>(device: &gotatun::device::Device<T>, peer: &PublicKey,
     endpoint: SocketAddr, preshared: Option<[u8; 32]>, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     loop {
@@ -158,7 +158,7 @@ fn new_peer(public: PublicKey, endpoint: SocketAddr, preshared: Option<[u8; 32]>
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
+pub(crate) async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
     deliver: crate::tunnel_speed::Deliver, collect: crate::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::stealth::Factory, crate::tunnel_speed::Deliver, crate::tunnel_speed::Collect)>> {
     let peer = new_peer(PublicKey::from(public), endpoint, preshared)?;
     let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) } else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };
