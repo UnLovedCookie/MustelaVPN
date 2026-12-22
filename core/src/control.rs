@@ -45,7 +45,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
         && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", crate::warp::RECOVER, "https ", "riseup-prepare", "wireguard-endpoint ",
-            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE]
+            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE, crate::auto::SERVICE_PICK]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -128,48 +128,15 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
-                    // Automatic's Proton comparison times servers for up to
-                    // a second, so it runs beside other requests.
-                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::proton::FASTEST)) {
-                        let args = args.to_owned();
-                        thread::spawn(move || {
-                            let reply = crate::service_api::proton_fastest(&args).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    // WARP's handshake timing waits up to a second for the network.
-                    if request.as_deref() == Some(crate::auto::HANDSHAKE_REQUEST) {
-                        thread::spawn(move || {
-                            let reply = crate::handshake_probe::service_warp().map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    if request.as_deref() == Some(crate::auto::MASQUE_REQUEST) {
-                        thread::spawn(move || {
-                            let reply = crate::masque_speed::service().map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::windscribe::FASTEST)) {
-                        let args = args.to_owned();
-                        thread::spawn(move || {
-                            let reply = crate::service_api::windscribe_fastest(&args).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    // Downloads (provider lists, setup files) can take seconds
-                    // over Tor. They change no tunnel state, so they run beside
-                    // other requests: a background refresh used to hold up the
-                    // next connect until it finished (5 to 10 s for Riseup).
-                    if let Some(message) = request.as_deref().filter(|message| crate::service_api::is_download(message) && !windscribe_routed_request(message)) {
+                    // Downloads (provider lists, setup files) can take seconds over Tor, and
+                    // Automatic's timings up to a few. They change no tunnel state, so they run
+                    // beside other requests: a background refresh used to hold up the next
+                    // connect until it finished (5 to 10 s for Riseup).
+                    if let Some(message) = request.as_deref().filter(|message| crate::service_api::answers(message) && !windscribe_routed_request(message)) {
                         let message = message.to_owned();
                         thread::spawn(move || {
-                            let reply = crate::attempt::scoped(stream.source(), || crate::service_api::download(&message))
-                                .unwrap_or_else(|error| error);
+                            let reply = crate::attempt::scoped(stream.source(), || crate::service_api::handle(&message))
+                                .unwrap_or_else(|| Err("Unknown request.".into())).unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
                         continue;
