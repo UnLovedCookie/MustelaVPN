@@ -215,7 +215,19 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     // the key under a tunnel or after a layer has pinned the exit address.
     if path.is_file() && (crate::wireguard::key_current(path) || crate::masque::active().is_some()
         || crate::layer::layered()) { return Ok(()); }
-    replace_masque()
+    keep_old(path.is_file(), replace_masque())
+}
+
+/// The result of a daily key change. A network that blocks registration must
+/// not also stop a saved key that still works, so then the old one stays.
+pub(crate) fn keep_old(saved: bool, renewed: Result<(), String>) -> Result<(), String> {
+    match renewed {
+        Err(error) if saved && !crate::attempt::cancelled() => {
+            crate::diagnostic("WARN", &format!("Could not renew the WARP key, so the saved one stays: {error}"));
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn replace_masque() -> Result<(), String> {
