@@ -43,8 +43,11 @@ jobs:
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
             packages+=(appstream squashfs-tools zsync)
           fi
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          # Hosted images often have usable indexes. Refresh on a miss.
+          if ! sudo apt-get install -y --no-install-recommends "${packages[@]}"; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${packages[@]}"
+          fi
       - name: Build the application
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -88,10 +91,9 @@ jobs:
             name: x86_64
             rust: x86_64-linux-android
     env:
-      # Compiled crates and the OpenSSL build are kept between runs (see
-      # android/native/CMakeLists.txt); C++ goes through ccache.
+      # Compiled crates are kept between runs (see android/native/CMakeLists.txt);
+      # C++ goes through ccache.
       MUSTELA_CARGO_TARGET_DIR: ${{ github.workspace }}/android/native/target
-      MUSTELA_OPENSSL_CACHE: ${{ github.workspace }}/.openssl-cache
       CMAKE_CXX_COMPILER_LAUNCHER: ccache
       CMAKE_C_COMPILER_LAUNCHER: ccache
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -127,20 +129,18 @@ jobs:
       - name: Install bindgen
         if: matrix.name == 'x86_64' && steps.bindgen.outputs.cache-hit != 'true'
         run: cargo install --locked bindgen-cli
-      - name: Cache OpenSSL and C++ objects
+      - name: Cache C++ objects
         uses: actions/cache@v6
         with:
-          path: |
-            .openssl-cache
-            .ccache
+          path: .ccache
           key: android-native-${{ matrix.name }}-${{ hashFiles('android/native/CMakeLists.txt', 'android/native/openvpn/**') }}
           restore-keys: android-native-${{ matrix.name }}-
       - name: Install build dependencies
         run: |
           # Hosted images often have usable indexes. Refresh on a miss.
-          if ! sudo apt-get install -y --no-install-recommends libssl-dev ccache; then
+          if ! sudo apt-get install -y --no-install-recommends ccache; then
             sudo apt-get -o Acquire::Retries=3 update
-            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libssl-dev ccache
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends ccache
           fi
       - name: Install Android SDK and NDK
         run: |

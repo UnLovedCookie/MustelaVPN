@@ -73,6 +73,7 @@ else()
         # $<COMMA>: a plain comma would end the $<JOIN> below.
         -lstdc++ "-Wl$<COMMA>-rpath$<COMMA>$ORIGIN/lib" "-Wl$<COMMA>--disable-new-dtags" "$<$<CONFIG:Release>:-Wl$<COMMA>--strip-all>")
 endif()
+set(OPENVPN3_TARGET mustela_openvpn3)
 include("${CMAKE_CURRENT_LIST_DIR}/OpenVPN3AwsLc.cmake")
 set(OPENVPN3_LINK_FILE "${CMAKE_BINARY_DIR}/openvpn3-link-$<CONFIG>.txt")
 file(GENERATE OUTPUT "${OPENVPN3_LINK_FILE}"

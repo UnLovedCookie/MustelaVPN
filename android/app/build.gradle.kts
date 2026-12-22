@@ -71,8 +71,10 @@ android {
     }
 
     packaging {
-        // Uncompressed and page-aligned, so Android maps them in place.
-        jniLibs.useLegacyPackaging = false
+        // Compressed: the APK people download is less than half the size. Android unpacks the library at install.
+        jniLibs.useLegacyPackaging = true
+        // Kotlin's reflection metadata, which nothing here reads.
+        resources.excludes += "kotlin/**"
     }
 }
 

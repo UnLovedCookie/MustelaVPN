@@ -63,8 +63,9 @@ copy_dependencies "$tools/service-libraries" "$service_layout/lib"
 mkdir -p dist
 image=MustelaVPN-v$version-x86_64.AppImage
 service=MustelaService-v$version-x86_64.tar.gz
-tar -C "$service_layout" -czf "dist/$service" mustela-service install-service mustela.service lib
-install -m 0644 "dist/$service" "$share/service.tar.gz"
+tar -C "$service_layout" -I "gzip -9" -cf "dist/$service" mustela-service install-service mustela.service lib
+# Stored unpacked here: the image compresses it better than gzip does. AppRun packs it for the installer.
+gzip -dc "dist/$service" > "$share/service.tar"
 # Embed zsync update information so AppImageUpdate and similar tools can fetch only changed blocks
 # from the latest GitHub release. appimagetool writes the .zsync file when zsyncmake is available.
 repository=$(cat build/release-repository.txt)
@@ -72,6 +73,7 @@ update="gh-releases-zsync|${repository%%/*}|${repository#*/}|latest|MustelaVPN-*
 rm -f -- "$image.zsync" "dist/$image.zsync"
 export APPIMAGE_EXTRACT_AND_RUN=1 ARCH=x86_64 XDG_DATA_HOME="$tools/smoke-data"
 "$tools/appimagetool-x86_64.AppImage" --runtime-file "$tools/runtime-x86_64" \
+    --mksquashfs-opt -Xcompression-level --mksquashfs-opt 22 --mksquashfs-opt -b --mksquashfs-opt 1M \
     --updateinformation "$update" "$appdir" "dist/$image"
 # zsyncmake writes the .zsync file to the current directory.
 if [ -f "$image.zsync" ]; then mv -f -- "$image.zsync" "dist/$image.zsync"; fi

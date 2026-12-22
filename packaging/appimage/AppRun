@@ -16,7 +16,7 @@ case ${1-} in
         trap 'rm -rf -- "$scratch"' EXIT
         install -m 0700 "$share/packaging/dns-routing-install.sh" "$scratch/install-service"
         install -m 0600 "$share/packaging/mustela.service" "$scratch/mustela.service"
-        install -m 0600 "$share/service.tar.gz" "$scratch/service.tar.gz"
+        (umask 077; gzip -1 < "$share/service.tar" > "$scratch/service.tar.gz")
         if [ "$1" = --install-gui ]; then
             command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to authorize service setup from the desktop.' >&2; exit 1; }
             pkexec --disable-internal-agent "$scratch/install-service" "$scratch/service.tar.gz" "$approval"

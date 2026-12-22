@@ -69,7 +69,7 @@ MainActivity / MustelaVpnService (Kotlin)  ──JNI──>  libmustela.so (andr
 | `android/native/src/controller.rs` | Connect, disconnect, status and setup requests; the Android form of `change()` in `core/src/lib.rs` |
 | `android/native/src/tun.rs` | The VPN interface. With the kill switch on, closing it puts the blocking interface in its place first |
 | `android/native/src/bridge.rs` | JNI: the natives on `net.mustela.vpn.Native` and the calls back into the service |
-| `android/native/CMakeLists.txt` | Builds OpenSSL, OpenVPN 3 and the Rust library for one ABI; Gradle runs it |
+| `android/native/CMakeLists.txt` | Builds OpenVPN 3 (on the core's AWS-LC, as on the desktop) and the Rust library for one ABI; Gradle runs it |
 | `android/app/` | The Kotlin service and screen |
 
 ### What the two apps share
