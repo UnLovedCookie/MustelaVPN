@@ -77,12 +77,30 @@ fn agent_error(context: &str, error: std::io::Error) -> String {
 }
 
 pub(super) async fn agent_attempt(config: Arc<rustls::ClientConfig>, device: &str) -> Result<(), String> {
-    use tokio::io::AsyncReadExt;
     let socket = tokio::net::TcpSocket::new_v4().map_err(|e| e.to_string())?;
     crate::sys::bind_device(socket2::SockRef::from(&socket), device, false)
         .map_err(|e| format!("Could not bind the local-agent socket to the tunnel: {e}"))?;
     let stream = socket.connect((AGENT_IP, AGENT_PORT).into()).await
         .map_err(|e| format!("Could not reach the Proton local agent: {e}"))?;
+    agent_session(config, stream).await
+}
+
+/// Signs in through a tunnel that has no adapter, for Automatic's speed test: a server drops the
+/// traffic of a key it does not know from a moment ago. Gives the tunnel back once it is out of jail.
+pub(crate) async fn agent_signin_in_process(config: Arc<rustls::ClientConfig>, link: crate::auto::tunnel_speed::Link, local: std::net::Ipv4Addr)
+    -> Result<crate::auto::tunnel_speed::Link, String> {
+    let start = Instant::now();
+    let (dialer, stack) = crate::tunnel_stream::Dialer::borrow(link, local)?;
+    tokio::time::timeout(AGENT_ATTEMPT, async { agent_session(config, dialer.dial(AGENT_IP, AGENT_PORT).await?).await })
+        .await.map_err(|_| AGENT_SILENT)??;
+    crate::timing("Proton local agent before a speed test", start);
+    drop(dialer);
+    tokio::task::spawn_blocking(move || stack.join()).await.ok().and_then(Result::ok).ok_or_else(|| "The tunnel's stack stopped.".into())
+}
+
+/// Signs in over `stream`, a connection to the agent, and waits until it reports the peer out of jail.
+async fn agent_session(config: Arc<rustls::ClientConfig>, stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
     let name = rustls::pki_types::ServerName::IpAddress(AGENT_IP.into());
     let mut tls = tokio_rustls::TlsConnector::from(config).connect(name, stream).await
         .map_err(|e| agent_error("Local-agent TLS handshake failed", e))?;

@@ -637,7 +637,7 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     // The chosen server's tunnel is tried in process, with the profile a connect would make.
     let tunnel = if probe {
         let found = AUTH.lock().ok().and_then(|_lock| registered_profile(&account, server, false, false).ok())
-            .and_then(|config| crate::auto::handshake_probe::profile(&config, false));
+            .and_then(|config| crate::auto::handshake_probe::profile(&config, false, None));
         found.map(|found| (found.handshake.as_secs_f64() * 1000.0, found.mbps))
     } else { None };
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));

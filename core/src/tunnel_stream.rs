@@ -29,11 +29,14 @@ pub(crate) struct Dialer(mpsc::Sender<Request>);
 
 impl Dialer {
     /// Starts the stack for a tunnel whose own address is `local`.
-    pub(crate) fn spawn(link: Link, local: Ipv4Addr) -> Result<Self, String> {
+    pub(crate) fn spawn(link: Link, local: Ipv4Addr) -> Result<Self, String> { Ok(Self::borrow(link, local)?.0) }
+
+    /// As `spawn`, for a tunnel with another use afterwards: the thread gives the link back once it stops.
+    pub(crate) fn borrow(link: Link, local: Ipv4Addr) -> Result<(Self, std::thread::JoinHandle<Link>), String> {
         let (requests, incoming) = mpsc::channel();
-        std::thread::Builder::new().name("mustela-stack".into()).spawn(move || stack(&link, local, &incoming))
+        let thread = std::thread::Builder::new().name("mustela-stack".into()).spawn(move || { stack(&link, local, &incoming); link })
             .map_err(|error| error.to_string())?;
-        Ok(Self(requests))
+        Ok((Self(requests), thread))
     }
 
     /// A connection to `address:port` through the tunnel. Must run inside a tokio runtime.
@@ -221,7 +224,7 @@ mod tests {
     fn a_stream_through_the_stack_reaches_a_peer_and_back_and_a_silent_address_fails() {
         let (link, deliver, collect) = wire();
         echo_server(collect, deliver);
-        let dialer = Dialer::spawn(link, Ipv4Addr::new(10, 0, 0, 1)).unwrap();
+        let (dialer, stack) = Dialer::borrow(link, Ipv4Addr::new(10, 0, 0, 1)).unwrap();
         let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
         runtime.block_on(async {
             let mut stream = dialer.dial(Ipv4Addr::new(10, 0, 0, 2), 443).await.unwrap();
@@ -232,5 +235,8 @@ mod tests {
             // A closed port answers with a reset, which the stack reports as a refusal.
             assert!(dialer.dial(Ipv4Addr::new(10, 0, 0, 2), 80).await.is_err());
         });
+        // With the dialer and the stream gone, the tunnel is free for another use.
+        drop(dialer);
+        assert!(stack.join().unwrap().to_tunnel.send(Vec::new()).is_ok());
     }
 }
