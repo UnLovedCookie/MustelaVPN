@@ -2,7 +2,9 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, ipv6, kill_switch, System};
-use std::{fs, path::Path, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
+#[cfg(unix)]
+use std::path::Path;
+use std::{fs, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
 
 pub const STATUS: &str = "/run/mustela-dns-status";
 /// The global override that earlier versions wrote. It is only removed now,
@@ -328,6 +330,8 @@ pub(crate) fn remove_orphan_link(name: &str) -> Result<(), String> {
 pub fn recover_network() -> Result<(), String> {
     crate::gota::recover();
     crate::masque::recover();
+    #[cfg(unix)]
+    crate::route_guard::recover();
     #[cfg(windows)]
     if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
     let links = remove_orphan_link(crate::TUNNEL).and(remove_orphan_link(crate::LAYER_TUNNEL));

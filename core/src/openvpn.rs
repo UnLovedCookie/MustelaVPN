@@ -215,6 +215,8 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     crate::sys::create_private_dir(&crate::sys::path(DIRECTORY)).map_err(|e| e.to_string())?;
     let result = (|| {
         ipv6::sync(&System, &[id.into()])?;
+        #[cfg(unix)]
+        crate::route_guard::prepare("-4", &endpoints.iter().map(|endpoint| *endpoint.ip()).collect::<Vec<_>>())?;
         eprintln!("Mustela VPN starting {provider} OpenVPN 3 ({protocol}, DNS {mode})");
         #[cfg(unix)]
         let child = Command::new("/proc/self/exe").arg("--openvpn3-client").stdin(Stdio::piped())
@@ -305,7 +307,10 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
     let _ = fs::remove_file(crate::sys::path(STATUS));
     let _ = fs::remove_file(crate::sys::path(PROVIDER));
     #[cfg(unix)]
-    remove_server_routes();
+    {
+        crate::route_guard::release();
+        remove_server_routes();
+    }
     let links = if crate::sys::path(DIRECTORY).exists() {
         let removed = crate::routing_service::remove_orphan_link(DEVICE);
         let runtime = fs::remove_dir_all(crate::sys::path(DIRECTORY)).map_err(|error| error.to_string());

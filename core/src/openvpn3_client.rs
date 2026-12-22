@@ -54,7 +54,12 @@ unsafe extern "C" fn on_ready(context: *mut c_void, report: *const c_char) {
         return;
     }
     let report = unsafe { CStr::from_ptr(report) }.to_string_lossy();
-    let written = ready_file(&report).and_then(|text| crate::atomic::write(&ready, text).map_err(|error| error.to_string()));
+    // A reconnect can recreate the tunnel, which takes its routes with it.
+    #[cfg(unix)]
+    let carried = crate::route_guard::carry("-4", crate::TUNNEL, None);
+    #[cfg(windows)]
+    let carried = Ok::<_, String>(());
+    let written = carried.and_then(|()| ready_file(&report)).and_then(|text| crate::atomic::write(&ready, text).map_err(|error| error.to_string()));
     if let Err(error) = written {
         eprintln!("OpenVPN 3: {error}");
         unsafe { (engine.stop)() };
