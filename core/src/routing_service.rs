@@ -378,6 +378,8 @@ pub fn serve() -> Result<(),String> {
     recover_network()?;
     let mut resolver: Option<std::sync::Arc<dns::Forwarder>> = None;
     crate::wireguard::refresh_profile_status()?;
+    #[cfg(unix)]
+    crate::firewall_watch::start();
     let firewall=crate::control::start(&STOP)?;
     fs::write(crate::sys::path(VERSION),env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
     let result=(|| {

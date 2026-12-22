@@ -111,11 +111,32 @@ fn idle_rules(open: Openings) -> String {
 }}"#)
 }
 
+/// The rules in force, for `repair`.
+#[cfg(unix)]
+static CURRENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Replaces the firewall table in one step.
+#[cfg(unix)]
+fn install<R: Runner>(r: &R, rules: String) -> Result<(), String> {
+    let replace = if exists(r)? { format!("delete table inet {TABLE}\n") } else { String::new() };
+    checked(r, "nft", &[&(replace + &rules)], 6)?;
+    *CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
+    Ok(())
+}
+
+/// Puts the rules back if another program removed them.
+#[cfg(unix)]
+pub(crate) fn repair() -> Result<(), String> {
+    let _update = firewall_update();
+    let rules = CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if !armed() || rules.is_empty() || exists(&System)? { return Ok(()); }
+    eprintln!("Mustela VPN: another program removed the kill switch, so it is being restored");
+    install(&System, rules)
+}
+
 #[cfg(unix)]
 fn idle<R: Runner>(r: &R, open: Openings) -> Result<(), String> {
-    let mut script = idle_rules(open);
-    if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
-    checked(r, "nft", &[&script], 6)?;
+    install(r, idle_rules(open))?;
     fs::write(crate::sys::path(ARMED), "offline").map_err(|e| e.to_string())
 }
 
@@ -364,17 +385,11 @@ fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         peer.port() == 0 || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()
             || matches!(peer, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
     }) { return Err("Invalid VPN endpoints for the kill switch.".into()); }
-    #[cfg(unix)]
-    let script = {
-        let mut script = rules(device, protocol, &endpoints);
-        if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
-        script
-    };
     // Publish the marker before applying the rule so a lost reply can still be recovered.
     let was_armed = armed();
     fs::write(crate::sys::path(ARMED), device).map_err(|e| e.to_string())?;
     #[cfg(unix)]
-    let applied = checked(r, "nft", &[&script], 6).map(drop);
+    let applied = install(r, rules(device, protocol, &endpoints));
     #[cfg(windows)]
     let applied = { let _ = r; windows::arm(message, device, protocol, &endpoints) };
     if let Err(error) = applied {
