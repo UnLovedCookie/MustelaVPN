@@ -2,7 +2,7 @@
 //! the failure memory are the desktop's own code (core/src/vpngate.rs); this
 //! module only connects a listed server through OpenVPN 3 in the app, as
 //! core/src/vpngate_connect.rs does through the desktop's service.
-use crate::vpngate::{candidates, parse_summary, remember_failure, servers, service_profile, valid_region, BUDGET, RESOURCE, SERVER_WAIT};
+use crate::vpngate::{answering, nearest, parse_summary, remember_failure, servers, service_profile, to_try, valid_region, BUDGET, RESOURCE, SERVER_WAIT};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Instant;
 
@@ -19,11 +19,10 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> 
     if !valid_region(region) || !matches!(protocol, "auto" | "udp" | "tcp") {
         return Err("Choose a VPN Gate region and protocol.".into());
     }
-    let list = candidates(servers()?, region, protocol, crate::auto::fastest::can_probe(false));
-    if list.is_empty() { return Err("VPN Gate lists no servers in that region right now. Choose another region.".into()); }
+    let answered = answering(nearest(servers()?, region, protocol)?)?;
     let started = Instant::now();
     let mut last = String::new();
-    for server in list {
+    for server in to_try(answered) {
         crate::attempt::check()?;
         if started.elapsed() >= BUDGET { break; }
         let attempt = service_profile(server.ip).and_then(|(endpoint, tcp, body)| {
@@ -47,7 +46,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> 
             }
         }
     }
-    Err(format!("No VPN Gate server in that region answered. Last error: {last}"))
+    Err(format!("Every VPN Gate server that answered refused or failed; they are often full, so try again. Last error: {last}"))
 }
 
 /// The connected server's country, from the list the app last read.

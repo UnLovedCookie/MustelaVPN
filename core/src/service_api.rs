@@ -47,6 +47,7 @@ pub(crate) fn download(message: &str) -> Result<String, String> {
 fn timing(message: &str) -> Option<Result<String, String>> {
     Some(if let Some(args) = message.strip_prefix(crate::proton::FASTEST) { crate::proton::service_fastest(args) }
         else if let Some(args) = message.strip_prefix(crate::windscribe::FASTEST) { crate::windscribe::service_fastest(args) }
+        else if let Some(args) = message.strip_prefix(crate::vpngate::ANSWERING) { crate::vpngate::service_answering(args) }
         else if message == crate::auto::HANDSHAKE_REQUEST { crate::auto::handshake_probe::service_warp() }
         else if message == crate::auto::MASQUE_REQUEST { crate::auto::masque_speed::service() }
         else if message == crate::auto::tunnel_speed::SYSTEM_REQUEST { crate::auto::tunnel_speed::service_system() }
@@ -56,7 +57,7 @@ fn timing(message: &str) -> Option<Result<String, String>> {
 /// Whether `handle` knows this request.
 #[allow(dead_code)] // Android has no socket to sort requests from.
 pub(crate) fn answers(message: &str) -> bool {
-    [crate::proton::FASTEST, crate::windscribe::FASTEST].iter().any(|prefix| message.starts_with(prefix))
+    [crate::proton::FASTEST, crate::windscribe::FASTEST, crate::vpngate::ANSWERING].iter().any(|prefix| message.starts_with(prefix))
         || [crate::auto::HANDSHAKE_REQUEST, crate::auto::MASQUE_REQUEST, crate::auto::tunnel_speed::SYSTEM_REQUEST].contains(&message)
         || is_download(message)
 }
