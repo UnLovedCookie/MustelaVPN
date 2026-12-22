@@ -89,6 +89,13 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
     }
     Ok(())
 }
+/// Puts the block back if another program removed it while a session needs it.
+#[cfg(unix)]
+pub(crate) fn repair() -> Result<(), String> {
+    let ids = fs::read_to_string(crate::sys::path(STATUS)).unwrap_or_default();
+    if ids.is_empty() { return Ok(()); }
+    sync(&System, &ids.lines().map(String::from).collect::<Vec<_>>())
+}
 pub(crate) fn confirmed(uuid: &str) -> bool {
     fs::read_to_string(crate::sys::path(STATUS)).is_ok_and(|data| data.lines().any(|line| line == uuid))
 }

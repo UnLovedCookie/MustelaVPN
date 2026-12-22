@@ -233,7 +233,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     let addresses = parsed.addresses;
     // As an entry layer, use the MASQUE layer's 1280. The exit VPN's own
     // packets then stay small: through Proton Stealth, OpenVPN over TCP kept
-    // 1420-byte segments that never arrived, while UDP (mssfix 1200) worked.
+    // 1420-byte segments that never arrived, while UDP worked.
     // A MASQUE exit (WARP inside Proton Stealth) is the exception: its QUIC
     // packets are up to 1378 bytes (1350 of UDP payload), which a 1280 layer
     // dropped, so the connect timed out at WARP's egress check. Over Stealth
@@ -367,7 +367,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         crate::timing("WireGuard device and routes", started);
         let endpoints = crate::wireguard::endpoints(provider, endpoint);
         let count = endpoints.len();
-        let attempts = handshake_attempts(&endpoints);
+        let attempts = crate::wireguard_profile::handshake_attempts(&endpoints);
         let tries = attempts.len();
         let mut connected = false;
         for (index, (candidate, timeout)) in attempts.into_iter().enumerate() {
@@ -423,6 +423,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             }
         })?;
         crate::timing("WireGuard egress verification", verifying);
+        if provider == Provider::Proton && mode == "default" && layer.is_none() { crate::proton::check_dns(iface)?; }
         crate::attempt::check()?;
         #[cfg(unix)]
         if layer.is_some() { routes.remove_layer(&probe_only())?; }
@@ -540,20 +541,4 @@ fn widen_mtu(uuid: String, iface: &'static str, base: u16, size: u16) {
             Err(error) => eprintln!("Mustela VPN WireGuard: could not set the tunnel MTU: {error}"),
         }
     });
-}
-
-/// Where and how long to wait for each handshake initiation. WireGuard sends
-/// one initiation and resends it only after 5 s, so a single lost packet used
-/// to cost the whole wait (2.5 s per WARP port, 9 s for one endpoint). A
-/// handshake normally completes in 60 to 150 ms (500 ms at worst on the
-/// laptop), so first try each endpoint briefly, resending to the next one (or
-/// again to the only one), then wait longer for a slow network. Right after a
-/// disconnect WARP sometimes ignores the first two ports' initiations while
-/// the third answers at once, so its ports get 500 ms each.
-fn handshake_attempts(endpoints: &[std::net::SocketAddr]) -> Vec<(std::net::SocketAddr, Duration)> {
-    if let [only] = endpoints {
-        return vec![(*only, Duration::from_millis(800)), (*only, Duration::from_millis(1500)), (*only, Duration::from_secs(6))];
-    }
-    endpoints.iter().map(|e| (*e, Duration::from_millis(500)))
-        .chain(endpoints.iter().map(|e| (*e, Duration::from_millis(2500)))).collect()
 }

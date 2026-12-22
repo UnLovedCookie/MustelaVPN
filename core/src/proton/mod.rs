@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod agent;
 mod device;
+mod dns_check;
 mod guest;
 mod servers;
 use agent::*;
@@ -28,6 +29,7 @@ use device::*;
 use guest::*;
 use servers::*;
 pub(crate) use agent::{agent_signin, start_refresh, AGENT_CONNECT};
+pub(crate) use dns_check::check_dns;
 pub(crate) use servers::{service_fastest, FASTEST};
 
 pub(crate) const HOST: &str = "vpn-api.proton.me";

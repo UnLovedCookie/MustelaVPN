@@ -40,15 +40,12 @@ fn main() -> std::process::ExitCode {
     if args.iter().any(|a| a == "--version") { println!("{}", app::VERSION); return std::process::ExitCode::SUCCESS; }
     if args.iter().any(|a| a == "--smoke-test") { return smoke::run(); }
     #[cfg(unix)]
-    {
-        extern "C" { fn geteuid() -> u32; }
-        if unsafe { geteuid() } == 0 {
-            eprintln!("Run Mustela VPN as your regular user.");
-            return std::process::ExitCode::FAILURE;
-        }
+    if mustela_core::is_admin() {
+        eprintln!("Run Mustela VPN as your regular user.");
+        return std::process::ExitCode::FAILURE;
     }
 
-    let Some(data) = diagnostics::data_directory().filter(|d| diagnostics::prepare_data_directory(d)) else {
+    let Some(data) = mustela_core::data_directory() else {
         return run_message("Couldn’t open Mustela VPN", "The Mustela VPN data directory could not be opened safely.");
     };
     // A restart after an update waits for the previous copy to quit.

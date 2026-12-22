@@ -165,7 +165,9 @@ impl App {
         let mut next = [self.poll_at, self.reconnect_at, self.update_tick_at, self.startup_at, self.auto_connect_retry_at].into_iter().flatten()
             .min().map_or(Duration::from_secs(60), |t| t.saturating_duration_since(now));
         // The connected-for clock ticks every second, but only the window shows it.
-        if view.show_duration && self.window_visible { next = next.min(Duration::from_millis(250)); }
+        if let Some(clock) = self.connected_clock.filter(|_| view.show_duration && self.window_visible) {
+            next = next.min(Duration::from_millis(1005 - u64::from(clock.elapsed().subsec_millis())));
+        }
         self.next_tick = next.max(Duration::from_millis(20));
         if !self.windowless { self.ctx.request_repaint_after(self.next_tick); }
     }

@@ -3,7 +3,6 @@ use crate::{checked, user, Runner, State};
 use crate::riseup_directory::*;
 pub use crate::riseup_directory::valid_region;
 pub(crate) use crate::riseup_directory::public_ipv4;
-#[cfg(all(test, unix))] use crate::System;
 use std::fs;
 use std::net::Ipv4Addr;
 use std::sync::{Mutex, OnceLock};
@@ -44,7 +43,7 @@ pub const IFACE: &str = crate::TUNNEL;
 pub(crate) fn status<R: Runner>(r: &R) -> Result<(State, String), String> {
     if crate::openvpn::provider().as_deref() == Some("vpngate") { return Ok((State::Disconnected,"Ready".into())); }
     if let Some((uuid, _)) = crate::openvpn::active() {
-        if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(r, IFACE) {
+        if crate::ipv6::confirmed(&uuid) && crate::tunnel_has_ipv4_route(IFACE) {
             return Ok((State::Connected,offload(r)));
         }
         return Ok((State::Connecting,"Waiting for the OpenVPN route.".into()));
@@ -291,7 +290,8 @@ mod tests {
         let dir = Temporary(std::env::temp_dir().join(format!("mustela-certificate-test-{}-{nonce}", std::process::id())));
         fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
         let path = |name: &str| dir.0.join(name).to_str().unwrap().to_string();
-        let run = |args: &[&str]| checked(&System, "openssl", args, 5).unwrap();
+        let openssl = |args: &[&str]| std::process::Command::new("openssl").args(args).output().unwrap().status.success();
+        let run = |args: &[&str]| assert!(openssl(args), "openssl {args:?} failed");
         for (name, subject) in [("server", "/CN=Test VPN server CA"), ("client", "/CN=Test client-only CA")] {
             run(&["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
                 "-noenc", "-days", "30", "-subj", subject,
@@ -308,8 +308,7 @@ mod tests {
         let private_key = fs::read_to_string(path("leaf.key")).unwrap();
         fs::write(path("combined.pem"), format!("{private_key}{certificate}")).unwrap();
         // Reproduce the old invalid cross-check.
-        assert!(checked(&System, "openssl", &["verify", "-purpose", "sslclient", "-CAfile",
-            &path("server.pem"), &path("combined.pem")], 5).is_err());
+        assert!(!openssl(&["verify", "-purpose", "sslclient", "-CAfile", &path("server.pem"), &path("combined.pem")]));
         // Demonstrate that this is a valid client certificate under its own CA.
         run(&["verify", "-purpose", "sslclient", "-CAfile", &path("client.pem"), &path("combined.pem")]);
         // Exercise the actual corrected validation function, not a copy of it.
@@ -320,6 +319,13 @@ mod tests {
         fs::copy(path("combined.pem"),prepared.join("client.pem")).unwrap();
         let offline = |_: &str| Err("Unexpected network request".to_owned());
         crate::riseup_state::prepare_credentials(&prepared, offline).unwrap();
+        // A day-old certificate is used at once, however slow or blocked its renewal is.
+        let slow = |_: &str| { std::thread::sleep(std::time::Duration::from_secs(3)); Err("Blocked".to_owned()) };
+        fs::File::options().write(true).open(prepared.join("client.pem")).unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(90_000)).unwrap();
+        let started = std::time::Instant::now();
+        crate::riseup_state::prepare_credentials(&prepared, slow).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
         fs::write(prepared.join("client.pem"), "changed").unwrap();
         assert!(crate::riseup_state::prepare_credentials(&prepared, offline).is_err());
         let wrong_key = fs::read_to_string(path("server.key")).unwrap();

@@ -16,7 +16,7 @@ val abis = (findProperty("mustela.abis") as String? ?: "arm64-v8a").split(',').m
 android {
     namespace = "net.mustela.vpn"
     compileSdk = 35
-    ndkVersion = "27.2.12479018"
+    ndkVersion = "27.3.13750724"
 
     defaultConfig {
         applicationId = "net.mustela.vpn"
@@ -62,7 +62,10 @@ android {
     }
 
     externalNativeBuild {
-        cmake { path = file("../native/CMakeLists.txt") }
+        cmake {
+            path = file("../native/CMakeLists.txt")
+            version = "3.31.5"
+        }
     }
 
     compileOptions {
@@ -71,8 +74,10 @@ android {
     }
 
     packaging {
-        // Uncompressed and page-aligned, so Android maps them in place.
-        jniLibs.useLegacyPackaging = false
+        // Compressed: the APK people download is less than half the size. Android unpacks the library at install.
+        jniLibs.useLegacyPackaging = true
+        // Kotlin's reflection metadata, which nothing here reads.
+        resources.excludes += "kotlin/**"
     }
 }
 

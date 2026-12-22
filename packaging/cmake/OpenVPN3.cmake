@@ -20,8 +20,7 @@ if(POLICY CMP0135)
     cmake_policy(SET CMP0135 NEW)
 endif()
 include(FetchContent)
-# The installer can override the revision; see packaging/engines.rs.
-set(MUSTELA_OPENVPN3_REV "4f3bdef73245d4ee9e8216c5d65baccc9568f6ef" CACHE STRING "OpenVPN 3 Core source revision")
+include("${CMAKE_CURRENT_LIST_DIR}/OpenVPN3Revision.cmake")
 # Mustela VPN defines its own target and only needs the upstream source tree.
 FetchContent_Declare(openvpn3
     URL "https://github.com/OpenVPN/openvpn3/archive/${MUSTELA_OPENVPN3_REV}.tar.gz"
@@ -73,6 +72,7 @@ else()
         # $<COMMA>: a plain comma would end the $<JOIN> below.
         -lstdc++ "-Wl$<COMMA>-rpath$<COMMA>$ORIGIN/lib" "-Wl$<COMMA>--disable-new-dtags" "$<$<CONFIG:Release>:-Wl$<COMMA>--strip-all>")
 endif()
+set(OPENVPN3_TARGET mustela_openvpn3)
 include("${CMAKE_CURRENT_LIST_DIR}/OpenVPN3AwsLc.cmake")
 set(OPENVPN3_LINK_FILE "${CMAKE_BINARY_DIR}/openvpn3-link-$<CONFIG>.txt")
 file(GENERATE OUTPUT "${OPENVPN3_LINK_FILE}"

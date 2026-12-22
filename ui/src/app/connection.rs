@@ -6,8 +6,7 @@ impl App {
     pub(super) fn poll(&mut self) {
         if self.smoke || self.polling || (self.operation_busy && self.intent != Intent::None) { return; }
         if self.window_visible && self.tab == 1 {
-            self.refresh_regions(); self.refresh_vpngate_regions(); self.refresh_proton_regions(); self.refresh_auto_regions();
-            self.refresh_windscribe_regions();
+            self.refresh_regions();
         }
         // The account's data use: on its page, and while it carries the connection.
         if (self.window_visible && self.tab == 1 && self.selected_provider == "windscribe") || self.active_provider == "windscribe" {
@@ -28,14 +27,14 @@ impl App {
         self.tor_setup = reply.get("tor_setup").and_then(Value::as_bool).unwrap_or(true);
         self.firewall_armed = flag(&reply, "firewall_armed");
         if !self.initialized && !active(&state_of(&self.latest, self.provider())) {
-            if let Some(provider) = VPN_PROVIDERS.iter().find(|p| active(&state_of(&self.latest, p))) {
+            if let Some(provider) = vpn_providers().find(|p| active(&state_of(&self.latest, p))) {
                 // Already connected at startup: Automatic keeps that provider
                 // until the next connect compares again.
-                if self.auto() { self.auto_pick = Some(AutoPick { provider: (*provider).into(), region: "auto".into(), protocol: "auto".into() }); }
+                if self.auto() { self.auto_pick = Some(AutoPick { provider: provider.into(), region: "auto".into(), protocol: "auto".into() }); }
                 else { self.select_provider(provider); }
             }
         }
-        let connected = VPN_PROVIDERS.iter().find(|p| state_of(&reply, p) == "connected").map(|p| p.to_string()).unwrap_or_default();
+        let connected = vpn_providers().find(|p| state_of(&reply, p) == "connected").map(str::to_owned).unwrap_or_default();
         if connected != self.active_provider {
             self.active_provider = connected;
             self.active_options = self.connection_options();
@@ -158,7 +157,7 @@ impl App {
                 let pick = AutoPick { provider: text(&reply, "provider"), region: text(&reply, "region"), protocol: text(&reply, "protocol") };
                 info(&format!("Automatic chose {} (region {}, protocol {}) in {} ms", pick.provider, pick.region, pick.protocol, started.elapsed().as_millis()));
                 self.intent = Intent::None;
-                if !VPN_PROVIDERS.contains(&pick.provider.as_str()) {
+                if !vpn_providers().any(|provider| provider == pick.provider) {
                     self.error("Automatic did not choose a known provider.");
                     self.poll();
                     return;
@@ -230,7 +229,7 @@ impl App {
             windscribe_retries: self.windscribe_retries,
         }) else {
             // One other Proton server for a DNS failure; the next connect may try again.
-            if provider == "proton" && message.contains("so your DNS lookups stay private") { self.proton_dns_retried = false; }
+            if provider == "proton" && mustela_core::fallback::dns_failed(message) { self.proton_dns_retried = false; }
             return false;
         };
         match step {
@@ -245,8 +244,8 @@ impl App {
                         Some("Use Cloudflare MASQUE"), "Keep Riseup", move |app, masque| {
                             app.choosing_profile = false;
                             if masque {
-                                app.set_warp_protocol(WARP_PROTOCOLS.iter().position(|p| p.0 == "masque").unwrap_or(0));
                                 app.select_provider("warp");
+                                app.set_protocol(choice(providers::protocols("warp"), Some("masque")));
                                 app.request_vpn(false);
                             } else if !app.riseup_tcp_fallback() {
                                 app.error(&format!("connect: {message}"));
@@ -267,7 +266,7 @@ impl App {
                 if self.provider() != provider { return false; }
                 if dns {
                     self.proton_dns_retried = true;
-                    info("Encrypted DNS failed on this Proton server; trying another");
+                    info("DNS failed on this Proton server; trying another");
                 } else {
                     self.proton_retries += 1;
                     info(&format!("Proton server failed the connectivity check; trying another ({}/{})",

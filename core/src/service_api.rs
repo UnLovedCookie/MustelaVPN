@@ -43,25 +43,29 @@ pub(crate) fn download(message: &str) -> Result<String, String> {
     crate::control_http::control_get(resource).map(|body| format!("data\n{body}"))
 }
 
-/// Automatic's Proton comparison: the fastest servers, timed.
-pub(crate) fn proton_fastest(args: &str) -> Result<String, String> {
-    crate::proton::service_fastest(args).map(|data| format!("data\n{data}"))
+/// One of Automatic's timings, or None for another request.
+fn timing(message: &str) -> Option<Result<String, String>> {
+    Some(if let Some(args) = message.strip_prefix(crate::proton::FASTEST) { crate::proton::service_fastest(args) }
+        else if let Some(args) = message.strip_prefix(crate::windscribe::FASTEST) { crate::windscribe::service_fastest(args) }
+        else if message == crate::auto::HANDSHAKE_REQUEST { crate::handshake_probe::service_warp() }
+        else if message == crate::auto::MASQUE_REQUEST { crate::masque_speed::service() }
+        else if message == crate::tunnel_speed::SYSTEM_REQUEST { crate::tunnel_speed::service_system() }
+        else { return None })
 }
 
-/// Automatic's Windscribe comparison.
-pub(crate) fn windscribe_fastest(args: &str) -> Result<String, String> {
-    crate::windscribe::service_fastest(args).map(|data| format!("data\n{data}"))
+/// Whether `handle` knows this request.
+#[allow(dead_code)] // Android has no socket to sort requests from.
+pub(crate) fn answers(message: &str) -> bool {
+    [crate::proton::FASTEST, crate::windscribe::FASTEST].iter().any(|prefix| message.starts_with(prefix))
+        || [crate::auto::HANDSHAKE_REQUEST, crate::auto::MASQUE_REQUEST, crate::tunnel_speed::SYSTEM_REQUEST].contains(&message)
+        || is_download(message)
 }
 
 /// The reply to any request this module answers (`data\n...`), or None for
 /// a request it does not know. The Android app's `control` module calls this
 /// in place of the desktop's socket.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn handle(message: &str) -> Option<Result<String, String>> {
-    if let Some(args) = message.strip_prefix(crate::proton::FASTEST) { return Some(proton_fastest(args)); }
-    if message == crate::auto::HANDSHAKE_REQUEST { return Some(crate::handshake_probe::service_warp().map(|data| format!("data\n{data}"))); }
-    if message == crate::auto::MASQUE_REQUEST { return Some(crate::masque_speed::service().map(|data| format!("data\n{data}"))); }
-    if let Some(args) = message.strip_prefix(crate::windscribe::FASTEST) { return Some(windscribe_fastest(args)); }
+    if let Some(reply) = timing(message) { return Some(reply.map(|data| format!("data\n{data}"))); }
     is_download(message).then(|| download(message))
 }
 

@@ -12,6 +12,9 @@ const PREFERENCES: &str = "/run/mustela-preferences";
 const ARMED: &str = "/run/mustela-killswitch-armed";
 const TABLE: &str = "mustela_killswitch";
 const COMMENT: &str = "Mustela VPN kill switch";
+/// DHCP keeps the physical network configured, and reaches only the local network.
+#[cfg_attr(windows, allow(dead_code))]
+const DHCP: &str = "meta skuid 0 udp sport 68 udp dport 67 ip daddr { 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept;";
 /// Serializes firewall changes. It is held only while rules are written,
 /// never for a whole download: a setup request (a provider list over Tor can
 /// take many seconds) used to hold it throughout, so a connect or disconnect
@@ -90,7 +93,7 @@ fn idle_rules(open: Openings) -> String {
         enrollment.push_str(&format!("meta skuid 0 meta mark {} meta l4proto tcp accept;", crate::tor_setup::RELAY_MARK));
     }
     if open.direct > 0 {
-        enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} tcp dport {{ 80, 443 }} accept;", crate::control_http::SETUP_MARK));
+        enrollment.push_str(&format!("\n        meta skuid 0 meta mark {} tcp dport 443 accept;", crate::control_http::SETUP_MARK));
     }
     // Automatic's timing and speed tests: the service's sockets carrying the tunnels' own mark.
     #[cfg(unix)]
@@ -101,18 +104,39 @@ fn idle_rules(open: Openings) -> String {
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
-        meta skuid 0 udp sport 68 udp dport 67 accept;
+        {DHCP}
         {enrollment}
     }}
     chain transit {{ type filter hook forward priority filter; policy drop; }}
 }}"#)
 }
 
+/// The rules in force, for `repair`.
+#[cfg(unix)]
+static CURRENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// Replaces the firewall table in one step.
+#[cfg(unix)]
+fn install<R: Runner>(r: &R, rules: String) -> Result<(), String> {
+    let replace = if exists(r)? { format!("delete table inet {TABLE}\n") } else { String::new() };
+    checked(r, "nft", &[&(replace + &rules)], 6)?;
+    *CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
+    Ok(())
+}
+
+/// Puts the rules back if another program removed them.
+#[cfg(unix)]
+pub(crate) fn repair() -> Result<(), String> {
+    let _update = firewall_update();
+    let rules = CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if !armed() || rules.is_empty() || exists(&System)? { return Ok(()); }
+    eprintln!("Mustela VPN: another program removed the kill switch, so it is being restored");
+    install(&System, rules)
+}
+
 #[cfg(unix)]
 fn idle<R: Runner>(r: &R, open: Openings) -> Result<(), String> {
-    let mut script = idle_rules(open);
-    if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
-    checked(r, "nft", &[&script], 6)?;
+    install(r, idle_rules(open))?;
     fs::write(crate::sys::path(ARMED), "offline").map_err(|e| e.to_string())
 }
 
@@ -143,18 +167,10 @@ mod windows {
         wfp::block_offline(open.tor > 0, open.direct > 0, open.probe > 0)
     }
     fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
-        // WireGuard's transport belongs to the service, as the socket mark does on Linux.
-        // Proton Stealth carries WireGuard over TCP; an entry layer may use either.
-        let mut rules: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
-            tcp: matches!(protocol, "tcp" | "stealth"), service_only: matches!(protocol, "wireguard" | "stealth" | "layer") }).collect();
-        if protocol == "layer" {
-            rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: true }));
-        }
-        // MASQUE uses UDP (HTTP/3) and falls back to TCP (HTTP/2).
-        if protocol == "masque" {
-            rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: false }));
-        }
-        let endpoints = rules;
+        // MASQUE uses UDP (HTTP/3) and falls back to TCP (HTTP/2); an entry layer may use either.
+        let transports: &[bool] = match protocol { "tcp" | "stealth" => &[true], "masque" | "layer" => &[false, true], _ => &[false] };
+        let endpoints: Vec<_> = endpoints.iter()
+            .flat_map(|address| transports.iter().map(|tcp| Endpoint { address: *address, tcp: *tcp })).collect();
         // A layered VPN uses both adapters; only the entry layer's server is reached directly.
         let tunnels: &[&str] = if protocol == "layer" { &[device, crate::LAYER_TUNNEL] } else { &[device] };
         wfp::block_except_tunnel(tunnels, &endpoints)
@@ -250,7 +266,7 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
         oifname "{device}" accept;
-{layer}        meta skuid 0 udp sport 68 udp dport 67 ip daddr {{ 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept;
+{layer}        {DHCP}
 "#);
     use std::fmt::Write as _;
     if endpoints.iter().any(SocketAddr::is_ipv6) {
@@ -258,16 +274,16 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     }
     for peer in endpoints {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
-        // An entry layer's socket belongs to the service (root). The MASQUE
-        // layer's QUIC socket gets the service mark only after its handshake,
-        // so the layer rule matches the owner instead.
+        // The sockets of MASQUE and of an entry layer belong to the service
+        // (root); MASQUE's QUIC socket has no mark, so these rules match the
+        // owner. OpenVPN's cannot: with kernel offload its packets keep the
+        // owner of the app that sent them.
         // Proton Stealth (WireGuard over TLS) uses TCP with WireGuard's mark,
         // and an entry layer may be Stealth too.
         let sockets: &[&str] = match protocol {
             "wireguard" => &["meta mark 42427 udp"],
             "stealth" => &["meta mark 42427 tcp"],
-            "layer" => &["meta skuid 0 udp", "meta skuid 0 tcp"],
-            "masque" => &["udp", "tcp"],
+            "masque" | "layer" => &["meta skuid 0 udp", "meta skuid 0 tcp"],
             other => &[other],
         };
         for socket in sockets {
@@ -307,7 +323,7 @@ pub(crate) fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
     let open = firewall_update();
     if let Some(rule) = message.strip_prefix("live ") {
         let device = rule.split_whitespace().nth(1).ok_or("Missing tunnel")?;
-        if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(r, device) {
+        if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(device) {
             return Err("VPN route changed while enabling the kill switch".into());
         }
         return enable(r, || arm(r, rule));
@@ -369,17 +385,11 @@ fn arm<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         peer.port() == 0 || ip.is_unspecified() || ip.is_loopback() || ip.is_multicast()
             || matches!(peer, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.ip().to_ipv4_mapped().is_some())
     }) { return Err("Invalid VPN endpoints for the kill switch.".into()); }
-    #[cfg(unix)]
-    let script = {
-        let mut script = rules(device, protocol, &endpoints);
-        if exists(r)? { script.insert_str(0, &format!("delete table inet {TABLE}\n")); }
-        script
-    };
     // Publish the marker before applying the rule so a lost reply can still be recovered.
     let was_armed = armed();
     fs::write(crate::sys::path(ARMED), device).map_err(|e| e.to_string())?;
     #[cfg(unix)]
-    let applied = checked(r, "nft", &[&script], 6).map(drop);
+    let applied = install(r, rules(device, protocol, &endpoints));
     #[cfg(windows)]
     let applied = { let _ = r; windows::arm(message, device, protocol, &endpoints) };
     if let Err(error) = applied {
@@ -398,7 +408,7 @@ mod tests {
         let tor = idle_rules(Openings { tor: 1, direct: 0, probe: 0 });
         let direct = idle_rules(Openings { tor: 0, direct: 2, probe: 0 });
         let both = idle_rules(Openings { tor: 1, direct: 1, probe: 0 });
-        assert!(both.contains("meta mark 42428 meta l4proto tcp accept") && both.contains("meta mark 42429 tcp dport { 80, 443 } accept"));
+        assert!(both.contains("meta mark 42428 meta l4proto tcp accept") && both.contains("meta mark 42429 tcp dport 443 accept"));
         assert_eq!(both.matches("policy drop").count(), 2);
         assert!(!offline.contains("meta mark"));
         #[cfg(unix)]
@@ -408,7 +418,7 @@ mod tests {
         }
         assert!(tor.contains("meta skuid 0 meta mark 42428 meta l4proto tcp accept"));
         assert!(!tor.contains("42429"));
-        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport { 80, 443 } accept"));
+        assert!(direct.contains("meta skuid 0 meta mark 42429 tcp dport 443 accept"));
         assert!(!direct.contains("42428"));
         for rules in [offline, tor, direct] {
             assert_eq!(rules.matches("policy drop").count(), 2);
@@ -428,8 +438,8 @@ mod tests {
         // Proton Stealth admits only the service's marked TCP connection to its server.
         let masque = rules("mustela0", "masque", &["162.159.198.1:443".parse().unwrap(), "162.159.198.2:443".parse().unwrap()]);
         for host in ["162.159.198.1", "162.159.198.2"] {
-            assert!(masque.contains(&format!("ip daddr {host} udp dport 443 accept;")));
-            assert!(masque.contains(&format!("ip daddr {host} tcp dport 443 accept;")));
+            assert!(masque.contains(&format!("ip daddr {host} meta skuid 0 udp dport 443 accept;")));
+            assert!(masque.contains(&format!("ip daddr {host} meta skuid 0 tcp dport 443 accept;")));
         }
         assert_eq!(masque_rule("mustela0", "162.159.198.1:443".parse().unwrap()),
             "arm mustela0 masque 162.159.198.1:443 162.159.198.2:443");

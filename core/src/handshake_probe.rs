@@ -15,13 +15,11 @@ use std::{net::SocketAddr, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, t
 
 /// How long the endpoints get to answer.
 const BUDGET: Duration = Duration::from_millis(900);
-/// The speed burst: how long it counts, and how long setup and the burst may take.
-const BURST: Duration = Duration::from_millis(400);
-const SPEED_BUDGET: Duration = Duration::from_millis(2500);
 /// How long each further endpoint waits for the ones before it.
 const STAGGER: Duration = Duration::from_millis(300);
 /// How long an unanswered initiation waits before another is sent.
 const RESEND: Duration = Duration::from_millis(500);
+/// How long a tunnel's download may take with its wait for the others' (see `crate::tunnel_speed`).
 const WAIT_FOR_BURSTS: Duration = Duration::from_secs(8);
 /// Proton's tunnels, over UDP or inside TLS, get a little longer to answer.
 const PROFILE_BUDGET: Duration = Duration::from_millis(1000);
@@ -100,7 +98,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                             let lookup = server.lock().ok().and_then(|mut lookup| lookup.take());
                             tokio::task::spawn_blocking(move || {
                                 let servers = lookup?.join().ok()?;
-                                crate::tunnel_speed::download(link, local, &servers, BURST, SPEED_BUDGET)
+                                crate::tunnel_speed::download(link, local, &servers)
                             }).await.ok().flatten()
                         }
                         _ => None,
@@ -137,7 +135,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
 /// Waits for the handshake, sending a new initiation every `RESEND` when none was answered: a
 /// lost first packet (or a Stealth connection dropped right after TLS) would otherwise cost
 /// the whole wait, as WireGuard resends only after 5 s.
-async fn handshake_with_resends<T: gotatun::device::DeviceTransports>(device: &gotatun::device::Device<T>, peer: &PublicKey,
+pub(crate) async fn handshake_with_resends<T: gotatun::device::DeviceTransports>(device: &gotatun::device::Device<T>, peer: &PublicKey,
     endpoint: SocketAddr, preshared: Option<[u8; 32]>, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     loop {
@@ -158,7 +156,7 @@ fn new_peer(public: PublicKey, endpoint: SocketAddr, preshared: Option<[u8; 32]>
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
+pub(crate) async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
     deliver: crate::tunnel_speed::Deliver, collect: crate::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::stealth::Factory, crate::tunnel_speed::Deliver, crate::tunnel_speed::Collect)>> {
     let peer = new_peer(PublicKey::from(public), endpoint, preshared)?;
     let outer = if stealth { crate::stealth::Factory::Stealth(endpoint) } else { crate::stealth::Factory::Udp(crate::stealth::Udp::default()) };

@@ -67,7 +67,7 @@ impl App {
                 app.error(if message.is_empty() { "The update could not be downloaded." } else { &message });
                 return;
             }
-            let Some(dir) = crate::diagnostics::data_directory() else { return };
+            let Some(dir) = mustela_core::data_directory() else { return };
             let source = PathBuf::from(&path);
             let installer = dir.join(source.file_name().unwrap_or_default());
             if !platform::save_update(&source, &installer, None) {

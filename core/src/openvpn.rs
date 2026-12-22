@@ -12,7 +12,7 @@ use std::{
     io::Write,
     net::{Ipv4Addr, SocketAddrV4},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{atomic::{AtomicU32, Ordering}, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -114,6 +114,42 @@ fn provider_dns(servers: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The index of the tunnel link that `adopt_link` last set up.
+static LINK: AtomicU32 = AtomicU32::new(0);
+/// Changes whenever a reconnect recreated the tunnel link, whose DNS settings went with the old one.
+pub(crate) fn link() -> u32 { LINK.load(Ordering::Relaxed) }
+
+/// Labels the tunnel link and gives it the provider's DNS servers unless encrypted DNS is chosen.
+fn adopt_link(mode: &str, servers: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN OpenVPN 3"], 4)?;
+        LINK.store(crate::sys::netlink::link_index(DEVICE), Ordering::Relaxed);
+    }
+    if mode == "default" { provider_dns(servers)?; }
+    Ok(())
+}
+
+/// Gives a link that a reconnect just recreated its DNS settings back. The client process calls it
+/// at once, because until then lookups go to the local network's DNS server. The first connect
+/// has no `STATUS` yet, and `launch` sets that one up.
+#[cfg(unix)]
+pub(crate) fn restore_dns() -> Result<(), String> {
+    let (Some((_, mode)), Ok(servers)) = (active(), fs::read_to_string(crate::sys::path(READY))) else { return Ok(()); };
+    if mode == "default" { return provider_dns(&servers); }
+    checked(&System, "resolvectl", &["dns", DEVICE, dns::ADDRESS], 5)?;
+    checked(&System, "resolvectl", &["domain", DEVICE, "~."], 5).map(drop)
+}
+
+/// Adopts the new link after OpenVPN reconnected, so encrypted DNS is set up on it again too.
+#[cfg(unix)]
+fn follow_link() -> Result<(), String> {
+    if crate::sys::netlink::link_index(DEVICE) == link() || !crate::tunnel_has_ipv4_route(DEVICE) { return Ok(()); }
+    let (Some((_, mode)), Ok(servers)) = (active(), fs::read_to_string(crate::sys::path(READY))) else { return Ok(()); };
+    eprintln!("Mustela VPN OpenVPN reconnected on a new link; setting up its DNS again");
+    adopt_link(&mode, &servers)
+}
+
 /// What one OpenVPN session needs from its provider.
 struct Plan {
     provider: &'static str,
@@ -125,6 +161,8 @@ struct Plan {
     wait: Duration,
 }
 
+/// A 1280-byte entry layer less the IP and UDP headers (28) and OpenVPN's (24), with some room.
+const LAYERED_MTU: u16 = 1220;
 /// A comment line that tells the OpenVPN 3 client (openvpn3_client.rs) not to
 /// use the kernel offload (DCO) for this profile.
 pub(crate) const NO_OFFLOAD: &str = "# mustela: no-dco";
@@ -199,9 +237,10 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     let id = crate::sys::random_uuid()?;
     let id = id.as_str();
     let mut config = format!("client\ndev {DEVICE}\ndev-type tun\nnobind\nredirect-gateway def1\n{body}");
-    // Inside a layer, keep OpenVPN's packets small enough for the entry
-    // tunnel's 1280-byte MTU (MASQUE or Proton Stealth) so they are not fragmented.
-    if crate::layer::layered() { config.push_str("mssfix 1200\n"); }
+    // Inside a layer, OpenVPN's packets must fit the entry tunnel's 1280-byte MTU
+    // (MASQUE or Proton Stealth). The adapter's MTU does that whoever moves the packets;
+    // `mssfix` is not applied when the kernel offload carries them.
+    if crate::layer::layered() { config.push_str(&format!("tun-mtu {LAYERED_MTU}\npull-filter ignore \"tun-mtu\"\n")); }
     // The service sets the resolvers and blocks IPv6 itself, as on Linux.
     // block-ipv6 also keeps the client from routing IPv6 to the adapter.
     #[cfg(windows)]
@@ -215,6 +254,8 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
     crate::sys::create_private_dir(&crate::sys::path(DIRECTORY)).map_err(|e| e.to_string())?;
     let result = (|| {
         ipv6::sync(&System, &[id.into()])?;
+        #[cfg(unix)]
+        crate::route_guard::prepare("-4", &endpoints.iter().map(|endpoint| *endpoint.ip()).collect::<Vec<_>>())?;
         eprintln!("Mustela VPN starting {provider} OpenVPN 3 ({protocol}, DNS {mode})");
         #[cfg(unix)]
         let child = Command::new("/proc/self/exe").arg("--openvpn3-client").stdin(Stdio::piped())
@@ -242,13 +283,11 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
                     else { format!("OpenVPN exited with {exit}. See the Mustela VPN service journal.") });
             }
             if let Ok(servers) = fs::read_to_string(crate::sys::path(READY)) {
-                if crate::tunnel_has_ipv4_route(&System, DEVICE) {
-                    #[cfg(unix)]
-                    checked(&System, "ip", &["link", "set", "dev", DEVICE, "alias", "Mustela VPN OpenVPN 3"], 4)?;
+                if crate::tunnel_has_ipv4_route(DEVICE) {
                     // The adapter now exists, so an armed kill switch can admit it.
                     #[cfg(windows)]
                     kill_switch::refresh_tunnel()?;
-                    if mode == "default" { provider_dns(&servers)?; }
+                    adopt_link(mode, &servers)?;
                     crate::attempt::check()?;
                     let remote = servers.lines().next().and_then(|line| line.strip_prefix("remote "))
                         .and_then(|value| value.parse::<Ipv4Addr>().ok())
@@ -305,7 +344,10 @@ fn stop_process(process: &mut Option<Child>) -> Result<(), String> {
     let _ = fs::remove_file(crate::sys::path(STATUS));
     let _ = fs::remove_file(crate::sys::path(PROVIDER));
     #[cfg(unix)]
-    remove_server_routes();
+    {
+        crate::route_guard::release();
+        remove_server_routes();
+    }
     let links = if crate::sys::path(DIRECTORY).exists() {
         let removed = crate::routing_service::remove_orphan_link(DEVICE);
         let runtime = fs::remove_dir_all(crate::sys::path(DIRECTORY)).map_err(|error| error.to_string());
@@ -349,7 +391,11 @@ pub fn reap() -> Result<(), String> {
             stop_process(&mut process)?;
             // An entry layer serves only this session.
             crate::layer::stop_service()?;
+            return Ok(());
         }
+        // The next pass tries again: the new link can still be coming up.
+        #[cfg(unix)]
+        if let Err(error) = follow_link() { eprintln!("Mustela VPN OpenVPN link: {error}"); }
     }
     Ok(())
 }

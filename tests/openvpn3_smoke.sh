@@ -54,6 +54,8 @@ ip route add default via 192.0.2.1
 ip -n mustela-smoke addr add 192.0.2.1/30 dev smoke-out
 ip -n mustela-smoke link set smoke-out up
 ip -n mustela-smoke link set lo up
+# Behind the gateway, as a real server is, so only its host route keeps it out of the tunnel.
+ip -n mustela-smoke addr add 203.0.113.1/32 dev lo
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 1     -subj "/CN=Mustela VPN Smoke CA" -addext 'basicConstraints=critical,CA:true'     -keyout "$work/ca.key" -out "$work/ca.crt" 2>/dev/null
 for peer in server client; do
@@ -62,7 +64,7 @@ for peer in server client; do
     openssl x509 -req -in "$work/$peer.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key"         -CAcreateserial -days 1 -extfile "$work/$peer.ext" -out "$work/$peer.crt" 2>/dev/null
 done
 
-ip netns exec mustela-smoke openvpn --local 192.0.2.1 --proto $server_proto --port 1194     --dev smoke-tun --dev-type tun --topology subnet --server 10.67.0.0 255.255.255.0     --dh none --ca "$work/ca.crt" --cert "$work/server.crt" --key "$work/server.key"     --disable-dco --push 'dhcp-option DNS 10.67.0.1' --verb 3 > "$work/server.log" 2>&1 &
+ip netns exec mustela-smoke openvpn --local 203.0.113.1 --proto $server_proto --port 1194     --dev smoke-tun --dev-type tun --topology subnet --server 10.67.0.0 255.255.255.0     --dh none --ca "$work/ca.crt" --cert "$work/server.crt" --key "$work/server.key"     --disable-dco --push 'dhcp-option DNS 10.67.0.1' --verb 3 > "$work/server.log" 2>&1 &
 server=$!
 for _ in $(seq 1 30); do
     if grep -q 'Initialization Sequence Completed' "$work/server.log"; then break; fi
@@ -71,7 +73,7 @@ for _ in $(seq 1 30); do
 done
 
 {
-    printf '%s\n' client 'dev mustela0' 'dev-type tun' nobind 'remote-cert-tls server' 'tls-version-min 1.2' 'redirect-gateway def1' "remote 192.0.2.1 1194 $client_proto"
+    printf '%s\n' client 'dev mustela0' 'dev-type tun' nobind 'remote-cert-tls server' 'tls-version-min 1.2' 'redirect-gateway def1' "remote 203.0.113.1 1194 $client_proto"
     for item in ca:ca.crt cert:client.crt key:client.key; do
         printf '<%s>\n' "${item%%:*}"
         cat "$work/${item#*:}"
@@ -97,7 +99,7 @@ done
 stage=provider-DNS
 grep -Fx '10.67.0.1' /run/mustela-openvpn/core-ready
 stage=connected-gateway
-grep -Fx 'remote 192.0.2.1' /run/mustela-openvpn/core-ready
+grep -Fx 'remote 203.0.113.1' /run/mustela-openvpn/core-ready
 stage=full-tunnel-route
 ip route get 198.51.100.1 | grep -F 'dev mustela0'
 stage=data-channel-offload
@@ -105,6 +107,34 @@ if [[ ${MUSTELA_REQUIRE_OVPN:-0} == 1 ]]; then
     ip -d -j link show dev mustela0 | grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"ovpn"'
     ip netns exec mustela-smoke ping -w 4 -c 1 10.67.0.2
 fi
+stage=network-return
+# A stand-in resolvectl records what the client sets on the recreated link.
+mkdir "$work/bin"
+printf '#!/bin/sh\necho "$@" >> %s\n' "$work/resolvectl.log" > "$work/bin/resolvectl"
+chmod +x "$work/bin/resolvectl"
+mount --bind "$work/bin/resolvectl" "$(command -v resolvectl)"
+echo '00000000-0000-4000-8000-000000000000 default' > /run/mustela-openvpn-status
+# The link going down takes the server's host route with it. The client must notice the
+# network's return and reconnect, long before OpenVPN's own ping timeout.
+connections=$(grep -c 'CONNECTED' "$work/client.log")
+ip link set smoke-in down
+sleep 1
+ip link set smoke-in up
+ip route add default via 192.0.2.1
+for _ in $(seq 1 100); do
+    if (( $(grep -c 'CONNECTED' "$work/client.log") > connections )); then break; fi
+    sleep .1
+done
+(( $(grep -c 'CONNECTED' "$work/client.log") > connections ))
+ip route get 203.0.113.1 | grep -F 'dev smoke-in'
+ip route get 198.51.100.1 | grep -F 'dev mustela0'
+stage=dns-return
+for _ in $(seq 1 20); do
+    if grep -q domain "$work/resolvectl.log" 2>/dev/null; then break; fi
+    sleep .1
+done
+grep -Fx 'dns mustela0 10.67.0.1' "$work/resolvectl.log"
+grep -Fx 'domain mustela0 ~.' "$work/resolvectl.log"
 stage=graceful-stop
 # Closing standard input asks the client to disconnect.
 kill "$feeder"

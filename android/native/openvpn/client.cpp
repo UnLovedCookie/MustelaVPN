@@ -146,7 +146,6 @@ char *mustela_ovpn_start(const char *profile) {
     try {
         Config config;
         config.content = profile;
-        config.guiVersion = "Mustela VPN";
         config.connTimeout = 30;
         config.compressionMode = "no";
         config.googleDnsFallback = false;

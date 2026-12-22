@@ -29,8 +29,10 @@
 #[path = "../../../core/src/tunnel_speed.rs"] mod tunnel_speed;
 #[allow(dead_code)] #[path = "../../../core/src/fastest.rs"] mod fastest;
 #[path = "../../../core/src/json.rs"] mod json;
+pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/fallback.rs"] mod fallback;
 #[path = "../../../core/src/masque_open.rs"] mod masque_open;
+#[path = "../../../core/src/masque_session.rs"] mod masque_session;
 #[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
 #[path = "../../../core/src/md5.rs"] mod md5;
 #[path = "../../../core/src/riseup_directory.rs"] mod riseup_directory;
@@ -44,18 +46,8 @@
 #[allow(dead_code)]
 #[path = "../../../core/src/wireguard_profile.rs"] mod wireguard_profile;
 
-/// Windscribe's account calls go through a desktop entry layer (core's
-/// setup_route.rs); the app has no service or layers, so its own egress
-/// carries them and `run` just makes the exchange.
-mod setup_route {
-    pub(crate) struct Service;
-    impl Service { pub(crate) fn new() -> Self { Self } }
-    pub(crate) const PLAN: [(); 0] = [];
-    pub(crate) fn run<T>(
-        _: &mut Service, _: &[()], _: &str, _: impl FnOnce() -> Result<Vec<std::net::Ipv4Addr>, String>,
-        _: fn(&str) -> bool, mut exchange: impl FnMut() -> Result<T, String>,
-    ) -> Result<T, String> { exchange() }
-}
+#[path = "../../../core/src/setup_hops.rs"] mod setup_hops;
+#[path = "../../../core/src/tunnel_stream.rs"] mod tunnel_stream;
 
 // Android's own layers.
 /// The tunnel's device name for the shared code that asks (fastest.rs).
@@ -73,6 +65,7 @@ mod openvpn;
 mod packet;
 mod riseup;
 mod routing_service;
+mod setup_route;
 mod sys;
 mod tcp_dns;
 mod tun;
@@ -124,44 +117,7 @@ pub(crate) fn timing(step: &str, since: std::time::Instant) {
 
 pub(crate) fn diagnostic(level: &str, message: &str) { log::write(level, message); }
 
-pub(crate) fn quote(value: &str) -> String {
-    let mut result = String::with_capacity(value.len() + 2);
-    result.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => result.push_str("\\\""),
-            '\\' => result.push_str("\\\\"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            c if c < ' ' => result.push_str(&format!("\\u{:04x}", c as u32)),
-            c => result.push(c),
-        }
-    }
-    result.push('"');
-    result
-}
-pub(crate) fn object(fields: &[(&str, String)]) -> String {
-    format!("{{{}}}", fields.iter().map(|(k, v)| format!("{}:{v}", quote(k)))
-        .collect::<Vec<_>>().join(","))
-}
-pub(crate) fn failure(message: &str) -> String {
-    object(&[("ok", "false".into()), ("message", quote(message))])
-}
-pub(crate) fn success(message: &str) -> String {
-    object(&[("ok", "true".into()), ("message", quote(message))])
-}
 pub(crate) fn is_timeout(error: &str) -> bool {
     let message = error.to_ascii_lowercase();
     message.contains("timed out") || message.contains("timeout")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn json_helpers_escape_like_the_desktop() {
-        assert_eq!(quote("a\"\\\n\u{0}é"), "\"a\\\"\\\\\\n\\u0000é\"");
-        assert_eq!(success("x"), r#"{"ok":true,"message":"x"}"#);
-    }
 }

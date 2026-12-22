@@ -8,8 +8,7 @@
 //! the service executable, which passes its two entry points in as `Engine`.
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::io::BufRead;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
 
 pub(crate) const PROFILE_END: &str = "</mustela-profile>";
 pub(crate) const READY: &str = "/run/mustela-openvpn/core-ready";
@@ -24,11 +23,18 @@ pub struct Engine {
     pub run: unsafe extern "C" fn(profile: *const c_char, dco: c_int, ready: Ready, context: *mut c_void) -> c_int,
     /// Asks a running session to disconnect. Safe from any thread.
     pub stop: unsafe extern "C" fn(),
+    /// Drops the connection and makes it again, from any thread.
+    pub reconnect: unsafe extern "C" fn(),
 }
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
+static ENGINE_STOP: OnceLock<unsafe extern "C" fn()> = OnceLock::new();
 
-extern "C" fn stop_signal(_: i32) { STOPPING.store(true, Ordering::Relaxed); }
+/// Asks the session to end, on SIGTERM or when standard input closes.
+fn request_stop() {
+    STOPPING.store(true, Ordering::Relaxed);
+    if let Some(stop) = ENGINE_STOP.get() { unsafe { stop() }; }
+}
 
 /// The engine's report is `tun <name>`, `remote <address>`, `gateway <address>`
 /// and one `dns <address>` per pushed resolver. The service reads `READY` as
@@ -54,11 +60,50 @@ unsafe extern "C" fn on_ready(context: *mut c_void, report: *const c_char) {
         return;
     }
     let report = unsafe { CStr::from_ptr(report) }.to_string_lossy();
-    let written = ready_file(&report).and_then(|text| crate::atomic::write(&ready, text).map_err(|error| error.to_string()));
+    // A reconnect can recreate the tunnel, which takes its routes with it.
+    #[cfg(unix)]
+    let carried = crate::route_guard::carry("-4", crate::TUNNEL, None);
+    #[cfg(windows)]
+    let carried = Ok::<_, String>(());
+    let written = carried.and_then(|()| ready_file(&report)).and_then(|text| crate::atomic::write(&ready, text).map_err(|error| error.to_string()));
     if let Err(error) = written {
         eprintln!("OpenVPN 3: {error}");
         unsafe { (engine.stop)() };
+        return;
     }
+    #[cfg(unix)]
+    {
+        if let Err(error) = crate::openvpn::restore_dns() { eprintln!("OpenVPN 3: could not restore the tunnel's DNS: {error}"); }
+        static FOLLOWING: std::sync::Once = std::sync::Once::new();
+        let server = report.lines().find_map(|line| line.strip_prefix("remote ")?.parse::<std::net::Ipv4Addr>().ok());
+        SERVER.store(server.map_or(0, u32::from), Ordering::Relaxed);
+        let reconnect = engine.reconnect;
+        FOLLOWING.call_once(|| { std::thread::spawn(move || follow_network(reconnect)); });
+    }
+}
+
+/// The connected server's IPv4 address, or 0 while there is none.
+#[cfg(unix)]
+static SERVER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Reconnects when the network comes back. A lost link takes the server's host route with it, so
+/// OpenVPN's own packets would then enter the tunnel, and nothing arrives until its ping timeout
+/// minutes later. Inside an entry layer the server's packets have a route of their own.
+#[cfg(unix)]
+fn follow_network(reconnect: unsafe extern "C" fn()) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    runtime.block_on(async {
+        let changes = crate::sys::transport::Changes::watch();
+        loop {
+            changes.next().await;
+            let server = SERVER.load(Ordering::Relaxed);
+            if server != 0 && crate::sys::network_id().is_some() && crate::sys::netlink::routes_via(crate::TUNNEL, server.into()) {
+                SERVER.store(0, Ordering::Relaxed);
+                eprintln!("OpenVPN 3: the network changed; reconnecting");
+                unsafe { reconnect() };
+            }
+        }
+    });
 }
 
 /// Reads the profile, up to its end marker, from standard input.
@@ -90,16 +135,12 @@ pub fn run(engine: Engine) -> i32 {
     // Servers that push no peer-id (VPN Gate's SoftEther) cannot use it.
     let dco = cfg!(unix) && !profile.lines().any(|line| line == crate::openvpn::NO_OFFLOAD);
     let Ok(profile) = CString::new(profile) else { return 1; };
-    if crate::sys::install_stop_handler(stop_signal).is_err() { return 1; }
+    let _ = ENGINE_STOP.set(engine.stop);
+    if crate::sys::install_stop_handler(request_stop).is_err() { return 1; }
     // Standard input reaches its end when the service disconnects or exits.
     std::thread::spawn(|| {
         std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).ok();
-        STOPPING.store(true, Ordering::Relaxed);
-    });
-    let stop = engine.stop;
-    std::thread::spawn(move || {
-        while !STOPPING.load(Ordering::Relaxed) { std::thread::sleep(Duration::from_millis(100)); }
-        unsafe { stop() };
+        request_stop();
     });
     let context = (&engine as *const Engine).cast_mut().cast();
     let failed = unsafe { (engine.run)(profile.as_ptr(), c_int::from(dco), on_ready, context) } != 0;

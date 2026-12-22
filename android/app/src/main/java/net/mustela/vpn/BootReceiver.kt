@@ -22,8 +22,8 @@ class BootReceiver : BroadcastReceiver() {
         if (VpnService.prepare(context) != null) return
         when {
             settings.wanted || (settings.autoConnect && settings.startAtLogin) -> MustelaVpnService.start(context, MustelaVpnService.ACTION_CONNECT)
-            // Starting at login without connecting still blocks traffic with the kill switch on.
-            settings.startAtLogin -> MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS)
+            // Without connecting, the kill switch still blocks traffic, as it did before the restart.
+            settings.startAtLogin || settings.killSwitch -> MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS)
         }
     }
 }

@@ -316,8 +316,6 @@ class MustelaVpnService : VpnService() {
 
     private fun applySettings() {
         Native.request("settings", if (settings.killSwitch) "on" else "off", if (settings.torSetup) "on" else "off")
-        Native.request("fallbacks", listOfNotNull("riseup".takeIf { settings.riseupTcpFallback },
-            "warp".takeIf { settings.warpMasqueFallback }, "proton".takeIf { settings.protonChoice == "auto" }).joinToString(","), "")
     }
 
     /** Runs on [worker]. */
@@ -361,7 +359,8 @@ class MustelaVpnService : VpnService() {
         foreground(getString(R.string.notification_retrying, reason))
         val retry = Runnable { retryPending = null; background { connect() } }
         retryPending = retry
-        main.postDelayed(retry, delay)
+        // Without any network an attempt only drains the battery: the pending retry runs when one returns (update).
+        if (!offline) main.postDelayed(retry, delay)
     }
 
     private fun cancelRetry() {
@@ -420,12 +419,6 @@ class MustelaVpnService : VpnService() {
     private var underlying: Network? = null
     private var watching = false
 
-    private fun networkId(network: Network): String {
-        val properties = getSystemService(ConnectivityManager::class.java).getLinkProperties(network)
-        val gateway = properties?.routes?.firstOrNull { it.isDefaultRoute }?.gateway?.hostAddress ?: ""
-        return "$gateway ${properties?.interfaceName ?: ""}"
-    }
-
     private fun rank(capabilities: NetworkCapabilities): Int = when {
         !capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) -> 10
         capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> 0
@@ -439,8 +432,6 @@ class MustelaVpnService : VpnService() {
         val best = networks.entries.minByOrNull { rank(it.value) }?.key
         if (best == underlying) return
         underlying = best
-        // Automatic keeps what it learned per network (a gateway and an interface name).
-        best?.let { Native.request("network", networkId(it), "") }
         // The first network seen is the one the service started on.
         if (!watching) { watching = true; return }
         // Networks come and go in bursts (Wi-Fi and mobile data both return
@@ -544,11 +535,9 @@ class MustelaVpnService : VpnService() {
     }
 
     /** The provider's display name, from the library's provider table. */
-    private fun providerName(provider: String): String {
-        val list = JSONObject(Native.request("providers", "", "")).getJSONArray("vpn")
-        return (0 until list.length()).map { list.getJSONObject(it) }
+    private fun providerName(provider: String): String =
+        JSONObject(Native.request("providers", "", "")).getJSONArray("vpn").objects()
             .firstOrNull { it.getString("id") == provider }?.getString("title") ?: provider
-    }
 
     private inline fun forEach(config: JSONObject, key: String, add: (String, Int) -> Unit) {
         val list = config.getJSONArray(key)

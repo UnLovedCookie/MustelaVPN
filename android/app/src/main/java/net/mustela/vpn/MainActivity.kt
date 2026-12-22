@@ -43,9 +43,6 @@ class MainActivity : Activity() {
         const val REQUEST_NOTIFICATIONS = 3
         /** States in which a tunnel is up or on its way up. */
         val ACTIVE_STATES = setOf("connected", "connecting", "reconnecting")
-        val RISEUP_PROTOCOLS = listOf("auto", "udp", "tcp")
-        val WARP_PROTOCOLS = listOf("auto", "wireguard", "masque")
-        val VPNGATE_PROTOCOLS = listOf("auto", "udp", "tcp")
         /** Provider logos, by the ids the library's table uses. */
         val LOGOS = mapOf(
             "riseup" to R.drawable.logo_riseup, "warp" to R.drawable.logo_warp, "proton" to R.drawable.logo_proton,
@@ -81,19 +78,29 @@ class MainActivity : Activity() {
     private lateinit var regions: ComboBox
     private lateinit var protocolRow: View
     private lateinit var protocols: ComboBox
+    private var protocolMenu = Menu(JSONArray())
     private lateinit var protocolNote: TextView
-    private lateinit var protonRow: TextView
+    private lateinit var providerNote: TextView
 
     private lateinit var dnsCards: List<ProviderCard>
     private lateinit var dnsOptions: LinearLayout
     private lateinit var dnsProtocols: ComboBox
+    private val dnsProtocolMenu by lazy { Menu(catalog.getJSONArray("dns_protocols")) }
     private lateinit var dnsFilteringRow: View
     private lateinit var dnsFiltering: ComboBox
-    private var dnsFilteringIds = listOf<String>()
+    private var dnsFilteringMenu = Menu(JSONArray())
 
     private lateinit var killSwitch: SwitchView
     private lateinit var torSwitch: SwitchView
     private var regionIds = listOf("auto")
+
+    /** A menu from the library: the ids it saves and the labels it shows. */
+    private class Menu(rows: JSONArray) {
+        val ids = rows.objects().map { it.getString("id") }
+        val labels = rows.objects().map { it.getString("label") }
+        /** The entry for [id], or the first (Automatic) for one it does not have. */
+        fun index(id: String) = ids.indexOf(id).coerceAtLeast(0)
+    }
 
     private val poll = object : Runnable {
         override fun run() {
@@ -286,7 +293,8 @@ class MainActivity : Activity() {
         setPadding(px(4f), px(18f), 0, px(6f))
     }
 
-    private fun note(text: Int) = Text.muted(this, palette, getString(text), 13f).apply { setPadding(px(4f), px(4f), px(4f), px(8f)) }
+    private fun note(text: Int) = note(getString(text))
+    private fun note(text: String) = Text.muted(this, palette, text, 13f).apply { setPadding(px(4f), px(4f), px(4f), px(8f)) }
 
     /** A label on the left and a control on the right, as the desktop's rows. */
     private fun row(label: Int, control: View, controlWidth: Int = px(176f)): View =
@@ -329,8 +337,7 @@ class MainActivity : Activity() {
     /** The provider and DNS cards, with the names, tags and privacy links the library holds for both apps. */
     private val catalog: JSONObject by lazy { JSONObject(Native.request("providers", "", "")) }
 
-    private fun cardsFrom(list: JSONArray): List<ProviderCard> = (0 until list.length()).map { index ->
-        val entry = list.getJSONObject(index)
+    private fun cardsFrom(list: JSONArray): List<ProviderCard> = list.objects().map { entry ->
         val tags = entry.getJSONArray("tags")
         ProviderCard(this, palette, entry.getString("id"), entry.getString("title"),
             (0 until tags.length()).joinToString(" · ") { tags.getString(it) }, LOGOS[entry.getString("id")],
@@ -350,53 +357,23 @@ class MainActivity : Activity() {
         column.addView(View(this), LinearLayout.LayoutParams(1, px(10f)))
         regions = ComboBox(this, palette) { index ->
             val region = regionIds.getOrElse(index) { "auto" }
-            if (region != settings.region(settings.provider)) { settings.setRegion(settings.provider, region); changed() }
+            if (region != settings.region()) { settings.setRegion(region); changed() }
         }.apply { set(listOf(getString(R.string.region_auto)), 0) }
         regionRow = row(R.string.vpn_region, regions)
         column.addView(regionRow)
-        protocols = ComboBox(this, palette) { index -> setProtocol(index) }
+        protocols = ComboBox(this, palette) { index ->
+            settings.setProtocol(protocolMenu.ids[index])
+            // Some region lists depend on the protocol.
+            loadRegions()
+            changed()
+        }
         protocolRow = row(R.string.vpn_protocol, protocols)
         column.addView(protocolRow)
-        protocolNote = note(R.string.riseup_protocol_note)
+        protocolNote = note("")
         column.addView(protocolNote)
-        protonRow = note(R.string.proton_guest_note)
-        column.addView(protonRow)
+        providerNote = note("")
+        column.addView(providerNote)
         return column
-    }
-
-    private fun setProtocol(index: Int) {
-        when (settings.provider) {
-            "auto" -> {
-                val choice = Settings.AUTO_PROTOCOLS[index]
-                if (choice == settings.autoProtocol) return
-                settings.autoProtocol = choice
-            }
-            "riseup" -> {
-                val choice = RISEUP_PROTOCOLS[index]
-                if (choice == settings.riseupChoice) return
-                val reload = (choice == "tcp") != (settings.riseupProtocol == "tcp")
-                settings.riseupChoice = choice
-                if (reload) loadRegions()
-            }
-            "proton" -> {
-                val choice = Settings.PROTON_PROTOCOLS[index]
-                if (choice == settings.protonChoice) return
-                settings.protonChoice = choice
-            }
-            "warp" -> {
-                val choice = WARP_PROTOCOLS[index]
-                if (choice == settings.warpChoice) return
-                settings.warpChoice = choice
-            }
-            "vpngate" -> {
-                val choice = VPNGATE_PROTOCOLS[index]
-                if (choice == settings.vpngateProtocol) return
-                settings.vpngateProtocol = choice
-                loadRegions()
-            }
-            else -> return
-        }
-        changed()
     }
 
     private fun dnsPage(): View {
@@ -410,13 +387,14 @@ class MainActivity : Activity() {
         cards(column, dnsCards)
         dnsOptions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(10f), 0, 0) }
         dnsProtocols = ComboBox(this, palette) { index ->
-            val value = Settings.DNS_PROTOCOLS[index]
+            val value = dnsProtocolMenu.ids[index]
             if (value != settings.dnsProtocol) { settings.dnsProtocol = value; changed() }
         }
         dnsOptions.addView(row(R.string.dns_protocol, dnsProtocols))
         dnsFiltering = ComboBox(this, palette) { index ->
-            val id = dnsFilteringIds.getOrNull(index) ?: return@ComboBox
-            if (id != settings.dnsConfiguration()) { settings.setDnsConfiguration(settings.dnsProvider, id); changed() }
+            val id = dnsFilteringMenu.ids[index]
+            // Another filtering choice may offer other protocols.
+            if (id != settings.dnsConfiguration) { settings.dnsConfiguration = id; showDns(); changed() }
         }
         dnsFilteringRow = row(R.string.dns_filtering, dnsFiltering)
         dnsOptions.addView(dnsFilteringRow)
@@ -472,59 +450,31 @@ class MainActivity : Activity() {
     private fun showProvider() {
         val provider = settings.provider
         providerCards.forEach { it.chosen = it.id == provider }
-        regionRow.visibility = if (provider == "warp") View.GONE else View.VISIBLE
-        val hasProtocol = provider in listOf("auto", "riseup", "warp", "proton", "vpngate")
-        protocolRow.visibility = if (hasProtocol) View.VISIBLE else View.GONE
-        protonRow.visibility = if (provider == "proton" || provider == "windscribe") View.VISIBLE else View.GONE
-        protocolNote.visibility = protocolRow.visibility
-        when (provider) {
-            "auto" -> {
-                protocols.set(listOf(R.string.automatic, R.string.transport_wireguard, R.string.transport_stealth,
-                    R.string.openvpn_udp, R.string.openvpn_tcp).map(::getString), Settings.AUTO_PROTOCOLS.indexOf(settings.autoProtocol))
-                protocolNote.setText(R.string.auto_protocol_note)
-            }
-            "riseup" -> {
-                protocols.set(listOf(R.string.automatic, R.string.openvpn_udp, R.string.openvpn_tcp).map(::getString),
-                    RISEUP_PROTOCOLS.indexOf(settings.riseupChoice))
-                protocolNote.setText(R.string.riseup_protocol_note)
-            }
-            "vpngate" -> {
-                protocols.set(listOf(R.string.automatic, R.string.openvpn_udp, R.string.openvpn_tcp).map(::getString),
-                    VPNGATE_PROTOCOLS.indexOf(settings.vpngateProtocol))
-                protocolNote.setText(R.string.vpngate_protocol_note)
-            }
-            "warp" -> {
-                protocols.set(listOf(R.string.automatic, R.string.transport_wireguard, R.string.transport_masque).map(::getString),
-                    WARP_PROTOCOLS.indexOf(settings.warpChoice))
-                protocolNote.setText(R.string.warp_protocol_note)
-            }
-            "proton" -> {
-                protocols.set(listOf(R.string.automatic, R.string.transport_wireguard, R.string.transport_stealth_tls).map(::getString),
-                    Settings.PROTON_PROTOCOLS.indexOf(settings.protonChoice))
-                protocolNote.setText(R.string.proton_protocol_note)
-                protonRow.setText(R.string.proton_guest_note)
-            }
-            "windscribe" -> protonRow.setText(R.string.windscribe_note)
-        }
-        if (provider != "warp") loadRegions()
+        val card = catalog.getJSONArray("vpn").objects().first { it.getString("id") == provider }
+        protocolMenu = Menu(card.getJSONArray("protocols"))
+        protocols.set(protocolMenu.labels, protocolMenu.index(settings.protocol()))
+        protocolRow.visibility = shownIf(protocolMenu.ids.isNotEmpty())
+        regionRow.visibility = shownIf(card.getString("region_note").isNotEmpty())
+        show(protocolNote, card.getString("protocol_note"))
+        show(providerNote, card.getString("note"))
+        loadRegions()
     }
+
+    private fun shownIf(condition: Boolean) = if (condition) View.VISIBLE else View.GONE
+    private fun show(view: TextView, text: String) { view.text = text; view.visibility = shownIf(text.isNotEmpty()) }
 
     private fun showDns() {
         val provider = settings.dnsProvider
         dnsCards.forEach { it.chosen = it.id == provider }
-        dnsOptions.visibility = if (provider == "default") View.GONE else View.VISIBLE
+        dnsOptions.visibility = shownIf(provider != "default")
         if (provider == "default") return
-        // Cloudflare offers no DoQ: the library uses Automatic for it instead.
-        val protocol = if (provider == "cloudflare" && settings.dnsProtocol == "doq") "auto" else settings.dnsProtocol
-        dnsProtocols.set(listOf(R.string.automatic, R.string.dns_h3, R.string.dns_doq).map(::getString),
-            Settings.DNS_PROTOCOLS.indexOf(protocol), if (provider == "cloudflare") setOf(2) else emptySet())
-        // The filtering choices come from the library, so they match the desktop's.
-        val rows = JSONObject(Native.request("dns_configurations", provider, "")).optJSONArray("configurations")
-        val count = rows?.length() ?: 0
-        dnsFilteringIds = (0 until count).map { rows!!.getJSONObject(it).optString("id") }
-        val labels = (0 until count).map { rows!!.getJSONObject(it).optString("label") }
-        dnsFilteringRow.visibility = if (labels.isEmpty()) View.GONE else View.VISIBLE
-        dnsFiltering.set(labels, dnsFilteringIds.indexOf(settings.dnsConfiguration(provider)).coerceAtLeast(0))
+        val offers = JSONObject(Native.request("dns_configurations", provider, settings.dnsConfiguration))
+        val unavailable = offers.getJSONArray("unavailable")
+        dnsProtocols.set(dnsProtocolMenu.labels, dnsProtocolMenu.index(settings.dnsMode.substringAfterLast('-')),
+            (0 until unavailable.length()).map { dnsProtocolMenu.ids.indexOf(unavailable.getString(it)) }.toSet())
+        dnsFilteringMenu = Menu(offers.getJSONArray("configurations"))
+        dnsFilteringRow.visibility = shownIf(dnsFilteringMenu.ids.isNotEmpty())
+        dnsFiltering.set(dnsFilteringMenu.labels, dnsFilteringMenu.index(settings.dnsConfiguration))
     }
 
     // Actions ----------------------------------------------------------------
@@ -551,30 +501,14 @@ class MainActivity : Activity() {
     }
 
     /**
-     * What a connect with the chosen provider needs first, for the power
-     * button and for a reconnect after a change alike: a registered device for WARP, a saved profile for Proton.
-     * Runs [then] once those are in place.
+     * What a connect with the chosen provider needs from the user first, for
+     * the power button and for a reconnect after a change alike: Windscribe's
+     * hashed account, its captcha and a profile for the chosen region.
+     * Runs [then] once that is in place.
      */
     private fun prepare(then: () -> Unit) {
         if (busy != null) return
-        if (settings.provider == "warp" && !settings.warpMasque && !profileSaved("warp")) {
-            setBusy(R.string.warp_enrolling)
-            background.execute {
-                val reply = JSONObject(Native.request("warp_enroll", "", ""))
-                main.post {
-                    busy = null
-                    if (reply.optBoolean("ok")) prepare(then) else showNotice(reply.optString("message"))
-                    refresh()
-                }
-            }
-            return
-        }
-        if (settings.provider == "windscribe") {
-            // The hashed account, its captcha and a profile for the chosen region.
-            windscribeEnroll("", then)
-            return
-        }
-        then()
+        if (settings.provider == "windscribe") windscribeEnroll("", then) else then()
     }
 
     private var afterPermission: (() -> Unit)? = null
@@ -604,26 +538,16 @@ class MainActivity : Activity() {
     /** Fills the region list from the library, as the desktop does for each provider. */
     private fun loadRegions() {
         val provider = settings.provider
-        val protocol = settings.riseupProtocol
+        val protocol = settings.protocol()
+        if (regionRow.visibility != View.VISIBLE) return
         background.execute {
-            val reply = JSONObject(when (provider) {
-                "auto" -> Native.request("auto_regions", "", "")
-                "riseup" -> Native.request("riseup_regions", protocol, "")
-                "vpngate" -> Native.request("vpngate_regions", "", "")
-                "proton" -> Native.request("proton_regions", "", "")
-                "windscribe" -> Native.request("windscribe_regions", "", "")
-                else -> return@execute
-            })
+            val reply = JSONObject(Native.request("${provider}_regions", protocol, ""))
             val list = reply.optJSONArray("regions") ?: return@execute
             val ids = mutableListOf("auto")
             val names = mutableListOf(getString(R.string.region_auto))
-            for (index in 0 until list.length()) {
-                val entry = list.getJSONObject(index)
-                ids += entry.getString("id")
-                names += entry.getString("name")
-            }
+            list.objects().forEach { ids += it.getString("id"); names += it.getString("name") }
             main.post {
-                if (isDestroyed || settings.provider != provider) return@post
+                if (isDestroyed || settings.provider != provider || settings.protocol() != protocol) return@post
                 regionIds = ids
                 regions.set(names, ids.indexOf(settings.region(provider)).coerceAtLeast(0))
             }
@@ -642,7 +566,7 @@ class MainActivity : Activity() {
             val account = JSONObject(Native.request("windscribe_account", "", ""))
             val reply = if (account.optBoolean("ok") && !account.optBoolean("account"))
                 JSONObject(Native.request("windscribe_signup", "", ""))
-            else JSONObject(Native.request("windscribe_enroll", settings.windscribeRegion, mode))
+            else JSONObject(Native.request("windscribe_enroll", settings.region(), mode))
             main.post { busy = null; windscribeAnswer(reply, then); refresh() }
         }
     }
@@ -692,9 +616,6 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun profileSaved(provider: String): Boolean =
-        JSONObject(Native.status()).optJSONObject("profiles")?.optBoolean(provider) == true
-
     private fun setBusy(text: Int) {
         busy = text
         stateText.setText(text)
@@ -740,7 +661,6 @@ class MainActivity : Activity() {
         if (busy != null) return
         val reply = JSONObject(Native.status())
         state = reply.optString("state", "disconnected")
-        val profiles = reply.optJSONObject("profiles")
         val blocking = reply.optBoolean("kill_switch") && settings.killSwitch
         var place = ""
         var time = ""
@@ -748,7 +668,7 @@ class MainActivity : Activity() {
             "connected" -> {
                 stateText.setText(R.string.state_connected)
                 power.phase = Phase.ONLINE
-                endpoint.text = routeSummary(reply.optString("provider"), reply.optString("options"), reply)
+                endpoint.text = reply.optString("route")
                 place = locationText(reply)
                 val seconds = reply.optLong("connected_seconds")
                 time = getString(R.string.connected_for,
@@ -760,20 +680,20 @@ class MainActivity : Activity() {
                 // back; the kill switch, if on, blocks traffic meanwhile.
                 stateText.setText(R.string.state_reconnecting)
                 power.phase = Phase.CONNECTING
-                endpoint.text = routeSummary(reply.optString("provider"), reply.optString("options"), reply)
+                endpoint.text = reply.optString("route")
                 power.contentDescription = getString(R.string.disconnect_vpn)
             }
             "connecting" -> {
                 stateText.setText(R.string.state_connecting)
                 power.phase = Phase.CONNECTING
-                endpoint.text = routeSummary(settings.provider, settings.options(), null)
+                endpoint.text = chosenRoute()
                 power.contentDescription = getString(R.string.cancel_connection)
             }
             else -> {
                 stateText.setText(if (settings.wanted) R.string.state_reconnecting
                     else if (blocking) R.string.state_blocked else R.string.state_disconnected)
                 power.phase = if (settings.wanted) Phase.CONNECTING else Phase.IDLE
-                endpoint.text = routeSummary(settings.provider, settings.options(), null)
+                endpoint.text = chosenRoute()
                 power.contentDescription = getString(if (settings.wanted) R.string.cancel_connection else R.string.connect_vpn)
                 // The last failure, until the next connect clears it.
                 val message = reply.optString("message")
@@ -789,10 +709,9 @@ class MainActivity : Activity() {
         stateText.contentDescription = stateText.text
     }
 
-    /** The route summary line, worded by the library as the desktop's is. */
-    private fun routeSummary(provider: String, options: String, status: JSONObject?): String =
-        status?.optString("route")?.ifEmpty { null }
-            ?: JSONObject(Native.request("route_summary", provider, options)).optString("route")
+    /** What a connect would use, worded by the library as the desktop's summary line is. */
+    private fun chosenRoute(): String =
+        JSONObject(Native.request("route_summary", settings.provider, settings.options())).optString("route")
 
     /** "Location: Paris", or the country and Cloudflare data center for WARP. */
     private fun locationText(reply: JSONObject): String {

@@ -103,8 +103,8 @@ pub(super) async fn agent_attempt(config: Arc<rustls::ClientConfig>, device: &st
 /// well inside that; a short retry covers a failed renewal.
 pub(super) const REFRESH_AFTER: Duration = Duration::from_secs(12 * 60 * 60);
 pub(super) const REFRESH_RETRY: Duration = Duration::from_secs(20 * 60);
-/// Granularity of the refresh wait, so a disconnect ends the task promptly.
-pub(super) const REFRESH_STEP: Duration = Duration::from_secs(30);
+/// How often the refresh task checks the clock and whether its tunnel is still up.
+pub(super) const REFRESH_STEP: Duration = Duration::from_secs(60);
 
 /// Only the newest connection's refresh task keeps running; each connect bumps
 /// this and older tasks see the change and exit.
@@ -122,34 +122,34 @@ pub(crate) fn start_refresh(device: &str) {
 }
 
 pub(super) fn refresh_loop(generation: u64, device: &str) {
-    let mut wait = until_renewal();
+    let mut due = renewal_due();
     loop {
-        let mut slept = Duration::ZERO;
-        while slept < wait {
+        // The clock decides, not the time slept: a sleeping phone or laptop stops timers.
+        while SystemTime::now() < due {
             std::thread::sleep(REFRESH_STEP);
-            slept += REFRESH_STEP;
             // A newer connection, or a disconnect, ends this task.
             if REFRESH_GEN.load(Ordering::SeqCst) != generation { return; }
             if !proton_tunnel_active() { return; }
         }
-        wait = match refresh_certificate().and_then(|()| agent_signin(device, AGENT_RENEW)) {
+        due = match refresh_certificate().and_then(|()| agent_signin(device, AGENT_RENEW)) {
             Ok(()) => {
                 crate::diagnostic("INFO", "Renewed the Proton guest certificate and local-agent sign-in.");
-                until_renewal()
+                renewal_due()
             }
             Err(error) => {
                 crate::diagnostic("WARN", &format!("Proton certificate renewal failed, will retry: {error}"));
-                REFRESH_RETRY
+                SystemTime::now() + REFRESH_RETRY
             }
         };
     }
 }
 
-/// How long until the tunnel's certificate is due for renewal, as Proton
-/// asked when it signed it (see `renew_time`).
-fn until_renewal() -> Duration {
-    let renew = tunnel().as_ref().map(|guest| guest.renew);
-    renew.and_then(|renew| renew.duration_since(SystemTime::now()).ok()).unwrap_or(REFRESH_RETRY).max(REFRESH_STEP)
+/// When the tunnel's certificate is due for renewal, as Proton asked when it
+/// signed it (see `renew_time`), and at least one step away.
+fn renewal_due() -> SystemTime {
+    let now = SystemTime::now();
+    tunnel().as_ref().map(|guest| guest.renew).filter(|renew| *renew > now)
+        .unwrap_or(now + REFRESH_RETRY).max(now + REFRESH_STEP)
 }
 
 /// Whether the active tunnel is Proton's (so a refresh task should keep going).

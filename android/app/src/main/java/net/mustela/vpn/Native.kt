@@ -37,3 +37,6 @@ object Native {
     @JvmStatic external fun status(): String
     @JvmStatic external fun logs(): String
 }
+
+/** A JSON array's objects, for the lists the library returns. */
+fun org.json.JSONArray.objects(): List<org.json.JSONObject> = (0 until length()).map(::getJSONObject)

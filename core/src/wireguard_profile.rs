@@ -3,7 +3,7 @@
 //! system commands.
 use base64::Engine as _;
 use ipnetwork::IpNetwork;
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Provider {
@@ -66,6 +66,15 @@ pub(crate) fn validate(config: &str) -> Result<String, String> {
         return Err(invalid.into());
     }
     Ok(result)
+}
+
+/// The address of an Endpoint that names a host. The setup resolver finds it,
+/// so the network does not learn which VPN is used.
+pub(crate) fn resolve(endpoint: &str) -> Result<std::net::SocketAddr, String> {
+    let (host, port) = endpoint.rsplit_once(':').ok_or("Invalid WireGuard endpoint.")?;
+    let port: u16 = port.parse().map_err(|_| "Invalid WireGuard endpoint.")?;
+    let addresses = crate::control_http::resolve_ipv4(host)?;
+    Ok((*addresses.first().ok_or("Could not resolve the WireGuard endpoint.")?, port).into())
 }
 
 /// One field of a profile, such as "Endpoint".
@@ -154,4 +163,23 @@ pub(crate) fn endpoints(provider: Provider, endpoint: std::net::SocketAddr) -> V
         }
     }
     result
+}
+
+/// Where and how long to wait for each handshake initiation. WireGuard sends
+/// one initiation and resends it only after 5 s, so a single lost packet used
+/// to cost the whole wait (2.5 s per WARP port, 9 s for one endpoint). A
+/// handshake normally completes in 60 to 150 ms (500 ms at worst on the
+/// laptop), so first try each endpoint briefly, resending to the next one (or
+/// again to the only one), then wait longer for a slow network. Right after a
+/// disconnect WARP sometimes ignores the first two ports' initiations while
+/// the third answers at once, so its ports get 300 ms each, then 1 s each: a
+/// first port that stays silent (3 to 4 of 10 connects on the laptop) costs
+/// little, and MASQUE takes over after 5 s when none answers.
+pub(crate) fn handshake_attempts(endpoints: &[SocketAddr]) -> Vec<(SocketAddr, Duration)> {
+    if let [only] = endpoints {
+        // A Stealth server can reset the connection several times first, and each reset loses the initiation on it.
+        return [800, 1500, 2000, 4000].map(|wait| (*only, Duration::from_millis(wait))).into();
+    }
+    endpoints.iter().map(|e| (*e, Duration::from_millis(300)))
+        .chain(endpoints.iter().map(|e| (*e, Duration::from_millis(1000)))).collect()
 }

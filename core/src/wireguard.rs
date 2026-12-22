@@ -95,11 +95,25 @@ fn within_day(age: std::time::Duration) -> bool {
 }
 
 fn save_warp(dir: &std::path::Path) -> Result<(), String> {
-    let config = crate::warp::enroll(dir)?;
+    let config = crate::warp::next_key(&Provider::Warp.service_profile(), || crate::warp::enroll(dir))?;
     crate::attempt::check()?;
     user::write_private(&Provider::Warp.service_profile(), config.as_bytes())?;
     let _ = fs::remove_file(dir.join("wireguard-registration.json"));
     Ok(())
+}
+
+/// Registers the next WARP keys, for WireGuard and MASQUE, once the VPN is off.
+pub(crate) fn register_warp_ahead() {
+    fn busy() -> bool {
+        crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL)
+            || (crate::kill_switch::armed() && !crate::kill_switch::offline_armed())
+    }
+    let profile = Provider::Warp.service_profile();
+    // An imported profile keeps its key.
+    if fs::read_to_string(&profile).is_ok_and(|text| crate::warp::managed(&text)) {
+        crate::warp::register_ahead(profile, busy, || crate::warp::enroll(&service_directory(Provider::Warp)));
+    }
+    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), busy, crate::warp::enroll_masque);
 }
 
 pub(crate) fn recover_warp() -> Result<bool, String> {
@@ -228,11 +242,11 @@ pub(crate) const PROTON_LAYER_ROUTES: [std::net::Ipv4Addr; 6] = [
     std::net::Ipv4Addr::new(1, 0, 0, 1),
 ];
 
-pub(crate) fn status<R: Runner>(r: &R, provider: Provider) -> (State, String) {
+pub(crate) fn status(provider: Provider) -> (State, String) {
     if crate::gota::active().is_some_and(|(current, _, _)| provider == current) {
         // As an entry layer it carries another VPN, which reports the connection.
         if crate::gota::layered() { return (State::Disconnected, "In use as the entry layer of a layered VPN.".into()); }
-        return if crate::tunnel_has_ipv4_route(r, provider.interface()) {
+        return if crate::tunnel_has_ipv4_route(provider.interface()) {
             (State::Connected, "WireGuard · GotaTun".into())
         } else {
             (State::Connecting, "Waiting for the WireGuard route.".into())
@@ -260,7 +274,7 @@ pub(crate) fn verify<R: Runner>(r: &R, provider: Provider) -> Result<(), String>
 }
 
 pub(crate) fn verify_on<R: Runner>(r: &R, provider: Provider, device: &str) -> Result<(), String> {
-    if !crate::tunnel_has_ipv4_route(r,device) {
+    if !crate::tunnel_has_ipv4_route(device) {
         return Err("The system IPv4 route did not switch to the WireGuard tunnel.".into());
     }
     if !ipv6_routes_via(r, device)? {
@@ -388,7 +402,7 @@ pub(crate) fn exit_location(device: &str) -> Option<(String, String)> {
     Some((keep(fields.next()?), keep(fields.next()?)))
 }
 pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result<(String,std::net::SocketAddr), String> {
-    use std::net::{SocketAddr, ToSocketAddrs};
+    use std::net::SocketAddr;
     // Resolve the new endpoint before installing any firewall or layer rules.
     // GotaTun's second read must use the exact same registration.
     if provider == Provider::Warp && !reuse_endpoint && !key_current(&provider.service_profile())
@@ -396,7 +410,7 @@ pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result
         let profile = fs::read_to_string(provider.service_profile()).map_err(|e| e.to_string())?;
         if crate::warp::managed(&profile) {
             crate::attempt::check()?;
-            save_warp(&service_directory(provider))?;
+            crate::warp::keep_old(true, || save_warp(&service_directory(provider)))?;
         }
     }
     let config=read_profile(&provider.service_profile())?;
@@ -412,14 +426,8 @@ pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result
                 (original == value).then(|| address.trim().parse::<SocketAddr>().ok()).flatten()
             });
             let address = if let Ok(address) = value.parse::<SocketAddr>() { address }
-                else if crate::kill_switch::armed() || reuse_endpoint {
-                    cached.ok_or("No cached address for this VPN endpoint.")?
-                }
-                else {
-                    let mut addresses: Vec<_> = value.to_socket_addrs().into_iter().flatten().collect();
-                    addresses.sort_by_key(|address| !address.is_ipv4());
-                    addresses.first().copied().or(cached).ok_or("Could not resolve the WireGuard endpoint.")?
-                };
+                else if reuse_endpoint { cached.ok_or("No cached address for this VPN endpoint.")? }
+                else { crate::wireguard_profile::resolve(value).or_else(|error| cached.ok_or(error))? };
             user::write_private(&cache, format!("{value}\n{address}").as_bytes())?;
             pinned.push_str(&format!("Endpoint = {address}\n"));
             endpoint = Some(address);

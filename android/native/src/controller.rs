@@ -85,10 +85,8 @@ fn save_profile(provider: &str, text: &str) -> Result<(), String> {
 }
 
 /// The profile with its Endpoint as an address. A host name is resolved
-/// once and remembered, so a reconnect with the kill switch on needs no
-/// lookup, as on the desktop.
+/// over the setup route and remembered for when that fails, as on the desktop.
 pub(crate) fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
-    use std::net::ToSocketAddrs;
     let profile = read_profile(provider)?;
     let cache = profile_path(provider).ok_or("Unknown WireGuard provider")?.with_file_name("endpoint");
     let mut text = String::new();
@@ -102,12 +100,7 @@ pub(crate) fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
                 });
                 let address = match value.parse::<SocketAddr>() {
                     Ok(address) => address,
-                    Err(_) if crate::kill_switch::armed() => cached.ok_or("No saved address for this VPN endpoint. Connect once with the kill switch off.")?,
-                    Err(_) => {
-                        let mut found: Vec<_> = value.to_socket_addrs().into_iter().flatten().collect();
-                        found.sort_by_key(|address| !address.is_ipv4());
-                        found.first().copied().or(cached).ok_or("Could not resolve the WireGuard endpoint.")?
-                    }
+                    Err(_) => crate::wireguard_profile::resolve(value).or_else(|error| cached.ok_or(error))?,
                 };
                 crate::user::write_private(&cache, format!("{value}\n{address}").as_bytes())?;
                 text.push_str(&format!("Endpoint = {address}\n"));
@@ -139,10 +132,13 @@ fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<
     }
 }
 
-/// The fallbacks the app allows: Riseup over TCP, WARP over MASQUE, Proton over Stealth.
-static FALLBACKS: Mutex<[bool; 3]> = Mutex::new([true; 3]);
 /// The Windscribe region the app last enrolled for, for a retry on another server.
 static WINDSCRIBE_REGION: Mutex<String> = Mutex::new(String::new());
+
+/// The connect options (connect_options.rs) for these choices.
+fn connect_value(region: &str, protocol: &str, mode: &str, guard: bool) -> String {
+    format!("{region}/{protocol}/{mode}{}", if guard { "/guard" } else { "" })
+}
 
 /// Proton guest profiles are short-lived, so each attempt enrolls a fresh
 /// one for the chosen region (the options' first field), as the desktop does.
@@ -150,7 +146,7 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
     let parsed = options(value)?;
     if !matches!(parsed.protocol, "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
     let region = if parsed.region == "endpoint" { "auto" } else { parsed.region };
-    let pinned_options = format!("endpoint/{}/{}{}", parsed.protocol, parsed.mode, if parsed.guard { "/guard" } else { "" });
+    let pinned_options = connect_value("endpoint", parsed.protocol, parsed.mode, parsed.guard);
     crate::attempt::check()?;
     crate::kill_switch::set(parsed.guard, crate::kill_switch::tor_setup_enabled());
     save_profile("proton", &crate::proton::enroll(region, parsed.protocol == "stealth", another)?)?;
@@ -164,25 +160,41 @@ fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
         crate::windscribe::Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
     }
 }
-/// Registers the free WARP device when none is saved, as the desktop does on first use.
-/// The caller holds BUSY.
+/// Registers a free WARP device when none is saved or its key is over a day old, as the
+/// desktop does, so connections on different days are not linked by one key. The caller holds BUSY.
 fn warp_profile() -> Result<(), String> {
-    if read_profile("warp").is_ok() { return Ok(()); }
+    let saved = read_profile("warp").is_ok();
+    if saved && profile_path("warp").is_some_and(|path| crate::wireguard::key_current(&path)) { return Ok(()); }
+    crate::warp::keep_old(saved, register_warp)
+}
+fn register_warp() -> Result<(), String> {
     let directory = crate::sys::path("/usr/local/mustela/state/warp");
     crate::user::private_dir(&directory)?;
-    let profile = crate::warp::enroll(&directory)?;
+    let profile = crate::warp::next_key(&directory.join("profile.conf"), || crate::warp::enroll(&directory))?;
     save_profile("warp", &profile)?;
     let _ = std::fs::remove_file(directory.join("wireguard-registration.json"));
     Ok(())
+}
+/// Registers the next WARP keys, for WireGuard and MASQUE, once the VPN is off.
+fn register_warp_ahead() {
+    let directory = crate::sys::path("/usr/local/mustela/state/warp");
+    crate::warp::register_ahead(directory.join("profile.conf"), tunnel_up, move || crate::warp::enroll(&directory));
+    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), tunnel_up, crate::warp::enroll_masque);
 }
 fn windscribe_profile(region: &str) -> Result<(), String> { windscribe_enroll(region, false) }
 fn windscribe_another_server() -> Result<(), String> { windscribe_enroll(&lock(&WINDSCRIBE_REGION).clone(), true) }
 
 /// Connects, and moves to what the shared fallback rules (core/src/fallback.rs)
-/// name when an attempt fails: another transport, or another server.
+/// name when an attempt fails: another transport, or another server. `value` is
+/// the app's own choice, "region/protocol/dns[/guard]"; only an "auto" protocol
+/// may move to another transport.
 fn start(provider: &str, value: &str) -> Result<Active, String> {
     use crate::fallback::{next, Failure, Next};
-    let mut value = value.to_owned();
+    let Options { region, protocol, mode, guard } = options(value)?;
+    let fallback_allowed = protocol == "auto";
+    // WARP has no regions, and Windscribe's profile was made for its region.
+    let region = if matches!(provider, "warp" | "windscribe") { "endpoint" } else { region };
+    let mut value = connect_value(region, crate::providers::first_transport(provider, protocol), mode, guard);
     let (mut proton_retries, mut proton_dns_retried, mut windscribe_retries) = (0, false, 0);
     let mut another = false;
     loop {
@@ -193,10 +205,9 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
         };
         let error = match attempt { Ok(active) => return Ok(active), Err(error) => error };
         if crate::attempt::cancelled() { return Err(error); }
-        let [riseup_tcp, warp_masque, proton_stealth] = *lock(&FALLBACKS);
         let step = next(&Failure {
             provider, transport: value.split('/').nth(1).unwrap_or(""), message: &error,
-            fallback_allowed: match provider { "riseup" => riseup_tcp, "warp" => warp_masque, "proton" => proton_stealth, _ => false },
+            fallback_allowed,
             automatic_provider: false, stealth_available: crate::stealth::AVAILABLE,
             proton_retries, proton_dns_retried, windscribe_retries,
         });
@@ -233,7 +244,7 @@ fn start_auto(value: &str) -> Result<Active, String> {
         let (provider, chosen_region, chosen) = (text("provider"), text("region"), text("protocol"));
         // Riseup and Proton take the region in the options; WARP and Windscribe use their saved profile.
         let target = if matches!(provider.as_str(), "riseup" | "proton") { chosen_region.as_str() } else { "endpoint" };
-        let value = format!("{target}/{chosen}/{mode}{}", if guard { "/guard" } else { "" });
+        let value = connect_value(target, &chosen, mode, guard);
         crate::log::info(&format!("Automatic: connecting {provider} ({value})."));
         let attempt = match provider.as_str() {
             "windscribe" => windscribe_profile(&chosen_region).and_then(|()| start_once(&provider, &value)),
@@ -415,6 +426,7 @@ pub(crate) fn disconnect() -> String {
             let provider = active.provider.clone();
             active.stop();
             crate::log::info(&format!("Disconnected {provider}."));
+            register_warp_ahead();
             success("Disconnected.")
         }
         None => success("Not connected."),
@@ -426,6 +438,7 @@ pub(crate) fn cancel() { crate::attempt::cancel(); }
 /// Set when Android reports no usable network at all, so the app shows the
 /// tunnel as reconnecting at once; OpenVPN itself only notices later.
 static OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn offline() -> bool { OFFLINE.load(std::sync::atomic::Ordering::Acquire) }
 
 pub(crate) fn network_changed() {
     OFFLINE.store(false, std::sync::atomic::Ordering::Release);
@@ -481,7 +494,7 @@ pub(crate) fn status() -> String {
     let connecting = lock(&CONNECTING).clone();
     let active = lock(&ACTIVE);
     if let Some(active) = active.as_ref() {
-        let reconnecting = OFFLINE.load(std::sync::atomic::Ordering::Acquire)
+        let reconnecting = offline()
             || matches!(active.engine, Engine::OpenVpn) && crate::openvpn::reconnecting();
         fields.push(("state", quote(if reconnecting { "reconnecting" } else { "connected" })));
         fields.push(("provider", quote(&active.provider)));
@@ -519,31 +532,19 @@ pub(crate) fn status() -> String {
     drop(active);
     fields.push(("kill_switch", crate::kill_switch::armed().to_string()));
     fields.push(("tor_setup", crate::kill_switch::tor_setup_enabled().to_string()));
-    fields.push(("profiles", object(&[
-        ("warp", profile_path("warp").is_some_and(|path| path.is_file()).to_string()),
-        ("proton", profile_path("proton").is_some_and(|path| path.is_file()).to_string()),
-        ("windscribe", profile_path("windscribe").is_some_and(|path| path.is_file()).to_string()),
-    ])));
     object(&fields)
 }
 
 pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
     let flag = |value: &str| match value { "on" => Ok(true), "off" => Ok(false), _ => Err("Expected on or off.".to_owned()) };
     let result = match action {
-        // The app's settings, sent at start and whenever they change, so
-        // setup requests made while disconnected take the right route.
-        // Which fallbacks the app's protocol choices allow: a comma list of "riseup", "warp", "proton".
-        "fallbacks" => {
-            let allowed: Vec<&str> = first.split(',').collect();
-            *lock(&FALLBACKS) = ["riseup", "warp", "proton"].map(|provider| allowed.contains(&provider));
-            Ok(success("Fallbacks applied."))
-        }
         // What both apps show: provider and DNS cards, and a route's summary line.
         "providers" => return crate::providers::table(),
         "route_summary" => return object(&[("ok", "true".into()), ("route", quote(&crate::providers::route_summary(first, second)))]),
-        // Automatic's region menu, and the network the phone is on (a gateway and an interface), which Automatic keeps its history by.
+        // Automatic's region menu.
         "auto_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::auto::regions() }),
-        "network" => Ok(success("Network noted.")), // Automatic remembers nothing per network any more
+        // The app's settings, sent at start and whenever they change, so
+        // setup requests made while disconnected take the right route.
         "settings" => flag(first).and_then(|guard| flag(second).map(|tor| {
             if lock(&ACTIVE).is_none() { crate::kill_switch::set(guard, tor); }
             else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }
@@ -554,34 +555,18 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             OFFLINE.store(true, std::sync::atomic::Ordering::Release);
             Ok(success("Network lost."))
         }
-        // The desktop's filtering choices for one DNS provider, in its order.
+        // The desktop's filtering choices for one DNS provider, in its order, and
+        // the DNS protocols that the filtering choice `second` does not offer.
         "dns_configurations" => {
             let rows: Vec<String> = crate::dns::dns_configurations(first).map(|(id, label)|
                 crate::object(&[("id", crate::quote(id)), ("label", crate::quote(label))])).collect();
-            Ok(crate::object(&[("ok", "true".into()), ("configurations", format!("[{}]", rows.join(",")))]))
+            let unavailable: Vec<String> = crate::providers::DNS_PROTOCOLS.iter().map(|(id, _)| *id)
+                .filter(|id| !crate::dns::valid_mode(&format!("{second}-{id}"))).map(quote).collect();
+            Ok(crate::object(&[("ok", "true".into()), ("configurations", format!("[{}]", rows.join(","))),
+                ("unavailable", format!("[{}]", unavailable.join(",")))]))
         }
-        "riseup_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::riseup::regions(first) }),
-        "warp_enroll" => crate::attempt::scoped(crate::attempt::DESKTOP, || {
-            crate::attempt::reset();
-            let _busy = lock(&BUSY);
-            warp_profile()?;
-            Ok(success("Cloudflare WARP profile is ready."))
-        }),
-        // The shared provider flows (core/src/proton, windscribe.rs): each
-        // fetches a fresh profile, which is saved like an imported one.
-        "proton_enroll" => crate::attempt::scoped(crate::attempt::DESKTOP, || {
-            crate::attempt::reset();
-            let _busy = lock(&BUSY);
-            let (transport, another) = match second.split_once(' ') {
-                Some((transport, "another")) => (transport, true),
-                Some(_) => return Err("Choose a Proton protocol.".to_owned()),
-                None => (second, false),
-            };
-            if !matches!(transport, "" | "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
-            let region = if first.is_empty() { "auto" } else { first };
-            save_profile("proton", &crate::proton::enroll(region, transport == "stealth", another)?)?;
-            Ok(success("Connected to Proton as a guest."))
-        }),
+        "dns_mode" => Ok(object(&[("ok", "true".into()), ("mode", quote(&crate::dns::offered_mode(first, second)))])),
+        "riseup_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::riseup::regions(crate::providers::first_transport("riseup", first)) }),
         "proton_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::control::read_service_data(crate::proton::REGIONS) }),
         "vpngate_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::vpngate::regions() }),
         "windscribe_enroll" => crate::attempt::scoped(crate::attempt::DESKTOP, || {
@@ -616,19 +601,6 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::control::read_service_data(&message) })
                 .map(|data| crate::service_api::with_ok(&data))
         }
-        "wireguard_import" => Err("Android connects Proton as a guest; there is nothing to import.".into()),
-        "forget_profile" => match profile_path(first) {
-            Some(path) => {
-                let _busy = lock(&BUSY);
-                let _ = std::fs::remove_file(path.with_file_name("endpoint"));
-                match std::fs::remove_file(&path) {
-                    Ok(()) => Ok(success("Profile removed.")),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(success("No saved profile.")),
-                    Err(error) => Err(error.to_string()),
-                }
-            }
-            None => Err("Unknown WireGuard provider".into()),
-        },
         _ => Err("Unsupported operation".into()),
     };
     result.unwrap_or_else(|error| failure(&error))
@@ -638,10 +610,15 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn dns_protocols_a_resolver_lacks_are_reported() {
+        assert!(request("dns_configurations", "cloudflare", "cloudflare").contains(r#""unavailable":["doq","dnscrypt"]"#));
+        assert!(request("dns_configurations", "quad9", "quad9").contains(r#""unavailable":[]"#));
+        assert!(request("dns_mode", "cloudflare", "doq").contains(r#""mode":"cloudflare-auto""#));
+    }
+    #[test]
     fn status_without_a_tunnel_reports_settings() {
         let text = status();
         assert!(text.contains(r#""state":"disconnected""#));
-        assert!(text.contains(r#""profiles":{"warp":"#));
         assert!(request("settings", "on", "maybe").contains(r#""ok":false"#));
     }
 }

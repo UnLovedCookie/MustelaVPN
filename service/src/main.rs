@@ -10,8 +10,9 @@ fn openvpn3_client() -> i32 {
     extern "C" {
         fn mustela_openvpn3_run(profile: *const c_char, dco: c_int, ready: Ready, context: *mut c_void) -> c_int;
         fn mustela_openvpn3_stop();
+        fn mustela_openvpn3_reconnect();
     }
-    mustela_core::openvpn3_client::run(Engine { run: mustela_openvpn3_run, stop: mustela_openvpn3_stop })
+    mustela_core::openvpn3_client::run(Engine { run: mustela_openvpn3_run, stop: mustela_openvpn3_stop, reconnect: mustela_openvpn3_reconnect })
 }
 
 #[cfg(not(openvpn3))]

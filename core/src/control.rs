@@ -4,7 +4,7 @@
 //! comes from the authorized user and answers `ok`, `data\n...` or an error.
 use crate::System;
 use crate::sys::{self, ipc};
-use std::{fs, io, sync::atomic::{AtomicBool, Ordering}, thread, time::{Duration, Instant}};
+use std::{fs, io, sync::{atomic::{AtomicBool, Ordering}, OnceLock}, thread, time::{Duration, Instant}};
 
 pub(crate) const OWNER_FILE: &str = "/usr/local/mustela/owner";
 const MAX_REQUEST: u64 = 32_768;
@@ -25,15 +25,16 @@ pub(crate) fn request(message: &str) -> Result<(), String> {
     exchange(message, false).map(drop)
 }
 
-/// Set in the service, whose own requests (Automatic's comparison asks for Proton's and WARP's
-/// timings) are answered in process instead of through its socket.
-static IN_SERVICE: AtomicBool = AtomicBool::new(false);
+type Handler = fn(&str) -> Option<Result<String, String>>;
+
+/// The service's own request handler, set by `start`: its requests (Automatic's comparison asks for
+/// Proton's and WARP's timings) are answered in process instead of through its socket. Only `start`
+/// may name the handler, or the desktop links the service's Tor, SQLite and tunnels (15 MB).
+static IN_PROCESS: OnceLock<Handler> = OnceLock::new();
 
 pub(crate) fn read_service_data(request: &str) -> Result<String, String> {
-    if IN_SERVICE.load(Ordering::Relaxed) {
-        if let Some(reply) = crate::service_api::handle(request) {
-            return reply.map(|reply| reply.strip_prefix("data\n").map_or(reply.clone(), str::to_owned));
-        }
+    if let Some(reply) = IN_PROCESS.get().and_then(|handle| handle(request)) {
+        return reply.map(|reply| reply.strip_prefix("data\n").map_or(reply.clone(), str::to_owned));
     }
     exchange(request,true)
 }
@@ -45,7 +46,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
         && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", crate::warp::RECOVER, "https ", "riseup-prepare", "wireguard-endpoint ",
-            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE]
+            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE, crate::auto::SERVICE_PICK]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -109,16 +110,15 @@ fn windscribe_routed_request(message: &str) -> bool {
 
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
     let Some(uid) = owner() else { return Ok(None); };
-    let listener = ipc::Listener::bind()?;
-    IN_SERVICE.store(true, Ordering::Relaxed);
+    let listener = ipc::Listener::bind(&uid)?;
+    let _ = IN_PROCESS.set(crate::service_api::handle);
     Ok(Some(thread::spawn(move || {
         let mut recovery = None;
         while !stop.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok(mut stream) => {
                     if stop.load(Ordering::Relaxed) { break; }
-                    let request = stream.read_request(MAX_REQUEST);
-                    if stream.peer().as_deref() != Some(uid.as_str()) { continue; }
+                    let Some(request) = stream.request_from(&uid, MAX_REQUEST) else { continue; };
                     if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix("release-download ")) {
                         let args = args.to_owned();
                         thread::spawn(move || {
@@ -129,48 +129,15 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
-                    // Automatic's Proton comparison times servers for up to
-                    // a second, so it runs beside other requests.
-                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::proton::FASTEST)) {
-                        let args = args.to_owned();
-                        thread::spawn(move || {
-                            let reply = crate::service_api::proton_fastest(&args).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    // WARP's handshake timing waits up to a second for the network.
-                    if request.as_deref() == Some(crate::auto::HANDSHAKE_REQUEST) {
-                        thread::spawn(move || {
-                            let reply = crate::handshake_probe::service_warp().map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    if request.as_deref() == Some(crate::auto::MASQUE_REQUEST) {
-                        thread::spawn(move || {
-                            let reply = crate::masque_speed::service().map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::windscribe::FASTEST)) {
-                        let args = args.to_owned();
-                        thread::spawn(move || {
-                            let reply = crate::service_api::windscribe_fastest(&args).unwrap_or_else(|error| error);
-                            stream.reply(reply.as_bytes());
-                        });
-                        continue;
-                    }
-                    // Downloads (provider lists, setup files) can take seconds
-                    // over Tor. They change no tunnel state, so they run beside
-                    // other requests: a background refresh used to hold up the
-                    // next connect until it finished (5 to 10 s for Riseup).
-                    if let Some(message) = request.as_deref().filter(|message| crate::service_api::is_download(message) && !windscribe_routed_request(message)) {
+                    // Downloads (provider lists, setup files) can take seconds over Tor, and
+                    // Automatic's timings up to a few. They change no tunnel state, so they run
+                    // beside other requests: a background refresh used to hold up the next
+                    // connect until it finished (5 to 10 s for Riseup).
+                    if let Some(message) = request.as_deref().filter(|message| crate::service_api::answers(message) && !windscribe_routed_request(message)) {
                         let message = message.to_owned();
                         thread::spawn(move || {
-                            let reply = crate::attempt::scoped(stream.source(), || crate::service_api::download(&message))
-                                .unwrap_or_else(|error| error);
+                            let reply = crate::attempt::scoped(stream.source(), || crate::service_api::handle(&message))
+                                .unwrap_or_else(|| Err("Unknown request.".into())).unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
                         continue;
@@ -324,5 +291,6 @@ fn tunnel_request(message: &str) -> Option<Result<(), String>> {
 fn after_tunnel_stopped(tunnel: Result<(), String>) -> Result<(), String> {
     let tunnel = tunnel.and_then(|()| crate::layer::stop_service());
     let firewall = crate::kill_switch::after_disconnect_service();
+    crate::wireguard::register_warp_ahead();
     tunnel.and(firewall).and(crate::routing_service::cleanup())
 }

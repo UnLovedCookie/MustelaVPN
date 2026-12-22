@@ -7,8 +7,6 @@ use std::{sync::Arc, time::{Duration, Instant}};
 
 /// How long the tunnel gets to open.
 const OPEN: Duration = Duration::from_millis(1500);
-const BURST: Duration = Duration::from_millis(400);
-const DEADLINE: Duration = Duration::from_millis(2500);
 /// The whole request, which includes waiting for other tunnels' bursts.
 const TOTAL: Duration = Duration::from_secs(9);
 
@@ -60,7 +58,7 @@ async fn run(identity: &Identity) -> Option<(Duration, Option<f64>)> {
     });
     let local = identity.ipv4;
     let mbps = match servers.await.ok().filter(|servers| !servers.is_empty()) {
-        Some(servers) => tokio::task::spawn_blocking(move || tunnel_speed::download(link, local, &servers, BURST, DEADLINE)).await.ok().flatten(),
+        Some(servers) => tokio::task::spawn_blocking(move || tunnel_speed::download(link, local, &servers)).await.ok().flatten(),
         None => None,
     };
     uplink.abort();

@@ -15,6 +15,13 @@ env:
   # Cargo 1.100's new build directory layout makes rust-cache drop most crates, so
   # every run rebuilt about a hundred of them. Keep the old layout until that is fixed.
   __CARGO_TEMPORARY_BUILD_DIR_NEW_LAYOUT_OPT_OUT: "1"
+  # OpenVPN 3, the one C++ part, compiles through ccache.
+  CMAKE_CXX_COMPILER_LAUNCHER: ccache
+  CMAKE_C_COMPILER_LAUNCHER: ccache
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_MAXSIZE: 500M
+  CCACHE_VERSION: 4.12.1
 # A newer push to the same branch or pull request supersedes a running build.
 concurrency:
   group: build-${{ github.ref }}
@@ -23,6 +30,15 @@ concurrency:
 # overflowed the repository's 10 GB cache and pushed main's out.
 jobs:
   linux:
+    # Whole-program optimization adds minutes, so pull requests build without it. main builds both ways:
+    # the optimized build is released, and the plain one refreshes the cache that pull requests read.
+    name: linux${{ matrix.lto == 'fat' && ' (optimized)' || '' }}
+    strategy:
+      matrix:
+        lto: ${{ fromJSON(github.event_name == 'pull_request' && '["false"]' || '["false", "fat"]') }}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.lto == 'fat' && 1 || 16 }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -30,32 +46,46 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: v1-rust
           # CMake builds the Rust crates in build/cargo.
           workspaces: . -> build/cargo
+      - name: Cache C++ objects
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: openvpn3-linux-${{ hashFiles('packaging/cmake/**', 'service/openvpn3*', 'Cargo.lock') }}
+          restore-keys: openvpn3-linux-
       - name: Install build dependencies
         run: |
-          packages=(cmake g++ pkg-config patch libasio-dev libjsoncpp-dev libnl-genl-3-dev)
-          if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
+          packages=(ccache libasio-dev libjsoncpp-dev libnl-genl-3-dev)
+          if [[ $CARGO_PROFILE_RELEASE_LTO == fat ]]; then
             packages+=(appstream squashfs-tools zsync)
           fi
-          sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get install -y --no-install-recommends "${packages[@]}"
+          # Hosted images often have usable indexes. Refresh on a miss.
+          if ! sudo apt-get install -y --no-install-recommends "${packages[@]}"; then
+            sudo apt-get -o Acquire::Retries=3 update
+            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends "${packages[@]}"
+          fi
       - name: Build the application
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build --parallel 4
+          # One direct call from desktop code into service code links Tor and doubles the desktop.
+          if grep -qa tor_proto build/mustela; then
+            echo '::error::The desktop links the service (Tor). See IN_PROCESS in core/src/control.rs.'
+            exit 1
+          fi
       - name: Package the AppImage
-        if: github.event_name != 'pull_request'
+        if: matrix.lto == 'fat'
         env:
           GH_TOKEN: ${{ github.token }}
         run: sh packaging/appimage/package.sh --package-only
       - name: Upload AppImage
-        if: github.event_name != 'pull_request'
+        if: matrix.lto == 'fat'
         uses: actions/upload-artifact@v7
         with:
           compression-level: 0
@@ -69,29 +99,30 @@ jobs:
     # release APK for arm64 phones and one for x86_64 emulators, signed with
     # the debug key unless a release key is configured.
     # The arm64 APK is published with each release.
-    name: android (${{ matrix.name }})
+    name: android (${{ matrix.name }}${{ matrix.lto == 'fat' && ', optimized' || '' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        name: [arm64, x86_64]
+        lto: ${{ fromJSON(github.event_name == 'pull_request' && '["false"]' || '["false", "fat"]') }}
+        # Only the arm64 APK is released, so only it is built optimized, like linux.
+        exclude:
+          - name: x86_64
+            lto: fat
         include:
-          - abi: arm64-v8a
-            name: arm64
+          - name: arm64
+            abi: arm64-v8a
             rust: aarch64-linux-android
-          - abi: x86_64
-            name: x86_64
+          - name: x86_64
+            abi: x86_64
             rust: x86_64-linux-android
     env:
-      # Compiled crates and the OpenSSL build are kept between runs (see
-      # android/native/CMakeLists.txt); C++ goes through ccache.
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.lto == 'fat' && 1 || 16 }}
+      # Compiled crates are kept between runs (see android/native/CMakeLists.txt).
       MUSTELA_CARGO_TARGET_DIR: ${{ github.workspace }}/android/native/target
-      MUSTELA_OPENSSL_CACHE: ${{ github.workspace }}/.openssl-cache
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
-      CMAKE_C_COMPILER_LAUNCHER: ccache
-      CCACHE_DIR: ${{ github.workspace }}/.ccache
-      CCACHE_BASEDIR: ${{ github.workspace }}
-      CCACHE_MAXSIZE: 500M
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -103,7 +134,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.rust }}
           rustup override set 1.100.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -122,32 +153,29 @@ jobs:
       - name: Install bindgen
         if: matrix.name == 'x86_64' && steps.bindgen.outputs.cache-hit != 'true'
         run: cargo install --locked bindgen-cli
-      - name: Cache OpenSSL and C++ objects
+      - name: Cache C++ objects
         uses: actions/cache@v6
         with:
-          path: |
-            .openssl-cache
-            .ccache
+          path: .ccache
           key: android-native-${{ matrix.name }}-${{ hashFiles('android/native/CMakeLists.txt', 'android/native/openvpn/**') }}
           restore-keys: android-native-${{ matrix.name }}-
-      - name: Install build dependencies
+      - name: Install ccache
         run: |
-          # Hosted images often have usable indexes. Refresh on a miss.
-          if ! sudo apt-get install -y --no-install-recommends libssl-dev ccache; then
-            sudo apt-get -o Acquire::Retries=3 update
-            sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libssl-dev ccache
-          fi
+          curl -fsSL --retry 3 -o ccache.tar.xz "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/ccache-$CCACHE_VERSION-linux-x86_64.tar.xz"
+          echo "742e6a6e17c0a060046874eece2949b221c228e1119698a4c6e0b096cbc87152  ccache.tar.xz" | sha256sum -c
+          sudo tar -xJf ccache.tar.xz -C /usr/local/bin --strip-components=1 --wildcards '*/ccache'
       - name: Install Android SDK and NDK
+        # Hosted images carry these versions, so usually nothing is downloaded.
         run: |
-          if [[ -x "$ANDROID_HOME/ndk/27.2.12479018/ndk-build" &&
-                -x "$ANDROID_HOME/cmake/3.22.1/bin/cmake" &&
+          if [[ -x "$ANDROID_HOME/ndk/27.3.13750724/ndk-build" &&
+                -x "$ANDROID_HOME/cmake/3.31.5/bin/cmake" &&
                 -f "$ANDROID_HOME/platforms/android-35/android.jar" &&
                 -x "$ANDROID_HOME/build-tools/36.0.0/aapt2" ]]; then
             exit 0
           fi
           for attempt in 1 2 3; do
             if yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
-              "ndk;27.2.12479018" "cmake;3.22.1" "platforms;android-35" "build-tools;36.0.0" >/dev/null; then
+              "ndk;27.3.13750724" "cmake;3.31.5" "platforms;android-35" "build-tools;36.0.0" >/dev/null; then
               break
             fi
             if [ "$attempt" = 3 ]; then exit 1; fi
@@ -192,6 +220,8 @@ jobs:
           cp "$apk" "$NAME"
           sha256sum "$NAME" > "$NAME.sha256"
       - uses: actions/upload-artifact@v7
+        # On main the arm64 APK is built twice; the optimized one is released.
+        if: matrix.lto == 'fat' || matrix.name == 'x86_64' || github.event_name == 'pull_request'
         with:
           compression-level: 0
           name: android-apk-${{ matrix.name }}
@@ -200,11 +230,18 @@ jobs:
             MustelaVPN-android-*.apk.sha256
           if-no-files-found: error
   windows:
-    runs-on: windows-latest
+    # Built both ways on main, like linux.
+    name: windows${{ matrix.lto == 'fat' && ' (optimized)' || '' }}
+    strategy:
+      matrix:
+        lto: ${{ fromJSON(github.event_name == 'pull_request' && '["false"]' || '["false", "fat"]') }}
     env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.lto == 'fat' && 1 || 16 }}
       # Wintun 0.14.1 from https://www.wintun.net, signed by WireGuard LLC.
       WINTUN_URL: https://www.wintun.net/builds/wintun-0.14.1.zip
       WINTUN_SHA256: 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
       - name: Keep Cargo paths stable
@@ -220,7 +257,7 @@ jobs:
         run: |
           rustup toolchain install 1.100.1 --profile minimal
           rustup override set 1.100.1
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -228,6 +265,12 @@ jobs:
           prefix-key: v2-rust
           # CMake builds the Rust crates in build/cargo.
           workspaces: . -> build/cargo
+      - name: Cache C++ objects
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: openvpn3-windows-${{ hashFiles('packaging/cmake/**', 'service/openvpn3*', 'Cargo.lock') }}
+          restore-keys: openvpn3-windows-
       - name: Cache OpenVPN 3 dependencies
         uses: actions/cache@v6
         with:
@@ -245,14 +288,28 @@ jobs:
           New-Item -ItemType Directory -Force $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install asio jsoncpp tap-windows6 --triplet x64-windows-static-md
           if ($LASTEXITCODE -ne 0) { throw 'vcpkg install failed' }
+      - name: Install ccache
+        shell: pwsh
+        run: |
+          Invoke-WebRequest "https://github.com/ccache/ccache/releases/download/v$env:CCACHE_VERSION/ccache-$env:CCACHE_VERSION-windows-x86_64.zip" -OutFile ccache.zip
+          if ((Get-FileHash ccache.zip -Algorithm SHA256).Hash -ne '98aea520d66905b8ba7a8e648a4cc0ca941d5e119d441f1e879a4a9045bf18f6') { throw 'Unexpected ccache.zip checksum' }
+          Expand-Archive ccache.zip -DestinationPath $env:RUNNER_TEMP
+          "$env:RUNNER_TEMP\ccache-$env:CCACHE_VERSION-windows-x86_64" >> $env:GITHUB_PATH
       - name: Build the application
         shell: pwsh
         run: |
-          cmake -S . -B build "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
+          # Ninja, unlike the Visual Studio generator, can use ccache. It needs the compiler's environment.
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set" | ForEach-Object {
+            $name, $value = $_ -split '=', 2
+            Set-Item "env:$name" $value
+          }
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows-static-md
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
       - name: Stage the installation
+        if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         shell: pwsh
         run: |
           Invoke-WebRequest $env:WINTUN_URL -OutFile wintun.zip
@@ -263,12 +320,14 @@ jobs:
           if (-not (Test-Path stage\mustela-service.exe)) { throw 'Missing service executable' }
           if (-not (Test-Path stage\vcruntime140.dll)) { throw 'Missing Visual C++ runtime' }
       - name: Build the installer
+        if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         shell: pwsh
         run: |
           $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(MustelaVPN VERSION ([\d.]+)').Groups[1].Value
           if (-not $version) { throw 'Could not read the version from CMakeLists.txt' }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" "/DVersion=$version" packaging\windows\mustela.iss
       - name: Upload the unsigned installer
+        if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           compression-level: 0

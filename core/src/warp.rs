@@ -101,10 +101,10 @@ fn request(
     let version = if masque { "a-6.35-4471" } else { "a-6.38.9-5641" };
     let bearer = if token.is_empty() { String::new() } else { format!("Bearer {token}") };
     let content = if payload.is_empty() { "" } else { "application/json; charset=UTF-8" };
-    let reply = crate::control_http::request(crate::control_http::WARP_HOST, path, method, &[
+    let reply = crate::control_http::request_like_app(crate::control_http::WARP_HOST, path, method, &[
         ("user-agent", agent), ("cf-client-version", version),
         ("content-type", content), ("authorization", &bearer),
-    ], payload)?;
+    ], payload, crate::control_http::LIMIT)?;
     if !(200..300).contains(&reply.status) {
         return Err(format!("Cloudflare WARP API returned HTTP {}", reply.status));
     }
@@ -215,13 +215,68 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     // the key under a tunnel or after a layer has pinned the exit address.
     if path.is_file() && (crate::wireguard::key_current(path) || crate::masque::active().is_some()
         || crate::layer::layered()) { return Ok(()); }
-    replace_masque()
+    keep_old(path.is_file(), replace_masque)
+}
+
+/// Runs a daily key change. A network that blocks registration must not also
+/// stop a `saved` key that still works, so then the old one stays, and connects
+/// in the next hour do not wait for another try.
+pub(crate) fn keep_old(saved: bool, renew: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use std::{sync::Mutex, time::{Duration, Instant}};
+    static FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+    let failed = || FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if saved && failed().is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) { return Ok(()); }
+    match renew() {
+        Err(error) if saved && !crate::attempt::cancelled() => {
+            *failed() = Some(Instant::now());
+            crate::diagnostic("WARN", &format!("Could not renew the WARP key, so the saved one stays: {error}"));
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Held while a key is being registered, so a connect that needs one waits
+/// for the registration already running instead of starting another.
+static REGISTERING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// How long after a disconnect the next key is registered: a switch to
+/// another server or provider is over by then.
+const AHEAD_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Where the key that follows the one at `path` waits.
+fn spare(path: &Path) -> std::path::PathBuf { path.with_extension("next") }
+
+/// A new key to save at `path`: the one registered ahead, else one from `register`.
+pub(crate) fn next_key(path: &Path, register: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
+    let _turn = REGISTERING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let spare = spare(path);
+    let Ok(key) = std::fs::read_to_string(&spare) else { return register() };
+    std::fs::remove_file(&spare).map_err(|error| format!("Could not take the next WARP key: {error}"))?;
+    Ok(key)
+}
+
+/// Registers the key that follows the one at `path` in the background, so the
+/// daily key change does not hold a connect for a registration over Tor (8 s).
+/// Called after a disconnect. `busy` says a tunnel is up: the request would
+/// leave through it and tie the new key to it.
+pub(crate) fn register_ahead(path: std::path::PathBuf, busy: fn() -> bool, register: impl FnOnce() -> Result<String, String> + Send + 'static) {
+    if !path.is_file() || spare(&path).is_file() { return; }
+    std::thread::spawn(move || {
+        std::thread::sleep(AHEAD_DELAY);
+        let _turn = REGISTERING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if busy() || spare(&path).is_file() { return; }
+        let start = std::time::Instant::now();
+        match register().and_then(|key| user::write_private_file(&spare(&path), key.as_bytes())) {
+            Ok(()) => crate::timing("WARP key registered ahead", start),
+            Err(error) => crate::diagnostic("WARN", &format!("Could not register the next WARP key ahead: {error}")),
+        }
+    });
 }
 
 fn replace_masque() -> Result<(), String> {
     let path = crate::sys::path(MASQUE_IDENTITY);
     let path = path.as_path();
-    let identity = enroll_masque()?;
+    let identity = next_key(path, enroll_masque)?;
     crate::connect_ip::Identity::parse(&identity)?;
     crate::attempt::check()?;
     user::write_private_file(path, identity.as_bytes())?;
@@ -380,6 +435,14 @@ mod tests {
         assert_eq!(backdate(now, 115_000), now - 120_000);
         assert_eq!(backdate(now, 115_001), now - 5_000);
         assert!((0..=u32::MAX).step_by(7_919_191).all(|n| (5_000..=120_000).contains(&(now - backdate(now, n)))));
+    }
+    #[test]
+    fn a_key_registered_ahead_is_used_once() {
+        let path = std::env::temp_dir().join(format!("mustela-next-key-{}.conf", std::process::id()));
+        std::fs::write(spare(&path), "ahead").unwrap();
+        let register = || Ok("now".to_owned());
+        assert_eq!(next_key(&path, register).unwrap(), "ahead");
+        assert_eq!(next_key(&path, register).unwrap(), "now");
     }
     #[test]
     fn registrations_carry_no_device_identifiers() {
