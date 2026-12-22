@@ -36,7 +36,7 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 | `core/src/kill_switch.rs` | The firewall rules (nftables, or WFP on Windows) and the kill switch states |
 | `core/src/dns/`, `dns_setup.rs` | Local DNS forwarder and its encrypted upstreams (DoH3, DoH2, DoQ) |
 | `core/src/riseup.rs`, `riseup_servers/pem.rs`, `openvpn.rs` | Riseup gateway discovery, credential checks (pure Rust, no OpenSSL) and the OpenVPN lifecycle |
-| `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only |
+| `core/src/vpngate.rs` | VPN Gate server list. The service downloads it and builds each OpenVPN profile from checked fields only. A connect asks up to 48 servers at once with OpenVPN's opening packet (through the entry layer when there is one) and tries only those that answer, as many are dead or full |
 | `core/src/layer.rs` | Layered VPN ("Route through"): a Warp MASQUE or Proton Stealth entry layer on its own adapter that carries only the exit VPN's connection |
 | `core/src/auto/fastest.rs` | Automatic region: times TCP handshakes to a shortlist of servers and picks the fastest, or the nearest by time zone when it can't measure |
 | `core/src/auto/` | The Automatic provider: compares every provider's protocols on its fastest server and picks the provider, region and protocol |

@@ -46,7 +46,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
         && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", crate::warp::RECOVER, "https ", "riseup-prepare", "wireguard-endpoint ",
-            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE, crate::auto::SERVICE_PICK]
+            "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE, crate::vpngate::ANSWERING, crate::auto::SERVICE_PICK]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
         return Err(crate::attempt::CANCELLED.into());
@@ -136,8 +136,12 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     if let Some(message) = request.as_deref().filter(|message| crate::service_api::answers(message) && !windscribe_routed_request(message)) {
                         let message = message.to_owned();
                         thread::spawn(move || {
-                            let reply = crate::attempt::scoped(stream.source(), || crate::service_api::handle(&message))
-                                .unwrap_or_else(|| Err("Unknown request.".into())).unwrap_or_else(|error| error);
+                            let reply = crate::attempt::scoped(stream.source(), || {
+                                let handle = || crate::service_api::handle(&message);
+                                // VPN Gate's servers are asked directly, so the offline kill switch opens for that too.
+                                if message.starts_with(crate::vpngate::ANSWERING) { crate::kill_switch::with_probe_window(handle).unwrap_or_else(|error| Some(Err(error))) }
+                                else { handle() }
+                            }).unwrap_or_else(|| Err("Unknown request.".into())).unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
                         continue;
