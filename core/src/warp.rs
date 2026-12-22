@@ -215,14 +215,20 @@ pub(crate) fn prepare_masque() -> Result<(), String> {
     // the key under a tunnel or after a layer has pinned the exit address.
     if path.is_file() && (crate::wireguard::key_current(path) || crate::masque::active().is_some()
         || crate::layer::layered()) { return Ok(()); }
-    keep_old(path.is_file(), replace_masque())
+    keep_old(path.is_file(), replace_masque)
 }
 
-/// The result of a daily key change. A network that blocks registration must
-/// not also stop a saved key that still works, so then the old one stays.
-pub(crate) fn keep_old(saved: bool, renewed: Result<(), String>) -> Result<(), String> {
-    match renewed {
+/// Runs a daily key change. A network that blocks registration must not also
+/// stop a `saved` key that still works, so then the old one stays, and connects
+/// in the next hour do not wait for another try.
+pub(crate) fn keep_old(saved: bool, renew: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    use std::{sync::Mutex, time::{Duration, Instant}};
+    static FAILED: Mutex<Option<Instant>> = Mutex::new(None);
+    let failed = || FAILED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if saved && failed().is_some_and(|at| at.elapsed() < Duration::from_secs(3600)) { return Ok(()); }
+    match renew() {
         Err(error) if saved && !crate::attempt::cancelled() => {
+            *failed() = Some(Instant::now());
             crate::diagnostic("WARN", &format!("Could not renew the WARP key, so the saved one stays: {error}"));
             Ok(())
         }
