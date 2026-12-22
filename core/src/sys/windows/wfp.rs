@@ -32,8 +32,8 @@ const TCP: u8 = 6;
 const UDP: u8 = 17;
 const ICMPV6: u8 = 58;
 
-/// A VPN endpoint allowed outside the tunnel.
-pub(crate) struct Endpoint { pub(crate) address: SocketAddr, pub(crate) tcp: bool, pub(crate) service_only: bool }
+/// A VPN endpoint the service may reach outside the tunnel.
+pub(crate) struct Endpoint { pub(crate) address: SocketAddr, pub(crate) tcp: bool }
 
 fn check(code: u32, action: &str) -> Result<(), String> {
     if code == 0 { Ok(()) } else { Err(format!("{action} failed (WFP error {code:#x}).")) }
@@ -249,10 +249,9 @@ pub(crate) fn block_except_tunnel(tunnels: &[&str], endpoints: &[Endpoint]) -> R
         for kind in [133, 135, 136] { rules.push(permit(14, vec![Condition::Protocol(ICMPV6), Condition::LocalPort(kind)])); }
     }
     for endpoint in endpoints {
-        let mut conditions = vec![Condition::Remote(endpoint.address.ip()),
-            Condition::Protocol(if endpoint.tcp { TCP } else { UDP }), Condition::RemotePort(endpoint.address.port())];
-        if endpoint.service_only { conditions.push(Condition::App); }
-        rules.push(permit(13, conditions));
+        // Every transport, OpenVPN's included, runs in the service process.
+        rules.push(permit(13, vec![Condition::App, Condition::Remote(endpoint.address.ip()),
+            Condition::Protocol(if endpoint.tcp { TCP } else { UDP }), Condition::RemotePort(endpoint.address.port())]));
     }
     replace(&rules)
 }

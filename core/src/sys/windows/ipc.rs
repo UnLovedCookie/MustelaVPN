@@ -22,8 +22,10 @@ use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 
 const NAME: &str = r"\\.\pipe\MustelaVPN.service";
 const LOCAL_SYSTEM: &str = "S-1-5-18";
-// Owned by SYSTEM, which has full access. Signed-in users may connect, read and write.
-const PIPE_SDDL: &str = "O:SYD:P(A;;GA;;;SY)(A;;GRGW;;;AU)";
+
+/// Owned by SYSTEM, which has full access. Only the authorized user may connect, read and write, so no
+/// other account can hold up its requests.
+fn pipe_sddl(owner: &str) -> String { format!("O:SYD:P(A;;GA;;;SY)(A;;GRGW;;;{owner})") }
 
 fn wide() -> Vec<u16> { super::net::wide(NAME) }
 
@@ -140,9 +142,9 @@ impl Listener {
             PIPE_UNLIMITED_INSTANCES, 65_544, 32_768, 0, &attributes) };
         if pipe == INVALID_HANDLE_VALUE { Err(error()) } else { Ok(Handle(pipe)) }
     }
-    pub(crate) fn bind() -> Result<Self, String> {
+    pub(crate) fn bind(owner: &str) -> Result<Self, String> {
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(super::net::wide(PIPE_SDDL).as_ptr(),
+        if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(super::net::wide(&pipe_sddl(owner)).as_ptr(),
             1, &mut descriptor, std::ptr::null_mut()) } == 0 {
             return Err(format!("Could not build the service pipe permissions: {}", error()));
         }
@@ -176,7 +178,7 @@ pub(crate) fn wake() {
 pub(crate) struct Connection(Handle);
 impl Connection {
     /// The caller's user SID, read while impersonating it.
-    pub(crate) fn peer(&self) -> Option<String> {
+    fn peer(&self) -> Option<String> {
         if unsafe { ImpersonateNamedPipeClient(self.0 .0) } == 0 { return None; }
         let mut token = std::ptr::null_mut();
         let opened = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } != 0;
@@ -185,7 +187,13 @@ impl Connection {
         if !opened { return None; }
         token_sid(Handle(token).0)
     }
-    pub(crate) fn read_request(&mut self, limit: u64) -> Option<String> {
+    /// The request, or None when someone other than `owner` sent it. Windows can impersonate a caller only
+    /// after reading from it. The inner None is a malformed request.
+    pub(crate) fn request_from(&mut self, owner: &str, limit: u64) -> Option<Option<String>> {
+        let request = self.read_request(limit);
+        (self.peer().as_deref() == Some(owner)).then_some(request)
+    }
+    fn read_request(&mut self, limit: u64) -> Option<String> {
         let message = read_message(self.0 .0, limit as usize, Instant::now() + Duration::from_secs(2)).ok()?;
         String::from_utf8(message).ok()
     }

@@ -12,6 +12,9 @@ const PREFERENCES: &str = "/run/mustela-preferences";
 const ARMED: &str = "/run/mustela-killswitch-armed";
 const TABLE: &str = "mustela_killswitch";
 const COMMENT: &str = "Mustela VPN kill switch";
+/// DHCP keeps the physical network configured, and reaches only the local network.
+#[cfg_attr(windows, allow(dead_code))]
+const DHCP: &str = "meta skuid 0 udp sport 68 udp dport 67 ip daddr { 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } accept;";
 /// Serializes firewall changes. It is held only while rules are written,
 /// never for a whole download: a setup request (a provider list over Tor can
 /// take many seconds) used to hold it throughout, so a connect or disconnect
@@ -101,7 +104,7 @@ fn idle_rules(open: Openings) -> String {
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
-        meta skuid 0 udp sport 68 udp dport 67 accept;
+        {DHCP}
         {enrollment}
     }}
     chain transit {{ type filter hook forward priority filter; policy drop; }}
@@ -143,18 +146,10 @@ mod windows {
         wfp::block_offline(open.tor > 0, open.direct > 0, open.probe > 0)
     }
     fn apply(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
-        // WireGuard's transport belongs to the service, as the socket mark does on Linux.
-        // Proton Stealth carries WireGuard over TCP; an entry layer may use either.
-        let mut rules: Vec<_> = endpoints.iter().map(|address| Endpoint { address: *address,
-            tcp: matches!(protocol, "tcp" | "stealth"), service_only: matches!(protocol, "wireguard" | "stealth" | "layer") }).collect();
-        if protocol == "layer" {
-            rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: true }));
-        }
-        // MASQUE uses UDP (HTTP/3) and falls back to TCP (HTTP/2).
-        if protocol == "masque" {
-            rules.extend(endpoints.iter().map(|address| Endpoint { address: *address, tcp: true, service_only: false }));
-        }
-        let endpoints = rules;
+        // MASQUE uses UDP (HTTP/3) and falls back to TCP (HTTP/2); an entry layer may use either.
+        let transports: &[bool] = match protocol { "tcp" | "stealth" => &[true], "masque" | "layer" => &[false, true], _ => &[false] };
+        let endpoints: Vec<_> = endpoints.iter()
+            .flat_map(|address| transports.iter().map(|tcp| Endpoint { address: *address, tcp: *tcp })).collect();
         // A layered VPN uses both adapters; only the entry layer's server is reached directly.
         let tunnels: &[&str] = if protocol == "layer" { &[device, crate::LAYER_TUNNEL] } else { &[device] };
         wfp::block_except_tunnel(tunnels, &endpoints)
@@ -250,7 +245,7 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
         oifname "{device}" accept;
-{layer}        meta skuid 0 udp sport 68 udp dport 67 ip daddr {{ 255.255.255.255, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} accept;
+{layer}        {DHCP}
 "#);
     use std::fmt::Write as _;
     if endpoints.iter().any(SocketAddr::is_ipv6) {
@@ -258,16 +253,16 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     }
     for peer in endpoints {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
-        // An entry layer's socket belongs to the service (root). The MASQUE
-        // layer's QUIC socket gets the service mark only after its handshake,
-        // so the layer rule matches the owner instead.
+        // The sockets of MASQUE and of an entry layer belong to the service
+        // (root); MASQUE's QUIC socket has no mark, so these rules match the
+        // owner. OpenVPN's cannot: with kernel offload its packets keep the
+        // owner of the app that sent them.
         // Proton Stealth (WireGuard over TLS) uses TCP with WireGuard's mark,
         // and an entry layer may be Stealth too.
         let sockets: &[&str] = match protocol {
             "wireguard" => &["meta mark 42427 udp"],
             "stealth" => &["meta mark 42427 tcp"],
-            "layer" => &["meta skuid 0 udp", "meta skuid 0 tcp"],
-            "masque" => &["udp", "tcp"],
+            "masque" | "layer" => &["meta skuid 0 udp", "meta skuid 0 tcp"],
             other => &[other],
         };
         for socket in sockets {
@@ -428,8 +423,8 @@ mod tests {
         // Proton Stealth admits only the service's marked TCP connection to its server.
         let masque = rules("mustela0", "masque", &["162.159.198.1:443".parse().unwrap(), "162.159.198.2:443".parse().unwrap()]);
         for host in ["162.159.198.1", "162.159.198.2"] {
-            assert!(masque.contains(&format!("ip daddr {host} udp dport 443 accept;")));
-            assert!(masque.contains(&format!("ip daddr {host} tcp dport 443 accept;")));
+            assert!(masque.contains(&format!("ip daddr {host} meta skuid 0 udp dport 443 accept;")));
+            assert!(masque.contains(&format!("ip daddr {host} meta skuid 0 tcp dport 443 accept;")));
         }
         assert_eq!(masque_rule("mustela0", "162.159.198.1:443".parse().unwrap()),
             "arm mustela0 masque 162.159.198.1:443 162.159.198.2:443");

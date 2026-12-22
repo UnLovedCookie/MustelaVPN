@@ -109,7 +109,7 @@ fn windscribe_routed_request(message: &str) -> bool {
 
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
     let Some(uid) = owner() else { return Ok(None); };
-    let listener = ipc::Listener::bind()?;
+    let listener = ipc::Listener::bind(&uid)?;
     IN_SERVICE.store(true, Ordering::Relaxed);
     Ok(Some(thread::spawn(move || {
         let mut recovery = None;
@@ -117,8 +117,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
             match listener.accept() {
                 Ok(mut stream) => {
                     if stop.load(Ordering::Relaxed) { break; }
-                    let request = stream.read_request(MAX_REQUEST);
-                    if stream.peer().as_deref() != Some(uid.as_str()) { continue; }
+                    let Some(request) = stream.request_from(&uid, MAX_REQUEST) else { continue; };
                     if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix("release-download ")) {
                         let args = args.to_owned();
                         thread::spawn(move || {
