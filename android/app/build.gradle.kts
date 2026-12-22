@@ -16,7 +16,7 @@ val abis = (findProperty("mustela.abis") as String? ?: "arm64-v8a").split(',').m
 android {
     namespace = "net.mustela.vpn"
     compileSdk = 35
-    ndkVersion = "27.2.12479018"
+    ndkVersion = "27.3.13750724"
 
     defaultConfig {
         applicationId = "net.mustela.vpn"
@@ -62,7 +62,10 @@ android {
     }
 
     externalNativeBuild {
-        cmake { path = file("../native/CMakeLists.txt") }
+        cmake {
+            path = file("../native/CMakeLists.txt")
+            version = "3.31.5"
+        }
     }
 
     compileOptions {
