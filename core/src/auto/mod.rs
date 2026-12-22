@@ -243,7 +243,7 @@ fn without_offers(region: &str, chosen: &str, eligible: &[(&'static str, &'stati
         return Ok(Offer::untimed(provider, protocol, code, "did not answer in time"));
     }
     if listed.iter().any(|(provider, _)| served(provider).is_some()) {
-        return Err("No VPN provider has a server for that region and protocol right now. Choose another in VPN settings.".into());
+        return Err("No provider that Automatic compares has a server for that region and protocol right now. Choose another region or protocol, or VPN Gate itself.".into());
     }
     if let Some((provider, Err(error))) = listed.iter().find(|(_, countries)| countries.is_err()) {
         return Err(format!("Could not check whether {} serves that region, so Automatic did not use VPN Gate's volunteer servers: {error}",
