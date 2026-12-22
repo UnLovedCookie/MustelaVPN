@@ -16,10 +16,13 @@ use tokio::sync::mpsc as async_mpsc;
 /// The tunnel's packet size, and what the stack's segments are cut to.
 pub(crate) const MTU: usize = 1280;
 /// Cloudflare's speed test, which discards uploads and serves any size.
-const CLOUDFLARE: (&str, &str) = ("speed.cloudflare.com", "/__down?bytes=50000000");
+const CLOUDFLARE: Known = ("speed.cloudflare.com", "/__down?bytes=50000000", Ipv4Addr::new(162, 159, 140, 220));
 /// A second CDN to ask when Cloudflare refuses (it answers 429 to an address that asked
 /// often, as Proton's shared exits do): anycast and served from a nearby edge.
-const FALLBACK: (&str, &str) = ("cachefly.cachefly.net", "/50mb.test");
+const FALLBACK: Known = ("cachefly.cachefly.net", "/50mb.test", Ipv4Addr::new(205, 234, 175, 175));
+/// A server's name, its big file, and its long-standing anycast address for when a kill switch
+/// holds the system resolver. TLS checks the name either way.
+type Known = (&'static str, &'static str, Ipv4Addr);
 /// A download counts from this many bytes: less shows a connection, not a speed.
 const MIN_BYTES: u64 = 50_000;
 /// The receive window: 4 MB carries 320 Mbit/s over a 100 ms round trip. Untouched pages take no memory.
@@ -65,32 +68,18 @@ pub(crate) fn servers() -> Vec<Target> {
     if let Some((_, servers)) = found.as_ref().filter(|(at, servers)| at.elapsed() < Duration::from_secs(30) && !servers.is_empty()) {
         return servers.clone();
     }
-    let servers = resolve(lookup);
+    let servers: Vec<Target> = std::thread::scope(|scope| {
+        let lookups: Vec<_> = [CLOUDFLARE, FALLBACK].map(|(host, path, known)| scope.spawn(move || Target { host, path, ip: lookup(host).unwrap_or(known) })).into();
+        lookups.into_iter().filter_map(|lookup| lookup.join().ok()).collect()
+    });
     *found = Some((Instant::now(), servers.clone()));
     servers
 }
 
-/// The speed test servers by the system resolver alone. The desktop uses this one: `servers`' setup
-/// resolver would link Tor into it, and the desktop's test never runs with a kill switch on.
-#[allow(dead_code)]
-pub(crate) fn servers_by_system() -> Vec<Target> { resolve(system_lookup) }
-
-fn resolve(lookup: fn(&str) -> Option<Ipv4Addr>) -> Vec<Target> {
-    std::thread::scope(|scope| {
-        let lookups = [CLOUDFLARE, FALLBACK].map(|(host, path)| scope.spawn(move || Some(Target { host, path, ip: lookup(host)? })));
-        lookups.into_iter().filter_map(|lookup| lookup.join().ok().flatten()).collect()
-    })
-}
-
-/// A host's IPv4 address: by the setup resolver when a kill switch holds the system
-/// resolver's traffic (a lookup would hang for seconds), else by the system resolver.
+/// A host's IPv4 address from the system resolver, or None when it has none or a kill switch
+/// holds it. The setup resolver is no substitute: over Tor it can outlast the whole comparison.
 fn lookup(host: &str) -> Option<Ipv4Addr> {
-    let setup = || crate::control_http::resolve_ipv4(host).ok()?.first().copied();
-    if crate::kill_switch::armed() { return setup(); }
-    system_lookup(host).or_else(setup)
-}
-
-fn system_lookup(host: &str) -> Option<Ipv4Addr> {
+    if crate::kill_switch::armed() { return None; }
     std::net::ToSocketAddrs::to_socket_addrs(&(host, 443)).ok()?
         .find_map(|address| match address.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None })
 }
@@ -320,7 +309,7 @@ impl Fetch {
 }
 
 /// A download's speed once TCP has sped up, not its average: what arrives is counted in
-/// `SLOT`s, and the fastest window of a few slots is the speed. An average over a short
+/// `SLOT`s, and a steady window of a few slots is the speed. An average over a short
 /// download mostly shows TCP's slow start, so it ranks tunnels by round trip once more.
 struct Meter { began: Instant, slots: [u64; Self::MOST], window: usize }
 
@@ -341,14 +330,17 @@ impl Meter {
     /// Bytes in the window that ends before slot `end`.
     fn moved(&self, end: usize) -> u64 { self.slots[end - self.window..end].iter().sum() }
     /// Whether the last complete window was hardly faster than the one before it.
-    fn settled(&self, now: usize) -> bool {
-        now >= Self::MOST || (now >= 2 * self.window && self.moved(now) * 10 <= self.moved(now - self.window) * 11 && self.total() >= MIN_BYTES)
-    }
+    fn steady(&self, now: usize) -> bool { now >= 2 * self.window && self.moved(now) * 10 <= self.moved(now - self.window) * 11 }
+    fn settled(&self, now: usize) -> bool { now >= Self::MOST || (self.steady(now) && self.total() >= MIN_BYTES) }
     fn total(&self) -> u64 { self.slots.iter().sum() }
+    /// The average of the last two windows once they are about equal: Wi-Fi delivers in bursts, so
+    /// the fastest window alone reads above the line. A download still speeding up shows its fastest.
     fn mbps(&self, now: usize) -> Option<f64> {
-        let best = (self.window..=now.min(Self::MOST)).map(|end| self.moved(end)).max()?;
-        let seconds = Self::SLOT.as_secs_f64() * self.window as f64;
-        (self.total() >= MIN_BYTES).then(|| best as f64 * 8.0 / seconds / 1_000_000.0)
+        let now = now.min(Self::MOST);
+        if now < self.window || self.total() < MIN_BYTES { return None; }
+        let bytes = if self.steady(now) { (self.moved(now) + self.moved(now - self.window)) as f64 / 2.0 }
+            else { (self.window..=now).map(|end| self.moved(end)).max()? as f64 };
+        Some(bytes * 8.0 / (Self::SLOT.as_secs_f64() * self.window as f64) / 1_000_000.0)
     }
 }
 
