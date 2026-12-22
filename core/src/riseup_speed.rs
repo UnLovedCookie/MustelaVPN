@@ -25,7 +25,7 @@ pub(crate) fn download(region: &str, protocol: &str) -> Option<f64> {
 fn burst<R: Runner>(r: &R) -> Option<f64> {
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let max = format!("{:.1}", BURST.as_secs_f64() + 1.0);
-    for server in crate::tunnel_speed::servers() {
+    for server in crate::tunnel_speed::servers_by_system() {
         let url = format!("https://{}{}", server.host, server.path);
         let resolve = format!("{}:443:{}", server.host, server.ip);
         let reply = r.run("curl", &["--disable", "--noproxy", "*", "--silent", "--proto", "=https", "--connect-timeout", "3",
