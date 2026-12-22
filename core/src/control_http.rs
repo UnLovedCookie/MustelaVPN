@@ -203,15 +203,11 @@ async fn connect_pinned(host: &str, addresses: &[std::net::Ipv4Addr]) -> Result<
 }
 
 async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> {
-    direct_connect_port(host, 443, guarded).await
-}
-
-async fn direct_connect_port(host: &str, port: u16, guarded: bool) -> Result<TcpStream, String> {
     let mut last = match lookup(host, guarded).await {
         Ok(addresses) => {
             let mut last = String::from("it has no public address");
             for address in addresses {
-                match tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, port, guarded)).await {
+                match tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, 443, guarded)).await {
                     Ok(Ok(stream)) => return Ok(stream),
                     Ok(Err(error)) => last = error.to_string(),
                     Err(_) => last = "timed out".into(),
@@ -223,7 +219,7 @@ async fn direct_connect_port(host: &str, port: u16, guarded: bool) -> Result<Tcp
     };
     // A network can block both resolvers. The kill switch blocks system DNS.
     if !guarded {
-        match TcpStream::connect((host, port)).await {
+        match TcpStream::connect((host, 443)).await {
             Ok(stream) => {
                 // Linux switches an open connection's congestion control too.
                 crate::sys::use_bbr(socket2::SockRef::from(&stream));
@@ -365,7 +361,7 @@ pub(crate) fn request_limited(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
-    routed(host, |stream| send(stream, host, request, limit))
+    routed(host, limit, |stream| send(stream, host, request, limit))
 }
 
 /// As `request_limited`, shaped the way a phone app's HTTP client (OkHttp)
@@ -379,7 +375,7 @@ pub(crate) fn request_like_app(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     let call = app_call(host, path, method, headers, body)?;
-    routed(host, |stream| app_send(stream, crate::chrome_tls::Profile::Android, call, limit))
+    routed(host, limit, |stream| app_send(stream, crate::chrome_tls::Profile::Android, call, limit))
 }
 
 /// `request_like_app` for an app whose client is curl on OpenSSL
@@ -389,7 +385,7 @@ pub(crate) fn request_like_curl(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     let call = app_call(host, path, method, headers, body)?;
-    routed(host, |stream| app_send(stream, crate::chrome_tls::Profile::Curl, call, limit))
+    routed(host, limit, |stream| app_send(stream, crate::chrome_tls::Profile::Curl, call, limit))
 }
 
 fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str) -> Result<AppCall, String> {
@@ -403,12 +399,14 @@ fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], bo
 
 /// Runs one setup exchange on a connection to `host`, over Tor or direct as
 /// the kill switch and the Tor setting decide.
-fn routed<S, F>(host: &str, send: S) -> Result<Reply, String>
+fn routed<S, F>(host: &str, limit: usize, send: S) -> Result<Reply, String>
 where
     S: FnOnce(Box<dyn Io>) -> F,
     F: Future<Output = Result<Reply, String>>,
 {
     let pinned = pin_for(host);
+    // A long list needs more time than an API reply.
+    let extra = if limit > LIMIT { 20 } else { 0 };
     crate::kill_switch::with_control_https(host, |route| {
         // A pinned address is never reached over Tor: it is an entry layer's.
         let use_tor = pinned.is_none() && uses_tor(route, host);
@@ -416,7 +414,7 @@ where
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             40
         } else { 10 };
-        wait(Duration::from_secs(deadline), async {
+        wait(Duration::from_secs(deadline + extra), async {
             let stream: Box<dyn Io> = if let Some(addresses) = &pinned {
                 Box::new(connect_pinned(host, addresses).await?)
             } else if use_tor {
@@ -432,47 +430,6 @@ where
                     the Tor setting can be turned off, and {host} then sees your address.")
             } else { error }
         })
-    })
-}
-
-async fn plain_send(
-    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
-    request: Request<Full<Bytes>>,
-    limit: usize,
-) -> Result<Reply, String> {
-    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
-        .map_err(|error| format!("HTTP setup failed: {error}"))?;
-    let _driver = Driver(tokio::spawn(connection).abort_handle());
-    let response = sender.send_request(request).await.map_err(|_| "HTTP request failed")?;
-    let status = response.status().as_u16();
-    let bytes = Limited::new(response.into_body(), limit).collect().await
-        .map_err(|_| "Invalid or oversized HTTP response")?.to_bytes();
-    let body = String::from_utf8(bytes.to_vec()).map_err(|_| "HTTP response was not UTF-8")?;
-    Ok(Reply { status, body })
-}
-
-/// A plain HTTP GET, for a public list whose HTTPS server offers only
-/// ciphers rustls refuses (VPN Gate). The list is public and every server in
-/// it is untrusted anyway. It uses Tor whenever the Tor setting is on.
-pub(crate) fn plain_get(host: &str, path: &str, limit: usize) -> Result<Reply, String> {
-    if !path.starts_with('/') || path.starts_with("//") || path.len() > 2048 {
-        return Err("Invalid HTTP request.".into());
-    }
-    let request = Request::get(path).header(header::HOST, host).header(header::CONNECTION, "close")
-        .header(header::USER_AGENT, APP_AGENT).body(Full::new(Bytes::new()))
-        .map_err(|_| "Invalid HTTP request headers.")?;
-    crate::kill_switch::with_control_https(host, |route| {
-        let use_tor = uses_tor(route, host);
-        if use_tor { crate::diagnostic("INFO", &format!("Mustela VPN HTTP to {host} via Tor.")); }
-        wait(Duration::from_secs(if use_tor { 60 } else { 20 }), async {
-            if use_tor {
-                plain_send(crate::tor_setup::connect_port(host, 80).await?, request, limit).await
-            } else {
-                let stream = direct_connect_port(host, 80, matches!(route, SetupRoute::Direct)).await
-                    .map_err(|error| format!("Could not reach {host}: {error}"))?;
-                plain_send(stream, request, limit).await
-            }
-        }).map_err(|error| if use_tor && error != crate::attempt::CANCELLED { format!("Tor HTTP for {host}: {error}") } else { error })
     })
 }
 
@@ -525,8 +482,7 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "riseup-gateways" => "https://api.black.riseup.net/3/config/eip-service.json",
         "riseup-cert" => "https://api.black.riseup.net/3/cert",
         "riseup-ca" => "https://black.riseup.net/ca.crt",
-        // Fetched over plain HTTP: see control_get.
-        "vpngate-servers" => "http://www.vpngate.net/api/iphone/",
+        "vpngate-servers" => "https://www.vpngate.net/api/iphone/",
         "release-mustela" => {
             static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
@@ -537,13 +493,13 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn control_get(resource: &str) -> Result<String, String> {
-    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")))
+    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
         .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
     let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
-    // VPN Gate's HTTPS server offers only ciphers rustls refuses, so its
-    // list comes over plain HTTP (through Tor when the Tor setting is on).
     let reply = if resource == crate::vpngate::RESOURCE {
-        crate::control_http::plain_get(host, &format!("/{path}"), limit)?
+        // VPN Gate's server offers only older ciphers, which curl's TLS profile accepts.
+        request_like_curl(host, &format!("/{path}"), http::Method::GET, &[("accept", "*/*"),
+            ("accept-encoding", "deflate, gzip"), ("user-agent", "curl/8.17.0")], "", limit)?
     } else if github_host(host) {
         // GitHub's API refuses a request without a User-Agent.
         request_limited(host, &format!("/{path}"), http::Method::GET, &[("user-agent", "Mustela VPN")], "", limit)?
@@ -569,12 +525,11 @@ mod tests {
             println!("{host} as {profile:?}: {reply:?}");
             reply.is_ok_and(|status| status == 200)
         };
-        // VPN Gate is only reported: its list still comes over plain HTTP.
-        status("www.vpngate.net", "/", Profile::Curl);
-        let answers = [status("api.black.riseup.net", "/3/config/eip-service.json", Profile::Android),
+        let answers = [status("www.vpngate.net", "/api/iphone/", Profile::Curl),
+            status("api.black.riseup.net", "/3/config/eip-service.json", Profile::Android),
             status("vpn-api.proton.me", "/tests/ping", Profile::Android),
             status(super::WARP_HOST, "/v0a5641/client_config", Profile::Android)];
-        assert_eq!(answers, [true; 3]);
+        assert_eq!(answers, [true; 4]);
     }
 
     #[test]
@@ -610,7 +565,7 @@ mod tests {
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {
         assert!(super::control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
-        assert!(super::control_url("vpngate-servers").unwrap().starts_with("http://www.vpngate.net/"));
+        assert!(super::control_url("vpngate-servers").unwrap().starts_with("https://www.vpngate.net/"));
         for target in ["https://example.com/", "riseup-cert/other", "release-mustela\nanything"] {
             assert!(super::control_url(target).is_none());
         }
