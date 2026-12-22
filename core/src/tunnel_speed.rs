@@ -202,8 +202,11 @@ fn run(link: &Link, local: Ipv4Addr, server: &Target) -> Result<f64, &'static st
                 limit = Instant::now() + TRANSFER;
             }
         }
-        let out = fetch.output()?;
-        if !out.is_empty() && socket.send_slice(&out).map_err(|_| "TCP write")? < out.len() { return Err("TCP write was short"); }
+        // The stack refuses data until TCP is up, so TLS's first message waits in `fetch` until then.
+        if socket.can_send() {
+            let out = fetch.output()?;
+            if socket.send_slice(&out).map_err(|_| "TCP write")? < out.len() { return Err("TCP write was short"); }
+        }
         if fetch.measured() { return fetch.speed(); }
         // Sleep until the stack wants to run or a packet arrives.
         let wait = iface.poll_delay(stack_time(start), &sockets).map_or(Duration::from_millis(5), |delay| Duration::from_micros(delay.total_micros()));
@@ -337,7 +340,10 @@ impl Meter {
 }
 
 fn tls_config() -> Arc<rustls::ClientConfig> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(unused_mut)]
+    let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[cfg(test)]
+    roots.add(tests::CERTIFICATE.cert.der().clone()).expect("test certificate");
     Arc::new(rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions().expect("TLS versions").with_root_certificates(roots).with_no_client_auth())
 }
@@ -345,6 +351,75 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The test server's certificate, which `tls_config` trusts in tests.
+    pub(super) static CERTIFICATE: std::sync::LazyLock<rcgen::CertifiedKey<rcgen::KeyPair>> =
+        std::sync::LazyLock::new(|| rcgen::generate_simple_self_signed(["speed.test".to_owned()]).unwrap());
+
+    /// An HTTPS server at the far end of the wire, which sends 50 MB to whoever asks, until the client leaves.
+    fn serve(ip: Ipv4Addr, deliver: Deliver, mut collect: Collect) {
+        let key = rustls::pki_types::PrivateKeyDer::try_from(CERTIFICATE.signing_key.serialize_der()).unwrap();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![CERTIFICATE.cert.der().clone()], key).unwrap();
+        let mut tls = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let start = Instant::now();
+        let (out, mut sent) = async_mpsc::unbounded_channel();
+        let mut port = Port { incoming: VecDeque::new(), out };
+        let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
+        iface.update_ip_addrs(|addrs| addrs.push(IpCidr::new(ip.into(), 32)).unwrap());
+        iface.routes_mut().add_default_ipv4_route(ip).unwrap();
+        let mut socket = tcp::Socket::new(tcp::SocketBuffer::new(vec![0; 64 << 10]), tcp::SocketBuffer::new(vec![0; 1 << 20]));
+        socket.listen(443).unwrap();
+        let mut sockets = SocketSet::new(Vec::new());
+        let handle = sockets.add(socket);
+        let (mut buffer, mut left) = ([0u8; 16 << 10], None);
+        while start.elapsed() < Duration::from_secs(10) {
+            loop {
+                match collect.packets.try_recv() {
+                    Ok(packet) => port.incoming.push_back(packet),
+                    Err(async_mpsc::error::TryRecvError::Empty) => break,
+                    Err(_) => return,
+                }
+            }
+            iface.poll(stack_time(start), &mut port, &mut sockets);
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            while socket.can_recv() {
+                let read = socket.recv_slice(&mut buffer).unwrap();
+                let mut received = &buffer[..read];
+                while !received.is_empty() { tls.read_tls(&mut received).unwrap(); tls.process_new_packets().unwrap(); }
+            }
+            if left.is_none() && tls.reader().read(&mut buffer).is_ok_and(|read| read > 0) {
+                tls.writer().write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+                left = Some(50_000_000usize);
+            }
+            while socket.can_send() && socket.send_capacity() - socket.send_queue() > 32 << 10 {
+                if let Some(left) = left.as_mut().filter(|left| **left > 0) {
+                    let piece = (*left).min(buffer.len());
+                    tls.writer().write_all(&buffer[..piece]).unwrap();
+                    *left -= piece;
+                }
+                let mut bytes = Vec::new();
+                while tls.wants_write() { tls.write_tls(&mut bytes).unwrap(); }
+                if bytes.is_empty() { break; }
+                assert_eq!(socket.send_slice(&bytes).unwrap(), bytes.len());
+            }
+            let mut idle = true;
+            while let Ok(packet) = sent.try_recv() { idle = false; if !deliver.push(packet) { return; } }
+            if idle { std::thread::sleep(Duration::from_millis(1)); }
+        }
+    }
+
+    #[test]
+    fn downloads_over_https_through_the_stack() {
+        let (link, deliver, collect) = wire();
+        let ip = Ipv4Addr::new(192, 0, 2, 1);
+        let server = std::thread::spawn(move || serve(ip, deliver, collect));
+        let speed = run(&link, Ipv4Addr::new(10, 2, 0, 2), &Target { host: "speed.test", path: "/x", ip });
+        drop(link);
+        server.join().unwrap();
+        assert!(speed.unwrap() > 1.0);
+    }
 
     #[test]
     fn a_tunnel_that_never_answers_gives_no_speed_and_returns_at_the_deadline() {
