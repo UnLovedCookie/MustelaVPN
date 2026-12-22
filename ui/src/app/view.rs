@@ -20,26 +20,17 @@ impl App {
                 Some("udp") => "udp", Some("tcp") => "tcp", _ => "auto",
             };
         }
-        match provider {
-            "riseup" => RISEUP_PROTOCOLS[self.protocol_index].0,
-            "warp" => WARP_PROTOCOLS[self.warp_protocol_index].0,
-            "proton" => PROTON_PROTOCOLS[self.proton_protocol_index].0,
-            // Windscribe connects over WireGuard only.
-            "windscribe" => "wireguard",
-            "vpngate" => VPNGATE_PROTOCOLS[self.vpngate_protocol_index].0,
-            _ => "auto",
-        }
+        self.menus(provider).protocol(provider)
     }
     /// The region id Automatic chose, under Automatic.
     pub(super) fn auto_pick_region(&self) -> Option<String> {
         self.auto().then(|| self.auto_pick.as_ref().map_or_else(|| "auto".to_owned(), |pick| pick.region.clone()))
     }
     /// Riseup's OpenVPN transport before any fallback: Automatic starts with UDP.
-    pub(super) fn protocol(&self) -> &'static str { if self.protocol_setting("riseup") == "tcp" { "tcp" } else { "udp" } }
-    pub(super) fn route_slot(&self, provider: &str) -> usize { VPN_PROVIDERS.iter().position(|p| *p == provider).unwrap_or(0) }
+    pub(super) fn protocol(&self) -> &'static str { providers::first_transport("riseup", self.protocol_setting("riseup")) }
     /// The provider's "Route through" choice, as a ROUTES index. Automatic
     /// connects directly.
-    pub(super) fn route(&self, provider: &str) -> usize { if self.auto() { 0 } else { self.route_index[self.route_slot(provider)] } }
+    pub(super) fn route(&self, provider: &str) -> usize { if self.auto() { 0 } else { self.menus(provider).route } }
     /// Automatic picks the transport and may fall back to another one, but a
     /// routed connection already gets past the network through its entry
     /// layer, so it keeps to UDP and skips the TCP-over-TCP fallback.
@@ -75,7 +66,7 @@ impl App {
         }
     }
     pub fn dns_selection(&self) -> String {
-        format!("{}-{}", self.dns_configuration(), DNS_PROTOCOLS[self.dns_protocol_index()].0)
+        mustela_core::dns_mode(self.dns_configuration(), DNS_PROTOCOLS[self.dns_mode_index].0)
     }
     pub(super) fn system_owns_dns(&self) -> bool { flag(&self.dns_state, "global_route") }
     pub(super) fn default_dns(&self) -> bool { self.dns_provider == "default" }
@@ -111,23 +102,17 @@ impl App {
     }
 
     pub fn connection_options(&self) -> String {
-        let region = if let Some(region) = self.auto_pick_region() { region }
-        else if self.regions_protocol == self.protocol() {
-            self.regions.get(self.region_index).map_or("auto".to_owned(), |r| r.1.clone())
-        } else { self.settings.text("region", "auto") };
         let transport = if self.using_masque() { "endpoint/masque".to_owned() }
             else if self.provider() == "proton" && self.using_stealth() { "endpoint/stealth".to_owned() }
             else if self.using_wireguard() { "endpoint/wireguard".to_owned() }
             else if self.provider() == "vpngate" {
-                let country = self.auto_pick_region().unwrap_or_else(|| self.vpngate_regions.get(self.vpngate_region_index)
-                    .map_or_else(|| self.settings.text("vpngateRegion", "auto"), |r| r.1.clone()));
                 let protocol = match self.protocol_setting("vpngate") {
                     "auto" if !self.layer_entry().is_empty() => "udp",
                     protocol => protocol,
                 };
-                format!("{country}/{protocol}")
+                format!("{}/{protocol}", self.region("vpngate"))
             }
-            else { format!("{region}/{}", if self.tcp_fallback { "tcp" } else { self.protocol() }) };
+            else { format!("{}/{}", self.region("riseup"), if self.tcp_fallback { "tcp" } else { self.protocol() }) };
         let entry = self.layer_entry();
         let entry = if entry.is_empty() { String::new() } else { format!("{entry}>") };
         format!("{entry}{transport}/{}{}", if self.default_dns() { "default".to_owned() } else { self.dns_selection() },
@@ -212,7 +197,6 @@ impl App {
             providers_enabled: open,
             dns_editable: editable,
             custom_dns: self.custom_dns(),
-            region_enabled: open && self.regions.len() > 1 && self.regions_protocol == self.protocol(),
             protocol_enabled: open,
             wireguard_setup_visible: self.selected_provider == "warp" && ready && !engaged,
             wireguard_setup_enabled: !self.operation_busy && !self.choosing_profile,
@@ -235,7 +219,7 @@ impl App {
         };
         if !city.is_empty() { return format!("Location: {city}{via}"); }
         let code = text(&state, "country");
-        let country = if code.is_empty() { String::new() } else { country_name(&code) };
+        let country = if code.is_empty() { String::new() } else { mustela_core::country_name(&code) };
         let colo = text(&state, "colo");
         if provider == "warp" && !colo.is_empty() {
             return if country.is_empty() { format!("Location: Cloudflare {colo}") } else { format!("Location: {country} · Cloudflare {colo}") };

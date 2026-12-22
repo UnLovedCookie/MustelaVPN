@@ -17,7 +17,9 @@ pub fn data_directory() -> Option<std::path::PathBuf> {
 pub fn append_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> { sys::append_private_file(path) }
 /// Whether this process has root or administrator rights.
 pub fn is_admin() -> bool { sys::is_admin() }
-pub use dns::{dns_configurations, valid_mode as valid_dns_mode};
+/// A country's English name from its 2-letter code; the code itself when unknown.
+pub fn country_name(code: &str) -> String { proton::country_title(code) }
+pub use dns::{dns_configurations, offered_mode as dns_mode, valid_mode as valid_dns_mode};
 mod session;
 mod dns_setup;
 mod routing_service;

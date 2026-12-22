@@ -26,9 +26,9 @@ impl App {
             }
             let had_account = flag(&app.windscribe, "signed_in");
             app.windscribe = reply;
-            if app.windscribe_ready() && (!had_account || app.windscribe_regions.len() <= 1) {
-                app.windscribe_regions_refreshed = None;
-                app.refresh_windscribe_regions();
+            if app.windscribe_ready() && (!had_account || app.menus("windscribe").region_labels().len() <= 1) {
+                app.menus_mut("windscribe").expire();
+                app.refresh_regions();
             }
             app.windscribe_data_check();
             // A connect that was waiting to learn whether an account exists.
@@ -104,11 +104,11 @@ impl App {
         // already saved the new session, so request its profile directly.
         let connect = std::mem::take(&mut self.windscribe_connect_after);
         self.windscribe_checked = None;
-        self.windscribe_regions_refreshed = None;
+        self.menus_mut("windscribe").expire();
         self.refresh_windscribe(true);
         if connect && self.provider() == "windscribe" {
             self.enrolling_warp = true;
-            let region = self.windscribe_region();
+            let region = self.region("windscribe");
             self.run("windscribe_enroll", &region, if flag(&reply, "rotated") { "resume" } else { "reauth" });
         }
     }
@@ -128,46 +128,7 @@ impl App {
             return;
         }
         self.enrolling_warp = true;
-        let region = self.windscribe_region();
+        let region = self.region("windscribe");
         self.run("windscribe_enroll", &region, if another { "another" } else { "" });
-    }
-
-    /// The selected Windscribe region id ("auto", or a 2-letter country code).
-    pub(crate) fn windscribe_region(&self) -> String {
-        self.auto_pick_region().unwrap_or_else(|| self.windscribe_regions.get(self.windscribe_region_index).map_or_else(
-            || self.settings.text("windscribeRegion", "auto"), |r| r.1.clone()))
-    }
-
-    pub(crate) fn set_windscribe_region(&mut self, index: usize) {
-        if index == self.windscribe_region_index { return; }
-        self.windscribe_region_index = index;
-        if let Some((_, id)) = self.windscribe_regions.get(index) { let id = id.clone(); self.settings.set("windscribeRegion", id); }
-        if self.active_provider == "windscribe" && active(&self.vpn_state) && !self.operation_busy {
-            self.restart_after_disconnect = true;
-            self.request_vpn(true);
-        } else {
-            self.queue_refresh();
-        }
-    }
-
-    /// The countries the account's servers are in.
-    pub(crate) fn refresh_windscribe_regions(&mut self) {
-        if self.selected_provider != "windscribe" || self.smoke || self.windscribe_regions_requested || !self.windscribe_ready()
-            || self.windscribe_regions_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(1800)) { return; }
-        self.windscribe_regions_requested = true;
-        self.background(|| invoke("windscribe_regions", "", ""), |app, reply| {
-            app.windscribe_regions_requested = false;
-            app.windscribe_regions_refreshed = Some(Instant::now());
-            if !flag(&reply, "ok") { warn(&format!("Windscribe regions: {}", text(&reply, "message"))); return; }
-            let previous = app.settings.text("windscribeRegion", "");
-            app.windscribe_regions = vec![("Automatic".into(), "auto".into())];
-            app.windscribe_region_index = 0;
-            for entry in reply.get("regions").and_then(Value::as_array).into_iter().flatten() {
-                let Some(item) = entry.as_object() else { continue };
-                let id = text(item, "id");
-                app.windscribe_regions.push((text(item, "name"), id.clone()));
-                if id == previous { app.windscribe_region_index = app.windscribe_regions.len() - 1; }
-            }
-        });
     }
 }

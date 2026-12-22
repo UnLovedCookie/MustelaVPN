@@ -2,20 +2,73 @@
 //! refreshing the region lists behind them.
 use super::*;
 
+/// One provider's choices on the VPN page: its region menu, and the index of
+/// its "VPN protocol" and "Route through" choices.
+#[derive(Default)]
+pub(crate) struct Menus {
+    /// The countries or places the provider listed, as (label, id), without Automatic.
+    listed: Vec<(String, String)>,
+    /// What `listed` was requested with: Riseup's regions differ between UDP and TCP.
+    listed_for: String,
+    /// The chosen entry of `region_labels`: 0 is Automatic.
+    region_index: usize,
+    refreshed: Option<Instant>,
+    requested: bool,
+    protocol_index: usize,
+    pub(super) route: usize,
+}
+
+/// Where a provider is in `providers::VPN`, and so in `App::menus`.
+fn slot(provider: &str) -> usize { providers::VPN.iter().position(|card| card.id == provider).unwrap_or(0) }
+
+/// The settings key for a provider's region. Riseup's predates the others.
+fn region_key(provider: &str) -> String { if provider == "riseup" { "region".into() } else { format!("{provider}Region") } }
+
+impl Menus {
+    pub(super) fn load(settings: &Settings, card: &providers::Card) -> Self {
+        let saved = settings.string(&format!("{}Protocol", card.id))
+            // "masque" was Warp MASQUE's own choice before it joined Proton Stealth's.
+            .map(|id| if card.id == AUTO && id == "masque" { "stealth" } else { id });
+        Self { protocol_index: choice(card.protocols, saved), route: saved_route(settings, card.id), ..Self::default() }
+    }
+    pub(super) fn region_labels(&self) -> Vec<String> {
+        std::iter::once("Automatic".to_owned()).chain(self.listed.iter().map(|region| region.0.clone())).collect()
+    }
+    pub(super) fn region_index(&self) -> usize { self.region_index }
+    /// The chosen region's id, or the saved one until the provider's list has loaded.
+    pub(super) fn region(&self, settings: &Settings, provider: &str) -> String {
+        if self.listed.is_empty() { return settings.text(&region_key(provider), "auto"); }
+        self.region_index.checked_sub(1).and_then(|index| self.listed.get(index)).map_or("auto".into(), |region| region.1.clone())
+    }
+    pub(super) fn protocol_index(&self) -> usize { self.protocol_index }
+    /// The "VPN protocol" setting. A provider without that menu has one protocol, which "auto" names.
+    pub(super) fn protocol(&self, provider: &str) -> &'static str {
+        providers::protocols(provider).get(self.protocol_index).map_or("auto", |protocol| protocol.0)
+    }
+    /// Asks for the list again at the next `refresh_regions`.
+    pub(super) fn expire(&mut self) { self.refreshed = None; }
+    /// How long a list stays fresh. Proton's opens a short-lived guest session
+    /// and Windscribe's rarely changes. Riseup's is asked for again soon after a failure.
+    fn lifetime(&self, provider: &str) -> Duration {
+        Duration::from_secs(match provider {
+            "proton" | "windscribe" => 1800,
+            "riseup" if self.listed.is_empty() => 10,
+            _ => 300,
+        })
+    }
+}
+
 impl App {
     pub fn select_provider(&mut self, id: &str) {
-        if !VPN_PROVIDERS.contains(&id) && id != AUTO { return; }
+        if !providers::VPN.iter().any(|card| card.id == id) { return; }
         let changed = self.selected_provider != id;
         self.selected_provider = id.into();
         self.settings.set("provider", id);
         // Choosing Automatic compares again, also while connected elsewhere.
         if changed && id == AUTO { self.auto_pick = None; }
         if self.initialized {
-            if id == "riseup" { self.refresh_regions(); }
-            if id == "vpngate" { self.refresh_vpngate_regions(); }
-            if id == "proton" { self.refresh_proton_regions(); }
-            if id == "windscribe" { self.refresh_windscribe(true); self.refresh_windscribe_regions(); }
-            if id == AUTO { self.refresh_auto_regions(); }
+            if id == "windscribe" { self.refresh_windscribe(true); }
+            self.refresh_regions();
             if self.active_provider.is_empty() {
                 let state = state_of(&self.latest, self.provider());
                 self.vpn_state = if !state.is_empty() { state } else if self.provider().is_empty() { "disconnected".into() } else { "unknown".into() };
@@ -31,35 +84,59 @@ impl App {
         self.queue_refresh();
     }
 
-    pub(super) fn set_region(&mut self, index: usize) {
-        if index == self.region_index { return; }
-        self.region_index = index;
-        if let Some((_, id)) = self.regions.get(index) { let id = id.clone(); self.settings.set("region", id); }
-        self.queue_refresh();
+    /// `provider`'s choices on its page.
+    pub(super) fn menus(&self, provider: &str) -> &Menus { &self.menus[slot(provider)] }
+    pub(super) fn menus_mut(&mut self, provider: &str) -> &mut Menus { &mut self.menus[slot(provider)] }
+
+    /// The region `provider` connects to: Automatic's pick, or its page's choice.
+    pub(super) fn region(&self, provider: &str) -> String {
+        self.auto_pick_region().unwrap_or_else(|| self.menus(provider).region(&self.settings, provider))
     }
 
+    /// Chooses an entry of the selected provider's region menu.
+    pub(super) fn set_region(&mut self, index: usize) {
+        let provider = self.selected_provider.clone();
+        if index == self.menus(&provider).region_index { return; }
+        self.menus_mut(&provider).region_index = index;
+        let id = self.menus(&provider).region(&self.settings, &provider);
+        self.settings.set(&region_key(&provider), id);
+        if provider == AUTO { self.auto_pick = None; }
+        // Proton and Windscribe enroll for a region, which their connect options do not show.
+        if matches!(provider.as_str(), "proton" | "windscribe") && self.active_provider == provider
+            && active(&self.vpn_state) && !self.operation_busy {
+            self.restart_after_disconnect = true;
+            self.request_vpn(true);
+        } else {
+            self.queue_refresh();
+        }
+    }
+
+    /// Chooses an entry of the selected provider's "VPN protocol" menu.
     pub(super) fn set_protocol(&mut self, index: usize) {
-        if index == self.protocol_index || index >= RISEUP_PROTOCOLS.len() { return; }
-        self.protocol_index = index;
-        self.settings.set("riseupProtocol", RISEUP_PROTOCOLS[index].0);
-        self.tcp_fallback = false;
+        let provider = self.selected_provider.clone();
+        let Some((id, _)) = providers::protocols(&provider).get(index) else { return };
+        if index == self.menus(&provider).protocol_index { return; }
+        self.menus_mut(&provider).protocol_index = index;
+        self.settings.set(&format!("{provider}Protocol"), *id);
+        if provider == AUTO { self.auto_pick = None; }
+        self.clear_fallbacks();
         self.refresh_regions();
         self.queue_refresh();
     }
 
-    pub(super) fn set_warp_protocol(&mut self, index: usize) {
-        if index == self.warp_protocol_index || index >= WARP_PROTOCOLS.len() { return; }
-        self.warp_protocol_index = index;
-        self.settings.set("warpProtocol", WARP_PROTOCOLS[index].0);
+    /// The next connect starts with each provider's first transport again.
+    fn clear_fallbacks(&mut self) {
+        self.tcp_fallback = false;
         self.masque_fallback = false;
-        self.queue_refresh();
+        self.stealth_fallback = false;
     }
 
-    pub(super) fn set_proton_protocol(&mut self, index: usize) {
-        if index == self.proton_protocol_index || index >= PROTON_PROTOCOLS.len() { return; }
-        self.proton_protocol_index = index;
-        self.settings.set("protonProtocol", PROTON_PROTOCOLS[index].0);
-        self.stealth_fallback = false;
+    pub(super) fn set_route(&mut self, index: usize) {
+        let provider = self.selected_provider.clone();
+        if index == self.menus(&provider).route || index >= ROUTES.len() || !self.route_usable(index) { return; }
+        self.menus_mut(&provider).route = index;
+        self.settings.set(&format!("{provider}Route"), ROUTES[index].0);
+        self.clear_fallbacks();
         self.queue_refresh();
     }
 
@@ -78,45 +155,10 @@ impl App {
         self.queue_refresh();
     }
 
-    pub(super) fn set_vpngate_region(&mut self, index: usize) {
-        if index == self.vpngate_region_index { return; }
-        self.vpngate_region_index = index;
-        if let Some((_, id)) = self.vpngate_regions.get(index) { let id = id.clone(); self.settings.set("vpngateRegion", id); }
-        self.queue_refresh();
-    }
-
-    /// The selected Proton region id ("auto", or a 2-letter country code).
-    pub(super) fn proton_region(&self) -> String {
-        self.auto_pick_region().unwrap_or_else(|| self.proton_regions.get(self.proton_region_index).map_or_else(
-            || self.settings.text("protonRegion", "auto"), |r| r.1.clone()))
-    }
-
-    /// Automatic's region setting ("auto", or a 2-letter country code).
-    pub(super) fn auto_region(&self) -> String {
-        self.auto_regions.get(self.auto_region_index).filter(|_| self.auto_regions.len() > 1)
-            .map_or_else(|| self.settings.text("autoRegion", "auto"), |r| r.1.clone())
-    }
-
-    pub(super) fn set_auto_region(&mut self, index: usize) {
-        if index == self.auto_region_index { return; }
-        self.auto_region_index = index;
-        if let Some((_, id)) = self.auto_regions.get(index) { let id = id.clone(); self.settings.set("autoRegion", id); }
-        self.auto_pick = None;
-        self.queue_refresh();
-    }
-
-    pub(super) fn set_auto_protocol(&mut self, index: usize) {
-        if index == self.auto_protocol_index || index >= AUTO_PROTOCOLS.len() { return; }
-        self.auto_protocol_index = index;
-        self.settings.set("autoProtocol", AUTO_PROTOCOLS[index].0);
-        self.auto_pick = None;
-        self.queue_refresh();
-    }
-
     /// Compare the providers, then connect to the fastest (see `finished`).
     pub(super) fn pick_automatic(&mut self) {
-        let region = self.auto_region();
-        let mut request = AUTO_PROTOCOLS[self.auto_protocol_index].0.to_owned();
+        let region = self.menus(AUTO).region(&self.settings, AUTO);
+        let mut request = self.menus(AUTO).protocol(AUTO).to_owned();
         if !self.auto_failed.is_empty() { request.push_str(&format!(" skip={}", self.auto_failed.join(","))); }
         self.picking = true;
         self.run("auto_pick", &region, &request);
@@ -125,9 +167,7 @@ impl App {
     /// Takes Automatic's choice: the provider then connects as it would on its
     /// own page, with the chosen region and protocol and no fallback yet.
     pub(crate) fn apply_pick(&mut self, pick: AutoPick) {
-        self.tcp_fallback = false;
-        self.masque_fallback = false;
-        self.stealth_fallback = false;
+        self.clear_fallbacks();
         self.proton_retries = 0;
         self.proton_dns_retried = false;
         self.windscribe_retries = 0;
@@ -150,25 +190,35 @@ impl App {
         self.request_vpn(false);
     }
 
-    /// The countries any provider serves, for Automatic's region menu. Asking
-    /// also warms a Proton guest session, so Proton is compared on connect.
-    pub(super) fn refresh_auto_regions(&mut self) {
-        if !self.auto() || self.smoke || self.auto_regions_requested ||
-            self.auto_regions_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) { return; }
-        self.auto_regions_requested = true;
-        self.background(|| invoke("auto_regions", "", ""), |app, reply| {
-            app.auto_regions_requested = false;
-            app.auto_regions_refreshed = Some(Instant::now());
-            if !flag(&reply, "ok") { warn(&format!("Automatic regions: {}", text(&reply, "message"))); return; }
-            let previous = app.settings.text("autoRegion", "");
-            app.auto_regions = vec![("Automatic".into(), "auto".into())];
-            app.auto_region_index = 0;
-            for entry in reply.get("regions").and_then(Value::as_array).into_iter().flatten() {
-                let Some(item) = entry.as_object() else { continue };
-                let id = text(item, "id");
-                app.auto_regions.push((text(item, "name"), id.clone()));
-                if id == previous { app.auto_region_index = app.auto_regions.len() - 1; }
+    /// Fills the selected provider's region menu. For Automatic, asking also
+    /// warms a Proton guest session, so Proton is compared on connect.
+    pub(super) fn refresh_regions(&mut self) {
+        let provider = self.selected_provider.clone();
+        let title = provider_title(&provider);
+        if self.smoke || !providers::VPN.iter().any(|card| card.id == provider && !card.region_note.is_empty())
+            || (provider == "windscribe" && !self.windscribe_ready()) { return; }
+        let detail = if provider == "riseup" { self.protocol() } else { "" };
+        let menus = self.menus_mut(&provider);
+        let fresh = menus.refreshed.is_some_and(|at| at.elapsed() < menus.lifetime(&provider));
+        if menus.requested || (fresh && menus.listed_for == detail) { return; }
+        menus.requested = true;
+        let action = format!("{provider}_regions");
+        self.background(move || invoke(&action, detail, ""), move |app, reply| {
+            let saved = app.settings.text(&region_key(&provider), "auto");
+            let menus = app.menus_mut(&provider);
+            menus.requested = false;
+            menus.refreshed = Some(Instant::now());
+            if flag(&reply, "ok") {
+                menus.listed = reply.get("regions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
+                    .map(|region| (text(region, "name"), text(region, "id"))).collect();
+                menus.region_index = menus.listed.iter().position(|region| region.1 == saved).map_or(0, |index| index + 1);
+            } else {
+                warn(&format!("{title} regions: {}", text(&reply, "message")));
+                if menus.listed_for != detail { menus.listed.clear(); menus.region_index = 0; }
             }
+            menus.listed_for = detail.to_owned();
+            // Riseup's protocol changed meanwhile.
+            app.refresh_regions();
         });
     }
 
@@ -181,114 +231,9 @@ impl App {
 
     pub(super) fn enroll_proton(&mut self, another: bool) {
         self.enrolling_warp = true;
-        let region = self.proton_region();
+        let region = self.region("proton");
         let transport = if self.using_stealth() { "stealth" } else { "wireguard" };
         let transport = if another { format!("{transport} another") } else { transport.to_owned() };
         self.run("proton_enroll", &region, &transport);
-    }
-
-    pub(super) fn set_proton_region(&mut self, index: usize) {
-        if index == self.proton_region_index { return; }
-        self.proton_region_index = index;
-        if let Some((_, id)) = self.proton_regions.get(index) { let id = id.clone(); self.settings.set("protonRegion", id); }
-        // Re-enroll into the new region when Proton is already connected.
-        if self.active_provider == "proton" && active(&self.vpn_state) && !self.operation_busy {
-            self.restart_after_disconnect = true;
-            self.request_vpn(true);
-        } else {
-            self.queue_refresh();
-        }
-    }
-
-    pub(super) fn set_vpngate_protocol(&mut self, index: usize) {
-        if index == self.vpngate_protocol_index || index >= VPNGATE_PROTOCOLS.len() { return; }
-        self.vpngate_protocol_index = index;
-        self.settings.set("vpngateProtocol", VPNGATE_PROTOCOLS[index].0);
-        self.queue_refresh();
-    }
-
-    pub(super) fn set_route(&mut self, index: usize) {
-        let slot = self.route_slot(&self.selected_provider);
-        if index == self.route_index[slot] || index >= ROUTES.len() || !self.route_usable(index) { return; }
-        self.route_index[slot] = index;
-        self.settings.set(&format!("{}Route", self.selected_provider), ROUTES[index].0);
-        self.tcp_fallback = false;
-        self.masque_fallback = false;
-        self.stealth_fallback = false;
-        self.queue_refresh();
-    }
-
-    /// The countries VPN Gate lists servers in, from the service's copy of its list.
-    pub(super) fn refresh_vpngate_regions(&mut self) {
-        if self.selected_provider != "vpngate" || self.smoke || self.vpngate_regions_requested ||
-            self.vpngate_regions_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(300)) { return; }
-        self.vpngate_regions_requested = true;
-        self.background(|| invoke("vpngate_regions", "", ""), |app, reply| {
-            app.vpngate_regions_requested = false;
-            app.vpngate_regions_refreshed = Some(Instant::now());
-            if !flag(&reply, "ok") { warn(&format!("VPN Gate countries: {}", text(&reply, "message"))); return; }
-            let previous = app.settings.text("vpngateRegion", "");
-            app.vpngate_regions = vec![("Automatic".into(), "auto".into())];
-            app.vpngate_region_index = 0;
-            for entry in reply.get("regions").and_then(Value::as_array).into_iter().flatten() {
-                let Some(item) = entry.as_object() else { continue };
-                let id = text(item, "id");
-                app.vpngate_regions.push((text(item, "name"), id.clone()));
-                if id == previous { app.vpngate_region_index = app.vpngate_regions.len() - 1; }
-            }
-        });
-    }
-
-    /// The countries Proton offers free guest servers in. Fetching the list
-    /// opens a short-lived guest session, so it is cached for 30 minutes.
-    pub(super) fn refresh_proton_regions(&mut self) {
-        if self.selected_provider != "proton" || self.smoke || self.proton_regions_requested ||
-            self.proton_regions_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(1800)) { return; }
-        self.proton_regions_requested = true;
-        self.background(|| invoke("proton_regions", "", ""), |app, reply| {
-            app.proton_regions_requested = false;
-            app.proton_regions_refreshed = Some(Instant::now());
-            if !flag(&reply, "ok") { warn(&format!("Proton regions: {}", text(&reply, "message"))); return; }
-            let previous = app.settings.text("protonRegion", "");
-            app.proton_regions = vec![("Automatic".into(), "auto".into())];
-            app.proton_region_index = 0;
-            for entry in reply.get("regions").and_then(Value::as_array).into_iter().flatten() {
-                let Some(item) = entry.as_object() else { continue };
-                let id = text(item, "id");
-                app.proton_regions.push((text(item, "name"), id.clone()));
-                if id == previous { app.proton_region_index = app.proton_regions.len() - 1; }
-            }
-        });
-    }
-
-    pub(super) fn refresh_regions(&mut self) {
-        if self.selected_provider != "riseup" || self.smoke { return; }
-        let transport = self.protocol().to_owned();
-        if !self.regions_requested.is_empty() || (self.regions_protocol == transport &&
-            self.regions_refreshed.is_some_and(|t| t.elapsed() < Duration::from_secs(300))) { return; }
-        self.regions_requested = transport.clone();
-        let request = transport.clone();
-        self.background(move || invoke("riseup_regions", &request, ""), move |app, reply| {
-            app.regions_requested.clear();
-            if transport != app.protocol() { app.refresh_regions(); return; }
-            if !flag(&reply, "ok") {
-                app.region_tip = text(&reply, "message");
-                if app.regions_protocol == transport { app.regions_refreshed = Some(Instant::now()); }
-                return;
-            }
-            let previous = app.settings.text("region", "");
-            app.regions = vec![("Automatic".into(), "auto".into())];
-            app.region_index = 0;
-            for entry in reply.get("regions").and_then(Value::as_array).into_iter().flatten() {
-                let Some(item) = entry.as_object() else { continue };
-                let id = text(item, "id");
-                app.regions.push((text(item, "name"), id.clone()));
-                if id == previous { app.region_index = app.regions.len() - 1; }
-            }
-            if app.region_index > 0 { let id = app.regions[app.region_index].1.clone(); app.settings.set("region", id); }
-            app.regions_protocol = transport;
-            app.regions_refreshed = Some(Instant::now());
-            app.region_tip = "Regions advertised by Riseup for the selected protocol.".into();
-        });
     }
 }

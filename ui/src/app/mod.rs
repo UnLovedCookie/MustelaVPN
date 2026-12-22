@@ -22,6 +22,7 @@ mod view;
 mod windscribe;
 mod window;
 pub use window::Window;
+use choices::Menus;
 use pages::prepare_context;
 
 pub const VERSION: &str = mustela_core::VERSION;
@@ -29,10 +30,11 @@ pub const WIDTH: f32 = 548.0;
 pub const HEIGHT: f32 = 550.0;
 
 const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
-const VPN_PROVIDERS: [&str; 5] = ["riseup", "warp", "proton", "windscribe", "vpngate"];
-/// The "Automatic" provider: the core compares every provider's fastest server
-/// and the desktop connects to the winner (see `core/src/auto.rs`).
-const AUTO: &str = "auto";
+/// The number of cards on the VPN page: Automatic, then the providers.
+const PROVIDERS: usize = providers::VPN.len();
+/// The providers a connection can use: every card but Automatic.
+fn vpn_providers() -> impl Iterator<Item = &'static str> { providers::VPN.iter().map(|card| card.id).filter(|id| *id != AUTO) }
+
 /// "Route through" choices, the same for every provider: (setting, label).
 /// The connection runs inside the chosen one, such as You → Warp MASQUE → Riseup.
 const ROUTES: [(&str, &str); 3] = [("direct", "Direct"), ("masque", "Warp MASQUE"), ("stealth", "Proton Stealth")];
@@ -40,19 +42,9 @@ const MASQUE: usize = 1;
 /// Proton Stealth: a Proton guest WireGuard tunnel over TLS. It shares the
 /// WireGuard engine, so only the OpenVPN providers can run inside it.
 const STEALTH: usize = 2;
-/// "VPN protocol" choices per provider: (setting, label). Automatic comes first and is the default.
-const RISEUP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
-const VPNGATE_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
-const WARP_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("masque", "MASQUE")];
-const PROTON_PROTOCOLS: [(&str, &str); 3] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth")];
 /// The start of the error a Windscribe connect gets when the free data is used
 /// up (`windscribe::OUT_OF_DATA` in the core).
 const WINDSCRIBE_OUT_OF_DATA: &str = "Windscribe free data is used up";
-/// Automatic's protocols: each one limits the comparison to the providers that
-/// offer it. "Stealth / MASQUE" covers both protocols made to get through
-/// blocking networks: Proton Stealth and Warp MASQUE.
-const AUTO_PROTOCOLS: [(&str, &str); 5] = [("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth / MASQUE"),
-    ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")];
 pub type Object = Map<String, Value>;
 
 /// Runs one controller request and returns its JSON reply.
@@ -125,7 +117,6 @@ pub struct View {
     pub providers_enabled: bool,
     pub dns_editable: bool,
     pub custom_dns: bool,
-    pub region_enabled: bool,
     pub protocol_enabled: bool,
     pub wireguard_setup_visible: bool,
     pub wireguard_setup_enabled: bool,
@@ -198,26 +189,8 @@ pub struct App {
     updates_enabled: bool,
     #[cfg(windows)]
     updating: bool,
-    regions: Vec<(String, String)>,
-    region_index: usize,
-    region_tip: String,
-    regions_refreshed: Option<Instant>,
-    regions_protocol: String,
-    regions_requested: String,
-    protocol_index: usize,
-    vpngate_regions: Vec<(String, String)>,
-    vpngate_region_index: usize,
-    vpngate_regions_refreshed: Option<Instant>,
-    vpngate_regions_requested: bool,
-    vpngate_protocol_index: usize,
-    proton_regions: Vec<(String, String)>,
-    proton_region_index: usize,
-    proton_regions_refreshed: Option<Instant>,
-    proton_regions_requested: bool,
-    windscribe_regions: Vec<(String, String)>,
-    windscribe_region_index: usize,
-    windscribe_regions_refreshed: Option<Instant>,
-    windscribe_regions_requested: bool,
+    /// Each provider's own menu choices, in `providers::VPN` order.
+    menus: [Menus; PROVIDERS],
     /// The hashed account's summary from the service (`windscribe_account`).
     pub(crate) windscribe: Object,
     /// When the account summary was last asked for.
@@ -233,15 +206,6 @@ pub struct App {
     windscribe_retries: u32,
     /// The text of the modal input that was just answered.
     modal_text: Option<String>,
-    /// Index into ROUTES for each provider, in VPN_PROVIDERS order.
-    route_index: [usize; 5],
-    warp_protocol_index: usize,
-    proton_protocol_index: usize,
-    auto_regions: Vec<(String, String)>,
-    auto_region_index: usize,
-    auto_regions_refreshed: Option<Instant>,
-    auto_regions_requested: bool,
-    auto_protocol_index: usize,
     /// Automatic's choice for the current connect; None until it has compared.
     pub(crate) auto_pick: Option<AutoPick>,
     /// Providers that failed during this Automatic connect, skipped by the next comparison.
@@ -269,13 +233,9 @@ pub struct App {
     pub(crate) notice: Option<(String, String)>,
 }
 
-use mustela_core::providers::{dns_title, privacy_policy, provider_title, route_summary_with_dns, DEFAULT_DNS_PROVIDER};
+use mustela_core::providers::{self, dns_title, privacy_policy, provider_title, route_summary_with_dns, AUTO, DEFAULT_DNS_PROVIDER, DNS_PROTOCOLS};
 pub use mustela_core::providers::route_summary;
 
-const DNS_PROVIDERS: [&str; 6] = [DEFAULT_DNS_PROVIDER, "quad9", "adguard", "controld", "cloudflare", "default"];
-const DNS_PROTOCOLS: [(&str, &str); 6] = [
-    ("auto", "Automatic"), ("h3", "DoH3"), ("h2", "DoH2"), ("dot", "DoT"), ("doq", "DoQ"), ("dnscrypt", "DNSCrypt"),
-];
 
 /// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
 /// (on unless turned off). DoH3 with fallbacks is what the Automatic protocol
@@ -319,34 +279,12 @@ fn route_available(provider: &str, index: usize) -> bool {
     }
 }
 
-fn default_provider() -> &'static str { AUTO }
-
 fn active(state: &str) -> bool { matches!(state, "connected" | "connecting" | "disconnecting") }
 
 fn parse_version(text: &str) -> Option<[u64; 3]> {
     let mut parts = text.split('.').map(|p| p.parse::<u64>().ok());
     let version = [parts.next()??, parts.next()??, parts.next()??];
     parts.next().is_none().then_some(version)
-}
-
-fn country_name(code: &str) -> String {
-    const NAMES: &[(&str, &str)] = &[
-        ("US", "United States"), ("CA", "Canada"), ("MX", "Mexico"), ("BR", "Brazil"), ("AR", "Argentina"), ("CL", "Chile"),
-        ("GB", "United Kingdom"), ("IE", "Ireland"), ("FR", "France"), ("DE", "Germany"), ("NL", "Netherlands"),
-        ("BE", "Belgium"), ("LU", "Luxembourg"), ("CH", "Switzerland"), ("AT", "Austria"), ("IT", "Italy"), ("ES", "Spain"),
-        ("PT", "Portugal"), ("SE", "Sweden"), ("NO", "Norway"), ("DK", "Denmark"), ("FI", "Finland"), ("IS", "Iceland"),
-        ("PL", "Poland"), ("CZ", "Czechia"), ("SK", "Slovakia"), ("HU", "Hungary"), ("RO", "Romania"), ("BG", "Bulgaria"),
-        ("GR", "Greece"), ("TR", "Turkey"), ("UA", "Ukraine"), ("RS", "Serbia"), ("HR", "Croatia"), ("SI", "Slovenia"),
-        ("EE", "Estonia"), ("LV", "Latvia"), ("LT", "Lithuania"), ("MD", "Moldova"), ("CY", "Cyprus"), ("MT", "Malta"),
-        ("IL", "Israel"), ("AE", "United Arab Emirates"), ("SA", "Saudi Arabia"), ("IN", "India"), ("SG", "Singapore"),
-        ("MY", "Malaysia"), ("TH", "Thailand"), ("VN", "Vietnam"), ("ID", "Indonesia"), ("PH", "Philippines"),
-        ("HK", "Hong Kong"), ("TW", "Taiwan"), ("JP", "Japan"), ("KR", "South Korea"), ("CN", "China"),
-        ("AU", "Australia"), ("NZ", "New Zealand"), ("ZA", "South Africa"), ("NG", "Nigeria"), ("KE", "Kenya"),
-        ("EG", "Egypt"), ("MA", "Morocco"), ("CO", "Colombia"), ("PE", "Peru"), ("CR", "Costa Rica"),
-        ("GE", "Georgia"), ("AM", "Armenia"), ("KZ", "Kazakhstan"), ("AL", "Albania"), ("BA", "Bosnia and Herzegovina"),
-        ("MK", "North Macedonia"), ("ME", "Montenegro"), ("PK", "Pakistan"), ("BD", "Bangladesh"), ("NP", "Nepal"),
-    ];
-    NAMES.iter().find(|(c, _)| c.eq_ignore_ascii_case(code)).map_or_else(|| code.to_owned(), |(_, n)| (*n).to_owned())
 }
 
 impl App {
@@ -358,7 +296,7 @@ impl App {
         let mut settings = settings;
         migrate_dns_protocol(&mut settings);
         let mut dns_provider = settings.text("dnsProfile", DEFAULT_DNS_PROVIDER);
-        if !DNS_PROVIDERS.contains(&dns_provider.as_str()) { dns_provider = DEFAULT_DNS_PROVIDER.into(); }
+        if !providers::DNS.iter().any(|card| card.id == dns_provider) { dns_provider = DEFAULT_DNS_PROVIDER.into(); }
         let mut app = Self {
             ctx: ctx.clone(),
             smoke,
@@ -383,7 +321,7 @@ impl App {
             placed: Vec::new(),
             page_rect: Rect::NOTHING,
             tab: 0,
-            selected_provider: settings.text("provider", default_provider()),
+            selected_provider: settings.text("provider", AUTO),
             vpn_state: "unknown".into(),
             latest: Object::new(),
             dns_state: Object::new(),
@@ -416,26 +354,7 @@ impl App {
             updates_enabled: true,
             #[cfg(windows)]
             updating: false,
-            regions: vec![("Automatic".into(), "auto".into())],
-            region_index: 0,
-            region_tip: "Choose a Riseup gateway region, or let Mustela VPN rank the available gateways.".into(),
-            regions_refreshed: None,
-            regions_protocol: String::new(),
-            regions_requested: String::new(),
-            protocol_index: choice(&RISEUP_PROTOCOLS, settings.string("riseupProtocol")),
-            vpngate_regions: vec![("Automatic".into(), "auto".into())],
-            vpngate_region_index: 0,
-            vpngate_regions_refreshed: None,
-            vpngate_regions_requested: false,
-            vpngate_protocol_index: choice(&VPNGATE_PROTOCOLS, settings.string("vpngateProtocol")),
-            proton_regions: vec![("Automatic".into(), "auto".into())],
-            proton_region_index: 0,
-            proton_regions_refreshed: None,
-            proton_regions_requested: false,
-            windscribe_regions: vec![("Automatic".into(), "auto".into())],
-            windscribe_region_index: 0,
-            windscribe_regions_refreshed: None,
-            windscribe_regions_requested: false,
+            menus: providers::VPN.each_ref().map(|card| Menus::load(&settings, card)),
             windscribe: Object::new(),
             windscribe_checked: None,
             windscribe_checking: false,
@@ -444,15 +363,6 @@ impl App {
             windscribe_offered: false,
             windscribe_retries: 0,
             modal_text: None,
-            route_index: VPN_PROVIDERS.map(|provider| saved_route(&settings, provider)),
-            warp_protocol_index: choice(&WARP_PROTOCOLS, settings.string("warpProtocol")),
-            proton_protocol_index: choice(&PROTON_PROTOCOLS, settings.string("protonProtocol")),
-            auto_regions: vec![("Automatic".into(), "auto".into())],
-            auto_region_index: 0,
-            auto_regions_refreshed: None,
-            auto_regions_requested: false,
-            // "masque" was Warp MASQUE's own choice before it joined Proton Stealth's.
-            auto_protocol_index: choice(&AUTO_PROTOCOLS, settings.string("autoProtocol").map(|id| if id == "masque" { "stealth" } else { id })),
             auto_pick: None,
             auto_failed: Vec::new(),
             picking: false,
@@ -474,7 +384,7 @@ impl App {
             notice: None,
             settings,
         };
-        if !VPN_PROVIDERS.contains(&app.selected_provider.as_str()) && app.selected_provider != AUTO { app.selected_provider = default_provider().into(); }
+        if !providers::VPN.iter().any(|card| card.id == app.selected_provider) { app.selected_provider = AUTO.into(); }
         let provider = app.selected_provider.clone();
         app.select_provider(&provider);
         if !smoke {

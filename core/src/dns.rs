@@ -158,6 +158,14 @@ pub fn dns_configurations(provider: &str) -> impl Iterator<Item = (&'static str,
 
 pub fn valid_mode(mode: &str) -> bool { transport(mode).is_some() }
 
+/// The DNS mode for a filtering configuration and a protocol choice. Where the
+/// resolver does not offer that protocol, Automatic picks one it does.
+pub fn offered_mode(configuration: &str, protocol: &str) -> String {
+    if configuration == "default" { return configuration.into(); }
+    let mode = format!("{configuration}-{protocol}");
+    if valid_mode(&mode) { mode } else { format!("{configuration}-auto") }
+}
+
 pub(crate) fn valid_status_resolver(mode: &str, winner: Option<&str>) -> bool {
     let Some(transport) = transport(mode) else { return false; };
     match (transport.resolver, winner) {
