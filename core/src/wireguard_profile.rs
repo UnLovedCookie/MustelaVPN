@@ -3,7 +3,7 @@
 //! system commands.
 use base64::Engine as _;
 use ipnetwork::IpNetwork;
-use std::net::SocketAddr;
+use std::{net::SocketAddr, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Provider {
@@ -154,4 +154,21 @@ pub(crate) fn endpoints(provider: Provider, endpoint: std::net::SocketAddr) -> V
         }
     }
     result
+}
+
+/// Where and how long to wait for each handshake initiation. WireGuard sends
+/// one initiation and resends it only after 5 s, so a single lost packet used
+/// to cost the whole wait (2.5 s per WARP port, 9 s for one endpoint). A
+/// handshake normally completes in 60 to 150 ms (500 ms at worst on the
+/// laptop), so first try each endpoint briefly, resending to the next one (or
+/// again to the only one), then wait longer for a slow network. Right after a
+/// disconnect WARP sometimes ignores the first two ports' initiations while
+/// the third answers at once, so its ports get 500 ms each, then 1 s each: a
+/// second round of 2.5 s held the fallback to MASQUE back for 12 s in all.
+pub(crate) fn handshake_attempts(endpoints: &[SocketAddr]) -> Vec<(SocketAddr, Duration)> {
+    if let [only] = endpoints {
+        return vec![(*only, Duration::from_millis(800)), (*only, Duration::from_millis(1500)), (*only, Duration::from_secs(6))];
+    }
+    endpoints.iter().map(|e| (*e, Duration::from_millis(500)))
+        .chain(endpoints.iter().map(|e| (*e, Duration::from_millis(1000)))).collect()
 }

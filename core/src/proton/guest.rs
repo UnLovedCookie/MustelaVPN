@@ -282,10 +282,16 @@ pub(super) fn warm_guest() -> Option<Guest> {
     }
     if !crate::kill_switch::armed() && !WARMING.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
-            let start = Instant::now();
-            match cached_guest() {
-                Ok(_) => crate::timing("Proton guest setup for Automatic", start),
-                Err(error) => eprintln!("Mustela VPN Proton: guest sign-up for Automatic failed: {error}"),
+            // A Tor exit can time out; the next try gets another circuit. Without a
+            // retry, Proton stayed out of every comparison until one happened to work.
+            for pause in [0, 5, 30] {
+                std::thread::sleep(Duration::from_secs(pause));
+                if crate::kill_switch::armed() { break; }
+                let start = Instant::now();
+                match cached_guest() {
+                    Ok(_) => { crate::timing("Proton guest setup for Automatic", start); break; }
+                    Err(error) => eprintln!("Mustela VPN Proton: guest sign-up for Automatic failed: {error}"),
+                }
             }
             WARMING.store(false, Ordering::SeqCst);
         });
