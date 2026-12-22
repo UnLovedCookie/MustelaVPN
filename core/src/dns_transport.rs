@@ -323,11 +323,11 @@ where
 pub(crate) struct Upstream {
     device: &'static str,
     resolver: Resolver,
-    /// Holds this tunnel session's TLS tickets: a reconnect resumes with them, and
-    /// the resolver cannot link this session to the ones before it by a ticket.
-    tls: rustls::ClientConfig,
     doh_uri: Uri,
     ipv6: bool,
+    /// TLS settings with a session store of their own, so a resolver cannot
+    /// link two tunnels (two exits) by a resumed session.
+    tls: rustls::ClientConfig,
     primary: ProtocolKind,
     /// The protocol a query moves to when the primary one stops working
     /// (0: none, else 1 + its index in `ProtocolKind::ALL`), and whether

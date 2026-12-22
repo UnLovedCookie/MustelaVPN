@@ -169,16 +169,17 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
 }
 
 /// Tries the endpoint and, for WARP, the same address on Cloudflare's other
-/// ports, until one completes a handshake.
+/// ports, until one completes a handshake (see `handshake_attempts`).
 fn handshake(session: &Session, provider: Provider, key: &PublicKey, peer: &Peer, endpoint: SocketAddr) -> Result<(), String> {
     let device = session.device.as_ref().ok_or("WireGuard stopped.")?;
     let endpoints = crate::wireguard_profile::endpoints(provider, endpoint);
     let count = endpoints.len();
-    let timeout = Duration::from_millis(if count == 1 { 9000 } else { 2500 });
-    for (index, candidate) in endpoints.into_iter().enumerate() {
+    let attempts = crate::wireguard_profile::handshake_attempts(&endpoints);
+    let tries = attempts.len();
+    for (index, (candidate, timeout)) in attempts.into_iter().enumerate() {
         let result = session.runtime.block_on(async {
             if index != 0 {
-                // A fresh peer sends the next handshake to the new port at once.
+                // A fresh peer sends the next handshake at once, to the next port or again.
                 device.remove_peer(key).await.map_err(|error| error.to_string())?;
                 device.add_peer(peer.clone().with_endpoint(candidate)).await.map_err(|error| error.to_string())?;
             }
@@ -197,8 +198,8 @@ fn handshake(session: &Session, provider: Provider, key: &PublicKey, peer: &Peer
         });
         match result {
             Ok(()) => { crate::log::info(&format!("WireGuard handshake complete with {candidate}.")); return Ok(()); }
-            Err(error) if crate::attempt::cancelled() || count == 1 => return Err(error),
-            Err(error) => crate::log::warn(&format!("{error} (endpoint {}/{count})", index + 1)),
+            Err(error) if crate::attempt::cancelled() || (count == 1 && index + 1 == tries) => return Err(error),
+            Err(error) => crate::log::warn(&format!("{error} (attempt {}/{tries})", index + 1)),
         }
     }
     Err(format!("WireGuard could not handshake with {} on any of {count} UDP ports.", endpoint.ip()))
