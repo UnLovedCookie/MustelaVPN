@@ -1,4 +1,4 @@
-//! Moving between the four pages: the bottom tabs, dragging, swiping and two-finger scrolling.
+//! Moving between the four pages: the bottom tabs and two-finger swipes.
 use super::*;
 
 /// How long the pages take to settle, in seconds.
@@ -8,46 +8,18 @@ const BURST: f64 = 0.14;
 
 #[derive(Default)]
 pub(super) struct Swipe {
-    /// Where and when a press that may become a drag began.
-    from: Option<(egui::Pos2, f64)>,
-    dragging: bool,
     scrolled: f32,
     scrolled_at: f64,
     turned: bool,
 }
 
 impl App {
-    /// Follows the pointer over `pages` and returns the page position: 1.5 is halfway from the second page to the third.
-    pub(super) fn page_position(&mut self, ui: &Ui, pages: Rect) -> f32 {
-        let id = Id::unique("page-position");
+    /// Follows swipes and returns the page position: 1.5 is halfway from the second page to the third.
+    pub(super) fn page_position(&mut self, ui: &Ui) -> f32 {
         if self.modals.is_empty() && self.menu.is_none() && !self.map_open {
-            if let Some(position) = self.drag_pages(ui, pages, id) { return position; }
             self.scroll_pages(ui);
         } else { self.swipe = Swipe::default(); }
-        widgets::tween(ui.ctx(), id, self.tab as f32, SETTLE)
-    }
-
-    /// The position while a drag holds the pages. Letting go past a fifth of the width, or quickly, turns the page.
-    fn drag_pages(&mut self, ui: &Ui, pages: Rect, id: Id) -> Option<f32> {
-        let (pressed, down, at, now) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.latest_pos(), i.time));
-        let at = at?;
-        if pressed && pages.contains(at) && at.y > title_bar::EDGE { self.swipe.from = Some((at, now)); self.swipe.dragging = false; }
-        let (from, since) = self.swipe.from?;
-        let moved = at - from;
-        if !self.swipe.dragging {
-            if !down || (moved.y.abs() > 8.0 && moved.y.abs() > moved.x.abs()) { self.swipe.from = None; return None; }
-            if moved.x.abs() < 8.0 { return None; }
-            self.swipe.dragging = true;
-        }
-        let past_the_end = (self.tab == 0 && moved.x > 0.0) || (self.tab == TABS.len() - 1 && moved.x < 0.0);
-        let position = self.tab as f32 - moved.x / pages.width() * if past_the_end { 0.25 } else { 1.0 };
-        if down { return Some(position); }
-        self.swipe.from = None;
-        self.swipe.dragging = false;
-        let quick = moved.x.abs() / ((now - since) as f32 * 1000.0).max(1.0) > 0.5;
-        if moved.x.abs() > pages.width() / 5.0 || quick { self.turn_page(-moved.x); }
-        widgets::restart(ui.ctx(), id, position, self.tab as f32);
-        None
+        widgets::tween(ui.ctx(), Id::unique("page-position"), self.tab as f32, SETTLE)
     }
 
     fn scroll_pages(&mut self, ui: &Ui) {

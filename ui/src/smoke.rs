@@ -328,15 +328,18 @@ fn navigation(h: &mut Harness) -> Result<(), String> {
     let tab = |index: f32| pos2(WIDTH * (index + 0.5) / 4.0, HEIGHT - 40.0);
     h.click(tab(0.0));
     check(h.app.tab == 0, "the Home tab did not open")?;
-    // Dragging left over the Connect button turns the page and does not press the button.
-    let connect = h.placed("power")[0].center();
-    h.app.vpn_state = "disconnected".into();
-    h.move_to(connect);
-    h.button(connect, true);
-    for step in 1..=6 { h.move_to(connect - egui::vec2(30.0 * step as f32, 0.0)); }
-    h.button(connect - egui::vec2(180.0, 0.0), false);
-    h.frames(2);
-    check(h.app.tab == 1 && h.app.intent == Intent::None, "dragging did not open VPN, or pressed Connect")?;
+    // Dragging an empty place moves the window and stays on the page. A button is not such a place.
+    for (at, moves) in [(pos2(20.0, 60.0), true), (h.placed("power")[0].center(), false)] {
+        h.app.vpn_state = "disconnected".into();
+        h.move_to(at);
+        h.button(at, true);
+        check(h.app.drag_release == moves, &format!("a drag from {at:?} should{} move the window", if moves { "" } else { " not" }))?;
+        h.move_to(at + egui::vec2(180.0, 0.0));
+        h.button(at + egui::vec2(180.0, 200.0), false);
+        h.frames(2);
+        check(h.app.tab == 0 && h.app.intent == Intent::None, "dragging turned the page, or pressed Connect")?;
+    }
+    h.click(tab(1.0));
     // One two-finger swipe turns one page however long it is.
     for _ in 0..8 {
         h.events.push(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(-40.0, 0.0),

@@ -22,7 +22,6 @@ impl App {
 
     pub(super) fn map_screen(&mut self, ui: &mut Ui, screen: Rect, view: &View) {
         let palette = self.palette;
-        ui.interact(screen, Id::unique("map"), Sense::click());
         let spot = self.menus(&self.selected_provider).chosen().and_then(|region| region.spot);
         draw_map(ui, screen, spot, &palette);
         self.region_list(ui, screen, view);

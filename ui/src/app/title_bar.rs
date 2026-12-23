@@ -1,9 +1,7 @@
-//! The app's own title bar: the window has none from the system. Its top edge moves it, and the close and
-//! minimize buttons float over the page.
+//! The app's own title bar: the window has none from the system. Dragging it anywhere but on a control
+//! moves it, and the close and minimize buttons float over the page.
 use super::*;
 
-/// How far down the window its top edge reaches, which moves it.
-pub const EDGE: f32 = 16.0;
 /// The top right corner that brings out the buttons, a little larger than the close button.
 const CORNER: f32 = 44.0;
 /// Windows cuts the corners of a see-through window badly, so there the window stays square.
@@ -18,11 +16,11 @@ pub fn viewport(title: &str, size: [f32; 2]) -> egui::ViewportBuilder {
 /// Paints the window's background.
 pub fn background(ui: &Ui, color: Color32) { ui.painter().rect_filled(ui.max_rect(), ROUNDED, color); }
 
-/// The edge that moves the window. Draw it before the page. True when a move began, after which the
-/// button's release never arrives.
-pub fn move_edge(ui: &Ui, window: Rect) -> bool {
-    let edge = ui.interact(window.with_max_y(window.min.y + EDGE), Id::unique("window-drag"), Sense::click());
-    let began = edge.hovered() && ui.input(|i| i.pointer.primary_pressed());
+/// Lets the window be moved by dragging it anywhere but on a control. Call it before drawing the controls.
+/// True when a move began, after which the button's release never arrives.
+pub fn move_window(ui: &Ui, window: Rect) -> bool {
+    let empty = ui.interact(window, Id::unique("window-drag"), Sense::click());
+    let began = empty.hovered() && ui.input(|i| i.pointer.primary_pressed());
     if began { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
     began
 }

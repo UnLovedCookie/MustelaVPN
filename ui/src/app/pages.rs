@@ -24,7 +24,7 @@ impl App {
         if palette != self.palette { self.palette = palette; apply_style(ui.ctx(), &palette); }
         let window = ui.max_rect();
         title_bar::background(ui, palette.ground);
-        if self.modals.is_empty() && title_bar::move_edge(ui, window) { self.drag_release = true; }
+        if self.modals.is_empty() && title_bar::move_window(ui, window) { self.drag_release = true; }
         // The Region screen comes in from the right and pushes the pages and their tabs out to the left.
         let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, pager::SETTLE);
         let screen = |at: f32| window.translate(vec2(window.width() * (at - map), 0.0));
@@ -40,7 +40,7 @@ impl App {
     fn draw_pages(&mut self, ui: &mut Ui, window: Rect, view: &View) {
         let bar = Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE));
         let pages = window.with_max_y(bar.min.y - GAP);
-        let position = self.page_position(ui, pages);
+        let position = self.page_position(ui);
         let dim = widgets::tween(ui.ctx(), Id::unique("settings-dim"), if view.changing { 0.55 } else { 1.0 }, 0.155);
         for tab in 0..TABS.len() {
             let offset = (tab as f32 - position) * window.width();

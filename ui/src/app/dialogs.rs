@@ -52,7 +52,7 @@ impl App {
             |ui, _| {
                 let window = ui.max_rect();
                 title_bar::background(ui, palette.ground);
-                title_bar::move_edge(ui, window);
+                title_bar::move_window(ui, window);
                 let card = window.shrink(16.0).with_min_y(window.min.y + 48.0);
                 widgets::label(ui, pos2(card.min.x, window.min.y + 26.0), Align2::LEFT_CENTER, "Diagnostic log", theme::semibold(15.0), palette.text, 1.0);
                 ui.painter().rect_filled(card, widgets::OUTER, palette.surface);

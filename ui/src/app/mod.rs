@@ -155,7 +155,7 @@ pub struct App {
     modals: VecDeque<Modal>,
     next_modal: u64,
     logs: Option<String>,
-    drag_release: bool,
+    pub(crate) drag_release: bool,
     pub(crate) placed: Vec<(usize, &'static str, Rect)>,
     pub(crate) page_rect: Rect,
 

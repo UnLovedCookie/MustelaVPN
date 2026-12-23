@@ -224,7 +224,7 @@ mod dialog {
             let palette = *self.palette.get_or_insert_with(|| Palette::new(ui.ctx().theme() == egui::Theme::Dark, 0.0));
             let window = ui.max_rect();
             title_bar::background(ui, palette.ground);
-            title_bar::move_edge(ui, window);
+            title_bar::move_window(ui, window);
             let height = egui::Frame::NONE.inner_margin(16.0).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 ui.label(egui::RichText::new(&self.title).font(theme::semibold(17.0)).color(palette.text));
