@@ -202,6 +202,20 @@ jobs:
             MustelaVPN-android-*.apk
             MustelaVPN-android-*.apk.sha256
           if-no-files-found: error
+      - name: Emulator APK for a local test
+        if: github.event_name == 'pull_request'
+        run: |
+          rustup target add x86_64-linux-android --toolchain 1.100.1
+          cargo install --locked bindgen-cli
+          (cd android && gradle --no-daemon -Pmustela.abis=x86_64 --build-cache assembleRelease)
+          cp android/app/build/outputs/apk/release/app-release.apk MustelaVPN-emulator-x86_64.apk
+          sha256sum MustelaVPN-emulator-x86_64.apk > MustelaVPN-emulator-x86_64.apk.sha256
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'pull_request'
+        with:
+          name: android-apk-emulator
+          path: MustelaVPN-emulator-x86_64.apk*
+          if-no-files-found: error
   windows:
     # Built both ways on main, like linux.
     name: windows${{ matrix.lto == 'fat' && ' (optimized)' || '' }}
