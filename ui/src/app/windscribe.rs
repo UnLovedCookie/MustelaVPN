@@ -73,6 +73,7 @@ impl App {
     /// Makes a new hashed account. `connect` connects once it is ready.
     pub(crate) fn create_windscribe_account(&mut self, connect: bool) {
         if self.windscribe_busy || self.smoke { return; }
+        self.notice = None;
         self.windscribe_busy = true;
         self.windscribe_connect_after = connect;
         self.background(|| invoke("windscribe_signup", "", ""), |app, reply| app.windscribe_answer(true, reply));

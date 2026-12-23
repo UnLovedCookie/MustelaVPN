@@ -617,6 +617,7 @@ class MainActivity : Activity() {
     }
 
     private fun setBusy(text: Int) {
+        hideNotice()
         busy = text
         stateText.setText(text)
         power.phase = Phase.CONNECTING
