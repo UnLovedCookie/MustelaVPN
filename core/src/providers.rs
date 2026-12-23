@@ -1,5 +1,5 @@
 //! What both apps show about each provider and how a connection reads: the
-//! provider and DNS cards (name, tags, note, privacy policy), their protocol
+//! provider and DNS cards (name, summary, note, privacy policy), their protocol
 //! choices, and the route summary line ("Warp Masque - Quad9 DoH3"). The
 //! desktop's egui screens and the Android app's Kotlin screens read this one
 //! table (`table` is what the `providers` request returns), so a wording or
@@ -22,7 +22,8 @@ pub const DNS_PROTOCOLS: Choices = &[
 pub struct Card {
     pub id: &'static str,
     pub title: &'static str,
-    pub tags: &'static [&'static str],
+    /// One line under the title.
+    pub summary: &'static str,
     pub note: &'static str,
     pub policy: Option<&'static str>,
     /// The "VPN protocol" menu, and what it does. Empty where there is nothing to choose.
@@ -33,7 +34,7 @@ pub struct Card {
 }
 
 /// The parts of a card that most do not have.
-const PLAIN: Card = Card { id: "", title: "", tags: &[], note: "", policy: None, protocols: &[], protocol_note: "", region_note: "" };
+const PLAIN: Card = Card { id: "", title: "", summary: "", note: "", policy: None, protocols: &[], protocol_note: "", region_note: "" };
 
 pub const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
     the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
@@ -43,28 +44,28 @@ const WINDSCRIBE_NOTE: &str = "Mustela manages a free hashed account and replace
 
 /// The VPN providers, in display order, Automatic first.
 pub const VPN: [Card; 6] = [
-    Card { id: AUTO, title: "Automatic", tags: &["Fastest Provider"],
+    Card { id: AUTO, title: "Automatic", summary: "Picks the fastest provider",
         note: "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol.", policy: None,
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth / MASQUE"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")],
         protocol_note: "Automatic times every provider's protocols on this network and connects with the fastest, then moves to the next fastest if it fails. Stealth / MASQUE (Proton Stealth or Warp MASQUE) gets through networks that block VPNs. Choosing a protocol compares only the providers that offer it.",
         region_note: "Countries any provider serves. Automatic compares every provider's fastest server anywhere, except VPN Gate's. A country leaves out Cloudflare WARP, which has no regions. One that only VPN Gate serves uses its volunteer servers, through Warp MASQUE." },
-    Card { id: "riseup", title: "Riseup VPN", tags: &["Open Source", "No Logs"], note: "",
+    Card { id: "riseup", title: "Riseup VPN", summary: "Open source, no logs", note: "",
         policy: Some("https://riseup.net/en/about-us/policy/privacy-policy"),
         protocols: OPENVPN, protocol_note: "Automatic uses UDP and retries over TCP when this network blocks UDP.",
         region_note: "Regions advertised by Riseup for the selected protocol." },
-    Card { id: "warp", title: "Cloudflare WARP", tags: &["Closed Source", "Minimal Logs"], note: "",
+    Card { id: "warp", title: "Cloudflare WARP", summary: "Closed source, minimal logs", note: "",
         policy: Some("https://developers.cloudflare.com/warp-client/privacy/"),
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("masque", "MASQUE")],
         protocol_note: "Automatic uses WireGuard and retries over MASQUE when this network blocks WireGuard. MASQUE carries WARP over HTTP/3, or HTTP/2 when UDP is blocked.", ..PLAIN },
-    Card { id: "proton", title: "Proton VPN", tags: &["Open Source", "No Logs"], note: "Mustela signs in to Proton as a guest. No account is needed.",
+    Card { id: "proton", title: "Proton VPN", summary: "Open source, no logs", note: "Mustela signs in to Proton as a guest. No account is needed.",
         policy: Some("https://protonvpn.com/privacy-policy"),
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth")],
         protocol_note: "Automatic uses WireGuard and retries over Stealth (WireGuard over TLS, which looks like HTTPS) when this network blocks WireGuard.",
         region_note: "Free Proton guest regions. Automatic picks an available server anywhere." },
-    Card { id: "windscribe", title: "Windscribe", tags: &["Open Source", "No Logs"], note: WINDSCRIBE_NOTE,
+    Card { id: "windscribe", title: "Windscribe", summary: "Open source, no logs", note: WINDSCRIBE_NOTE,
         policy: Some("https://windscribe.com/privacy"),
         region_note: "Countries your Windscribe account's servers are in. Automatic picks the fastest server anywhere.", ..PLAIN },
-    Card { id: "vpngate", title: "VPN Gate", tags: &["Keeps logs for 3 Months"], note: VPNGATE_WARNING,
+    Card { id: "vpngate", title: "VPN Gate", summary: "Volunteer servers, keeps logs for 3 months", note: VPNGATE_WARNING,
         policy: Some("https://www.vpngate.net/en/about_abuse.aspx"),
         protocols: OPENVPN, protocol_note: "Each VPN Gate server offers one protocol. Automatic tries either.",
         region_note: "Regions VPN Gate lists servers in right now. Automatic picks the best-rated servers anywhere." },
@@ -72,18 +73,18 @@ pub const VPN: [Card; 6] = [
 
 /// The encrypted DNS choices, in display order.
 pub const DNS: [Card; 6] = [
-    Card { id: DEFAULT_DNS_PROVIDER, title: "Automatic", tags: &["Fastest Response"],
+    Card { id: DEFAULT_DNS_PROVIDER, title: "Automatic", summary: "Picks the fastest response",
         note: "Choose the fastest compatible encrypted DNS configuration when connecting.", policy: None, ..PLAIN },
-    Card { id: "quad9", title: "Quad9", tags: &["No Logs"],
+    Card { id: "quad9", title: "Quad9", summary: "No logs",
         note: "Use Quad9’s encrypted resolver on the Mustela VPN connection.", policy: Some("https://quad9.net/privacy/policy/"), ..PLAIN },
-    Card { id: "adguard", title: "AdGuard DNS", tags: &["Minimal Logs"],
+    Card { id: "adguard", title: "AdGuard DNS", summary: "Minimal logs",
         note: "Use AdGuard’s encrypted resolver on the Mustela VPN connection.", policy: Some("https://adguard-dns.io/en/privacy.html"), ..PLAIN },
-    Card { id: "controld", title: "Control D", tags: &["No Logs"],
+    Card { id: "controld", title: "Control D", summary: "No logs",
         note: "Use one of Control D’s free encrypted DNS configurations.", policy: Some("https://docs.controld.com/docs/free-dns"), ..PLAIN },
-    Card { id: "cloudflare", title: "Cloudflare 1.1.1.1", tags: &["Minimal Logs"],
+    Card { id: "cloudflare", title: "Cloudflare 1.1.1.1", summary: "Minimal logs",
         note: "Use the standard or Families configuration of Cloudflare’s encrypted resolver.",
         policy: Some("https://developers.cloudflare.com/1.1.1.1/privacy/public-dns-resolver/"), ..PLAIN },
-    Card { id: "default", title: "VPN Default", tags: &[], note: "Use DNS from the VPN profile.", policy: None, ..PLAIN },
+    Card { id: "default", title: "VPN Default", summary: "Uses the VPN’s own DNS", note: "Use DNS from the VPN profile.", policy: None, ..PLAIN },
 ];
 
 pub fn privacy_policy(id: &str) -> Option<&'static str> {
@@ -110,6 +111,12 @@ pub fn provider_title(id: &str) -> &'static str { card(id).title }
 
 pub fn dns_title(id: &str) -> &'static str { DNS.iter().find(|card| card.id == id).map_or("Encrypted DNS", |card| card.title) }
 
+/// The provider of a resolver such as "quad9_ecs". Empty while Automatic has not picked one.
+pub fn resolver_title(id: &str) -> &'static str {
+    let provider = id.split_once('_').map_or(id, |(provider, _)| provider);
+    if provider == AUTO { "" } else { dns_title(provider) }
+}
+
 /// The table as JSON: `{"ok":true,"vpn":[...],"dns":[...],"dns_protocols":[{id,label}]}`,
 /// each card with the fields of `Card`.
 pub fn table() -> String {
@@ -118,8 +125,7 @@ pub fn table() -> String {
         crate::object(&[("id", crate::quote(id)), ("label", crate::quote(label))])).collect());
     let rows = |cards: &[Card]| list(cards.iter().map(|card| crate::object(&[
         ("id", crate::quote(card.id)), ("title", crate::quote(card.title)),
-        ("tags", list(card.tags.iter().map(|tag| crate::quote(tag)).collect())),
-        ("note", crate::quote(card.note)), ("policy", crate::quote(card.policy.unwrap_or(""))),
+        ("summary", crate::quote(card.summary)), ("note", crate::quote(card.note)), ("policy", crate::quote(card.policy.unwrap_or(""))),
         ("protocols", menu(card.protocols)), ("protocol_note", crate::quote(card.protocol_note)),
         ("region_note", crate::quote(card.region_note)),
     ])).collect());

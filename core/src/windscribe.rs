@@ -810,7 +810,10 @@ fn profile(secret: &str, public: &str, registration: &Registration, server: &Ser
         server.public, registration.preshared, server.endpoint))
 }
 
-pub(crate) enum Enrollment { Profile(String), Rotation(String) }
+/// A profile and its server's country code, or what the desktop has to do first. Android reads the country
+/// from its egress check instead.
+#[allow(dead_code)]
+pub(crate) enum Enrollment { Profile(String, String), Rotation(String) }
 
 /// A WireGuard profile for the signed-in account on the fastest free server
 /// in `region` ("auto" for any). `another` skips the server handed out last.
@@ -857,7 +860,7 @@ pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, r
     if let Ok(mut last) = LAST_PICK.lock() { *last = Some(server.host.clone()); }
     let config = registered_profile(&account, &server, another, replace)?;
     crate::timing("Windscribe setup", start);
-    Ok(Enrollment::Profile(config))
+    Ok(Enrollment::Profile(config, server.country))
 }
 
 /// The account's WireGuard profile for `server`: registers its key (a new one when none is

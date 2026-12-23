@@ -1,13 +1,14 @@
 //! The Mustela VPN window. It holds no VPN logic: every action goes through
 //! `invoke()`, which calls the Rust core in-process.
+use crate::burrow::{Burrow, Cut, Glow, Pulse};
 use crate::diagnostics::{info, warn};
 use crate::settings::Settings;
-use crate::theme::{self, Images, Palette};
+use crate::theme::{self, Icon, Images, Palette};
 use crate::tray::{self, Tray};
 use crate::wake::Waker;
-use crate::widgets::{self, Card, Phase};
+use crate::widgets;
 use crate::platform;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, ViewportCommand};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, Ui, ViewportCommand};
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -16,7 +17,11 @@ use std::time::{Duration, Instant};
 
 mod choices;
 mod connection;
+mod dialogs;
+mod map;
+mod pager;
 mod pages;
+pub mod title_bar;
 mod updates;
 mod view;
 mod windscribe;
@@ -26,11 +31,11 @@ use choices::Menus;
 use pages::prepare_context;
 
 pub const VERSION: &str = mustela_core::VERSION;
-pub const WIDTH: f32 = 548.0;
-/// Just tall enough for the tallest page, VPN with three settings rows.
-pub const HEIGHT: f32 = 492.0;
+pub const WIDTH: f32 = 400.0;
+/// Just tall enough for the tallest page, VPN with four rows under the providers.
+pub const HEIGHT: f32 = 544.0;
 
-const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
+const TABS: [&str; 4] = ["Home", "VPN", "DNS", "Settings"];
 /// The number of cards on the VPN page: Automatic, then the providers.
 const PROVIDERS: usize = providers::VPN.len();
 /// The providers a connection can use: every card but Automatic.
@@ -71,6 +76,8 @@ fn state_object(state: &str) -> Value { serde_json::json!({ "state": state }) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Intent { None, Connect, Disconnect }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase { Idle, Online, Connecting }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DnsSetup { Pending, Confirmed, Failed }
 
 /// What Automatic chose for this connect: a provider, the region id its
@@ -99,6 +106,10 @@ pub struct Modal {
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub text: String,
+    /// The line under `text`: the VPN and DNS providers in use, or what is going on.
+    pub line: String,
+    /// The flag and name of the country the VPN comes out in, once connected and when known.
+    pub country: Option<(usize, String)>,
     pub phase: Phase,
     pub online: bool,
     pub engaged: bool,
@@ -106,12 +117,9 @@ pub struct View {
     pub can_cancel: bool,
     pub power_enabled: bool,
     pub power_name: &'static str,
-    pub power_tip: String,
-    pub profile_missing: bool,
     pub state_tip: String,
     pub endpoint: String,
     pub endpoint_tip: String,
-    pub location: String,
     pub show_duration: bool,
     pub offline_lock_enabled: bool,
     pub tor_enabled: bool,
@@ -132,6 +140,7 @@ pub struct App {
     log_path: Option<PathBuf>,
     palette: Palette,
     images: Images,
+    burrow: Burrow,
     tray: Option<Tray>,
     window_visible: bool,
     /// Started in the tray. eframe shows the window after its first frame whatever the viewport asked for.
@@ -150,11 +159,18 @@ pub struct App {
     modals: VecDeque<Modal>,
     next_modal: u64,
     logs: Option<String>,
-    drag_release: bool,
+    pub(crate) drag_release: bool,
     pub(crate) placed: Vec<(usize, &'static str, Rect)>,
     pub(crate) page_rect: Rect,
 
     pub(crate) tab: usize,
+    /// The option row whose menu is open.
+    pub(crate) menu: Option<&'static str>,
+    /// The Region screen covers the window.
+    pub(crate) map_open: bool,
+    swipe: pager::Swipe,
+    tab_drag: Option<pager::TabDrag>,
+    regions: map::Glide,
     pub(crate) selected_provider: String,
     pub(crate) vpn_state: String,
     pub(crate) latest: Object,
@@ -304,6 +320,7 @@ impl App {
             log_path,
             palette,
             images,
+            burrow: Burrow::load(ctx),
             tray,
             window_visible: visible,
             // On Wayland a start in the tray opens no window at all, see `run_windowless`.
@@ -322,6 +339,11 @@ impl App {
             placed: Vec::new(),
             page_rect: Rect::NOTHING,
             tab: 0,
+            menu: None,
+            map_open: false,
+            swipe: Default::default(),
+            tab_drag: None,
+            regions: Default::default(),
             selected_provider: settings.text("provider", AUTO),
             vpn_state: "unknown".into(),
             latest: Object::new(),

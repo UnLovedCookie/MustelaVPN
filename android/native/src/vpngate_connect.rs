@@ -80,9 +80,9 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool, ent
 }
 
 /// The connected server's country, from the list the app last read.
-pub(crate) fn location(ip: Ipv4Addr) -> Option<String> {
+pub(crate) fn location(ip: Ipv4Addr) -> Option<(String, String)> {
     let text = crate::control::read_service_data(RESOURCE).ok()?;
-    parse_summary(&text).into_iter().find(|server| server.ip == ip).map(|server| server.country_name)
+    parse_summary(&text).into_iter().find(|server| server.ip == ip).map(|server| (server.country_name, server.country))
 }
 
 #[cfg(test)]

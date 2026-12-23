@@ -5,7 +5,7 @@ use super::*;
 impl App {
     pub(super) fn poll(&mut self) {
         if self.smoke || self.polling || (self.operation_busy && self.intent != Intent::None) { return; }
-        if self.window_visible && self.tab == 1 {
+        if self.window_visible && self.tab < 2 {
             self.refresh_regions();
         }
         // The account's data use: on its page, and while it carries the connection.
@@ -393,15 +393,5 @@ impl App {
         self.auto_connect_pending = false;
         self.auto_connecting = false;
         self.auto_connect_retry_at = None;
-    }
-
-    pub(super) fn set_tab(&mut self, index: usize) {
-        if index == self.tab { return; }
-        let forward = index > self.tab;
-        self.tab = index;
-        widgets::restart(&self.ctx, Id::unique("page-offset"), if forward { 15.0 } else { -15.0 }, 0.0);
-        widgets::restart(&self.ctx, Id::unique("title-fade"), 0.45, 1.0);
-        self.ctx.data_mut(|d| d.remove_by_type::<bool>());
-        if index == 1 { self.refresh_regions(); }
     }
 }
