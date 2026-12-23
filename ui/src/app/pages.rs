@@ -3,15 +3,13 @@
 #![allow(clippy::too_many_arguments)]
 use super::*;
 
-/// Space above the VPN and DNS lists, and between a list and its settings.
-const LIST_TOP: f32 = 12.0;
-const SETTINGS_GAP: f32 = 8.0;
-/// Space between rows or cards.
-const ROW_GAP: f32 = 6.0;
-/// Space between the content and the window's sides and bottom.
-const MARGIN: f32 = 18.0;
-
 impl App {
+    /// The VPN and DNS pages' space above the list, card height and space before the settings.
+    /// The window fits the tallest page exactly, so a notice makes them tighter.
+    fn provider_spacing(&self) -> (f32, f32, f32) {
+        if self.notice.is_some() { (2.0, 36.0, 4.0) } else { (12.0, 42.0, 8.0) }
+    }
+
     pub(super) fn place(&mut self, rect: Rect, name: &'static str) -> Rect { self.placed.push((self.tab, name, rect)); rect }
 
     pub fn draw(&mut self, ui: &mut Ui) {
@@ -28,7 +26,7 @@ impl App {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             self.drag_release = true;
         }
-        let content = Rect::from_min_max(full.min + vec2(MARGIN, 14.0), full.max - vec2(MARGIN, MARGIN));
+        let content = Rect::from_min_max(full.min + vec2(18.0, 14.0), full.max - vec2(18.0, if self.notice.is_some() { 8.0 } else { 18.0 }));
         let view = self.view();
         self.draw_header(ui, content);
         let mut top = content.min.y + 36.0 + 8.0;
@@ -42,8 +40,8 @@ impl App {
         let offset = widgets::tween(ui.ctx(), Id::unique("page-offset"), 0.0, 0.145);
         let dim = widgets::tween(ui.ctx(), Id::unique("settings-dim"), if view.changing { 0.55 } else { 1.0 }, 0.155);
         let tab = self.tab;
-        let bottom = ui.scope_builder(egui::UiBuilder::new().max_rect(page.translate(vec2(offset, 0.0))), |ui| {
-            ui.set_clip_rect(page.expand2(vec2(MARGIN, 0.0)));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(page.translate(vec2(offset, 0.0))), |ui| {
+            ui.set_clip_rect(page.expand2(vec2(18.0, 0.0)));
             if tab > 0 { ui.multiply_opacity(dim); }
             let page = ui.max_rect();
             match tab {
@@ -52,23 +50,11 @@ impl App {
                 2 => self.dns_page(ui, page, &view),
                 _ => self.settings_page(ui, page, &view),
             }
-        }).inner;
+        });
         let offset = vec2(offset, 0.0);
         for entry in &mut self.placed { entry.2 = entry.2.translate(-offset); }
-        let modal = self.draw_modal(ui.ctx());
-        self.fit_window((bottom + MARGIN - full.min.y).max(modal + 2.0 * MARGIN).ceil());
+        self.draw_modal(ui.ctx());
         self.draw_logs(ui.ctx());
-    }
-
-    /// Resizes the window to the height its content needs.
-    fn fit_window(&mut self, height: f32) {
-        if height == self.height { return; }
-        self.height = height;
-        // winit pins a fixed-size Wayland window to the size it had when it became fixed.
-        let pinned = platform::wayland_window();
-        if pinned { self.ctx.send_viewport_cmd(ViewportCommand::Resizable(true)); }
-        self.ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(WIDTH, height)));
-        if pinned { self.ctx.send_viewport_cmd(ViewportCommand::Resizable(false)); }
     }
 
     pub(super) fn draw_header(&mut self, ui: &mut Ui, content: Rect) {
@@ -101,9 +87,9 @@ impl App {
         widgets::tip(ui, area, Id::unique("notice-text"), &full);
     }
 
-    /// Each page draws from the top of `page` and returns where its content ends.
-    pub(super) fn connection_page(&mut self, ui: &mut Ui, page: Rect, view: &View) -> f32 {
+    pub(super) fn connection_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let palette = self.palette;
+        let inner = Rect::from_min_max(page.min + vec2(12.0, 12.0 + 8.0), page.max - vec2(12.0, 8.0));
         let state_font = theme::semibold(25.0);
         let muted_font = theme::regular(theme::REGULAR);
         let state_h = widgets::text_height(ui, &state_font);
@@ -114,13 +100,11 @@ impl App {
         let location_text = if view.location.is_empty() {
             ctx.data(|d| d.get_temp::<String>(Id::unique("last-location"))).unwrap_or_default()
         } else { ctx.data_mut(|d| d.insert_temp(Id::unique("last-location"), view.location.clone())); view.location.clone() };
-        // Room for the location and duration is always kept, so connecting does not resize the window.
-        let row = line + ROW_GAP;
-        let shown = location_reveal + duration_reveal + if view.profile_missing { 1.0 } else { 0.0 };
-        let top = page.min.y + 20.0;
-        let bottom = top + 108.0 + 26.0 + state_h + 3.0 * row;
-        let mut y = top + (2.0 - shown).max(0.0) * row / 2.0;
-        let cx = page.center().x;
+        let rows = [(line, 1.0), (line, location_reveal), (line, duration_reveal), (line, if view.profile_missing { 1.0 } else { 0.0 })];
+        let mut total = 108.0 + 26.0 + state_h + 6.0 + line;
+        for (height, factor) in &rows[1..] { total += (height + 6.0) * factor; }
+        let mut y = inner.min.y + ((inner.height() - total) / 2.0).max(0.0);
+        let cx = inner.center().x;
         let power = self.place(Rect::from_center_size(pos2(cx, y + 54.0), vec2(108.0, 108.0)), "power");
         let response = widgets::power_button(ui, power, view.phase, view.power_enabled, &palette).on_hover_text(&view.power_tip);
         if response.clicked() { self.toggle_vpn(false); }
@@ -157,14 +141,13 @@ impl App {
         if view.profile_missing {
             reveal(self, ui, &mut y, 1.0, "WireGuard Profile Missing", "", theme::PROFILE_NOTICE, "profile-notice");
         }
-        bottom
     }
 
     pub(super) fn cards(&mut self, ui: &mut Ui, page: Rect, y: &mut f32, cards: &[(&'static str, &'static str, &[&'static str], &str)], selected: &str, enabled: bool, dimmed: bool) -> Option<&'static str> {
         let palette = self.palette;
         let mut chosen = None;
         // VPN and DNS providers share one row size so both lists look the same.
-        let height = 42.0;
+        let (height, gap) = (self.provider_spacing().1, 6.0);
         for (id, title, tags, tip) in cards {
             let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
@@ -182,7 +165,7 @@ impl App {
             if response.policy.is_some_and(|p| p.clicked()) {
                 if let Some(url) = privacy_policy(id) { platform::open_url(url); }
             }
-            *y += height + ROW_GAP;
+            *y += height + gap;
         }
         chosen
     }
@@ -203,7 +186,7 @@ impl App {
         self.row_label(ui, panel.min.x, *y + 16.0, name, tip);
         let rect = self.place(Rect::from_min_size(pos2(panel.max.x - 180.0, *y), vec2(180.0, 32.0)), "combo");
         let (_, chosen) = widgets::combo(ui, rect, Id::unique(("combo", name, self.selected_provider.as_str())), items, current, enabled, &self.palette, tip, unavailable);
-        *y += 32.0 + ROW_GAP;
+        *y += 32.0 + 6.0;
         chosen
     }
 
@@ -211,7 +194,7 @@ impl App {
         self.row_label(ui, panel.min.x, *y + 14.0, name, tip);
         let rect = self.place(Rect::from_min_size(pos2(panel.max.x - 48.0, *y), vec2(48.0, 28.0)), "switch");
         let clicked = widgets::switch(ui, rect, Id::unique(("switch", name)), on, enabled, &self.palette).on_hover_text(tip).clicked();
-        *y += 28.0 + ROW_GAP;
+        *y += 28.0 + 6.0;
         clicked && enabled
     }
 
@@ -229,19 +212,20 @@ impl App {
         }
     }
 
-    pub(super) fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) -> f32 {
-        let mut y = page.min.y + LIST_TOP;
+    pub(super) fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
+        let (list_top, _, settings_gap) = self.provider_spacing();
+        let mut y = page.min.y + list_top;
         let selected = self.selected_provider.clone();
         let cards: Vec<(&'static str, &'static str, &[&'static str], &str)> =
             mustela_core::providers::VPN.iter().map(|card| (card.id, card.title, card.tags, card.note)).collect();
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
             if view.providers_enabled { self.select_provider(id); }
         }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + SETTINGS_GAP), pos2(page.max.x - 12.0, page.max.y));
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         // Every provider shows the same rows in the same order: VPN region
         // (where the provider has regions), VPN protocol, Route through.
-        let Some(card) = providers::VPN.iter().find(|card| card.id == selected) else { return y - ROW_GAP };
+        let Some(card) = providers::VPN.iter().find(|card| card.id == selected) else { return };
         if !card.region_note.is_empty() {
             let (regions, current) = (self.menus(card.id).region_labels(), self.menus(card.id).region_index());
             if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, current, view.protocol_enabled && regions.len() > 1, card.region_note) {
@@ -261,21 +245,21 @@ impl App {
             "warp" => "WARP already is Cloudflare, and runs on the same WireGuard engine as Proton Stealth, so it runs only inside Proton Stealth, over MASQUE.",
             "windscribe" => "Through Warp MASQUE, Windscribe sees Cloudflare's address instead of yours.",
             "proton" => "Through Warp MASQUE, Proton sees Cloudflare's address instead of yours. For Proton Stealth, choose Stealth as the VPN protocol.",
-            _ => return y - ROW_GAP,
+            _ => return,
         };
         self.route_row(ui, panel, &mut y, view, benefit);
-        y - ROW_GAP
     }
 
-    pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) -> f32 {
-        let mut y = page.min.y + LIST_TOP;
+    pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
+        let (list_top, _, settings_gap) = self.provider_spacing();
+        let mut y = page.min.y + list_top;
         let selected = self.dns_provider.clone();
         let cards: Vec<_> = mustela_core::providers::DNS.iter().map(|card| (card.id, card.title, card.tags, card.note)).collect();
         if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.dns_editable, !view.changing && !view.dns_editable) {
             self.select_dns(id);
         }
-        if !self.custom_dns() { return y - ROW_GAP; }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + SETTINGS_GAP), pos2(page.max.x - 12.0, page.max.y));
+        if !self.custom_dns() { return; }
+        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
         let mut y = panel.min.y;
         let modes: Vec<String> = DNS_PROTOCOLS.iter().map(|(_, label)| (*label).to_owned()).collect();
         let unavailable: Vec<usize> = (0..DNS_PROTOCOLS.len()).filter(|index| !self.dns_protocol_available(*index)).collect();
@@ -298,10 +282,9 @@ impl App {
                 self.set_dns_configuration(configurations[index].0);
             }
         }
-        y - ROW_GAP
     }
 
-    pub(super) fn settings_page(&mut self, ui: &mut Ui, page: Rect, view: &View) -> f32 {
+    pub(super) fn settings_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let palette = self.palette;
         let panel = Rect::from_min_max(pos2(page.min.x, page.min.y + 12.0), page.max);
         let mut y = panel.min.y;
@@ -342,7 +325,7 @@ impl App {
             self.close_to_tray = !self.close_to_tray;
             self.settings.set_flag("closeToTray", self.close_to_tray);
         }
-        y += 8.0 - ROW_GAP;
+        y += 8.0 - 6.0;
         let label = widgets::label(ui, pos2(panel.min.x, y + 15.0), Align2::LEFT_CENTER, &format!("Mustela VPN {VERSION}"),
             theme::regular(theme::REGULAR), palette.text, 1.0);
         self.place(label, "version");
@@ -351,13 +334,11 @@ impl App {
         if widgets::button(ui, rect.min, Id::unique("updates"), &text, self.updates_enabled, &palette).clicked() && self.updates_enabled {
             self.check_updates(true);
         }
-        rect.max.y
     }
 
-    /// Draws the open prompt and returns its height, 0 without one.
-    pub(super) fn draw_modal(&mut self, ctx: &egui::Context) -> f32 {
+    pub(super) fn draw_modal(&mut self, ctx: &egui::Context) {
         let palette = self.palette;
-        let Some(modal) = self.modals.front() else { return 0.0 };
+        let Some(modal) = self.modals.front() else { return };
         let (id, progress) = (modal.id, modal.progress);
         let (title, body, action, decline) = (modal.title.clone(), modal.body.clone(), modal.action.clone(), modal.decline.clone());
         let art = modal.art.clone();
@@ -395,7 +376,6 @@ impl App {
                 if let Some(callback) = modal.answer.take() { callback(self, accepted); }
             }
         }
-        response.response.rect.height()
     }
 
     pub(super) fn draw_logs(&mut self, ctx: &egui::Context) {

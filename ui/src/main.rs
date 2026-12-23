@@ -99,7 +99,7 @@ fn main() -> std::process::ExitCode {
         let viewport = egui::ViewportBuilder::default()
             .with_title("Mustela VPN")
             .with_app_id("mustela")
-            .with_inner_size(app.borrow().window_size())
+            .with_inner_size([app::WIDTH, app::HEIGHT])
             .with_resizable(false)
             .with_maximize_button(false)
             .with_visible(app.borrow().window_wanted())
