@@ -57,8 +57,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool, ent
             }
             // A volunteer server can finish the handshake and forward nothing. No long
             // wait or retry, which took 13 to 18 s a server: the next one is ready.
-            // Through MASQUE every round trip is longer.
-            if let Err(error) = crate::egress::trace_within(if entry.is_some() { EGRESS_WAIT * 2 } else { EGRESS_WAIT }) {
+            if let Err(error) = crate::egress::trace_within(EGRESS_WAIT) {
                 crate::openvpn::stop();
                 let carried = entry.map(|entry| format!("; {}", entry.carried())).unwrap_or_default();
                 return Err(format!("forwards no traffic ({error}{carried})"));
