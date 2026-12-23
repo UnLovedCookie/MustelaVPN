@@ -170,7 +170,6 @@ pub fn window_button(ui: &Ui, window: Rect, icon: Icon, place: usize, shown: f32
     let response = press(ui, button.with_min_y(window.min.y), Id::unique(("window", place)), shown > 0.5, palette);
     let opacity = if last { 1.0 } else { shown };
     let fill = if shown > 0.5 && response.hovered() { mix(palette.surface, Color32::WHITE, 0.08) } else { palette.surface };
-    shadow(ui.painter(), face, radius, shown);
     ui.painter().rect_filled(face, radius, fill.gamma_multiply(opacity));
     paint_icon(&ui.painter().with_clip_rect(face), icon, face.center(), 20.0, palette.text.gamma_multiply(shown * shown));
     response
