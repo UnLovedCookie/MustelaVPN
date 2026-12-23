@@ -137,6 +137,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
     // Every fixed-size page fits with each provider's options and the error banner.
+    let mut spare = f32::INFINITY;
     for provider in ["auto", "riseup", "warp", "proton", "windscribe", "vpngate"] {
         for warning in [false, true] {
             h.app.select_provider(provider);
@@ -147,11 +148,13 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
                 let page = h.app.page_rect;
                 for (_, name, rect) in &h.app.placed {
                     check(page.expand(0.5).contains_rect(*rect), &format!("page {tab} overflow: {provider} {name} {rect:?} outside {page:?}"))?;
+                    if !warning { spare = spare.min(page.max.y - rect.max.y); }
                 }
             }
         }
     }
     h.app.notice = None;
+    check(spare < 1.0, &format!("the window is {spare} taller than its tallest page"))?;
 
     // Every provider shows the same rows: its regions, VPN protocol and Route through, and no fallback switches.
     for (provider, rows) in [("auto", 2), ("riseup", 3), ("warp", 2), ("proton", 3), ("windscribe", 2), ("vpngate", 3)] {

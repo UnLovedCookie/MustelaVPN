@@ -192,7 +192,8 @@ fn setup_service(restarted: bool) -> Option<std::process::ExitCode> {
 /// Stand-alone dialogs, shown in their own small window.
 mod dialog {
     use crate::theme::{self, Palette};
-    use eframe::egui::{self, vec2, Color32, Stroke, StrokeKind};
+    use crate::widgets;
+    use eframe::egui::{self, vec2};
     use std::sync::{Arc, Mutex};
 
     struct Dialog {
@@ -204,68 +205,57 @@ mod dialog {
         palette: Option<Palette>,
     }
 
-    impl eframe::App for Dialog {
-        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-            let palette = *self.palette.get_or_insert_with(|| {
-                theme::install_fonts(ui.ctx());
-                Palette::new(ui.ctx().theme() == egui::Theme::Dark)
-            });
-            if let Some(result) = self.work.as_ref().and_then(|w| w.try_recv().ok()) {
-                *self.answer.lock().unwrap() = Some(result.is_ok());
-                if let Err(message) = result { self.body = message; }
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            egui::Frame::NONE.fill(palette.window).inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
+    const WIDTH: f32 = 384.0;
+
+    impl Dialog {
+        /// Draws the dialog and returns the height it needs.
+        fn draw(&mut self, ui: &mut egui::Ui) -> f32 {
+            let palette = *self.palette.get_or_insert_with(|| Palette::new(ui.ctx().theme() == egui::Theme::Dark));
+            ui.painter().rect_filled(ui.max_rect(), 0.0, palette.window);
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 ui.label(egui::RichText::new(&self.title).font(theme::semibold(17.0)).color(palette.text));
                 ui.add(egui::Label::new(egui::RichText::new(&self.body).font(theme::regular(theme::REGULAR)).color(palette.text)).wrap());
-                if self.work.is_some() {
-                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 4.0, palette.alternate);
-                    let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
-                    let chunk = rect.width() * 0.3;
-                    let x = rect.min.x - chunk + (rect.width() + chunk) * t;
-                    let bar = egui::Rect::from_min_max(egui::pos2(x.max(rect.min.x), rect.min.y), egui::pos2((x + chunk).min(rect.max.x), rect.max.y));
-                    ui.painter().rect_filled(bar, 4.0, theme::ACCENT);
-                    ui.ctx().request_repaint();
-                    return;
+                if self.work.is_some() { return widgets::busy_bar(ui, &palette); }
+                let decline = self.action.is_some().then_some("Cancel");
+                if let Some(answer) = widgets::dialog_buttons(ui, self.action.as_deref().unwrap_or("Done"), decline, &palette) {
+                    *self.answer.lock().unwrap() = Some(answer);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let button = |ui: &mut egui::Ui, text: &str, primary: bool| {
-                        let font = theme::regular(theme::REGULAR);
-                        let width = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x) + 28.0;
-                        let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), egui::Sense::click());
-                        let (fill, ink, border) = if primary { (theme::ACCENT, theme::ACCENT_INK, theme::ACCENT) }
-                            else { (palette.alternate, palette.text, if response.hovered() { theme::ACCENT } else { palette.mid }) };
-                        ui.painter().rect(rect.shrink(0.5), 10.0, fill, Stroke::new(1.0, border), StrokeKind::Middle);
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, ink);
-                        response.clicked()
-                    };
-                    let primary = self.action.clone().unwrap_or_else(|| "Done".into());
-                    if button(ui, &primary, true) {
-                        *self.answer.lock().unwrap() = Some(true);
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if self.action.is_some() && button(ui, "Cancel", false) {
-                        *self.answer.lock().unwrap() = Some(false);
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-            });
+            }).response.rect.height().ceil()
+        }
+
+        /// The height the dialog needs, measured without a window so that it opens at the right size.
+        fn height(&mut self) -> f32 {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, 1000.0)));
+            let mut height = 0.0;
+            ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| height = self.draw(ui)).textures_delta.clear();
+            self.palette = None;
+            height
         }
     }
 
-    fn run(dialog: Dialog, title: &str) -> Option<bool> {
+    impl eframe::App for Dialog {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            if let Some(result) = self.work.as_ref().and_then(|w| w.try_recv().ok()) {
+                *self.answer.lock().unwrap() = Some(result.is_ok());
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.draw(ui);
+        }
+    }
+
+    fn run(mut dialog: Dialog, title: &str) -> Option<bool> {
         let answer = dialog.answer.clone();
-        // About 50 characters fit on a line; grow for longer messages, such as errors.
-        let lines = dialog.body.split('\n').map(|line| line.chars().count().div_ceil(50).max(1)).sum::<usize>();
-        let height = (170.0 + lines.saturating_sub(3) as f32 * 20.0).min(360.0);
         let viewport = egui::ViewportBuilder::default().with_title(title).with_app_id("mustela")
-            .with_inner_size([384.0, height]).with_resizable(false).with_maximize_button(false);
+            .with_inner_size([WIDTH, dialog.height()]).with_resizable(false).with_maximize_button(false);
         let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-        eframe::run_native(title, options, Box::new(move |_| Ok(Box::new(dialog)))).ok()?;
+        eframe::run_native(title, options, Box::new(move |cc| {
+            theme::install_fonts(&cc.egui_ctx);
+            Ok(Box::new(dialog))
+        })).ok()?;
         let result = *answer.lock().unwrap();
         result
     }

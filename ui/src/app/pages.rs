@@ -4,9 +4,10 @@
 use super::*;
 
 impl App {
-    fn provider_spacing(&self) -> (f32, f32) {
-        // Keep both settings pages within the fixed window when a notice is visible.
-        if self.notice.is_some() { (8.0, 4.0) } else { (12.0, 8.0) }
+    /// The VPN and DNS pages' space above the list, card height and space before the settings.
+    /// The window fits the tallest page exactly, so a notice makes them tighter.
+    fn provider_spacing(&self) -> (f32, f32, f32) {
+        if self.notice.is_some() { (2.0, 36.0, 4.0) } else { (12.0, 42.0, 8.0) }
     }
 
     pub(super) fn place(&mut self, rect: Rect, name: &'static str) -> Rect { self.placed.push((self.tab, name, rect)); rect }
@@ -25,7 +26,7 @@ impl App {
             ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
             self.drag_release = true;
         }
-        let content = Rect::from_min_max(full.min + vec2(18.0, 14.0), full.max - vec2(18.0, 12.0));
+        let content = Rect::from_min_max(full.min + vec2(18.0, 14.0), full.max - vec2(18.0, if self.notice.is_some() { 8.0 } else { 18.0 }));
         let view = self.view();
         self.draw_header(ui, content);
         let mut top = content.min.y + 36.0 + 8.0;
@@ -146,7 +147,7 @@ impl App {
         let palette = self.palette;
         let mut chosen = None;
         // VPN and DNS providers share one row size so both lists look the same.
-        let (height, gap) = (42.0, 6.0);
+        let (height, gap) = (self.provider_spacing().1, 6.0);
         for (id, title, tags, tip) in cards {
             let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
             let image = match *id {
@@ -212,7 +213,7 @@ impl App {
     }
 
     pub(super) fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let (list_top, settings_gap) = self.provider_spacing();
+        let (list_top, _, settings_gap) = self.provider_spacing();
         let mut y = page.min.y + list_top;
         let selected = self.selected_provider.clone();
         let cards: Vec<(&'static str, &'static str, &[&'static str], &str)> =
@@ -250,7 +251,7 @@ impl App {
     }
 
     pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let (list_top, settings_gap) = self.provider_spacing();
+        let (list_top, _, settings_gap) = self.provider_spacing();
         let mut y = page.min.y + list_top;
         let selected = self.dns_provider.clone();
         let cards: Vec<_> = mustela_core::providers::DNS.iter().map(|card| (card.id, card.title, card.tags, card.note)).collect();
@@ -361,22 +362,11 @@ impl App {
                 else if !field.has_focus() && art.is_some() && value.is_empty() { field.request_focus(); }
             }
             if progress {
-                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-                ui.painter().rect_filled(rect, 4.0, palette.alternate);
-                let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
-                let chunk = rect.width() * 0.3;
-                let x = rect.min.x - chunk + (rect.width() + chunk) * t;
-                let bar = Rect::from_min_max(pos2(x.max(rect.min.x), rect.min.y), pos2((x + chunk).min(rect.max.x), rect.max.y));
-                ui.painter().rect_filled(bar, 4.0, theme::ACCENT);
-                ui.ctx().request_repaint();
+                widgets::busy_bar(ui, &palette);
                 return;
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let primary = action.clone().unwrap_or_else(|| "Done".into());
-                if dialog_button(ui, &primary, true, &palette).clicked() { answer = Some(true); }
-                if action.is_some() && dialog_button(ui, &decline, false, &palette).clicked() { answer = Some(false); }
-            });
+            let decline = action.is_some().then_some(decline.as_str());
+            answer = widgets::dialog_buttons(ui, action.as_deref().unwrap_or("Done"), decline, &palette).or(answer);
         });
         if !progress && answer.is_none() && response.should_close() { answer = Some(false); }
         if let (Some(value), Some(modal)) = (input, self.modals.front_mut()) { modal.input = Some(value); }
@@ -443,16 +433,4 @@ pub(super) fn fade(ctx: &egui::Context, name: &str, value: &str) -> f32 {
         if previous.is_some() { widgets::restart(ctx, id, 0.45, 1.0); }
     }
     widgets::tween(ctx, id, 1.0, 0.145)
-}
-
-pub(super) fn dialog_button(ui: &mut Ui, text: &str, primary: bool, palette: &Palette) -> egui::Response {
-    let font = theme::regular(theme::REGULAR);
-    let size = vec2(widgets::text_width(ui, text, font.clone()) + 28.0, 30.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let hover = response.hovered();
-    let (fill, ink, border) = if primary { (theme::ACCENT, theme::ACCENT_INK, theme::ACCENT) }
-        else { (palette.alternate, palette.text, if hover { theme::ACCENT } else { palette.mid }) };
-    ui.painter().rect(rect.shrink(0.5), 10.0, fill, Stroke::new(1.0, border), StrokeKind::Middle);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, ink);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

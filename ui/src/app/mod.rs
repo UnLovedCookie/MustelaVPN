@@ -27,7 +27,8 @@ use pages::prepare_context;
 
 pub const VERSION: &str = mustela_core::VERSION;
 pub const WIDTH: f32 = 548.0;
-pub const HEIGHT: f32 = 550.0;
+/// Just tall enough for the tallest page, VPN with three settings rows.
+pub const HEIGHT: f32 = 492.0;
 
 const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
 /// The number of cards on the VPN page: Automatic, then the providers.
