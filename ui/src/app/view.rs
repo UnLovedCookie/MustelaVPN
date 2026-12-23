@@ -29,8 +29,10 @@ impl App {
     /// Riseup's OpenVPN transport before any fallback: Automatic starts with UDP.
     pub(super) fn protocol(&self) -> &'static str { providers::first_transport("riseup", self.protocol_setting("riseup")) }
     /// The provider's "Route through" choice, as a ROUTES index. Automatic
-    /// connects directly.
-    pub(super) fn route(&self, provider: &str) -> usize { if self.auto() { 0 } else { self.menus(provider).route } }
+    /// connects directly, except that VPN Gate goes through Warp MASQUE.
+    pub(super) fn route(&self, provider: &str) -> usize {
+        if !self.auto() { self.menus(provider).route } else if provider == "vpngate" { MASQUE } else { 0 }
+    }
     /// Automatic picks the transport and may fall back to another one, but a
     /// routed connection already gets past the network through its entry
     /// layer, so it keeps to UDP and skips the TCP-over-TCP fallback.
@@ -107,7 +109,8 @@ impl App {
             else if self.using_wireguard() { "endpoint/wireguard".to_owned() }
             else if self.provider() == "vpngate" {
                 let protocol = match self.protocol_setting("vpngate") {
-                    "auto" if !self.layer_entry().is_empty() => "udp",
+                    // Under Automatic the country may have TCP servers only.
+                    "auto" if !self.auto() && !self.layer_entry().is_empty() => "udp",
                     protocol => protocol,
                 };
                 format!("{}/{protocol}", self.region("vpngate"))

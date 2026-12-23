@@ -73,7 +73,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> 
     crate::attempt::check()?;
     let endpoints = state::endpoints(&mut ranked, region, protocol, mode, guard);
     if endpoints.is_empty() { return Err("No Riseup gateways available".into()); }
-    let session = crate::openvpn::start(&profile(&credentials, protocol, &endpoints)?, mode, guard, std::time::Duration::from_secs(35))?;
+    let session = crate::openvpn::start(&profile(&credentials, protocol, &endpoints)?, mode, guard, std::time::Duration::from_secs(30))?;
     let gateway = session.server.and_then(|ip| ranked.iter().find(|(gateway, _)| gateway.ip == ip)
         .map(|(gateway, _)| (ip, gateway.host.clone())));
     let message = gateway.as_ref().map_or_else(|| "VPN activated.".to_owned(),

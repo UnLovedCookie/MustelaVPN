@@ -300,6 +300,8 @@ impl App {
     pub(super) fn auto_retry(&mut self, action: &str, a: &str) -> bool {
         if !self.auto() || !matches!(action, "connect" | "warp_enroll" | "proton_enroll" | "windscribe_enroll") { return false; }
         let provider = if action == "connect" { a.to_owned() } else { self.provider().to_owned() };
+        // VPN Gate was the only provider there, so its own error is the one to show.
+        if provider == "vpngate" { return false; }
         let protocol = self.protocol_setting(&provider);
         let failed = if action == "connect" && protocol != "auto" { format!("{provider}:{protocol}") } else { provider };
         if failed.is_empty() || self.auto_failed.contains(&failed) || self.auto_failed.len() >= 3 { return false; }

@@ -1,9 +1,10 @@
 //! Checks where traffic leaves once a tunnel is up, as the desktop service
 //! does with curl through the tunnel interface.
 //!
-//! The probe socket is deliberately not protected, so Android routes it
-//! through the new tunnel like any app's traffic. It connects to a fixed
-//! Cloudflare address, so no DNS lookup is involved.
+//! The probe's sockets are bound to the tunnel's network. Android routes the app
+//! into a new tunnel only a moment after it comes up, so an unbound probe left
+//! over the phone's own connection, showed Cloudflare its address and hung.
+//! It connects to a fixed Cloudflare address, so no DNS lookup is involved.
 use bytes::Bytes;
 use http::{header, Request};
 use http_body_util::Full;
@@ -17,12 +18,18 @@ const ADDRESSES: [Ipv4Addr; 2] = crate::wireguard_profile::TRACE_ADDRESSES;
 pub(crate) fn trace() -> Result<String, String> { trace_within(Duration::from_secs(8)) }
 
 /// `trace` with its own time limit, for a caller that has other servers to try.
+/// Waiting for Android to route the tunnel comes before it and does not count.
 pub(crate) fn trace_within(limit: Duration) -> Result<String, String> {
+    let sockets = ADDRESSES.into_iter().map(|address| {
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        crate::sys::bind_device(socket2::SockRef::from(&socket), crate::sys::TUNNEL_DEVICE, false)?;
+        Ok((address, socket))
+    }).collect::<std::io::Result<Vec<_>>>().map_err(|error| error.to_string())?;
     crate::control_http::wait(limit, async {
         let mut last = String::from("No route through the tunnel.");
-        for address in ADDRESSES {
+        for (address, socket) in sockets {
             let stream = match tokio::time::timeout(Duration::from_secs(3),
-                tokio::net::TcpStream::connect(SocketAddr::from((address, 443)))).await {
+                socket.connect(SocketAddr::from((address, 443)))).await {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(error)) => { last = error.to_string(); continue; }
                 Err(_) => { last = "Connection through the tunnel timed out.".into(); continue; }

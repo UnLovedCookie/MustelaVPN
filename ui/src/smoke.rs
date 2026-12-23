@@ -189,7 +189,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     for (chosen, options) in [
         (pick("proton", "auto", "auto"), "endpoint/wireguard/"), (pick("proton", "de", "stealth"), "endpoint/stealth/"),
         (pick("warp", "auto", "masque"), "endpoint/masque/"), (pick("riseup", "loc-6d6f6e", "tcp"), "loc-6d6f6e/tcp/"),
-        (pick("vpngate", "jp", "auto"), "jp/auto/"), (pick("riseup", "auto", "auto"), "auto/udp/"),
+        (pick("vpngate", "vn", "auto"), "masque>vn/auto/"), (pick("riseup", "auto", "auto"), "auto/udp/"),
     ] {
         h.app.apply_pick(chosen.clone());
         let got = h.app.connection_options();

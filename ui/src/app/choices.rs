@@ -211,6 +211,10 @@ impl App {
             if flag(&reply, "ok") {
                 menus.listed = reply.get("regions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
                     .map(|region| (text(region, "name"), text(region, "id"))).collect();
+                // VPN Gate's countries come and go. Dropping the chosen one would quietly connect anywhere.
+                if provider == AUTO && saved != "auto" && !menus.listed.iter().any(|region| region.1 == saved) {
+                    menus.listed.push((mustela_core::country_name(&saved), saved.clone()));
+                }
                 menus.region_index = menus.listed.iter().position(|region| region.1 == saved).map_or(0, |index| index + 1);
             } else {
                 warn(&format!("{title} regions: {}", text(&reply, "message")));

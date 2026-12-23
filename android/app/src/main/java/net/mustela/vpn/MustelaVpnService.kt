@@ -467,10 +467,7 @@ class MustelaVpnService : VpnService() {
             if (retryPending != null) {
                 cancelRetry()
                 background { connect() }
-            } else if (returning) background {
-                // The tunnel was kept, so its notification comes back.
-                if (settings.wanted && JSONObject(Native.status()).optString("state") in setOf("connected", "reconnecting")) showConnected()
-            }
+            } else if (returning) background { showReturned() }
             }
         }
         networkSettled = settled
@@ -528,6 +525,15 @@ class MustelaVpnService : VpnService() {
             .setAutoCancel(true)
             .build()
         getSystemService(NotificationManager::class.java).notify(FAILURE, notification)
+    }
+
+    /** Runs on [worker]. The tunnel was kept, so its notification comes back once it is connected again. */
+    private fun showReturned() {
+        if (!settings.wanted || offline) return
+        when (JSONObject(Native.status()).optString("state")) {
+            "connected" -> showConnected()
+            "reconnecting" -> main.postDelayed({ background { showReturned() } }, 1_000)
+        }
     }
 
     private fun showConnected() {
