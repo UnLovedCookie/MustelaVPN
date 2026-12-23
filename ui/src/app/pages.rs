@@ -31,7 +31,8 @@ impl App {
         if map < 1.0 { self.draw_pages(ui, screen(0.0), &view); }
         if map > 0.0 { self.map_screen(ui, screen(1.0), &view); }
         let minimize = !(self.close_to_tray && self.tray.is_some());
-        title_bar::buttons(ui, window, self.tab == 0 && !self.map_open, minimize, &palette);
+        let tab = self.dragged_to().map_or(self.tab, |to| to.round() as usize);
+        title_bar::buttons(ui, window, tab == 0 && !self.map_open, minimize, &palette);
         if !self.modals.is_empty() { title_bar::background(ui, Color32::from_black_alpha(120)); }
         self.draw_modal(ui.ctx());
         self.draw_logs(ui.ctx());
@@ -40,7 +41,7 @@ impl App {
     fn draw_pages(&mut self, ui: &mut Ui, window: Rect, view: &View) {
         let bar = Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE));
         let pages = window.with_max_y(bar.min.y - GAP);
-        let position = self.page_position(ui);
+        let position = self.page_position(ui, bar);
         let dim = widgets::tween(ui.ctx(), Id::unique("settings-dim"), if view.changing { 0.55 } else { 1.0 }, 0.155);
         for tab in 0..TABS.len() {
             let offset = (tab as f32 - position) * window.width();
@@ -62,7 +63,7 @@ impl App {
                 }
             });
         }
-        if let Some(tab) = widgets::tab_bar(ui, bar, &TABS, self.tab, position, &self.palette) { self.set_tab(tab); }
+        if let Some(tab) = widgets::tab_bar(ui, bar, &TABS, self.tab, position, self.dragged_to().is_some(), &self.palette) { self.set_tab(tab); }
         if self.menu.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.menu = None; }
     }
 
@@ -415,7 +416,7 @@ pub(super) fn fade(ctx: &egui::Context, name: &str, value: &str) -> f32 {
     let previous = ctx.data(|d| d.get_temp::<String>(id.with("text")));
     if previous.as_deref() != Some(value) {
         ctx.data_mut(|d| d.insert_temp(id.with("text"), value.to_owned()));
-        if previous.is_some() { widgets::restart(ctx, id, 0.45, 1.0); }
+        if previous.is_some() { widgets::restart(ctx, id, 0.45, 1.0, 0.145); }
     }
     widgets::tween(ctx, id, 1.0, 0.145)
 }

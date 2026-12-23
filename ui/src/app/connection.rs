@@ -344,6 +344,8 @@ impl App {
         if down { self.reconnect_at = None; }
         let provider = if down && !self.active_provider.is_empty() { self.active_provider.clone() } else { self.provider().to_owned() };
         let options = if down { String::new() } else { self.connection_options() };
+        // For `connected_place`, also in a window opened later.
+        if !down { self.settings.set("connectedRegion", format!("{provider} {}", self.region(&provider))); }
         self.run(if down { "disconnect" } else { "connect" }, &provider, &options);
     }
 

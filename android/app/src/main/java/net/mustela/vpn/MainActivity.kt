@@ -202,7 +202,7 @@ class MainActivity : Activity() {
 
     private fun build(map: JSONObject): View {
         val titles = listOf(R.string.tab_home, R.string.tab_vpn, R.string.tab_dns, R.string.tab_settings).map(::getString)
-        tabs = TabBar(this, theme, titles) { pager.turn(it) }
+        tabs = TabBar(this, theme, titles, chosen = { pager.turn(it) }, dragged = { pager.hold(it) }, dropped = { pager.release() })
         pager = Pager(this, moved = { tabs.position = it }, turned = { tab = it; tabs.select(it) })
         listOf(homePage(), vpnPage(), dnsPage(), settingsPage()).forEach { pager.addView(scroll(it)) }
         buildNotice()

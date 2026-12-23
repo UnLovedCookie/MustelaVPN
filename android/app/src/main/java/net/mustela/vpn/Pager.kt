@@ -8,6 +8,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /** Pages side by side. A swipe drags them, and [moved] reports where they are: 1.5 is halfway from the second to the third. */
 @SuppressLint("ViewConstructor")
@@ -15,6 +16,8 @@ class Pager(context: Context, private val moved: (Float) -> Unit, private val tu
     companion object {
         /** How long pages take to settle, in milliseconds. */
         const val SETTLE = 320L
+        /** How long they take to catch up with a finger on the tabs. */
+        const val CATCH_UP = 120L
     }
 
     private var page = 0
@@ -27,6 +30,21 @@ class Pager(context: Context, private val moved: (Float) -> Unit, private val tu
     /** Where the pages and the finger were when the drag began. */
     private var heldPosition = 0f
     private var heldX = 0f
+
+    /** Where a finger on the tabs holds the pages, and how far they still are from it. */
+    private var held: Float? = null
+    private val behind = Tween(0f, CATCH_UP) { behind -> held?.let { position.snap(it + behind) } }
+
+    /** Keeps the pages at [to] while a finger drags the tabs. */
+    fun hold(to: Float) {
+        val gap = position.value - to
+        val began = held == null
+        held = to
+        if (began) { behind.snap(gap); behind.to(0f) } else position.snap(to + behind.value)
+    }
+
+    /** Lets go of the pages, which settle on the nearest one. */
+    fun release() { held?.let { held = null; turn(it.roundToInt()) } }
 
     fun turn(to: Int, animate: Boolean = true) {
         page = to

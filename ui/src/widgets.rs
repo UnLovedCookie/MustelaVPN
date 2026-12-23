@@ -14,9 +14,11 @@ pub const INSET: f32 = 4.0;
 pub static ANIMATE: AtomicBool = AtomicBool::new(true);
 
 pub fn cubic_out(t: f32) -> f32 { 1.0 - (1.0 - t).powi(3) }
+/// Like `cubic_out`, but goes a twentieth too far before it settles.
+pub fn back_out(t: f32) -> f32 { 1.0 + 2.2 * (t - 1.0).powi(3) + 1.2 * (t - 1.0).powi(2) }
 
 #[derive(Clone, Copy)]
-struct Tween { from: f32, to: f32, start: f64 }
+struct Tween { from: f32, to: f32, start: f64, seconds: f32 }
 
 /// Eases toward `target` over `seconds` with OutCubic, restarting from the
 /// current value whenever the target changes.
@@ -24,38 +26,38 @@ pub fn tween(ctx: &egui::Context, id: Id, target: f32, seconds: f32) -> f32 {
     let now = ctx.input(|i| i.time);
     let state = ctx.data(|d| d.get_temp::<Tween>(id));
     let value_at = |t: Tween| {
-        let progress = ((now - t.start) as f32 / seconds).clamp(0.0, 1.0);
+        let progress = ((now - t.start) as f32 / t.seconds).clamp(0.0, 1.0);
         t.from + (t.to - t.from) * cubic_out(progress)
     };
     let Some(mut state) = state else {
-        ctx.data_mut(|d| d.insert_temp(id, Tween { from: target, to: target, start: now }));
+        ctx.data_mut(|d| d.insert_temp(id, Tween { from: target, to: target, start: now, seconds }));
         return target;
     };
     if !ANIMATE.load(Ordering::Relaxed) {
-        state = Tween { from: target, to: target, start: now };
+        state = Tween { from: target, to: target, start: now, seconds };
         ctx.data_mut(|d| d.insert_temp(id, state));
         return target;
     }
     if state.to != target {
-        state = Tween { from: value_at(state), to: target, start: now };
+        state = Tween { from: value_at(state), to: target, start: now, seconds };
         ctx.data_mut(|d| d.insert_temp(id, state));
     }
     let value = value_at(state);
-    if (now - state.start) < seconds as f64 { ctx.request_repaint(); }
+    if (now - state.start) < state.seconds as f64 { ctx.request_repaint(); }
     value
 }
 
 /// Restarts an animation from `from` toward `to`.
-pub fn restart(ctx: &egui::Context, id: Id, from: f32, to: f32) {
+pub fn restart(ctx: &egui::Context, id: Id, from: f32, to: f32, seconds: f32) {
     let now = ctx.input(|i| i.time);
     let from = if ANIMATE.load(Ordering::Relaxed) { from } else { to };
-    ctx.data_mut(|d| d.insert_temp(id, Tween { from, to, start: now }));
+    ctx.data_mut(|d| d.insert_temp(id, Tween { from, to, start: now, seconds }));
     ctx.request_repaint();
 }
 
 /// Ends an animation at `value`, so that the next `tween` starts from there.
 pub fn restart_at(ctx: &egui::Context, id: Id, value: f32) {
-    ctx.data_mut(|d| d.insert_temp(id, Tween { from: value, to: value, start: 0.0 }));
+    ctx.data_mut(|d| d.insert_temp(id, Tween { from: value, to: value, start: 0.0, seconds: 0.0 }));
 }
 
 pub fn text_width(ui: &Ui, text: &str, font: FontId) -> f32 {
@@ -117,13 +119,14 @@ pub fn shadow(painter: &egui::Painter, rect: Rect, radius: f32, opacity: f32) {
 
 /// The bottom bar. The accent box sits at `position` (1.5 is halfway between the second and third tab) on
 /// its way to `current`, and each title changes color where the box covers it. Returns the clicked tab.
-pub fn tab_bar(ui: &Ui, rect: Rect, tabs: &[&str], current: usize, position: f32, palette: &Palette) -> Option<usize> {
+pub fn tab_bar(ui: &Ui, rect: Rect, tabs: &[&str], current: usize, position: f32, dragged: bool, palette: &Palette) -> Option<usize> {
+    ui.interact(rect, Id::unique("tab-bar"), Sense::click());
     let painter = ui.painter();
     painter.rect_filled(rect, OUTER, palette.surface);
     let inner = rect.shrink(INSET);
     let size = vec2(inner.width() / tabs.len() as f32, inner.height());
     let tab = |at: f32| Rect::from_min_size(inner.min + vec2(size.x * at, 0.0), size);
-    let clicked = choices(ui, Id::unique("tabs"), tabs.len(), current, true, tab, palette);
+    let clicked = choices(ui, Id::unique("tabs"), tabs.len(), current, !dragged, tab, palette);
     let font = theme::semibold(13.0);
     let titles = |painter: &egui::Painter, color: Color32| for (index, title) in tabs.iter().enumerate() {
         painter.text(tab(index as f32).center(), Align2::CENTER_CENTER, title, font.clone(), color);

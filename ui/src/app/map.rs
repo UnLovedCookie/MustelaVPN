@@ -6,6 +6,43 @@ use mustela_core::map;
 const LIST: f32 = 180.0;
 const SPOT: f32 = 0.27;
 
+/// The region list pulled past an end, which it springs back from.
+#[derive(Default)]
+pub(super) struct Stretch {
+    /// How far it was scrolled past the end: positive at the top, negative at the bottom.
+    pulled: f32,
+    pulled_at: f64,
+    /// The room left to scroll above and below.
+    above: f32,
+    below: f32,
+}
+
+impl Stretch {
+    /// The most the list moves, in points: it resists more the further it is pulled.
+    const MOST: f32 = 110.0;
+    /// Seconds without scrolling before it springs back, and how long that takes.
+    const PAUSE: f32 = 0.12;
+    const SPRING: f32 = 0.5;
+
+    /// Takes the scrolling past an end of `list`, and returns how far to move the rows.
+    fn follow(&mut self, ui: &Ui, list: Rect) -> f32 {
+        let (now, scroll) = ui.input(|i| (i.time, i.smooth_scroll_delta.y));
+        let sprung = (((now - self.pulled_at) as f32 - Self::PAUSE) / Self::SPRING).clamp(0.0, 1.0);
+        let mut shift = Self::MOST * self.pulled / (self.pulled.abs() + 200.0) * (1.0 - widgets::back_out(sprung));
+        let past = if scroll > 0.0 { self.above < 0.5 } else { self.below < 0.5 };
+        if scroll != 0.0 && (past || shift.abs() > 0.5) && ui.rect_contains_pointer(list) {
+            // Pulls on from where it is now, also halfway through springing back.
+            let before = 200.0 * shift / (Self::MOST - shift.abs());
+            self.pulled = if before * (before + scroll) < 0.0 { 0.0 } else { before + scroll };
+            self.pulled_at = now;
+            shift = Self::MOST * self.pulled / (self.pulled.abs() + 200.0);
+            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+        }
+        if shift != 0.0 { ui.ctx().request_repaint(); }
+        shift
+    }
+}
+
 impl App {
     pub(super) fn open_map(&mut self) {
         self.menu = None;
@@ -43,11 +80,12 @@ impl App {
         let glide = widgets::tween(ui.ctx(), Id::unique("region-glide"), current as f32, 0.32);
         let opened = ui.data_mut(|d| d.remove_temp::<bool>(Id::unique("region-scroll"))).is_some();
         let mut picked = None;
+        let shift = self.stretch.follow(ui, list);
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
-            egui::ScrollArea::vertical().id_salt(("regions", &provider)).auto_shrink(false)
+            let scrolled = egui::ScrollArea::vertical().id_salt(("regions", &provider)).auto_shrink(false)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
                 let (area, _) = ui.allocate_exact_size(vec2(LIST, height * names.len() as f32 + 32.0), Sense::hover());
-                let row = |at: f32| Rect::from_min_size(area.min + vec2(0.0, 16.0 + height * at), vec2(LIST, height));
+                let row = |at: f32| Rect::from_min_size(area.min + vec2(0.0, 16.0 + shift + height * at), vec2(LIST, height));
                 ui.painter().rect_filled(row(glide), widgets::INNER, palette.pick());
                 if opened { ui.scroll_to_rect(row(current as f32), Some(egui::Align::Center)); }
                 let enabled = view.protocol_enabled;
@@ -61,6 +99,8 @@ impl App {
                     if ui.clip_rect().contains_rect(rect) { self.place(rect, "region"); }
                 }
             });
+            self.stretch.above = scrolled.state.clamped_offset().y;
+            self.stretch.below = scrolled.content_size.y - scrolled.inner_rect.height() - scrolled.state.clamped_offset().y;
         });
         if let Some(index) = picked { self.set_region(index); }
     }

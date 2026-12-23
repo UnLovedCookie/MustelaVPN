@@ -13,7 +13,9 @@ import android.graphics.drawable.Drawable
 import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
@@ -21,6 +23,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
+import kotlin.math.abs
 
 /*
  * The desktop app's controls (ui/src/widgets.rs) at touch size. They read
@@ -264,9 +267,15 @@ class Button(context: Context, private val theme: Theme, text: CharSequence, mai
     override fun getAccessibilityClassName(): CharSequence = android.widget.Button::class.java.name
 }
 
-/** The tabs at the bottom. The box under the current one follows the pages, and the titles change color where it is. */
+/**
+ * The tabs at the bottom. The box under the current one follows the pages, and the titles change color where it is.
+ * A finger can also drag the box: [dragged] reports where to, until [dropped].
+ */
 @SuppressLint("ViewConstructor")
-class TabBar(context: Context, private val theme: Theme, private val titles: List<String>, chosen: (Int) -> Unit) : LinearLayout(context) {
+class TabBar(
+    context: Context, private val theme: Theme, private val titles: List<String>,
+    chosen: (Int) -> Unit, private val dragged: (Float) -> Unit, private val dropped: () -> Unit,
+) : LinearLayout(context) {
     /** 1.5 is halfway from the second tab to the third. */
     var position = 0f
         set(value) { field = value; invalidate() }
@@ -276,6 +285,9 @@ class TabBar(context: Context, private val theme: Theme, private val titles: Lis
         textSize = android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP, 14f, resources.displayMetrics)
     }
     private val box = Path()
+    private val slop = ViewConfiguration.get(context).scaledTouchSlop
+    private var downX = 0f
+    private var dragging = false
 
     init {
         onCard(theme)
@@ -287,6 +299,23 @@ class TabBar(context: Context, private val theme: Theme, private val titles: Lis
                 contentDescription = context.getString(R.string.tab_position, title, index + 1, titles.size)
                 setOnClickListener { chosen(index) }
             }, LayoutParams(0, MATCH_PARENT, 1f))
+        }
+    }
+
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean { follow(event); return dragging }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(event: MotionEvent): Boolean { follow(event); return true }
+
+    private fun follow(event: MotionEvent) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { downX = event.x; dragging = false }
+            MotionEvent.ACTION_MOVE -> {
+                if (abs(event.x - downX) > slop) dragging = true
+                val tab = getChildAt(0)
+                if (dragging) dragged(((event.x - tab.left) / tab.width - 0.5f).coerceIn(0f, childCount - 1f))
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (dragging) { dragging = false; dropped() }
         }
     }
 

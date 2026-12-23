@@ -237,7 +237,9 @@ impl App {
                 .map(|region| Region::new(text(region, "name"), text(region, "id"), &text(region, "country"))).collect();
             // VPN Gate's countries come and go. Dropping the chosen one would quietly connect anywhere.
             if provider == AUTO && saved != "auto" && !menus.listed.iter().any(|region| region.id == saved) {
-                menus.listed.push(Region::new(mustela_core::country_name(&saved), saved.clone(), ""));
+                let name = mustela_core::country_name(&saved);
+                let at = menus.listed.partition_point(|region| region.name < name);
+                menus.listed.insert(at, Region::new(name, saved.clone(), ""));
             }
             menus.region_index = menus.listed.iter().position(|region| region.id == saved).map_or(0, |index| index + 1);
         } else {

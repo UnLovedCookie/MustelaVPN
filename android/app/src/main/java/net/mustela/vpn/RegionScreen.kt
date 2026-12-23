@@ -13,7 +13,6 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import org.json.JSONObject
 
 /** The Region screen (ui/src/app/map.rs on the desktop): a dotted map over the whole screen, with the regions down its right side. */
@@ -22,7 +21,7 @@ class RegionScreen(context: Context, private val theme: Theme, map: JSONObject, 
                    private val chosen: (Int) -> Unit) : FrameLayout(context) {
     private val map = MapView(context, theme, map)
     private val list = ChoiceList(context, theme)
-    private val scroll = ScrollView(context).apply { isVerticalScrollBarEnabled = false; clipToPadding = false; addView(list) }
+    private val scroll = BounceScroll(context, list)
     private val back = FrameLayout(context).apply {
         background = Fill(dp(INNER)) { pressed -> if (pressed) theme.menu else theme.surface }
         contentDescription = context.getString(R.string.back)

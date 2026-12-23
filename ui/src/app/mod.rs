@@ -165,6 +165,8 @@ pub struct App {
     /// The Region screen covers the window.
     pub(crate) map_open: bool,
     swipe: pager::Swipe,
+    tab_drag: Option<pager::TabDrag>,
+    stretch: map::Stretch,
     pub(crate) selected_provider: String,
     pub(crate) vpn_state: String,
     pub(crate) latest: Object,
@@ -335,6 +337,8 @@ impl App {
             menu: None,
             map_open: false,
             swipe: Default::default(),
+            tab_drag: None,
+            stretch: Default::default(),
             selected_provider: settings.text("provider", AUTO),
             vpn_state: "unknown".into(),
             latest: Object::new(),
