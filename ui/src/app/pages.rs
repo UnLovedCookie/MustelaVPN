@@ -119,7 +119,7 @@ impl App {
 
         ui.painter().rect_filled(region, OUTER, palette.surface);
         let name = self.menus(&self.selected_provider).region_name(&self.settings, &self.selected_provider);
-        if self.option(ui, region, "Region", &name, Some(Icon::Right), self.has_regions(), "", 15.0) { self.open_map(); }
+        if self.option(ui, region, Some(Icon::Pin), "Region", &name, Icon::Right, self.has_regions(), "", 15.0) { self.open_map(); }
     }
 
     /// The ferret in its circle. It changes color with the connection, and is the connect button too.
@@ -195,18 +195,20 @@ impl App {
         Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, OPTION))
     }
 
-    /// A row with a name on the left and the current choice on the right. True when clicked.
-    fn option(&mut self, ui: &Ui, rect: Rect, name: &'static str, value: &str, icon: Option<Icon>, enabled: bool, tip: &str, size: f32) -> bool {
+    /// A row with a name on the left, after an `icon` if it has one, and the current choice on the right. True when clicked.
+    fn option(&mut self, ui: &Ui, rect: Rect, icon: Option<Icon>, name: &'static str, value: &str, arrow: Icon, enabled: bool, tip: &str, size: f32) -> bool {
         let palette = self.palette;
         let response = widgets::row(ui, rect, ui.scope_id().with(("option", name)), enabled, &palette);
         let response = if tip.is_empty() { response } else { response.on_hover_text(tip) };
-        let left = rect.left_center() + vec2(if rect.height() > OPTION { 16.0 } else { 12.0 }, 0.0);
-        let name = widgets::label(ui, left, Align2::LEFT_CENTER, name, theme::regular(size), palette.muted, 1.0);
-        let mut right = pos2(rect.max.x - (left.x - rect.min.x), rect.center().y);
+        let padding = vec2(if rect.height() > OPTION { 16.0 } else { 12.0 }, 0.0);
+        let (mut left, mut right) = (rect.left_center() + padding, rect.right_center() - padding);
         if let Some(icon) = icon {
-            theme::paint_icon(ui.painter(), icon, right - vec2(ARROW / 2.0, 0.0), ARROW, palette.muted);
-            right.x -= ARROW + 8.0;
+            theme::paint_icon(ui.painter(), icon, left + vec2(10.0, 0.0), 20.0, palette.muted);
+            left.x += 30.0;
         }
+        let name = widgets::label(ui, left, Align2::LEFT_CENTER, name, theme::regular(size), palette.muted, 1.0);
+        theme::paint_icon(ui.painter(), arrow, right - vec2(ARROW / 2.0, 0.0), ARROW, palette.muted);
+        right.x -= ARROW + 8.0;
         widgets::short_label(ui, right, Align2::RIGHT_CENTER, value, theme::semibold(size), if enabled { palette.text } else { palette.muted }, right.x - name.max.x - 12.0);
         response.clicked()
     }
@@ -217,7 +219,7 @@ impl App {
         *row = row.translate(vec2(0.0, OPTION));
         let value = items.get(current).cloned().unwrap_or_default();
         let open = self.menu == Some(name) && enabled;
-        let clicked = self.option(ui, rect, name, &value, Some(Icon::Down), enabled, if open { "" } else { tip }, theme::REGULAR);
+        let clicked = self.option(ui, rect, None, name, &value, Icon::Down, enabled, if open { "" } else { tip }, theme::REGULAR);
         if clicked { self.menu = if open { None } else { Some(name) }; }
         if self.menu == Some(name) && !enabled { self.menu = None; }
         let id = ui.scope_id().with(("menu", name));
@@ -258,7 +260,7 @@ impl App {
             let rect = self.place(row, "option");
             row = row.translate(vec2(0.0, OPTION));
             let name = self.menus(card.id).region_name(&self.settings, card.id);
-            if self.option(ui, rect, "Region", &name, Some(Icon::Right), true, card.region_note, theme::REGULAR) { self.open_map(); }
+            if self.option(ui, rect, None, "Region", &name, Icon::Right, true, card.region_note, theme::REGULAR) { self.open_map(); }
         }
         if has[1] {
             let labels: Vec<String> = card.protocols.iter().map(|protocol| protocol.1.to_owned()).collect();

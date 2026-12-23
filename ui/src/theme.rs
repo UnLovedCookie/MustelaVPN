@@ -151,7 +151,7 @@ impl Images {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Icon { Bolt, Shield, Check, Right, Down, Back, Minimize, Close }
+pub enum Icon { Bolt, Shield, Pin, Check, Right, Down, Back, Minimize, Close }
 
 /// Draws a line icon, designed on a 24 by 24 grid, in a square of `size` around `center`.
 pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
@@ -159,6 +159,11 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
         Icon::Bolt => &[&[(13.0, 3.0), (5.0, 13.5), (11.0, 13.5), (10.0, 21.0), (18.0, 10.5), (12.0, 10.5), (13.0, 3.0)]],
         Icon::Shield => &[&[(12.0, 3.0), (19.5, 6.0), (19.5, 11.5), (18.9, 14.7), (17.4, 17.4), (15.0, 19.5), (12.0, 21.0),
             (9.0, 19.5), (6.6, 17.4), (5.1, 14.7), (4.5, 11.5), (4.5, 6.0), (12.0, 3.0)]],
+        Icon::Pin => &[&[(12.0, 21.0), (9.2, 18.1), (7.0, 15.3), (5.5, 12.6), (5.0, 10.0), (5.3, 7.8), (6.3, 5.9), (7.9, 4.3),
+            (9.8, 3.3), (12.0, 3.0), (14.2, 3.3), (16.1, 4.3), (17.7, 5.9), (18.7, 7.8), (19.0, 10.0), (18.5, 12.6),
+            (17.0, 15.3), (14.8, 18.1), (12.0, 21.0)],
+            &[(14.5, 10.0), (14.0, 11.5), (12.8, 12.4), (11.2, 12.4), (10.0, 11.5), (9.5, 10.0), (10.0, 8.5), (11.2, 7.6),
+            (12.8, 7.6), (14.0, 8.5), (14.5, 10.0)]],
         Icon::Check => &[&[(5.0, 12.5), (9.5, 17.0), (19.0, 7.5)]],
         Icon::Right => &[&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]],
         Icon::Down => &[&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]],

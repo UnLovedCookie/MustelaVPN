@@ -274,7 +274,9 @@ class MainActivity : Activity() {
             listOf(stateText, lineText, clock).forEach { it.gravity = Gravity.CENTER; addView(it) }
         }
         connect = Button(this, theme, "", main = true).apply { setOnClickListener { onPower() } }
-        homeRegion = regionRow(48f)
+        homeRegion = regionRow(48f).apply {
+            addView(IconView(context, Icon.PIN, 20f) { theme.muted }, 0, LinearLayout.LayoutParams(px(20f), px(20f)).apply { marginEnd = px(10f) })
+        }
         return page().apply {
             addView(middle, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             stack(connect)
