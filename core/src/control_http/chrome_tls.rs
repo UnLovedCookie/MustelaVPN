@@ -1,6 +1,7 @@
 //! TLS clients whose handshakes look like a known app's, on AWS-LC's libssl:
 //! Chrome's for Proton Stealth, curl with OpenSSL's for Windscribe's API, and
-//! Android's for the APIs of Proton, WARP and Riseup.
+//! Android's for the APIs of Proton, WARP and Riseup. Tor bridges use Chrome's
+//! as it opens a WebSocket, with the certificate checked.
 //!
 //! Handshake fingerprints (JA3, JA4) tell a Rust TLS library apart from a
 //! browser at a glance, even when the server name and port look like ordinary
@@ -164,6 +165,8 @@ const BACKLOG: usize = 64 * 1024;
 pub(crate) enum Profile {
     /// Chrome's, unverified (Proton Stealth).
     Chrome,
+    /// Chrome's for a WebSocket, which only offers HTTP/1.1, verified (Tor bridges).
+    WebSocket,
     /// curl with OpenSSL's, as Windscribe's apps send it, verified.
     Curl,
     /// An Android app's (OkHttp on the system's BoringSSL), verified.
@@ -172,8 +175,9 @@ pub(crate) enum Profile {
 
 impl Profile {
     fn label(self) -> &'static str {
-        match self { Profile::Chrome => "Stealth TLS", Profile::Curl | Profile::Android => "TLS" }
+        match self { Profile::Chrome => "Stealth TLS", _ => "TLS" }
     }
+    fn is_chrome(self) -> bool { matches!(self, Profile::Chrome | Profile::WebSocket) }
 }
 
 fn failed(profile: Profile, what: &str) -> io::Error { io::Error::other(format!("{}: {what}", profile.label())) }
@@ -187,9 +191,10 @@ unsafe impl Sync for Context_ {}
 fn context(profile: Profile) -> io::Result<*mut ffi::SSL_CTX> {
     type Made = std::sync::OnceLock<Result<Context_, String>>;
     static CHROME: Made = Made::new();
+    static WEBSOCKET: Made = Made::new();
     static CURL: Made = Made::new();
     static ANDROID: Made = Made::new();
-    let made = match profile { Profile::Chrome => &CHROME, Profile::Curl => &CURL, Profile::Android => &ANDROID }
+    let made = match profile { Profile::Chrome => &CHROME, Profile::WebSocket => &WEBSOCKET, Profile::Curl => &CURL, Profile::Android => &ANDROID }
         .get_or_init(|| unsafe { make_context(profile) });
     made.as_ref().map(|context| context.0).map_err(|error| failed(profile, error))
 }
@@ -199,10 +204,11 @@ unsafe fn make_context(profile: Profile) -> Result<Context_, String> {
     if context.is_null() { return Err("could not create the context".into()); }
     let text = |value: &str| CString::new(value).expect("constant has no NUL");
     let (ciphers, sigalgs, groups) = match profile {
-        Profile::Chrome => (CIPHERS, SIGALGS, GROUPS),
+        Profile::Chrome | Profile::WebSocket => (CIPHERS, SIGALGS, GROUPS),
         Profile::Curl => (CURL_CIPHERS, CURL_SIGALGS, CURL_GROUPS),
         Profile::Android => (ANDROID_CIPHERS, ANDROID_SIGALGS, ANDROID_GROUPS),
     };
+    let alpn = if profile == Profile::WebSocket { &ALPN[3..] } else { ALPN };
     let checks = [
         ("TLS versions", ssl::SSL_CTX_set_min_proto_version(context, ssl::TLS1_2_VERSION as u16) == 1
             && ssl::SSL_CTX_set_max_proto_version(context, ssl::TLS1_3_VERSION as u16) == 1),
@@ -211,8 +217,8 @@ unsafe fn make_context(profile: Profile) -> Result<Context_, String> {
         ("signature algorithms", ssl::SSL_CTX_set1_sigalgs_list(context, text(sigalgs).as_ptr()) == 1),
         ("groups", ssl::SSL_CTX_set1_curves_list(context, text(groups).as_ptr()) == 1),
         // Unlike OpenSSL, ALPN setters return 0 on success.
-        ("ALPN", ssl::SSL_CTX_set_alpn_protos(context, ALPN.as_ptr(), ALPN.len()) == 0),
-        ("certificate compression", profile != Profile::Chrome
+        ("ALPN", ssl::SSL_CTX_set_alpn_protos(context, alpn.as_ptr(), alpn.len()) == 0),
+        ("certificate compression", !profile.is_chrome()
             || ssl::SSL_CTX_add_cert_compression_alg(context, BROTLI, None, Some(brotli)) == 1),
     ];
     if let Some((what, _)) = checks.iter().find(|(_, ok)| !ok) {
@@ -220,9 +226,11 @@ unsafe fn make_context(profile: Profile) -> Result<Context_, String> {
         return Err(format!("could not set the {what}"));
     }
     if profile != Profile::Curl { ssl::SSL_CTX_enable_ocsp_stapling(context); }
-    if profile == Profile::Chrome {
+    if profile.is_chrome() {
         ssl::SSL_CTX_set_grease_enabled(context, 1);
         ssl::SSL_CTX_enable_signed_cert_timestamps(context);
+    }
+    if profile == Profile::Chrome {
         ssl::SSL_CTX_set_verify(context, ssl::SSL_VERIFY_NONE as c_int, None);
     } else {
         ssl::SSL_CTX_set_custom_verify(context, ssl::SSL_VERIFY_PEER as c_int, Some(verify));
@@ -311,6 +319,8 @@ pub(crate) struct AppTls<S> {
 // SAFETY: the SSL and BIOs are owned by this value alone and only touched
 // through `&mut self`, so moving it to another thread is sound.
 unsafe impl<S: Send> Send for AppTls<S> {}
+// SAFETY: through `&self` the SSL and BIOs are only read.
+unsafe impl<S: Sync> Sync for AppTls<S> {}
 
 impl<S> Drop for AppTls<S> {
     fn drop(&mut self) {
@@ -329,8 +339,8 @@ pub(crate) async fn connect(tcp: TcpStream, server_name: &str) -> io::Result<Chr
     handshake(AppTls::new(tcp, server_name, Profile::Chrome, None)?).await
 }
 
-/// Open TLS to `host` on `stream` with the handshake of `profile` (curl's or
-/// Android's), checking the certificate against the web roots.
+/// Open TLS to `host` on `stream` with the handshake of `profile` (any but
+/// `Chrome`), checking the certificate against the web roots.
 pub(crate) async fn connect_as<S: AsyncRead + AsyncWrite + Unpin>(profile: Profile, stream: S, host: &str) -> io::Result<AppTls<S>> {
     connect_verified(profile, stream, host, web_verifier()?).await
 }
@@ -402,14 +412,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AppTls<S> {
             if let Some(checker) = tls.checker.as_mut() {
                 // The box stays put for the connection's life, so the pointer holds.
                 ssl::SSL_set_ex_data(ssl, 0, std::ptr::from_mut::<Checker>(checker).cast());
-                return Ok(tls);
             }
+            if !profile.is_chrome() { return Ok(tls); }
             // What Chrome sets on each connection: a shuffled extension order,
             // ECH GREASE, and ALPS for HTTP/2 under its current code point.
             ssl::SSL_set_permute_extensions(ssl, 1);
             ssl::SSL_set_enable_ech_grease(ssl, 1);
             ssl::SSL_set_alps_use_new_codepoint(ssl, 1);
-            if ssl::SSL_add_application_settings(ssl, b"h2".as_ptr(), 2, std::ptr::null(), 0) != 1 {
+            if profile == Profile::Chrome && ssl::SSL_add_application_settings(ssl, b"h2".as_ptr(), 2, std::ptr::null(), 0) != 1 {
                 return Err(failed(profile, "could not set up the connection"));
             }
             Ok(tls)
@@ -671,6 +681,21 @@ mod tests {
         // Chrome shuffles its extensions, so hellos differ in order.
         let orders: std::collections::HashSet<Vec<u16>> = (0..4).map(|_| parse(&captured_hello()).extensions).collect();
         assert!(orders.len() > 1);
+    }
+
+    /// Chrome offers only HTTP/1.1, so no ALPS either, when it opens a WebSocket.
+    #[test]
+    fn websocket_hello_is_chromes_without_http2() {
+        let (chrome, socket) = (parse(&captured_hello()), parse(&captured(Profile::WebSocket)));
+        let sorted = |hello: &Hello| {
+            let mut kinds: Vec<u16> = hello.extensions.iter().copied().filter(|kind| !grease(*kind) && *kind != 17613).collect();
+            kinds.sort_unstable();
+            kinds
+        };
+        assert_eq!(socket.alpn, ["http/1.1"]);
+        assert!(!socket.extensions.contains(&17613));
+        assert_eq!(sorted(&socket), sorted(&chrome));
+        assert_eq!((&socket.ciphers[1..], &socket.groups[1..], &socket.sigalgs), (&chrome.ciphers[1..], &chrome.groups[1..], &chrome.sigalgs));
     }
 
     #[test]

@@ -1,18 +1,33 @@
-//! Only Arti's relay sockets receive the offline firewall mark.
+//! Tor for setup requests, straight or through a bridge where a network blocks
+//! Tor. Only the sockets to relays and bridges receive the offline firewall mark.
+use super::bridges::{self, Bridge};
 use std::{io, net::SocketAddr, pin::Pin, sync::Arc, task::{Context, Poll}, time::{Duration, Instant}};
-use arti_client::{config::TorClientConfigBuilder, TorClient};
+use arti_client::{config::{BoolOrAuto, BridgeConfigBuilder, TorClientConfigBuilder}, TorClient};
 use futures::io::{AsyncRead, AsyncWrite};
-use tokio::{net::{TcpSocket, TcpStream}, sync::Mutex};
+use tokio::{net::TcpSocket, sync::Mutex, time::timeout};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt};
 use tor_rtcompat::{CompoundRuntime, NetStreamListener, NetStreamProvider, PreferredRuntime,
     RuntimeSubstExt, StreamOps, TcpConnectOptions, TcpListenOptions};
 
 pub(crate) const RELAY_MARK: u32 = 42428;
 
-#[derive(Clone, Debug)]
-struct RelaySockets;
+/// How long the way that worked last gets before the other one is tried too,
+/// and how long Tor gets when neither has worked on this network yet.
+const PROVEN_HEAD_START: Duration = Duration::from_secs(20);
+const HEAD_START: Duration = Duration::from_secs(10);
 
-struct RelayStream(Compat<TcpStream>);
+/// Connects Arti to relays, or only to these bridges when there are any.
+#[derive(Clone, Debug)]
+struct RelaySockets(Arc<[Bridge]>);
+
+trait Wire: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Sync + Unpin> Wire for T {}
+
+struct RelayStream(Compat<Box<dyn Wire>>);
+
+impl RelayStream {
+    fn new(wire: impl Wire + 'static) -> Self { Self((Box::new(wire) as Box<dyn Wire>).compat()) }
+}
 
 impl StreamOps for RelayStream {}
 
@@ -50,6 +65,12 @@ impl NetStreamProvider for RelaySockets {
     type ListenOptions = TcpListenOptions;
 
     async fn connect(&self, addr: &SocketAddr, options: &Self::ConnectOptions) -> io::Result<Self::Stream> {
+        if !self.0.is_empty() {
+            let bridge = self.0.iter().find(|bridge| bridge.address == *addr).ok_or(io::ErrorKind::AddrNotAvailable)?;
+            return bridge.connect().await.map(RelayStream::new);
+        }
+        #[cfg(test)]
+        if tests::TOR_BLOCKED.load(std::sync::atomic::Ordering::Relaxed) { return std::future::pending().await; }
         let socket = if addr.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
         if !cfg!(test) { crate::sys::mark_socket(socket2::SockRef::from(&socket), RELAY_MARK)?; }
         crate::sys::use_bbr(socket2::SockRef::from(&socket));
@@ -59,7 +80,7 @@ impl NetStreamProvider for RelaySockets {
         if let Some(size) = *options.common().recv_buffer_size() {
             socket.set_recv_buffer_size(size.min(u32::MAX as usize) as u32)?;
         }
-        Ok(RelayStream(socket.connect(*addr).await?.compat()))
+        socket.connect(*addr).await.map(RelayStream::new)
     }
 
     async fn listen(&self, _: &SocketAddr, _: &Self::ListenOptions) -> io::Result<Self::Listener> {
@@ -95,23 +116,45 @@ fn relay_path() -> RelayPath {
     [source(SocketAddr::from(([1, 1, 1, 1], 443))),
         source(SocketAddr::from(([0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111], 443)))]
 }
-static CLIENT: Mutex<Option<CachedClient>> = Mutex::const_new(None);
+/// How relays are reached.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Way { Straight, Bridged }
+
+impl Way {
+    fn other(self) -> Way { match self { Way::Straight => Way::Bridged, Way::Bridged => Way::Straight } }
+}
+
+/// One client per `Way`.
+static CLIENTS: [Mutex<Option<CachedClient>>; 2] = [const { Mutex::const_new(None) }; 2];
+/// The way that last reached a server, and the network path it did so on.
+static WORKED: std::sync::Mutex<Option<(RelayPath, Way)>> = std::sync::Mutex::new(None);
+
+fn worked() -> std::sync::MutexGuard<'static, Option<(RelayPath, Way)>> {
+    WORKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 pub(crate) fn release_idle() {
-    if let Ok(mut cached) = CLIENT.try_lock() {
-        // Requests time out after 40 seconds, including Tor bootstrap.
-        if cached.as_ref().is_some_and(|state| state.used.elapsed() >= Duration::from_secs(60)) {
+    for client in &CLIENTS {
+        let Ok(mut cached) = client.try_lock() else { continue };
+        // Requests time out within 80 seconds, including Tor bootstrap.
+        if cached.as_ref().is_some_and(|state| state.used.elapsed() >= Duration::from_secs(90)) {
             *cached = None;
         }
     }
+}
+
+/// Where Tor keeps `name`. Unit tests run unprivileged, so they use a temp dir.
+pub(super) fn state(name: &str) -> std::path::PathBuf {
+    if cfg!(test) { std::env::temp_dir().join(format!("mustela-test-{name}")) }
+    else { crate::sys::path(&format!("/usr/local/mustela/state/{name}")) }
 }
 
 /// A client that knows the Tor network. Only one that finished its setup is
 /// kept: Arti cannot resume a setup cut off by a timeout or a cancel, and every
 /// later request on that client fails. A new one reads what was already
 /// downloaded from Arti's cache.
-async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
-    let mut cached = CLIENT.lock().await;
+async fn client(way: Way) -> Result<Arc<TorClient<Runtime>>, String> {
+    let mut cached = CLIENTS[way as usize].lock().await;
     let path = relay_path();
     if let Some(state) = cached.as_mut() {
         if state.path == path {
@@ -124,38 +167,102 @@ async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
         *cached = None;
     }
     let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
-    // Unit tests run unprivileged, so they keep Tor's state in a temp dir.
-    let (state_dir, cache_dir) = if cfg!(test) {
-        (std::env::temp_dir().join("mustela-test-arti-state"), std::env::temp_dir().join("mustela-test-arti-cache"))
-    } else {
-        (crate::sys::path("/usr/local/mustela/state/arti-state"), crate::sys::path("/usr/local/mustela/state/arti-cache"))
+    // Both ways can run at once, and Arti locks its folders.
+    let (state_dir, cache_dir, bridges) = match way {
+        Way::Straight => ("arti-state", "arti-cache", Vec::new()),
+        Way::Bridged => ("arti-bridge-state", "arti-bridge-cache", bridges::take().await?),
     };
-    #[cfg_attr(not(target_os = "android"), allow(unused_mut))]
-    let mut builder = TorClientConfigBuilder::from_directories(state_dir, cache_dir);
+    let mut builder = TorClientConfigBuilder::from_directories(state(state_dir), state(cache_dir));
     // Android keeps these in the app's private storage, which Arti cannot
     // check the way it checks a desktop path: only this app can read it.
     #[cfg(target_os = "android")]
     builder.storage().permissions().dangerously_trust_everyone();
+    for bridge in &bridges {
+        let line: BridgeConfigBuilder = format!("{} {}", bridge.address, bridge.fingerprint).parse()
+            .map_err(|error| format!("Invalid Tor bridge: {error}"))?;
+        builder.bridges().bridges().push(line);
+    }
+    builder.bridges().enabled(BoolOrAuto::Explicit(!bridges.is_empty()));
     let config = builder.build().map_err(|error| error.to_string())?;
-    let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
+    let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets(bridges.as_slice().into())))
         .config(config).create_unbootstrapped().map_err(|error| error.to_string())?;
     client.bootstrap().await.map_err(|error| format!("Tor bootstrap failed: {error}"))?;
+    if way == Way::Bridged { bridges::keep(&bridges); }
     *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now(), path});
     Ok(client)
 }
 
-pub(crate) async fn connect(host: &str) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, String> {
-    let client = client().await?;
+type TorStream = Compat<arti_client::DataStream>;
+
+async fn connect_by(way: Way, host: &str) -> Result<TorStream, String> {
+    let client = client(way).await?;
     // Each setup connection gets its own circuit, so two registrations never
     // share an exit address, even when they run within minutes of each other.
     let mut prefs = arti_client::StreamPrefs::new();
     prefs.isolate_every_stream();
-    client.connect_with_prefs((host, 443), &prefs).await.map(FuturesAsyncReadCompatExt::compat)
-        .map_err(|error| format!("Tor connection to {host} failed: {error}"))
+    let stream = client.connect_with_prefs((host, 443), &prefs).await
+        .map_err(|error| format!("Tor connection to {host} failed: {error}"))?;
+    *worked() = Some((relay_path(), way));
+    Ok(FuturesAsyncReadCompatExt::compat(stream))
+}
+
+/// Connects to `host` over Tor. On a network that blocks Tor the first try
+/// hangs or fails, and a bridge is tried beside it. Whichever connects first is
+/// used, and goes first next time.
+pub(crate) async fn connect(host: &str) -> Result<TorStream, String> {
+    let path = relay_path();
+    let proven = worked().filter(|(on, _)| *on == path).map(|(_, way)| way);
+    let way = proven.unwrap_or(Way::Straight);
+    let mut first = std::pin::pin!(connect_by(way, host));
+    let failed = match timeout(if proven.is_some() { PROVEN_HEAD_START } else { HEAD_START }, &mut first).await {
+        Ok(Ok(stream)) => return Ok(stream),
+        // Tor works on this network, so a bridge would fail to reach this host too.
+        Ok(Err(error)) if proven == Some(Way::Straight) => return Err(error),
+        Ok(Err(error)) => Some(error),
+        Err(_) => None,
+    };
+    crate::diagnostic("INFO", match way.other() {
+        Way::Bridged => "Tor did not connect; trying a bridge.",
+        Way::Straight => "The Tor bridge did not connect; trying Tor without one.",
+    });
+    let mut second = std::pin::pin!(connect_by(way.other(), host));
+    let (first, second) = match failed {
+        Some(error) => (error, second.await),
+        None => tokio::select! {
+            result = &mut first => match result { Ok(stream) => return Ok(stream), Err(error) => (error, second.await) },
+            result = &mut second => match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) => {
+                    crate::diagnostic("INFO", &error);
+                    (error, first.await)
+                }
+            },
+        },
+    };
+    second.map_err(|second| format!("{first}; {second}"))
 }
 
 #[cfg(test)]
 mod tests {
+    pub(super) static TOR_BLOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Over real bridges: `cargo test -p mustela-core --lib live_bridge_when -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the Internet"]
+    fn live_bridge_when_tor_is_blocked() {
+        TOR_BLOCKED.store(true, std::sync::atomic::Ordering::Relaxed);
+        for name in ["arti-bridge-state", "arti-bridge-cache"] { let _ = std::fs::remove_dir_all(super::state(name)); }
+        let _ = std::fs::remove_file(super::state("tor-bridges"));
+        for limit in [80, 20] {
+            let start = std::time::Instant::now();
+            let result = crate::control_http::wait(std::time::Duration::from_secs(limit), super::connect("www.torproject.org"));
+            println!("{:?} after {:?}", result.as_ref().map(drop), start.elapsed());
+            result.expect("the bridge");
+        }
+        assert!(super::state("tor-bridges").exists());
+        TOR_BLOCKED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[test]
     fn relay_path_is_stable_while_routes_stay_put() {
         assert_eq!(super::relay_path(), super::relay_path());
