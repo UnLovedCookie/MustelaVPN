@@ -325,17 +325,20 @@ jobs:
             if ($after -and $after -ne $before -and (Test-Path "$app\wintun.dll") -and (Test-Path "$state\run\mustela-dns-version")) { break }
           }
           Unregister-ScheduledTask update -Confirm:$false
-          $asSystem = [bool](Get-Process mustela -ErrorAction SilentlyContinue)
+          $updated = $i -lt 120
+          $asSystem = Test-Path "$env:windir\System32\config\systemprofile\AppData\Local\MustelaVPN\app.log"
+          # The runner may have no OpenGL for the window, so the app's own log shows that it started.
+          $log = "$env:LOCALAPPDATA\MustelaVPN\app.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
           Start-Process stage\mustela.exe "--finish-update $version `"$app\mustela.exe`" --update-service --tray"
           for ($i = 0; $i -lt 20 -and -not $restarted; $i++) {
             Start-Sleep 1
-            $restarted = [bool](Get-Process mustela -ErrorAction SilentlyContinue | Where-Object Path -eq "$app\mustela.exe")
+            $restarted = [bool](Select-String "Mustela VPN $version started" $log -ErrorAction SilentlyContinue)
           }
-          $updated = $i -lt 120 -and $after -and $after -ne $before -and (Test-Path "$app\wintun.dll")
           $kept = (Get-Content "$state\mustela-firewall-owner") -eq $owner
           "updated: $updated, same user: $kept, app started as SYSTEM: $asSystem, app restarted: $restarted"
           Get-Process mustela -ErrorAction SilentlyContinue | Stop-Process -Force
-          if (-not ($updated -and $kept -and $restarted) -or $asSystem) { Get-Content "$state\service.log" -Tail 30; exit 1 }
+          if (-not ($updated -and $kept -and $restarted) -or $asSystem) { Get-Content "$state\service.log", $log -Tail 30; exit 1 }
           exit 0
       - name: Uninstall with the kill switch on
         # The kill switch outlives the service and a reboot, so check that uninstalling takes it off.
