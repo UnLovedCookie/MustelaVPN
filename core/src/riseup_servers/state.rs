@@ -197,11 +197,11 @@ pub(crate) fn regions(text: &str, protocol: &str) -> Result<String, String> {
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
-/// The saved directory's name for a gateway's location, such as "Paris".
-pub(crate) fn location(gateway: Ipv4Addr) -> Option<String> {
+/// The saved directory's name for a gateway's location, such as "Paris", and its country's code.
+pub(crate) fn location(gateway: Ipv4Addr) -> Option<(String, String)> {
     let text = fs::read_to_string(user::data_dir().ok()?.join("riseup").join("gateways.json")).ok()?;
     ["udp", "tcp"].iter().find_map(|protocol| gateways(&text, "auto", protocol).ok()?
-        .into_iter().find(|entry| entry.ip == gateway)).map(|entry| entry.label)
+        .into_iter().find(|entry| entry.ip == gateway)).map(|entry| (entry.label, entry.country))
 }
 
 fn gateway_hint(dir: &Path, region: &str, mode: &str) -> PathBuf {

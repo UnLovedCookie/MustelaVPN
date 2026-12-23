@@ -152,14 +152,14 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
     let pinned_options = connect_value("endpoint", parsed.protocol, parsed.mode, parsed.guard);
     crate::attempt::check()?;
     crate::kill_switch::set(parsed.guard, crate::kill_switch::tor_setup_enabled());
-    save_profile("proton", &crate::proton::enroll(region, parsed.protocol == "stealth", another)?)?;
+    save_profile("proton", &crate::proton::enroll(region, parsed.protocol == "stealth", another)?.0)?;
     start_once("proton", &pinned_options).map(|mut active| { active.options = value.to_owned(); active })
 }
 
 /// A new Windscribe profile for `region`, on another server when `another`.
 fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
     match crate::windscribe::enroll(if region.is_empty() { "auto" } else { region }, another, false, false, false)? {
-        crate::windscribe::Enrollment::Profile(config) => save_profile("windscribe", &config),
+        crate::windscribe::Enrollment::Profile(config, _) => save_profile("windscribe", &config),
         crate::windscribe::Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
     }
 }
@@ -273,12 +273,12 @@ fn start_auto(value: &str) -> Result<Active, String> {
 
 /// Connects over OpenVPN and checks encrypted DNS, on up to three more
 /// servers when a resolver refuses one (`refused` says whether another server
-/// is worth trying). `worked` runs once DNS is verified and names the city.
+/// is worth trying). `worked` runs once DNS is verified and names the city and country.
 fn openvpn_rounds(
     what: &str,
     active: &impl Fn(Engine, Option<Interface>, Option<(String, String)>, Option<String>, String) -> Active,
     connect: impl Fn() -> Result<crate::openvpn::Connected, String>,
-    worked: impl Fn(Option<Ipv4Addr>) -> Option<String>,
+    worked: impl Fn(Option<Ipv4Addr>) -> Option<(String, String)>,
     refused: impl Fn(Option<Ipv4Addr>) -> bool,
 ) -> Result<Active, String> {
     let mut last = String::new();
@@ -292,9 +292,9 @@ fn openvpn_rounds(
         };
         match upstream {
             Ok(upstream) => {
-                let city = worked(server);
+                let (city, exit) = worked(server).map(|(city, country)| (city, (country, String::new()))).unzip();
                 let message = match upstream { Some(upstream) => format!("{} Encrypted DNS is on ({upstream}).", connected.message), None => connected.message };
-                return Ok(active(Engine::OpenVpn, None, None, city, message));
+                return Ok(active(Engine::OpenVpn, None, exit, city, message));
             }
             Err(error) => {
                 let other = error.contains("rcode 5") && refused(server);
@@ -627,7 +627,7 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
                 _ => return Err("Invalid Windscribe request.".to_owned()),
             };
             match crate::windscribe::enroll(region, another, replace, resume, reauth)? {
-                crate::windscribe::Enrollment::Profile(config) => {
+                crate::windscribe::Enrollment::Profile(config, _) => {
                     save_profile("windscribe", &config)?;
                     Ok(crate::object(&[("ok", "true".into()), ("message", quote("Windscribe profile ready."))]))
                 }

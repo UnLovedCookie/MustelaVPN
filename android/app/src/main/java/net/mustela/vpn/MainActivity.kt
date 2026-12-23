@@ -101,6 +101,8 @@ class MainActivity : Activity() {
     private lateinit var homeRegion: OptionRow
     private var vpnRegion: OptionRow? = null
     private var regions = listOf<Region>()
+    /** The code of the country the VPN comes out in, while connected and when known. */
+    private var country = ""
 
     /** A menu from the library: the ids it saves and the labels it shows. */
     private class Menu(rows: JSONArray) {
@@ -558,9 +560,11 @@ class MainActivity : Activity() {
         val saved = settings.region()
         val region = regions.getOrNull(regionIndex() - 1)
         // Before the list has loaded, a saved country still has a name.
+        // Automatic shows the flag of the country it connected in.
+        val automatic = flags.named(country, getString(R.string.region_auto), countryName(country))
         val name = if (region != null) flags.named(region.flag, region.name)
-            else if (regions.isEmpty() && saved.length == 2) flags.named(saved, countryName(saved)) else getString(R.string.region_auto)
-        homeRegion.value = if (homeRegion.isEnabled) name else getString(R.string.region_auto)
+            else if (regions.isEmpty() && saved.length == 2) flags.named(saved, countryName(saved)) else automatic
+        homeRegion.value = if (homeRegion.isEnabled) name else automatic
         vpnRegion?.value = name
         val spot = region?.let { JSONObject(Native.request("map_spot", it.flag, it.name)) }?.takeIf { it.has("x") }
         regionScreen.show(listOf(getString(R.string.region_auto)) + regions.map { it.name }, listOf("") + regions.map { it.flag }, regionIndex(),
@@ -704,6 +708,8 @@ class MainActivity : Activity() {
         if (busy) return
         val reply = JSONObject(Native.status())
         state = reply.optString("state", "disconnected")
+        val exit = if (state == "connected") reply.optString("country") else ""
+        if (exit != country) { country = exit; showRegion() }
         val id = reply.optString("provider").ifEmpty { settings.provider }
         val title = if (id == "auto") getString(R.string.fastest_provider) else provider(id).getString("title")
         when {

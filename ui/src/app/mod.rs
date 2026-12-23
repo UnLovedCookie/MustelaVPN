@@ -107,6 +107,8 @@ pub struct View {
     pub text: String,
     /// The line under `text`: the VPN and DNS providers in use, or what is going on.
     pub line: String,
+    /// The flag and name of the country the VPN comes out in, once connected and when known.
+    pub country: Option<(usize, String)>,
     pub phase: Phase,
     pub online: bool,
     pub engaged: bool,

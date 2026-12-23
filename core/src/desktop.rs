@@ -33,7 +33,7 @@ pub(crate) fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, St
         }
         if openvpn {
             let place = if provider == "riseup" { riseup::location() } else { vpngate_connect::location() };
-            if let Some(city) = place { fields.push(("city", quote(&city))); }
+            if let Some((city, country)) = place { fields.extend([("city", quote(&city)), ("country", quote(&country))]); }
             if let Some(entry) = layer::active_entry() { fields.push(("via", quote(entry.id()))); }
         } else {
             let device = if masque::active().is_some() { masque::DEVICE }

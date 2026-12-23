@@ -119,8 +119,8 @@ impl App {
         if widgets::button(ui, connect, Id::unique("connect"), text, theme::bold(16.0), view.power_enabled, primary, &palette).clicked() { self.toggle_vpn(false); }
 
         ui.painter().rect_filled(region, OUTER, palette.surface);
-        let (flag, name) = self.menus(&self.selected_provider).region_name(&self.settings, &self.selected_provider);
-        if self.option(ui, region, Some(Icon::Pin), "Region", (flag, &name), Icon::Right, self.has_regions(), "", 15.0) { self.open_map(); }
+        let (flag, name, country) = self.region_shown(view);
+        if self.option(ui, region, Some(Icon::Pin), "Region", (flag, &name), Icon::Right, self.has_regions(), country, 15.0) { self.open_map(); }
     }
 
     /// The ferret in its circle. It changes color with the connection, and is the connect button too.
@@ -196,6 +196,18 @@ impl App {
         Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, OPTION))
     }
 
+    /// The selected provider's region: its flag and name. While Automatic is connected, the flag is that of the
+    /// country it chose, which is named last.
+    fn region_shown<'a>(&self, view: &'a View) -> (Option<usize>, String, &'a str) {
+        let provider = &self.selected_provider;
+        let (flag, name) = self.menus(provider).region_name(&self.settings, provider);
+        let automatic = self.menus(provider).region(&self.settings, provider) == "auto" && (self.auto() || self.active_provider == *provider);
+        match &view.country {
+            Some((flag, country)) if automatic => (Some(*flag), name, country),
+            _ => (flag, name, ""),
+        }
+    }
+
     /// A row with a name on the left, after an `icon` if it has one, and the current choice on the right, after its flag if
     /// it has one. True when clicked.
     fn option(&mut self, ui: &Ui, rect: Rect, icon: Option<Icon>, name: &'static str, (flag, value): (Option<usize>, &str), arrow: Icon, enabled: bool, tip: &str, size: f32) -> bool {
@@ -263,8 +275,9 @@ impl App {
         if has[0] {
             let rect = self.place(row, "option");
             row = row.translate(vec2(0.0, OPTION));
-            let (flag, name) = self.menus(card.id).region_name(&self.settings, card.id);
-            if self.option(ui, rect, None, "Region", (flag, &name), Icon::Right, true, card.region_note, theme::REGULAR) { self.open_map(); }
+            let (flag, name, country) = self.region_shown(view);
+            let tip = if country.is_empty() { card.region_note.to_owned() } else { format!("{country}\n{}", card.region_note) };
+            if self.option(ui, rect, None, "Region", (flag, &name), Icon::Right, true, &tip, theme::REGULAR) { self.open_map(); }
         }
         if has[1] {
             let labels: Vec<String> = card.protocols.iter().map(|protocol| protocol.1.to_owned()).collect();

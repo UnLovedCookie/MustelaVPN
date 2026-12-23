@@ -337,7 +337,7 @@ fn config_profile(secret: &str, server: &Server, stealth: bool) -> String {
 ///
 /// With `another`, the server handed out last failed (no egress, or encrypted
 /// DNS failed on it), so it is skipped for a while.
-pub(crate) fn enroll(region: &str, stealth: bool, another: bool) -> Result<String, String> {
+pub(crate) fn enroll(region: &str, stealth: bool, another: bool) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Choose a Proton region.".into()); }
     let guest = connect_guest()?;
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).map_err(|_| ERR)?;
@@ -345,7 +345,8 @@ pub(crate) fn enroll(region: &str, stealth: bool, another: bool) -> Result<Strin
     let start = Instant::now();
     let server = pick_server(&list, region, crate::auto::fastest::can_probe(false))?;
     crate::timing("Proton server choice", start);
-    crate::wireguard::validate(&config_profile(&guest.secret, &server, stealth))
+    let profile = crate::wireguard::validate(&config_profile(&guest.secret, &server, stealth))?;
+    Ok((profile, server.country))
 }
 
 /// A display name for an ISO 3166-1 alpha-2 country code (lowercased). Covers

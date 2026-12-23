@@ -1,6 +1,8 @@
 //! The dotted world map on the Region screen, and where each region is on it.
 //! Both apps draw it: the desktop calls these, Android reads them from `design::json`.
 
+use crate::auto::fastest::iso;
+
 /// The map's size, in its own units.
 pub const SIZE: (f32, f32) = (640.0, 331.0);
 /// A land dot's radius.
@@ -102,7 +104,7 @@ pub fn flags() -> impl Iterator<Item = &'static str> { COUNTRIES.split_whitespac
 
 /// The place of a country's flag in that picture.
 #[allow(dead_code)]
-pub fn flag(country: &str) -> Option<usize> { flags().position(|code| code.eq_ignore_ascii_case(country)) }
+pub fn flag(country: &str) -> Option<usize> { let country = iso(country); flags().position(|code| code == country) }
 
 /// The middle of every land dot.
 pub fn dots() -> impl Iterator<Item = (f32, f32)> {
@@ -110,13 +112,13 @@ pub fn dots() -> impl Iterator<Item = (f32, f32)> {
         .map(move |(column, _)| (if row % 2 == 0 { 2.0 } else { 5.5 } + 7.0 * column as f32, 3.0 + 6.06 * row as f32)))
 }
 
-/// Where a region is on the map: at the city it is named after, else in its `country` (a lowercase code).
+/// Where a region is on the map: at the city it is named after, else in its `country` (a code).
 pub fn place(country: &str, name: &str) -> Option<(f32, f32)> {
-    let name = name.to_lowercase();
+    let (country, name) = (iso(country), name.to_lowercase());
     let city = CITIES.iter().find(|city| name.starts_with(city.0)).map(|city| (city.1, city.2));
     let (latitude, longitude) = city.or_else(|| COUNTRIES.split_whitespace().find_map(|entry| {
         let mut fields = entry.split(':');
-        if fields.next() != Some(country) { return None; }
+        if fields.next() != Some(&country) { return None; }
         Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
     }))?;
     Some(project(latitude.into(), longitude.into()))

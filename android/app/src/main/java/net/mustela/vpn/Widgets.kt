@@ -12,6 +12,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.SystemClock
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
@@ -137,10 +138,12 @@ class Flags(context: Context, codes: String) {
         return if (index < 0) null else Flag(index % 16 * 64 + 2, index / 16 * 46 + 2, 20 * density, 14 * density, gap * density)
     }
 
-    /** [name] after the flag of [country], when that has one. */
-    fun named(country: String, name: String): CharSequence {
+    /** [name] after the flag of [country], when that has one. A screen reader says [spoken] for the flag. */
+    fun named(country: String, name: String, spoken: String = ""): CharSequence {
         val flag = of(country, 8f)?.apply { setBounds(0, 0, intrinsicWidth, intrinsicHeight) } ?: return name
-        return SpannableStringBuilder("\uFFFC").append(name).apply { setSpan(ImageSpan(flag, ImageSpan.ALIGN_CENTER), 0, 1, 0) }
+        return SpannableStringBuilder("\uFFFC").append(name).apply {
+            setSpan(ImageSpan(flag, ImageSpan.ALIGN_CENTER).apply { if (Build.VERSION.SDK_INT >= 30) contentDescription = spoken }, 0, 1, 0)
+        }
     }
 
     private inner class Flag(left: Int, top: Int, private val wide: Float, private val high: Float, private val gap: Float) : Drawable() {
