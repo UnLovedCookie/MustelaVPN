@@ -63,22 +63,11 @@ impl Host for App {
     /// Queries for the tunnel's resolver are answered here.
     fn intercept(&self, packet: &[u8]) -> bool { self.resolver.as_ref().is_some_and(|resolver| resolver.intercept(packet)) }
     async fn network_returned(&self) { self.network.notified().await; }
-    async fn roam(&self, tunnel: &Tunnel) -> String { follow_network(tunnel, &self.network).await }
+    async fn roam(&self) -> String { changed(&self.network).await }
 }
 
-/// Moves a QUIC tunnel onto a new socket whenever `network` changes. An HTTP/2
-/// tunnel's TCP connection cannot move, and a move WARP never confirms
-/// means reconnecting.
-pub(crate) async fn follow_network(tunnel: &Tunnel, network: &Notify) -> String {
-    loop {
-        network.notified().await;
-        if matches!(tunnel, Tunnel::Http2(_)) { return "the network changed".into(); }
-        match tunnel.migrate(|| crate::connect_ip::open::quic_socket(&exempt)).await {
-            Ok(attempt) => crate::log::info(&format!("MASQUE moved to the new network without reconnecting (attempt {attempt}).")),
-            Err(error) => return format!("could not move to the new network: {error}"),
-        }
-    }
-}
+/// Waits until the device is on another network.
+pub(crate) async fn changed(network: &Notify) -> String { network.notified().await; "the network changed".into() }
 
 async fn read(fd: &AsyncFd<OwnedFd>, buffer: &mut [u8]) -> io::Result<usize> {
     loop {
@@ -138,7 +127,7 @@ pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String
 }
 
 impl Session {
-    /// The device moved to another network: a QUIC tunnel follows it.
+    /// The device moved to another network: the tunnel reconnects there.
     pub(crate) fn network_changed(&self) { self.network.notify_one(); }
 
     pub(crate) fn stop(mut self) {

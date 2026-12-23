@@ -21,8 +21,13 @@ pub(crate) trait Host: Send + Sync + 'static {
     fn write(&self, packet: &[u8]) -> impl Future<Output = io::Result<()>> + Send;
     /// Whether the app answers this packet itself (encrypted DNS on Android).
     fn intercept(&self, _packet: &[u8]) -> bool { false }
-    /// Follows network changes for as long as `tunnel` can, then says why it ends.
-    fn roam(&self, tunnel: &Tunnel) -> impl Future<Output = String> + Send;
+    /// Waits for a network change that ends the connection, and describes it.
+    ///
+    /// The tunnel reconnects rather than move its QUIC connection to the new
+    /// network: Cloudflare sends a new address to any of its servers, and one
+    /// without the connection never answers (2 of 36 moves worked in the Android
+    /// emulator, and each failure cost 2 s). Reconnecting takes about 0.1 s, and the device stays.
+    fn roam(&self) -> impl Future<Output = String> + Send;
     /// The tunnel is up, at first and after each reconnect.
     fn connected(&self, _tunnel: &Tunnel) {}
     /// The connection was lost; reconnecting starts once this returns.
@@ -84,7 +89,7 @@ async fn run(mut tunnel: Tunnel, host: &impl Host) {
         let error = tokio::select! {
             error = upload(&tunnel, host) => error,
             error = download(&tunnel, host) => error,
-            error = host.roam(&tunnel) => error,
+            error = host.roam() => error,
         };
         crate::diagnostic("WARN", &format!("The MASQUE tunnel ended: {error}; reconnecting."));
         host.lost().await;
