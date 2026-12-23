@@ -149,13 +149,20 @@ pub fn paint_switch(painter: &egui::Painter, rect: Rect, position: f32, enabled:
 /// The height of one entry of a menu.
 pub const ITEM: f32 = 34.0;
 
+/// The size of the arrow at the end of a row, and of the room for a menu's check over it.
+pub const ARROW: f32 = 14.0;
+
 /// A menu that pops out of `row`: the current entry lies exactly over the row's value, and the box opens up and
 /// down from there. Closing folds it back onto the entry then current. `shown` goes from 0 to 1, and entries can be
 /// picked while it is `open`, except the `unavailable` ones, which are dimmed. Returns the picked entry.
 #[allow(clippy::too_many_arguments)]
 pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavailable: &[usize], open: bool, shown: f32, opacity: f32, palette: &Palette) -> Option<usize> {
     let window = ui.ctx().content_rect();
-    let size = vec2(214.0, ITEM * items.len() as f32 + 2.0 * INSET);
+    let font = theme::semibold(theme::REGULAR);
+    let width = items.iter().map(|item| ui.painter().layout_no_wrap(item.clone(), font.clone(), palette.text).size().x).fold(0.0, f32::max);
+    // Where a name ends, from the right of its entry: past the check, like the row's own value.
+    let name_end = 12.0 + ARROW + 8.0;
+    let size = vec2(12.0 + width + name_end + 2.0 * INSET, ITEM * items.len() as f32 + 2.0 * INSET);
     let place = |top: f32| Rect::from_min_size(pos2(row.max.x + INSET - size.x, top), size);
     let entry = |rect: Rect, index: usize|
         Rect::from_min_size(rect.min + vec2(INSET, INSET + ITEM * index as f32), vec2(size.x - 2.0 * INSET, ITEM));
@@ -180,8 +187,8 @@ pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavai
             if self::row(ui, entry, id.with(index), open && available, palette).clicked() { picked = Some(index); }
             let color = if available { palette.text } else { palette.off };
             // The name stays: it already lies over the row's own.
-            label(ui, entry.right_center() - vec2(36.0, 0.0), Align2::RIGHT_CENTER, item, theme::semibold(theme::REGULAR), color, 1.0);
-            if index == current { paint_icon(ui.painter(), Icon::Check, entry.right_center() - vec2(20.0, 0.0), 18.0, palette.accent_text.gamma_multiply(opacity)); }
+            label(ui, entry.right_center() - vec2(name_end, 0.0), Align2::RIGHT_CENTER, item, font.clone(), color, 1.0);
+            if index == current { paint_icon(ui.painter(), Icon::Check, entry.right_center() - vec2(12.0 + ARROW / 2.0, 0.0), 18.0, palette.accent_text.gamma_multiply(opacity)); }
         }
     });
     picked

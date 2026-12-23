@@ -2,7 +2,7 @@
 // Row helpers take the painter, the layout position and the control's state.
 #![allow(clippy::too_many_arguments)]
 use super::*;
-use widgets::{INNER, INSET, OUTER};
+use widgets::{ARROW, INNER, INSET, OUTER};
 
 /// The space around a page, and between its cards.
 const EDGE: f32 = 16.0;
@@ -204,8 +204,8 @@ impl App {
         let name = widgets::label(ui, left, Align2::LEFT_CENTER, name, theme::regular(size), palette.muted, 1.0);
         let mut right = pos2(rect.max.x - (left.x - rect.min.x), rect.center().y);
         if let Some(icon) = icon {
-            theme::paint_icon(ui.painter(), icon, right - vec2(8.0, 0.0), if icon == Icon::Down { 14.0 } else { 16.0 }, palette.muted);
-            right.x -= 24.0;
+            theme::paint_icon(ui.painter(), icon, right - vec2(ARROW / 2.0, 0.0), ARROW, palette.muted);
+            right.x -= ARROW + 8.0;
         }
         widgets::short_label(ui, right, Align2::RIGHT_CENTER, value, theme::semibold(size), if enabled { palette.text } else { palette.muted }, right.x - name.max.x - 12.0);
         response.clicked()
@@ -377,7 +377,7 @@ impl App {
         let row = self.settings_card(ui, page, &mut down, 2);
         if widgets::row(ui, row, Id::unique("log"), true, &palette).clicked() { self.open_logs(); }
         widgets::label(ui, row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "Diagnostic log", theme::semibold(15.0), palette.text, 1.0);
-        theme::paint_icon(ui.painter(), Icon::Right, row.right_center() - vec2(20.0, 0.0), 16.0, palette.muted);
+        theme::paint_icon(ui.painter(), Icon::Right, row.right_center() - vec2(16.0 + ARROW / 2.0, 0.0), ARROW, palette.muted);
         let row = self.place(row.translate(vec2(0.0, ROW)), "version");
         widgets::label(ui, row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, &format!("Version {VERSION}"), theme::regular(theme::REGULAR), palette.muted, 1.0);
         let font = theme::semibold(theme::REGULAR);

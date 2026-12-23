@@ -417,7 +417,7 @@ class MainActivity : Activity() {
             SwitchRow(this, theme, getString(name), if (summary == 0) "" else getString(summary), on, switched).apply { explain(getString(name), getString(note)) }
         fun opener(name: Int, clicked: () -> Unit) = Row(this, theme, 56f).apply {
             names(theme, getString(name))
-            addView(IconView(context, Icon.RIGHT, 16f) { theme.muted })
+            addView(IconView(context, Icon.RIGHT, ARROW) { theme.muted })
             setOnClickListener { clicked() }
         }
         val protection = card(this, theme).apply {

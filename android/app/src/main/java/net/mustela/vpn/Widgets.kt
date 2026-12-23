@@ -92,11 +92,14 @@ enum class Icon(vararg val lines: FloatArray) {
     SHIELD(floatArrayOf(12f, 3f, 19.5f, 6f, 19.5f, 11.5f, 18.9f, 14.7f, 17.4f, 17.4f, 15f, 19.5f, 12f, 21f,
         9f, 19.5f, 6.6f, 17.4f, 5.1f, 14.7f, 4.5f, 11.5f, 4.5f, 6f, 12f, 3f)),
     CHECK(floatArrayOf(5f, 12.5f, 9.5f, 17f, 19f, 7.5f)),
-    RIGHT(floatArrayOf(9f, 5f, 16f, 12f, 9f, 19f)),
+    RIGHT(floatArrayOf(9f, 6f, 15f, 12f, 9f, 18f)),
     DOWN(floatArrayOf(6f, 9f, 12f, 15f, 18f, 9f)),
     BACK(floatArrayOf(15f, 5f, 8f, 12f, 15f, 19f)),
     CLOSE(floatArrayOf(6f, 6f, 18f, 18f), floatArrayOf(18f, 6f, 6f, 18f)),
 }
+
+/** The size of the arrow at the end of a row, and of the room for a menu's check over it. */
+internal const val ARROW = 14f
 
 /** Draws [icon] at [size] dp in the middle of itself. */
 @SuppressLint("ViewConstructor")
@@ -203,7 +206,7 @@ class OptionRow(context: Context, theme: Theme, name: CharSequence, icon: Icon, 
     init {
         addView(label(context, name, 16f, theme.muted))
         addView(choice, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dpi(12f); marginEnd = dpi(8f) })
-        addView(IconView(context, icon, 16f) { theme.muted })
+        addView(IconView(context, icon, ARROW) { theme.muted })
     }
 }
 

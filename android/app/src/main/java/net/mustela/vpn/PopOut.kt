@@ -38,8 +38,8 @@ internal class PopOut(
             list.addView(ChoiceRow(context, theme, 48f).apply {
                 clipChildren = false
                 addView(label(context, text, 16f, theme.text, Theme.SEMIBOLD).apply { gravity = Gravity.END; maxLines = 1 },
-                    LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dpi(8f) })
-                addView(check, LinearLayout.LayoutParams(dpi(16f), dpi(16f)))
+                    LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, 1f).apply { marginEnd = dpi(8f) })
+                addView(check, LinearLayout.LayoutParams(dpi(ARROW), dpi(ARROW)))
                 isEnabled = index !in unavailable
                 setOnClickListener {
                     if (closing) return@setOnClickListener
@@ -55,7 +55,7 @@ internal class PopOut(
         box.addView(scroll)
         val root = FrameLayout(context)
         root.setOnClickListener { cancel() }
-        root.addView(box, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { marginStart = root.dpi(150f); marginEnd = root.dpi(16f) })
+        root.addView(box, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.END).apply { marginEnd = root.dpi(16f) })
         setContentView(root)
         window!!.setLayout(MATCH_PARENT, MATCH_PARENT)
         show()
