@@ -71,7 +71,8 @@ impl App {
         self.was_online = online;
         if self.auto_connect_pending && !self.operation_busy && self.intent == Intent::None && next != "unknown" {
             self.auto_connect_pending = false;
-            if next == "disconnected" {
+            // An update that waited for the VPN to be off goes first; the restarted app then connects.
+            if next == "disconnected" && !self.install_ready_update(true) {
                 self.toggle_vpn(false);
                 self.auto_connecting = self.operation_busy && self.intent == Intent::Connect;
             }

@@ -63,6 +63,12 @@ impl App {
     pub fn resume(&mut self) {
         self.cancel_auto_connect();
     }
+
+    /// Continues after an update: connects only if the app was connected or about to connect.
+    pub fn resume_updated(&mut self, connect: bool) {
+        self.cancel_auto_connect();
+        self.auto_connect_pending = connect;
+    }
     pub fn quitting(&self) -> bool { self.quitting }
     /// Whether the last window closed to go to the tray rather than to quit.
     pub fn closed_to_tray(&self) -> bool { self.closing_window && !self.quitting }

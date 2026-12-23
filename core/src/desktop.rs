@@ -274,6 +274,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
             Err(error) => failure(&error),
         },
+        "start_update" => crate::control::request(&format!("service-update {arg1}")).map(|_| success("")),
         "service_update" => update::update_service_to_desktop().map(|message| success(&message)),
         "riseup_regions" => riseup::regions(runner, arg1),
         "vpngate_regions" => vpngate::regions(),

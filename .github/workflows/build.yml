@@ -299,6 +299,47 @@ jobs:
           $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(MustelaVPN VERSION ([\d.]+)').Groups[1].Value
           if (-not $version) { throw 'Could not read the version from CMakeLists.txt' }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" "/DVersion=$version" packaging\windows\mustela.iss
+      - name: Update without a prompt
+        # As the service does it: the installer runs as SYSTEM, keeps the user, and a copy of the app restarts it.
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $setup = Get-Item packaging\windows\Output\*.exe
+          $app = "$env:ProgramFiles\Mustela VPN"; $state = "$env:ProgramData\MustelaVPN"
+          $version = [regex]::Match($setup.Name, '\d+\.\d+\.\d+').Value
+          Start-Process $setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          Get-Process mustela -ErrorAction SilentlyContinue | Stop-Process -Force
+          $owner = Get-Content "$state\mustela-firewall-owner"
+          $before = (Get-CimInstance Win32_Service -Filter "Name='MustelaVPN'").ProcessId
+          # The installer must put this file back.
+          Remove-Item "$app\wintun.dll"
+          New-Item -ItemType Directory -Force "$state\run\mustela-updates" | Out-Null
+          $package = Copy-Item $setup "$state\run\mustela-updates" -PassThru
+          $action = New-ScheduledTaskAction -Execute "$app\mustela-service.exe" -Argument "--apply-service-update `"$package`""
+          Register-ScheduledTask update -Action $action -User SYSTEM -RunLevel Highest | Out-Null
+          Start-ScheduledTask update
+          for ($i = 0; $i -lt 120; $i++) {
+            Start-Sleep 1
+            $after = (Get-CimInstance Win32_Service -Filter "Name='MustelaVPN'").ProcessId
+            if ($after -and $after -ne $before -and (Test-Path "$app\wintun.dll") -and (Test-Path "$state\run\mustela-dns-version")) { break }
+          }
+          Unregister-ScheduledTask update -Confirm:$false
+          $updated = $i -lt 120
+          $asSystem = Test-Path "$env:windir\System32\config\systemprofile\AppData\Local\MustelaVPN\app.log"
+          # The runner may have no OpenGL for the window, so the app's own log shows that it started.
+          $log = "$env:LOCALAPPDATA\MustelaVPN\app.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          Start-Process stage\mustela.exe "--finish-update $version `"$app\mustela.exe`" --update-service --tray"
+          for ($i = 0; $i -lt 20 -and -not $restarted; $i++) {
+            Start-Sleep 1
+            $restarted = [bool](Select-String "Mustela VPN $version started" $log -ErrorAction SilentlyContinue)
+          }
+          $kept = (Get-Content "$state\mustela-firewall-owner") -eq $owner
+          "updated: $updated, same user: $kept, app started as SYSTEM: $asSystem, app restarted: $restarted"
+          Get-Process mustela -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not ($updated -and $kept -and $restarted) -or $asSystem) { Get-Content "$state\service.log", $log -Tail 30; exit 1 }
+          exit 0
       - name: Uninstall with the kill switch on
         # The kill switch outlives the service and a reboot, so check that uninstalling takes it off.
         if: github.event_name == 'pull_request'

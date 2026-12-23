@@ -1,11 +1,13 @@
 //! Downloads release assets from the configured repository and verifies the
-//! digest published by GitHub before making them available to the desktop.
-use crate::{json, sys};
+//! digest published by GitHub and Mustela's own signature before making them available to the desktop.
+use crate::{json, signing, sys};
 use std::{fs, path::PathBuf, sync::Mutex};
 #[cfg(unix)]
 use std::path::Path;
 
 const CACHE: &str = "/run/mustela-updates";
+/// The release asset that updates the service. The Windows installer updates the desktop too.
+const SERVICE_PACKAGE: &str = if cfg!(windows) { "windows" } else { "service" };
 static DOWNLOAD: Mutex<()> = Mutex::new(());
 
 fn valid_tag(tag: &str) -> bool {
@@ -74,6 +76,24 @@ fn release_digest<'a>(release: &'a json::Json, name: &str, url: &str) -> Option<
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+/// Refuses a file that Mustela's own release key did not sign, whatever GitHub says about it.
+fn verify_signature(repo: &str, tag: &str, name: &str, digest: &str) -> Result<(), String> {
+    let cache = sys::path(CACHE);
+    fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
+    let partial = Partial(cache.join(format!(".{}", sys::random_uuid()?)));
+    let mut file = sys::create_private_file(&partial.0).map_err(|error| error.to_string())?;
+    crate::control_http::download(&format!("https://github.com/{repo}/releases/download/{tag}/{}", signing::ASSET), &mut file, 64 * 1024)
+        .map_err(|error| format!("The release's signature could not be downloaded: {error}"))?;
+    drop(file);
+    signing::verify(&fs::read_to_string(&partial.0).map_err(|error| error.to_string())?, name, digest)
+}
+
+/// A file that is removed again unless it was renamed into place.
+struct Partial(PathBuf);
+impl Drop for Partial {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
 pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let _download = DOWNLOAD.try_lock().map_err(|_| "An update download is already running.")?;
     let (kind, tag) = request.split_once(' ').ok_or("Missing release package.")?;
@@ -87,16 +107,13 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let release = json::parse(&metadata.body)?;
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
     let digest = release_digest(&release, &name, &url).ok_or("The release package or checksum is missing.")?;
+    verify_signature(repo, tag, &name, digest)?;
 
     let cache = sys::path(CACHE);
     fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
     let path = cache.join(name);
     if path.is_file() && sha256_file(&path)?.eq_ignore_ascii_case(digest) { return Ok(path); }
 
-    struct Partial(PathBuf);
-    impl Drop for Partial {
-        fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
-    }
     let partial = Partial(cache.join(format!(".{}", sys::random_uuid()?)));
     let mut file = sys::create_private_file(&partial.0).map_err(|error| error.to_string())?;
     crate::control_http::download(&url, &mut file, 150_000_000)?;
@@ -139,7 +156,7 @@ pub(crate) fn update_service(tag: &str) -> Result<(), String> {
     if !newer_than_running(tag) {
         return Err(format!("The Mustela VPN service is already at {} or newer.", env!("CARGO_PKG_VERSION")));
     }
-    let package = stage(&format!("service {tag}"))?;
+    let package = stage(&format!("{SERVICE_PACKAGE} {tag}"))?;
     apply_service_update(&package)
 }
 
@@ -148,27 +165,31 @@ pub(crate) fn update_service(tag: &str) -> Result<(), String> {
 pub(crate) fn apply_service_update(package: &std::path::Path) -> Result<(), String> {
     let cache = sys::path(CACHE);
     let name = package.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-    let tag = name.strip_prefix("MustelaService-").and_then(|rest| rest.strip_suffix("-x86_64.tar.gz")).unwrap_or_default();
-    if package.parent() != Some(cache.as_path()) || asset_name(tag, "service").ok().as_deref() != Some(name) {
+    let tag = name.split('-').map(|part| format!("v{}", part.trim_start_matches('v'))).find(|tag| valid_tag(tag)).unwrap_or_default();
+    if package.parent() != Some(cache.as_path()) || asset_name(&tag, SERVICE_PACKAGE).ok().as_deref() != Some(name) {
         return Err("The service package is not in the Mustela VPN update cache.".into());
     }
     let owner = crate::control::owner().ok_or("The Mustela VPN service has no authorized user.")?;
     sys::start_service_update(package, &owner)
 }
 
+/// The version the running service reports.
+pub fn service_version() -> Option<String> {
+    fs::read_to_string(sys::path(crate::routing_service::VERSION)).ok().map(|text| text.trim().to_owned())
+}
+
 /// Desktop side: ask the running service to update itself to this build's
 /// release, then wait until the new service reports its version.
 pub(crate) fn update_service_to_desktop() -> Result<String, String> {
     let running = env!("CARGO_PKG_VERSION");
-    let installed = || fs::read_to_string(sys::path(crate::routing_service::VERSION))
-        .map(|text| text.trim().to_owned()).unwrap_or_default();
-    if installed() == running { return Ok("The Mustela VPN service is up to date.".into()); }
+    let installed = || service_version().as_deref() == Some(running);
+    if installed() { return Ok("The Mustela VPN service is up to date.".into()); }
     if !crate::control::available() { return Err("The Mustela VPN service is not running.".into()); }
     crate::control::request(&format!("service-update v{running}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if installed() == running { return Ok(format!("Mustela VPN service updated to {running}.")); }
+        if installed() { return Ok(format!("Mustela VPN service updated to {running}.")); }
     }
     Err("The Mustela VPN service did not come back after its update.".into())
 }

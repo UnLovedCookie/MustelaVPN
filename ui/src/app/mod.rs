@@ -188,8 +188,8 @@ pub struct App {
     update_checked: Option<Instant>,
     updates_label: String,
     updates_enabled: bool,
-    #[cfg(windows)]
-    updating: bool,
+    /// A newer release that is not installed yet.
+    update_ready: Option<String>,
     /// Each provider's own menu choices, in `providers::VPN` order.
     menus: [Menus; PROVIDERS],
     /// The hashed account's summary from the service (`windscribe_account`).
@@ -351,10 +351,9 @@ impl App {
             active_options: String::new(),
             restart_after_disconnect: false,
             update_checked: None,
-            updates_label: "Check for updates".into(),
+            updates_label: if updates::ready(&settings).is_some() { "Update now" } else { "Check for updates" }.into(),
             updates_enabled: true,
-            #[cfg(windows)]
-            updating: false,
+            update_ready: updates::ready(&settings),
             menus: providers::VPN.each_ref().map(|card| Menus::load(&settings, card)),
             windscribe: Object::new(),
             windscribe_checked: None,
@@ -447,17 +446,6 @@ impl App {
     }
 
     pub fn tell(&mut self, title: &str, body: &str) { self.prompt(title, body, None, "Cancel", |_, _| {}); }
-
-    #[cfg(windows)]
-    pub(super) fn progress(&mut self, title: &str, body: &str) -> u64 {
-        self.next_modal += 1;
-        self.modals.push_back(Modal { title: title.into(), body: body.into(), action: None, decline: String::new(),
-            progress: true, answer: None, id: self.next_modal, art: None, input: None });
-        self.next_modal
-    }
-
-    #[cfg(windows)]
-    pub(super) fn close_modal(&mut self, id: u64) { self.modals.retain(|m| m.id != id); }
 
     pub(super) fn queue_refresh(&mut self) {
         if self.vpn_state == "connected" && !self.active_provider.is_empty() {

@@ -116,9 +116,11 @@ Shared modules reach the system only through `crate::sys::...` and `crate::diagn
 
 ## Updates
 
-- The desktop checks the latest release (`check_updates`) and, with Auto update on, offers to install it once per release.
-- On Windows the Inno Setup installer replaces both executables and asks for administrator approval.
+- The desktop checks the latest release (`check_updates`) every 6 hours and, with Auto update on, downloads it, installs it and restarts into it with no prompt. It never cuts a connection: a found release waits (`readyUpdate` in settings) until the VPN is off, or goes just before the next Auto connect, which the restarted app then makes. The Updates button installs a waiting release at once and connects again after.
+- On Windows the desktop sends the same `service-update vX.Y.Z` as on Linux. The service downloads and checks the Inno Setup installer and runs it as LocalSystem with `/OWNER=<SID>`, so Windows shows no administrator prompt. The installer replaces both executables. A copy of the desktop in its data folder (`--finish-update`) waits for the new service and starts the new desktop as the user.
 - On Linux the AppImage is replaced in place. The service then updates itself: the desktop sends `service-update vX.Y.Z`, the service downloads `MustelaService-vX.Y.Z-x86_64.tar.gz` from the release, checks GitHub's SHA-256 digest, and starts `/usr/local/mustela/install-service` as a transient systemd unit (`mustela-service-update`). Only newer releases are accepted, and only assets that the release workflow uploaded (`github-actions[bot]`). If any of that fails, the desktop says why and falls back to the Polkit installer.
+- The service installs only files that a Mustela release key signed (`core/src/signing.rs`), besides checking GitHub's digest. The private key is never on GitHub, so someone who takes over the repository cannot push an update. A release without a valid `SIGNATURES` asset is not installed.
+- Signing a release: after CI has published it, download its files with `gh release download`, compare them with the CI run's own files, run `cargo run -p mustela-core --example release-sign -- sign KEY FILES... > SIGNATURES`, and add that file with `gh release upload`. `KEYS` holds two public keys, the one in use and an offline spare. If the first is lost, sign with the spare and ship a new pair in that release.
 - To exercise the service update path manually, use a disposable systemd machine and run `mustela-service --apply-service-update <package>` inside the unit’s sandbox.
 
 ## Automatic provider

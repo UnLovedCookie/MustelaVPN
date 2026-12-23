@@ -49,7 +49,9 @@ pub mod openvpn3_client;
 mod user;
 mod wireguard;
 mod wireguard_profile;
+pub mod signing;
 mod update;
+pub use update::service_version;
 mod warp;
 mod proton;
 mod windscribe;
@@ -218,9 +220,8 @@ pub fn run_service() -> i32 {
             Some("--restore-firewall") if args.len()==1 && admin => kill_switch::restore().map(|_|String::new()),
             #[cfg(unix)]
             Some("--dns-router") if args.len()==1 && admin => routing_service::serve().map(|_|String::new()),
-            // CI runs this inside the service's sandbox to test the self-update
+            // CI runs this as the service would to test the self-update
             // path with a package it placed in the update cache.
-            #[cfg(unix)]
             Some("--apply-service-update") if args.len()==2 && admin =>
                 update::apply_service_update(std::path::Path::new(&args[1])).map(|_|String::new()),
             #[cfg(windows)]

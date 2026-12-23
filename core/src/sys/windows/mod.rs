@@ -214,7 +214,9 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, ipv6: bool
 /// The Windows service control handler ends the loop instead of a signal.
 pub(crate) fn install_stop_handler(_: fn()) -> Result<(), String> { Ok(()) }
 
-/// The Windows installer updates the service together with the desktop.
-pub(crate) fn start_service_update(_: &Path, _: &str) -> Result<(), String> {
-    Err("The Windows installer updates the Mustela VPN service.".into())
+/// Starts the verified installer as this service, so Windows asks nothing. It stops the service,
+/// replaces it and the desktop, and keeps `owner` as the authorized user.
+pub(crate) fn start_service_update(package: &Path, owner: &str) -> Result<(), String> {
+    std::process::Command::new(package).args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]).arg(format!("/OWNER={owner}"))
+        .spawn().map(drop).map_err(|error| format!("The installer did not start: {error}"))
 }

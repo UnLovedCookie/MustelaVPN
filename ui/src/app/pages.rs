@@ -312,9 +312,7 @@ impl App {
                 self.settings.set_flag("startAtLogin", enabled);
             }
         }
-        let update_tip = if cfg!(windows) {
-            "Check for new versions automatically and offer to install them. Administrator approval is still required."
-        } else { "Check for new versions automatically and offer to install them. The VPN service updates itself." };
+        let update_tip = "Download and install new versions by itself, then restart into them. While the VPN is connected, an update waits until it is off.";
         if self.switch_row(ui, panel, &mut y, "Auto update", self.auto_update, true, update_tip) {
             self.auto_update = !self.auto_update;
             self.settings.set_flag("autoUpdate", self.auto_update);
@@ -332,7 +330,7 @@ impl App {
         let text = self.updates_label.clone();
         let rect = self.place(Rect::from_min_size(pos2(panel.max.x - widgets::button_width(ui, &text), y), vec2(widgets::button_width(ui, &text), 30.0)), "button");
         if widgets::button(ui, rect.min, Id::unique("updates"), &text, self.updates_enabled, &palette).clicked() && self.updates_enabled {
-            self.check_updates(true);
+            self.update_clicked();
         }
     }
 
