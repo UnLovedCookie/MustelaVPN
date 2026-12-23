@@ -60,8 +60,8 @@ impl Host for App {
         match read(&self.fd, packet).await? { 0 => Err(io::Error::other("The VPN interface closed.")), size => Ok(size) }
     }
     async fn write(&self, packet: &[u8]) -> io::Result<()> { write(&self.fd, packet).await }
-    /// Queries for the tunnel's resolver are answered here.
-    fn intercept(&self, packet: &[u8]) -> bool { self.resolver.as_ref().is_some_and(|resolver| resolver.intercept(packet)) }
+    /// Queries for the tunnel's resolver are answered here, and the tailnet's packets go to it.
+    fn intercept(&self, packet: &[u8]) -> bool { crate::tailnet::intercept(packet) || self.resolver.as_ref().is_some_and(|resolver| resolver.intercept(packet)) }
     async fn network_returned(&self) { self.network.notified().await; }
     async fn roam(&self, tunnel: &Tunnel) -> String { follow_network(tunnel, &self.network).await }
 }

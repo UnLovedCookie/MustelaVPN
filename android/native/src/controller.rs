@@ -38,6 +38,8 @@ impl Active {
     /// Stops the engine, then closes the interface: until then the
     /// interface still captures traffic, so nothing leaves outside the VPN.
     fn stop(self) {
+        // The tailnet first: its sockets must not outlive the tunnel that carries them.
+        crate::tailnet::stop();
         match self.engine {
             Engine::WireGuard(session) => session.stop(),
             Engine::Masque(session) => session.stop(),
@@ -405,6 +407,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
             let message = active.message.clone();
             crate::log::info(&message);
             *lock(&ACTIVE) = Some(active);
+            crate::tailnet::start();
             if crate::kill_switch::armed() {
                 crate::log::info("VPN connected with kill switch enabled.");
             }
@@ -557,6 +560,7 @@ pub(crate) fn status() -> String {
         if let Some(error) = lock(&LAST_ERROR).as_ref() { fields.push(("message", quote(error))); }
     }
     drop(active);
+    fields.push(("tailscale", crate::tailnet::status()));
     fields.push(("kill_switch", crate::kill_switch::armed().to_string()));
     fields.push(("tor_setup", crate::kill_switch::tor_setup_enabled().to_string()));
     object(&fields)
@@ -577,6 +581,13 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }
             success("Settings applied.")
         })),
+        // Tailscale's switch. It runs only while a tunnel is up.
+        "tailscale" => flag(first).map(|on| {
+            let _busy = lock(&BUSY);
+            crate::tailnet::enable(on);
+            if on && tunnel_up() { crate::tailnet::start(); }
+            success("Settings applied.")
+        }),
         // Android lost its last network; network_changed clears this.
         "network_lost" => {
             OFFLINE.store(true, std::sync::atomic::Ordering::Release);

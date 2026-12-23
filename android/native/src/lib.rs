@@ -56,6 +56,7 @@ mod riseup;
 mod routing_service;
 mod setup_route;
 mod sys;
+mod tailnet;
 mod tcp_dns;
 mod tun;
 mod tunnel_dns;

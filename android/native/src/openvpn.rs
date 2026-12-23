@@ -308,12 +308,13 @@ pub extern "C" fn mustela_ovpn_exit(_error: c_int, message: *const c_char) {
     }
 }
 
-/// The core's read path. True when the packet was for the tunnel's resolver.
+/// The core's read path. True when the packet was for the tunnel's resolver or the tailnet.
 #[no_mangle]
 pub extern "C" fn mustela_tun_intercept(packet: *const u8, length: usize) -> c_int {
     if packet.is_null() || length == 0 { return 0; }
     // SAFETY: the core passes its read buffer for the duration of this call.
     let packet = unsafe { std::slice::from_raw_parts(packet, length) };
+    if crate::tailnet::intercept(packet) { return 1; }
     if !crate::packet::for_resolver(packet) { return 0; }
     let resolver = RESOLVER.read().ok().and_then(|resolver| resolver.clone());
     // Without a resolver the packet is dropped: lookups never leave in clear text.

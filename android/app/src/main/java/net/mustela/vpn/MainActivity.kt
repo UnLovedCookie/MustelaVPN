@@ -92,6 +92,10 @@ class MainActivity : Activity() {
 
     private lateinit var killSwitch: SwitchView
     private lateinit var torSwitch: SwitchView
+    private lateinit var tailscaleNote: TextView
+    private lateinit var tailscaleSignIn: View
+    /** The page that signs this phone in to Tailscale, while it waits for that. */
+    private var tailscaleUrl = ""
     private var regionIds = listOf("auto")
 
     /** A menu from the library: the ids it saves and the labels it shows. */
@@ -334,6 +338,21 @@ class MainActivity : Activity() {
         }
     }
 
+    /** Tailscale's state under its switch, and the sign-in button while it is needed. */
+    private fun showTailscale(tailscale: JSONObject) {
+        val text = when (tailscale.getString("state")) {
+            "off" -> getString(R.string.tailscale_note)
+            "waiting" -> getString(R.string.tailscale_waiting)
+            "connecting" -> getString(R.string.tailscale_connecting)
+            "sign_in" -> getString(R.string.tailscale_sign_in_note)
+            "connected" -> getString(R.string.tailscale_connected, tailscale.getString("address"))
+            else -> getString(R.string.tailscale_failed, tailscale.getString("message"))
+        }
+        if (tailscaleNote.text.toString() != text) tailscaleNote.text = text
+        tailscaleUrl = tailscale.optString("url")
+        tailscaleSignIn.visibility = shownIf(tailscaleUrl.isNotEmpty())
+    }
+
     /** The provider and DNS cards, with the names, tags and privacy links the library holds for both apps. */
     private val catalog: JSONObject by lazy { JSONObject(Native.request("providers", "", "")) }
 
@@ -423,6 +442,17 @@ class MainActivity : Activity() {
             Native.request("settings", if (settings.killSwitch) "on" else "off", if (value) "on" else "off")
         })
         column.addView(note(R.string.tor_setup_note))
+        column.addView(switchRow(R.string.tailscale, SwitchView(this, palette).apply { setChecked(settings.tailscale, false) }) { value ->
+            settings.tailscale = value
+            // Off the main thread: it waits for a connect in progress. The last choice wins.
+            Thread { Native.request("tailscale", if (settings.tailscale) "on" else "off", "") }.start()
+        })
+        tailscaleNote = note(R.string.tailscale_note)
+        column.addView(tailscaleNote)
+        tailscaleSignIn = row(R.string.tailscale_sign_in, PillButton(this, palette, getString(R.string.open)).apply {
+            setOnClickListener { openPolicy(tailscaleUrl) }
+        }, ViewGroup.LayoutParams.WRAP_CONTENT).apply { visibility = View.GONE }
+        column.addView(tailscaleSignIn)
         column.addView(switchRow(R.string.auto_connect, SwitchView(this, palette).apply { setChecked(settings.autoConnect, false) }) { value ->
             settings.autoConnect = value
             AutoConnect.apply(this)
@@ -703,6 +733,7 @@ class MainActivity : Activity() {
             }
         }
         if (state in ACTIVE_STATES) { hideNotice(); lastError = "" }
+        showTailscale(reply.getJSONObject("tailscale"))
         location.text = place
         location.visibility = if (place.isEmpty()) View.GONE else View.VISIBLE
         duration.text = time

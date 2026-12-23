@@ -33,6 +33,14 @@
     <string name="auto_connect_note">Connects when the app starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection.</string>
     <string name="start_at_login">Start at login</string>
     <string name="start_at_login_note">Starts Mustela VPN when the phone starts, so the kill switch applies before you open the app. With Auto connect it also connects.</string>
+    <string name="tailscale">Tailscale</string>
+    <string name="tailscale_note">Reach your Tailscale devices while the VPN is on. Tailscale runs inside the VPN, so it sees the VPN\'s address and not yours. Turn off the Tailscale app: Android allows one VPN at a time.</string>
+    <string name="tailscale_waiting">Connects when the VPN is on.</string>
+    <string name="tailscale_connecting">Connecting to Tailscale…</string>
+    <string name="tailscale_sign_in">Sign in to Tailscale</string>
+    <string name="tailscale_sign_in_note">Sign in once in the browser to add this phone to your Tailscale network.</string>
+    <string name="tailscale_connected">Connected through the VPN as %1$s. Use your devices\' 100.x.y.z addresses, or full names ending in .ts.net with an encrypted DNS provider.</string>
+    <string name="tailscale_failed">Tailscale is not connected: %1$s</string>
     <string name="tor_setup">Use Tor in app</string>
     <string name="tor_setup_note">Sends everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Your VPN traffic does not use Tor.</string>
     <string name="always_on_note">To stay protected when this app is not running, open Android\'s VPN settings, tap the gear next to Mustela VPN, and turn on Always-on VPN and Block connections without VPN.</string>

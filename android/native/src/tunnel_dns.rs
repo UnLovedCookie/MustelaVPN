@@ -161,7 +161,7 @@ impl Resolver {
 
     fn answer(&self, job: Job) {
         // None: the query waited too long, or the resolver changed meanwhile.
-        let reply = self.forwarder.answer(&job.query, job.created).unwrap_or_else(|| error_reply(&job.query, false));
+        let reply = crate::tailnet::answer(&job.query).unwrap_or_else(|| self.forwarder.answer(&job.query, job.created).unwrap_or_else(|| error_reply(&job.query, false)));
         if self.stopped() { return; }
         self.deliver(&job, &reply);
     }
