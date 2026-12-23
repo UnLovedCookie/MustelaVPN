@@ -51,16 +51,7 @@ impl App {
                 ui.painter().rect_filled(row(glide), widgets::INNER, palette.pick());
                 if opened { ui.scroll_to_rect(row(current as f32), Some(egui::Align::Center)); }
                 let enabled = view.protocol_enabled;
-                let mut hovered = current;
-                for index in 0..names.len() {
-                    let response = widgets::press(ui, row(index as f32), Id::unique(("region", index)), enabled, &palette);
-                    if response.clicked() { picked = Some(index); }
-                    if enabled && response.hovered() { hovered = index; }
-                }
-                // A fainter box glides to the row under the pointer, and fades as it returns to the chosen one.
-                let hover = widgets::tween(ui.ctx(), Id::unique("region-hover"), hovered as f32, 0.32);
-                let shown = widgets::tween(ui.ctx(), Id::unique("region-hover-shown"), if hovered == current { 0.0 } else { 1.0 }, 0.2);
-                ui.painter().rect_filled(row(hover), widgets::INNER, palette.hover().gamma_multiply(shown));
+                picked = widgets::choices(ui, Id::unique("regions"), names.len(), current, enabled, row, &palette);
                 for (index, name) in names.iter().enumerate() {
                     let rect = row(index as f32);
                     if !ui.is_rect_visible(rect) { continue; }

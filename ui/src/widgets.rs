@@ -83,6 +83,21 @@ pub fn row(ui: &Ui, rect: Rect, id: Id, enabled: bool, palette: &Palette) -> Res
     response
 }
 
+/// Several places to click, one of them `current`. A faint box glides to the one under the pointer, and fades
+/// as it returns to the current one. Call it before drawing what is on them. Returns the one clicked.
+pub fn choices(ui: &Ui, id: Id, count: usize, current: usize, enabled: bool, place: impl Fn(f32) -> Rect, palette: &Palette) -> Option<usize> {
+    let (mut clicked, mut hovered) = (None, current);
+    for index in 0..count {
+        let response = press(ui, place(index as f32), id.with(index), enabled, palette);
+        if response.clicked() { clicked = Some(index); }
+        if enabled && response.hovered() { hovered = index; }
+    }
+    let at = tween(ui.ctx(), id.with("hover"), hovered as f32, 0.32);
+    let shown = tween(ui.ctx(), id.with("shown"), if hovered == current { 0.0 } else { 1.0 }, 0.2);
+    ui.painter().rect_filled(place(at), INNER, palette.hover().gamma_multiply(shown));
+    clicked
+}
+
 /// A filled button with its label in the middle.
 #[allow(clippy::too_many_arguments)]
 pub fn button(ui: &Ui, rect: Rect, id: Id, text: &str, font: FontId, enabled: bool, primary: bool, palette: &Palette) -> Response {
@@ -101,22 +116,14 @@ pub fn shadow(painter: &egui::Painter, rect: Rect, radius: f32, opacity: f32) {
 }
 
 /// The bottom bar. The accent box sits at `position` (1.5 is halfway between the second and third tab) on
-/// its way to `current`, and each title changes color where the box covers it. A fainter box glides to the
-/// tab under the pointer, and back behind the accent one. Returns the clicked tab.
+/// its way to `current`, and each title changes color where the box covers it. Returns the clicked tab.
 pub fn tab_bar(ui: &Ui, rect: Rect, tabs: &[&str], current: usize, position: f32, palette: &Palette) -> Option<usize> {
     let painter = ui.painter();
     painter.rect_filled(rect, OUTER, palette.surface);
     let inner = rect.shrink(INSET);
     let size = vec2(inner.width() / tabs.len() as f32, inner.height());
     let tab = |at: f32| Rect::from_min_size(inner.min + vec2(size.x * at, 0.0), size);
-    let (mut clicked, mut hovered) = (None, current);
-    for index in 0..tabs.len() {
-        let response = press(ui, tab(index as f32), Id::unique(("tab", index)), true, palette);
-        if response.clicked() { clicked = Some(index); }
-        if response.hovered() { hovered = index; }
-    }
-    let glide = tween(ui.ctx(), Id::unique("tab-hover"), hovered as f32, 0.32);
-    painter.rect_filled(tab(glide), INNER, palette.hover());
+    let clicked = choices(ui, Id::unique("tabs"), tabs.len(), current, true, tab, palette);
     let font = theme::semibold(13.0);
     let titles = |painter: &egui::Painter, color: Color32| for (index, title) in tabs.iter().enumerate() {
         painter.text(tab(index as f32).center(), Align2::CENTER_CENTER, title, font.clone(), color);

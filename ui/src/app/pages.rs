@@ -167,12 +167,10 @@ impl App {
         let row = |at: f32| Rect::from_min_size(card.min + vec2(INSET, INSET + ROW * at), vec2(card.width() - 2.0 * INSET, ROW));
         let current = cards.iter().position(|card| card.id == selected).unwrap_or(0);
         ui.painter().rect_filled(row(widgets::tween(ui.ctx(), Id::unique((name, "glide")), current as f32, 0.32)), INNER, palette.pick());
-        let mut chosen = None;
+        let chosen = widgets::choices(ui, Id::unique((name, "choices")), cards.len(), current, enabled, row, &palette);
         for (index, card) in cards.iter().enumerate() {
             let rect = self.place(row(index as f32), "card");
-            let response = widgets::row(ui, rect, Id::unique((name, card.id)), enabled, &palette);
-            let response = if card.note.is_empty() { response } else { response.on_hover_text(card.note) };
-            if response.clicked() { chosen = Some(card.id); }
+            widgets::tip(ui, rect, Id::unique((name, card.id)), card.note);
             let logo = rect.left_center() + vec2(23.0, 0.0);
             match (self.images.logo(card.id), card.id) {
                 (Some(image), _) => { ui.painter().image(image.id(), Rect::from_center_size(logo, vec2(22.0, 22.0)),
@@ -185,7 +183,7 @@ impl App {
             widgets::label(ui, text + vec2(0.0, 34.0), Align2::LEFT_CENTER, card.summary, theme::regular(12.0), palette.muted, 1.0);
             if index == current { theme::paint_icon(ui.painter(), Icon::Check, rect.right_center() - vec2(22.0, 0.0), 20.0, palette.accent_text); }
         }
-        chosen
+        chosen.map(|index| cards[index].id)
     }
 
     /// The card under the providers, with room for `rows` options. Returns where its first row goes.
