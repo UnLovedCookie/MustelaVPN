@@ -567,6 +567,13 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
     let result = match action {
         // What both apps show: provider and DNS cards, and a route's summary line.
         "providers" => return crate::providers::table(),
+        // The colors and the map, and where a region (its country code and name) is on the map.
+        "design" => return crate::design::json(),
+        "map_spot" => {
+            let mut fields = vec![("ok", "true".to_owned())];
+            if let Some((x, y)) = crate::map::place(&first.to_lowercase(), second) { fields.extend([("x", x.to_string()), ("y", y.to_string())]); }
+            return object(&fields);
+        }
         "route_summary" => return object(&[("ok", "true".into()), ("route", quote(&crate::providers::route_summary(first, second)))]),
         // Automatic's region menu.
         "auto_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::auto::regions() }),

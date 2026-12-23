@@ -51,7 +51,7 @@ center() {
 }
 # Taps one of the four tabs of the navigation pill, by its spoken name.
 tab() {
-  local names=(Connection VPN DNS Settings) point
+  local names=(Home VPN DNS Settings) point
   point=$(center "${names[$1]}, tab $(( $1 + 1 )) of 4") || fail "No ${names[$1]} tab on screen."
   adb shell input tap $point
   sleep 1

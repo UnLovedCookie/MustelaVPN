@@ -2,11 +2,11 @@ package net.mustela.vpn
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.PointF
 import android.graphics.Typeface
 import android.net.Uri
 import android.net.VpnService
@@ -15,13 +15,16 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings as SystemSettings
-import android.text.method.ScrollingMovementMethod
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
-import android.view.ViewGroup
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -31,10 +34,11 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
+import kotlin.math.abs
 
 /**
- * The app's screen, laid out as the desktop app: a header with the
- * navigation pill, then Connection, VPN, DNS and Settings pages. Changing
+ * The app's screen, laid out as the desktop app: Home, VPN, DNS and Settings
+ * side by side over the tabs, and the Region screen to their right. Changing
  * a connection setting while connected reconnects with it, as the desktop
  * app does.
  */
@@ -58,46 +62,44 @@ class MainActivity : Activity() {
     }
 
     private lateinit var settings: Settings
-    private lateinit var palette: Palette
+    private lateinit var theme: Theme
     private val main = Handler(Looper.getMainLooper())
     private val background = Executors.newSingleThreadExecutor()
     private var state = "disconnected"
-    /** A setup step the app runs itself (WARP registration, profile import). */
-    private var busy: Int? = null
+    /** The app is setting up a provider itself (a Windscribe account or profile). */
+    private var busy = false
     private var tab = 0
 
-    private lateinit var title: TextView
-    private lateinit var tabs: PillTabs
-    private lateinit var notice: LinearLayout
-    private lateinit var noticeText: TextView
-    private lateinit var pages: List<View>
+    private lateinit var root: FrameLayout
+    private lateinit var tabs: TabBar
+    private lateinit var pager: Pager
+    private lateinit var regionScreen: RegionScreen
+    /** How far the Region screen has pushed the app out to the left: 1 when it fills the screen. */
+    private val slide = Tween(0f, Pager.SETTLE, ::placeScreens)
+    private var choosingRegion = false
+    private val green = Tween(0f, 300) { theme.connected = it; root.repaint() }
 
-    private lateinit var power: PowerButton
+    private lateinit var ferret: Ferret
     private lateinit var stateText: TextView
-    private lateinit var endpoint: TextView
-    private lateinit var location: TextView
-    private lateinit var duration: TextView
+    private lateinit var lineText: TextView
+    private lateinit var clock: TextView
+    private lateinit var notice: View
+    private lateinit var noticeText: TextView
+    private lateinit var connect: Button
 
-    private lateinit var providerCards: List<ProviderCard>
-    private lateinit var regionRow: View
-    private lateinit var regions: ComboBox
-    private lateinit var protocolRow: View
-    private lateinit var protocols: ComboBox
-    private var protocolMenu = Menu(JSONArray())
-    private lateinit var protocolNote: TextView
-    private lateinit var providerNote: TextView
-
-    private lateinit var dnsCards: List<ProviderCard>
+    /** The provider and DNS cards, with the names, notes and privacy links the library holds for both apps. */
+    private val catalog: JSONObject by lazy { JSONObject(Native.request("providers", "", "")) }
+    private val vpnCards by lazy { catalog.getJSONArray("vpn").objects() }
+    private val dnsCards by lazy { catalog.getJSONArray("dns").objects() }
+    private val dnsProtocols by lazy { Menu(catalog.getJSONArray("dns_protocols")) }
+    private lateinit var vpnList: ChoiceList
+    private lateinit var vpnOptions: LinearLayout
+    private lateinit var dnsList: ChoiceList
     private lateinit var dnsOptions: LinearLayout
-    private lateinit var dnsProtocols: ComboBox
-    private val dnsProtocolMenu by lazy { Menu(catalog.getJSONArray("dns_protocols")) }
-    private lateinit var dnsFilteringRow: View
-    private lateinit var dnsFiltering: ComboBox
-    private var dnsFilteringMenu = Menu(JSONArray())
-
-    private lateinit var killSwitch: SwitchView
-    private lateinit var torSwitch: SwitchView
-    private var regionIds = listOf("auto")
+    /** The Region rows of Home and of the VPN page. */
+    private lateinit var homeRegion: OptionRow
+    private var vpnRegion: OptionRow? = null
+    private var regions = listOf<Region>()
 
     /** A menu from the library: the ids it saves and the labels it shows. */
     private class Menu(rows: JSONArray) {
@@ -106,6 +108,9 @@ class MainActivity : Activity() {
         /** The entry for [id], or the first (Automatic) for one it does not have. */
         fun index(id: String) = ids.indexOf(id).coerceAtLeast(0)
     }
+
+    /** A place a provider lists. [country] is empty where the id already is the country. */
+    private class Region(val id: String, val name: String, val country: String)
 
     private val poll = object : Runnable {
         override fun run() {
@@ -117,20 +122,20 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
-        palette = Palette.of(this)
         Native.ready(this)
+        val design = JSONObject(Native.request("design", "", ""))
+        theme = Theme(this, design)
         tab = savedInstanceState?.getInt("tab") ?: 0
         // Draw edge to edge on every version, as Android 15 does anyway, and
         // pad for the system bars ourselves.
         @Suppress("DEPRECATION")
         window.setDecorFitsSystemWindows(false)
-        setContentView(build())
+        setContentView(build(design.getJSONObject("map")))
         styleSystemBars()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
         }
-        loadRegions()
         AutoConnect.apply(this)
         Updater.schedule(this)
         // A new start of the app connects with Auto connect; a rotation does not.
@@ -177,8 +182,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Back handling without AndroidX")
     override fun onBackPressed() {
-        // Back returns to the Connection page before leaving the app.
-        if (tab != 0) { tabs.select(0); showTab(0) } else @Suppress("DEPRECATION") super.onBackPressed()
+        // Back closes the Region screen, then returns to Home before leaving the app.
+        if (choosingRegion) showRegions(false)
+        else if (tab != 0) pager.turn(0)
+        else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
     // Layout -----------------------------------------------------------------
@@ -186,311 +193,279 @@ class MainActivity : Activity() {
     private fun px(value: Float) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun styleSystemBars() {
-        window.decorView.setBackgroundColor(palette.window)
-        // Android 15 draws apps edge to edge: dark icons on the light palette.
-        val light = if (palette.dark) 0 else
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-        window.insetsController?.setSystemBarsAppearance(light,
-            WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS)
+        // Android 15 draws apps edge to edge: dark icons on the light theme.
+        val light = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+        window.insetsController?.setSystemBarsAppearance(if (theme.dark) 0 else light, light)
         @Suppress("DEPRECATION")
-        if (Build.VERSION.SDK_INT < 35) { window.statusBarColor = palette.window; window.navigationBarColor = palette.window }
+        if (Build.VERSION.SDK_INT < 35) { window.statusBarColor = 0; window.navigationBarColor = 0 }
     }
 
-    private fun build(): View {
-        val root = LinearLayout(this).apply {
+    private fun build(map: JSONObject): View {
+        val titles = listOf(R.string.tab_home, R.string.tab_vpn, R.string.tab_dns, R.string.tab_settings).map(::getString)
+        tabs = TabBar(this, theme, titles) { pager.turn(it) }
+        pager = Pager(this, moved = { tabs.position = it }, turned = { tab = it; tabs.select(it) })
+        listOf(homePage(), vpnPage(), dnsPage(), settingsPage()).forEach { pager.addView(scroll(it)) }
+        buildNotice()
+        val app = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(palette.window)
-            // The desktop's margins, plus the system bars once Android reports them.
-            setPadding(px(18f), px(14f), px(18f), 0)
-            setOnApplyWindowInsetsListener { view, insets ->
+            addView(pager, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            fun under(view: View, height: Int) =
+                addView(view, LinearLayout.LayoutParams(MATCH_PARENT, height).apply { setMargins(px(EDGE), px(GAP), px(EDGE), 0) })
+            under(notice, WRAP_CONTENT)
+            under(tabs, px(56f))
+        }
+        regionScreen = RegionScreen(this, theme, map, back = { showRegions(false) }, chosen = ::setRegion)
+        root = FrameLayout(this).apply {
+            background = Fill(0f) { theme.ground }
+            addView(app)
+            addView(regionScreen)
+            setOnApplyWindowInsetsListener { _, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(bars.left + px(18f), bars.top + px(14f), bars.right + px(18f), bars.bottom)
+                app.setPadding(bars.left, bars.top, bars.right, (bars.bottom + px(6f)).coerceAtLeast(px(EDGE)))
+                regionScreen.setPadding(bars.left, 0, bars.right, 0)
+                regionScreen.inset(bars.top, bars.bottom)
                 insets
             }
+            addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeScreens(slide.value) }
         }
-        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        header.addView(ImageView(this).apply { setImageResource(R.drawable.logo_mustela); importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO },
-            LinearLayout.LayoutParams(px(30f), px(30f)))
-        title = TextView(this).apply { textSize = 25f; typeface = Brand.BOLD; setTextColor(palette.text) }
-        header.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = px(10f) })
-        root.addView(header)
-        val labels = listOf(R.string.tab_connection, R.string.tab_vpn, R.string.tab_dns, R.string.tab_settings).map(::getString)
-        tabs = PillTabs(this, palette, labels) { index -> showTab(index) }
-        root.addView(tabs, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { topMargin = px(14f) })
-        root.addView(buildNotice(), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { topMargin = px(10f) })
-
-        val container = FrameLayout(this)
-        pages = listOf(connectionPage(), scroll(vpnPage()), scroll(dnsPage()), scroll(settingsPage()))
-        pages.forEach { container.addView(it, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)) }
-        root.addView(container, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
-        tabs.select(tab, animate = false)
-        showTab(tab, animate = false)
+        pager.turn(tab, animate = false)
         showProvider()
         showDns()
         return root
     }
 
+    /** The app at the left and the Region screen at its right, which pushes it out as [at] goes to 1. */
+    private fun placeScreens(at: Float) {
+        for (index in 0..1) root.getChildAt(index).apply {
+            translationX = (index - at) * root.width
+            visibility = if (abs(index - at) < 1f) View.VISIBLE else View.INVISIBLE
+        }
+    }
+
+    private fun showRegions(show: Boolean) {
+        choosingRegion = show
+        if (show) { loadRegions(); regionScreen.reveal(regionIndex()) }
+        slide.to(if (show) 1f else 0f)
+    }
+
     private fun scroll(content: View) = ScrollView(this).apply {
         isVerticalScrollBarEnabled = false
+        isFillViewport = true
         overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         addView(content)
     }
 
-    private fun showTab(index: Int, animate: Boolean = true) {
-        val previous = tab
-        tab = index
-        title.setText(listOf(R.string.app_name, R.string.title_vpn, R.string.title_dns, R.string.title_settings)[index])
-        pages.forEachIndexed { page, view ->
-            if (page == index) {
-                view.visibility = View.VISIBLE
-                if (animate && page != previous) {
-                    // The desktop slides pages in; a short slide in the tab's direction.
-                    view.alpha = 0f
-                    view.translationX = px(if (index > previous) 24f else -24f).toFloat()
-                    view.animate().alpha(1f).translationX(0f).setDuration(160).start()
-                }
-            } else view.visibility = View.GONE
-        }
-    }
+    private fun page() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(EDGE), px(EDGE), px(EDGE), 0) }
 
-    private fun buildNotice(): View {
-        notice = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(14f), px(10f), px(10f), px(10f))
-            background = rounded(palette.alternate, Brand.NOTICE_BORDER, px(12f).toFloat(), px(1f))
-            visibility = View.GONE
-            // Tap to dismiss; the next failure shows again.
-            isClickable = true
-            setOnClickListener { hideNotice() }
-        }
-        noticeText = Text.muted(this, palette, "").apply { maxLines = 4 }
-        notice.addView(noticeText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        notice.addView(PillButton(this, palette, getString(R.string.show_logs)).apply { setOnClickListener { showLogs() } },
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginStart = px(8f) })
-        return notice
-    }
+    /** Adds [view] under the others, [GAP] apart. */
+    private fun LinearLayout.stack(view: View) = addView(view, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+        topMargin = if (childCount > 0) px(GAP) else 0
+    })
 
-    private fun connectionPage(): View {
-        val column = LinearLayout(this).apply {
+    private fun homePage(): View {
+        ferret = Ferret(this, theme).apply { setOnClickListener { onPower() }; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
+        stateText = label(this, "", 28f, theme.text, Theme.BOLD).apply { setPadding(0, px(18f), 0, px(2f)) }
+        lineText = label(this, "", 15f, theme.muted)
+        clock = label(this, "", 15f, theme.muted)
+        val middle = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, px(48f))
+            addView(ferret)
+            listOf(stateText, lineText, clock).forEach { it.gravity = Gravity.CENTER; addView(it) }
         }
-        power = PowerButton(this, palette).apply { setOnClickListener { onPower() } }
-        column.addView(power)
-        stateText = TextView(this).apply {
-            textSize = 28f; typeface = Brand.SEMIBOLD; setTextColor(palette.text); gravity = Gravity.CENTER
-            setPadding(0, px(24f), 0, px(4f))
+        connect = Button(this, theme, "", main = true).apply { setOnClickListener { onPower() } }
+        homeRegion = regionRow(48f)
+        return page().apply {
+            addView(middle, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+            stack(connect)
+            stack(card(this@MainActivity, theme).apply { addView(homeRegion) })
         }
-        column.addView(stateText)
-        fun line(color: Int = palette.muted) = Text.muted(this, palette, "", 14f).apply {
-            gravity = Gravity.CENTER; setTextColor(color); setPadding(0, px(3f), 0, px(3f))
-        }
-        endpoint = line()
-        location = line()
-        duration = line()
-        listOf(endpoint, location, duration).forEach(column::addView)
-        return column
     }
 
-    private fun section(text: Int) = Text.muted(this, palette, getString(text), 13f).apply {
-        typeface = Brand.MEDIUM
-        setPadding(px(4f), px(18f), 0, px(6f))
-    }
-
-    private fun note(text: Int) = note(getString(text))
-    private fun note(text: String) = Text.muted(this, palette, text, 13f).apply { setPadding(px(4f), px(4f), px(4f), px(8f)) }
-
-    /** A label on the left and a control on the right, as the desktop's rows. */
-    private fun row(label: Int, control: View, controlWidth: Int = px(176f)): View =
-        LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+    /** What went wrong. It stays over the tabs, on every page, until it is closed. */
+    private fun buildNotice() {
+        noticeText = label(this, "", 14f, theme.text).apply { maxLines = 4; ellipsize = TextUtils.TruncateAt.END }
+        notice = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = px(56f)
-            setPadding(px(4f), 0, 0, 0)
-            addView(Text.label(this@MainActivity, palette, getString(label)),
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = px(12f) })
-            addView(control, LinearLayout.LayoutParams(controlWidth, ViewGroup.LayoutParams.WRAP_CONTENT))
-        }
-
-    private fun switchRow(label: Int, view: SwitchView, toggled: (Boolean) -> Unit): View {
-        val row = row(label, view, ViewGroup.LayoutParams.WRAP_CONTENT)
-        row.isClickable = true
-        row.isFocusable = true
-        row.setOnClickListener {
-            view.setChecked(!view.checked, true)
-            row.contentDescription = "${getString(label)}, ${getString(if (view.checked) R.string.on else R.string.off)}"
-            toggled(view.checked)
-        }
-        row.contentDescription = "${getString(label)}, ${getString(if (view.checked) R.string.on else R.string.off)}"
-        return row
-    }
-
-    private fun cards(column: LinearLayout, list: List<ProviderCard>) {
-        list.forEach { card ->
-            column.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-                .apply { topMargin = px(8f) })
+            background = Fill(dp(OUTER)) { theme.menu }
+            setPadding(px(EDGE), px(4f), px(4f), px(4f))
+            visibility = View.GONE
+            addView(noticeText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+            addView(link(R.string.show_logs) { showLogs() })
+            addView(Row(this@MainActivity, theme, 48f).apply {
+                contentDescription = getString(R.string.close)
+                setOnClickListener { hideNotice() }
+                addView(IconView(this@MainActivity, Icon.CLOSE, 20f) { theme.muted })
+            })
         }
     }
 
-    private fun openPolicy(url: String) {
-        if (url.isNotEmpty()) {
-            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) { showError(url) }
-        }
+    private fun regionRow(height: Float) =
+        OptionRow(this, theme, getString(R.string.vpn_region), Icon.RIGHT, height).apply { setOnClickListener { showRegions(true) } }
+
+    /** Accent-colored text to tap. */
+    private fun link(text: Int, clicked: () -> Unit) = label(this, getString(text), 15f, theme.accentText, Theme.SEMIBOLD).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        minHeight = px(48f)
+        setPadding(px(INNER), 0, px(INNER), 0)
+        background = Fill(dp(INNER)) { pressed -> if (pressed) theme.press else 0 }
+        isFocusable = true
+        setOnClickListener { clicked() }
     }
 
-    /** The provider and DNS cards, with the names, tags and privacy links the library holds for both apps. */
-    private val catalog: JSONObject by lazy { JSONObject(Native.request("providers", "", "")) }
+    /** Holding a row explains it. */
+    private fun View.explain(title: String, text: String) {
+        if (text.isNotEmpty()) setOnLongClickListener { prompt(context, theme, title, text, getString(android.R.string.ok)); true }
+    }
 
-    private fun cardsFrom(list: JSONArray): List<ProviderCard> = list.objects().map { entry ->
-        val tags = entry.getJSONArray("tags")
-        ProviderCard(this, palette, entry.getString("id"), entry.getString("title"),
-            (0 until tags.length()).joinToString(" · ") { tags.getString(it) }, LOGOS[entry.getString("id")],
-            entry.getString("policy").isNotEmpty()) { openPolicy(entry.getString("policy")) }
+    /** The providers of one page on a card. */
+    private fun choices(cards: List<JSONObject>, chosen: (String) -> Unit) = ChoiceList(this, theme).apply {
+        onCard(theme)
+        for (entry in cards) addView(ChoiceRow(context, theme, 60f).apply {
+            val id = entry.getString("id")
+            val title = entry.getString("title")
+            val logo = LOGOS[id]?.let { image -> ImageView(context).apply { setImageResource(image) } }
+                ?: IconView(context, if (id == "auto") Icon.BOLT else Icon.SHIELD, 28f) { theme.text }
+            addView(logo, LinearLayout.LayoutParams(px(28f), px(28f)).apply { marginEnd = px(14f) })
+            names(theme, title, entry.getString("summary"))
+            addView(check)
+            setOnClickListener { chosen(id) }
+            explain(title, entry.getString("note"))
+        })
     }
 
     private fun vpnPage(): View {
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(6f), 0, px(24f)) }
-        providerCards = cardsFrom(catalog.getJSONArray("vpn"))
-        providerCards.forEach { card ->
-            card.setOnClickListener {
-                if (settings.provider == card.id) return@setOnClickListener
-                settings.provider = card.id; hideNotice(); showProvider(); changed()
-            }
+        vpnList = choices(vpnCards) { id ->
+            if (settings.provider != id) { settings.provider = id; hideNotice(); showProvider(); changed() }
         }
-        cards(column, providerCards)
-        column.addView(View(this), LinearLayout.LayoutParams(1, px(10f)))
-        regions = ComboBox(this, palette) { index ->
-            val region = regionIds.getOrElse(index) { "auto" }
-            if (region != settings.region()) { settings.setRegion(region); changed() }
-        }.apply { set(listOf(getString(R.string.region_auto)), 0) }
-        regionRow = row(R.string.vpn_region, regions)
-        column.addView(regionRow)
-        protocols = ComboBox(this, palette) { index ->
-            settings.setProtocol(protocolMenu.ids[index])
-            // Some region lists depend on the protocol.
-            loadRegions()
-            changed()
-        }
-        protocolRow = row(R.string.vpn_protocol, protocols)
-        column.addView(protocolRow)
-        protocolNote = note("")
-        column.addView(protocolNote)
-        providerNote = note("")
-        column.addView(providerNote)
-        return column
+        vpnOptions = card(this, theme)
+        return page().apply { stack(vpnList); stack(vpnOptions) }
     }
 
     private fun dnsPage(): View {
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(6f), 0, px(24f)) }
-        dnsCards = cardsFrom(catalog.getJSONArray("dns"))
-        dnsCards.forEach { card ->
-            card.setOnClickListener {
-                if (settings.dnsProvider != card.id) { settings.dnsProvider = card.id; showDns(); changed() }
-            }
+        dnsList = choices(dnsCards) { id ->
+            if (settings.dnsProvider != id) { settings.dnsProvider = id; showDns(); changed() }
         }
-        cards(column, dnsCards)
-        dnsOptions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(10f), 0, 0) }
-        dnsProtocols = ComboBox(this, palette) { index ->
-            val value = dnsProtocolMenu.ids[index]
-            if (value != settings.dnsProtocol) { settings.dnsProtocol = value; changed() }
-        }
-        dnsOptions.addView(row(R.string.dns_protocol, dnsProtocols))
-        dnsFiltering = ComboBox(this, palette) { index ->
-            val id = dnsFilteringMenu.ids[index]
-            // Another filtering choice may offer other protocols.
-            if (id != settings.dnsConfiguration) { settings.dnsConfiguration = id; showDns(); changed() }
-        }
-        dnsFilteringRow = row(R.string.dns_filtering, dnsFiltering)
-        dnsOptions.addView(dnsFilteringRow)
-        dnsOptions.addView(note(R.string.dns_note))
-        column.addView(dnsOptions)
-        return column
+        dnsOptions = card(this, theme)
+        return page().apply { stack(dnsList); stack(dnsOptions) }
     }
 
-    private fun settingsPage(): View {
-        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, px(6f), 0, px(24f)) }
-        killSwitch = SwitchView(this, palette).apply { setChecked(settings.killSwitch, false) }
-        column.addView(switchRow(R.string.kill_switch, killSwitch) { value ->
-            settings.killSwitch = value
-            if (state == "disconnected" && !settings.wanted) {
-                // Applies at once: blocks now, or stops blocking.
-                if (value) requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS) }
-                else MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS)
-            } else changed()
+    /** An option that opens a menu. */
+    private fun LinearLayout.menuRow(name: Int, menu: Menu, id: String, note: String = "", unavailable: Set<Int> = emptySet(), chosen: (String) -> Unit) {
+        if (menu.ids.isEmpty()) return
+        val current = menu.index(id)
+        addView(OptionRow(context, theme, getString(name), Icon.DOWN).apply {
+            value = menu.labels[current]
+            setOnClickListener { menu(context, theme, menu.labels, current, unavailable) { chosen(menu.ids[it]) } }
+            explain(getString(name), note)
         })
-        column.addView(note(R.string.kill_switch_note))
-        torSwitch = SwitchView(this, palette).apply { setChecked(settings.torSetup, false) }
-        column.addView(switchRow(R.string.tor_setup, torSwitch) { value ->
-            settings.torSetup = value
-            // Takes effect for the next setup request; no reconnect needed.
-            // While a tunnel is up the library keeps its kill switch state and takes only the Tor choice.
-            Native.request("settings", if (settings.killSwitch) "on" else "off", if (value) "on" else "off")
-        })
-        column.addView(note(R.string.tor_setup_note))
-        column.addView(switchRow(R.string.auto_connect, SwitchView(this, palette).apply { setChecked(settings.autoConnect, false) }) { value ->
-            settings.autoConnect = value
-            AutoConnect.apply(this)
-            if (value && !settings.wanted) requestVpn { AutoConnect.connect(this) }
-        })
-        column.addView(note(R.string.auto_connect_note))
-        column.addView(switchRow(R.string.start_at_login, SwitchView(this, palette).apply { setChecked(settings.startAtLogin, false) }) { value ->
-            settings.startAtLogin = value
-        })
-        column.addView(note(R.string.start_at_login_note))
-        column.addView(row(R.string.always_on, PillButton(this, palette, getString(R.string.open)).apply {
-            setOnClickListener { startActivity(Intent(SystemSettings.ACTION_VPN_SETTINGS)) }
-        }, ViewGroup.LayoutParams.WRAP_CONTENT))
-        column.addView(note(R.string.always_on_note))
-        column.addView(switchRow(R.string.auto_update, SwitchView(this, palette).apply { setChecked(settings.autoUpdate, false) }) { value ->
-            settings.autoUpdate = value
-            Updater.schedule(this)
-        })
-        column.addView(note(R.string.auto_update_note))
-        column.addView(row(R.string.updates, PillButton(this, palette, getString(R.string.check_updates)).apply {
-            setOnClickListener { askToUpdate(this) }
-        }, ViewGroup.LayoutParams.WRAP_CONTENT))
-        column.addView(row(R.string.diagnostic_log, PillButton(this, palette, getString(R.string.show_logs)).apply {
-            setOnClickListener { showLogs() }
-        }, ViewGroup.LayoutParams.WRAP_CONTENT))
-        val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
-        column.addView(Text.muted(this, palette, getString(R.string.version, version ?: "")).apply {
-            setPadding(px(4f), px(18f), 0, 0)
-        })
-        return column
     }
+
+    private fun LinearLayout.policyRow(url: String) {
+        if (url.isNotEmpty()) addView(link(R.string.privacy_policy) {
+            try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) { showError(url) }
+        })
+    }
+
+    private fun provider(id: String = settings.provider) = vpnCards.first { it.getString("id") == id }
 
     private fun showProvider() {
-        val provider = settings.provider
-        providerCards.forEach { it.chosen = it.id == provider }
-        val card = catalog.getJSONArray("vpn").objects().first { it.getString("id") == provider }
-        protocolMenu = Menu(card.getJSONArray("protocols"))
-        protocols.set(protocolMenu.labels, protocolMenu.index(settings.protocol()))
-        protocolRow.visibility = shownIf(protocolMenu.ids.isNotEmpty())
-        regionRow.visibility = shownIf(card.getString("region_note").isNotEmpty())
-        show(protocolNote, card.getString("protocol_note"))
-        show(providerNote, card.getString("note"))
+        val card = provider()
+        vpnList.choose(vpnCards.indexOf(card))
+        val hasRegions = card.getString("region_note").isNotEmpty()
+        vpnOptions.removeAllViews()
+        vpnRegion = if (hasRegions) regionRow(48f).apply { explain(getString(R.string.vpn_region), card.getString("region_note")) } else null
+        vpnRegion?.let(vpnOptions::addView)
+        vpnOptions.menuRow(R.string.vpn_protocol, Menu(card.getJSONArray("protocols")), settings.protocol(), card.getString("protocol_note")) {
+            settings.setProtocol(it)
+            // Some region lists depend on the protocol.
+            showProvider()
+            changed()
+        }
+        vpnOptions.policyRow(card.getString("policy"))
+        vpnOptions.visibility = shownIf(vpnOptions.childCount > 0)
+        homeRegion.isEnabled = hasRegions
+        regions = emptyList()
+        showRegion()
         loadRegions()
     }
 
     private fun shownIf(condition: Boolean) = if (condition) View.VISIBLE else View.GONE
-    private fun show(view: TextView, text: String) { view.text = text; view.visibility = shownIf(text.isNotEmpty()) }
 
     private fun showDns() {
         val provider = settings.dnsProvider
-        dnsCards.forEach { it.chosen = it.id == provider }
+        val card = dnsCards.first { it.getString("id") == provider }
+        dnsList.choose(dnsCards.indexOf(card))
+        dnsOptions.removeAllViews()
         dnsOptions.visibility = shownIf(provider != "default")
         if (provider == "default") return
         val offers = JSONObject(Native.request("dns_configurations", provider, settings.dnsConfiguration))
         val unavailable = offers.getJSONArray("unavailable")
-        dnsProtocols.set(dnsProtocolMenu.labels, dnsProtocolMenu.index(settings.dnsMode.substringAfterLast('-')),
-            (0 until unavailable.length()).map { dnsProtocolMenu.ids.indexOf(unavailable.getString(it)) }.toSet())
-        dnsFilteringMenu = Menu(offers.getJSONArray("configurations"))
-        dnsFilteringRow.visibility = shownIf(dnsFilteringMenu.ids.isNotEmpty())
-        dnsFiltering.set(dnsFilteringMenu.labels, dnsFilteringMenu.index(settings.dnsConfiguration))
+        dnsOptions.menuRow(R.string.dns_protocol, dnsProtocols, settings.dnsMode.substringAfterLast('-'), getString(R.string.dns_note),
+            (0 until unavailable.length()).map { dnsProtocols.ids.indexOf(unavailable.getString(it)) }.toSet()) {
+            settings.dnsProtocol = it; showDns(); changed()
+        }
+        // Another filtering choice may offer other protocols.
+        dnsOptions.menuRow(R.string.dns_filtering, Menu(offers.getJSONArray("configurations")), settings.dnsConfiguration) {
+            settings.dnsConfiguration = it; showDns(); changed()
+        }
+        dnsOptions.policyRow(card.getString("policy"))
+    }
+
+    private fun settingsPage(): View {
+        fun switch(name: Int, on: Boolean, note: Int, summary: Int = 0, switched: (Boolean) -> Unit) =
+            SwitchRow(this, theme, getString(name), if (summary == 0) "" else getString(summary), on, switched).apply { explain(getString(name), getString(note)) }
+        fun opener(name: Int, clicked: () -> Unit) = Row(this, theme, 56f).apply {
+            names(theme, getString(name))
+            addView(IconView(context, Icon.RIGHT, 16f) { theme.muted })
+            setOnClickListener { clicked() }
+        }
+        val protection = card(this, theme).apply {
+            addView(switch(R.string.kill_switch, settings.killSwitch, R.string.kill_switch_note, R.string.kill_switch_summary) { value ->
+                settings.killSwitch = value
+                if (state == "disconnected" && !settings.wanted) {
+                    // Applies at once: blocks now, or stops blocking.
+                    if (value) requestVpn { MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS) }
+                    else MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS)
+                } else changed()
+            })
+            addView(switch(R.string.tor_setup, settings.torSetup, R.string.tor_setup_note, R.string.tor_setup_summary) { value ->
+                settings.torSetup = value
+                // Takes effect for the next setup request; no reconnect needed.
+                // While a tunnel is up the library keeps its kill switch state and takes only the Tor choice.
+                Native.request("settings", if (settings.killSwitch) "on" else "off", if (value) "on" else "off")
+            })
+        }
+        val starting = card(this, theme).apply {
+            addView(switch(R.string.auto_connect, settings.autoConnect, R.string.auto_connect_note) { value ->
+                settings.autoConnect = value
+                AutoConnect.apply(context)
+                if (value && !settings.wanted) requestVpn { AutoConnect.connect(context) }
+            })
+            addView(switch(R.string.start_at_login, settings.startAtLogin, R.string.start_at_login_note) { settings.startAtLogin = it })
+            addView(switch(R.string.auto_update, settings.autoUpdate, R.string.auto_update_note) { value ->
+                settings.autoUpdate = value
+                Updater.schedule(context)
+            })
+        }
+        val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
+        val more = card(this, theme).apply {
+            addView(opener(R.string.always_on) {
+                prompt(context, theme, getString(R.string.always_on), getString(R.string.always_on_note), getString(R.string.open),
+                    other = getString(android.R.string.cancel)) { startActivity(Intent(SystemSettings.ACTION_VPN_SETTINGS)) }
+            })
+            addView(opener(R.string.diagnostic_log) { showLogs() })
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = px(56f)
+                setPadding(px(INNER), 0, 0, 0)
+                addView(label(context, getString(R.string.version, version ?: ""), 15f, theme.muted), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                lateinit var check: TextView
+                check = link(R.string.check_updates) { askToUpdate(check) }
+                addView(check)
+            })
+        }
+        return page().apply { stack(protection); stack(starting); stack(more) }
     }
 
     // Actions ----------------------------------------------------------------
@@ -503,7 +478,7 @@ class MainActivity : Activity() {
     }
 
     private fun onPower() {
-        if (busy != null) return
+        if (busy) return
         if (settings.wanted || state in ACTIVE_STATES) {
             MustelaVpnService.start(this, MustelaVpnService.ACTION_DISCONNECT)
             settings.wanted = false
@@ -523,7 +498,7 @@ class MainActivity : Activity() {
      * Runs [then] once that is in place.
      */
     private fun prepare(then: () -> Unit) {
-        if (busy != null) return
+        if (busy) return
         if (settings.provider == "windscribe") windscribeEnroll("", then) else then()
     }
 
@@ -555,20 +530,44 @@ class MainActivity : Activity() {
     private fun loadRegions() {
         val provider = settings.provider
         val protocol = settings.protocol()
-        if (regionRow.visibility != View.VISIBLE) return
+        if (provider().getString("region_note").isEmpty()) return
         background.execute {
             val reply = JSONObject(Native.request("${provider}_regions", protocol, ""))
             val list = reply.optJSONArray("regions") ?: return@execute
-            val ids = mutableListOf("auto")
-            val names = mutableListOf(getString(R.string.region_auto))
-            list.objects().forEach { ids += it.getString("id"); names += it.getString("name") }
+            val listed = list.objects().map { Region(it.getString("id"), it.getString("name"), it.optString("country")) }
             main.post {
                 if (isDestroyed || settings.provider != provider || settings.protocol() != protocol) return@post
-                regionIds = ids
-                regions.set(names, ids.indexOf(settings.region(provider)).coerceAtLeast(0))
+                regions = listed
+                showRegion()
             }
         }
     }
+
+    /** The chosen entry of the region list, where 0 is Automatic. */
+    private fun regionIndex() = regions.indexOfFirst { it.id == settings.region() } + 1
+
+    /** Shows the chosen region on its rows and on the map. */
+    private fun showRegion() {
+        val saved = settings.region()
+        val region = regions.getOrNull(regionIndex() - 1)
+        // Before the list has loaded, a saved country still has a name.
+        val name = region?.name ?: if (regions.isEmpty() && saved.length == 2) countryName(saved) else getString(R.string.region_auto)
+        homeRegion.value = if (homeRegion.isEnabled) name else getString(R.string.region_auto)
+        vpnRegion?.value = name
+        val spot = region?.let { JSONObject(Native.request("map_spot", it.country.ifEmpty { it.id }, it.name)) }?.takeIf { it.has("x") }
+        regionScreen.show(listOf(getString(R.string.region_auto)) + regions.map { it.name }, regionIndex(),
+            spot?.let { PointF(it.getDouble("x").toFloat(), it.getDouble("y").toFloat()) })
+    }
+
+    private fun setRegion(index: Int) {
+        if (index == regionIndex()) return
+        settings.setRegion(if (index == 0) "auto" else regions[index - 1].id)
+        showRegion()
+        changed()
+    }
+
+    private fun countryName(code: String): String =
+        try { Locale.Builder().setRegion(code).build().getDisplayCountry(Locale.getDefault()) } catch (_: Exception) { "" }
 
     /**
      * Windscribe: makes the anonymous account when there is none, asks for
@@ -576,14 +575,14 @@ class MainActivity : Activity() {
      * library does the work (core/src/windscribe.rs); this shows what it asks.
      */
     private fun windscribeEnroll(mode: String, then: () -> Unit) {
-        if (busy != null) return
-        setBusy(R.string.windscribe_setting_up)
+        if (busy) return
+        setBusy()
         background.execute {
             val account = JSONObject(Native.request("windscribe_account", "", ""))
             val reply = if (account.optBoolean("ok") && !account.optBoolean("account"))
                 JSONObject(Native.request("windscribe_signup", "", ""))
             else JSONObject(Native.request("windscribe_enroll", settings.region(), mode))
-            main.post { busy = null; windscribeAnswer(reply, then); refresh() }
+            main.post { busy = false; windscribeAnswer(reply, then); refresh() }
         }
     }
 
@@ -592,10 +591,10 @@ class MainActivity : Activity() {
         val captcha = reply.optString("captcha")
         if (captcha.isNotEmpty()) {
             askCaptcha(captcha, reply.optBoolean("signup")) { solution ->
-                setBusy(R.string.windscribe_setting_up)
+                setBusy()
                 background.execute {
                     val next = JSONObject(Native.request("windscribe_captcha", solution, ""))
-                    main.post { busy = null; windscribeAnswer(next, then); refresh() }
+                    main.post { busy = false; windscribeAnswer(next, then); refresh() }
                 }
             }
             return
@@ -610,38 +609,35 @@ class MainActivity : Activity() {
     }
 
     private fun askCaptcha(art: String, signup: Boolean, solved: (String) -> Unit) {
-        val input = android.widget.EditText(this).apply { setSingleLine(); setHint(R.string.windscribe_captcha_title) }
-        val picture = TextView(this).apply {
-            text = art; typeface = Typeface.MONOSPACE; textSize = 14f; setTextIsSelectable(false)
+        val input = EditText(this).apply {
+            setSingleLine()
+            setTextColor(theme.text)
+            contentDescription = getString(R.string.windscribe_captcha_title)
+            background = Fill(dp(INNER)) { theme.ground }
+            setPadding(px(INNER), px(12f), px(INNER), px(12f))
         }
-        val box = LinearLayout(this).apply {
+        val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(px(16f), px(8f), px(16f), px(8f))
-            addView(android.widget.HorizontalScrollView(context).apply { addView(picture) })
-            addView(input)
+            addView(HorizontalScrollView(context).apply { addView(label(context, art, 14f, theme.text, Typeface.MONOSPACE)) })
+            stack(input)
         }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.windscribe_captcha_title)
-            .setMessage(if (signup) R.string.windscribe_captcha_signup else R.string.windscribe_captcha_signin)
-            .setView(box)
-            .setPositiveButton(R.string.continue_button) { _, _ ->
-                val text = input.text.toString().trim()
-                if (text.isNotEmpty()) solved(text)
-            }
-            .setNegativeButton(android.R.string.cancel, null)
-            .show()
+        val text = if (signup) R.string.windscribe_captcha_signup else R.string.windscribe_captcha_signin
+        prompt(this, theme, getString(R.string.windscribe_captcha_title), getString(text), getString(R.string.continue_button),
+            getString(android.R.string.cancel), body) {
+            val answer = input.text.toString().trim()
+            if (answer.isNotEmpty()) solved(answer)
+        }
     }
 
     /** While Android replaces the app, nothing of it is left to hold traffic back. */
-    private fun askToUpdate(button: PillButton) {
+    private fun askToUpdate(button: TextView) {
         if (!MustelaVpnService.guarding) return update(button)
-        AlertDialog.Builder(this).setMessage(R.string.update_unguarded)
-            .setPositiveButton(R.string.continue_button) { _, _ -> update(button) }
-            .setNegativeButton(android.R.string.cancel, null).show()
+        prompt(this, theme, getString(R.string.check_updates), getString(R.string.update_unguarded), getString(R.string.continue_button),
+            getString(android.R.string.cancel)) { update(button) }
     }
 
     /** Checks for an update and installs it at once. The new version connects again if this one was connected. */
-    private fun update(button: PillButton) {
+    private fun update(button: TextView) {
         fun show(text: Int, enabled: Boolean = false) { button.setText(text); button.isEnabled = enabled }
         show(R.string.checking)
         thread(name = "mustela-update") {
@@ -662,11 +658,11 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun setBusy(text: Int) {
+    private fun setBusy() {
         hideNotice()
-        busy = text
-        stateText.setText(text)
-        power.phase = Phase.CONNECTING
+        busy = true
+        show(Phase.CONNECTING, R.string.state_connecting, getString(R.string.windscribe_setting_up))
+        connect.isEnabled = false
     }
 
     private fun showNotice(message: String) {
@@ -676,28 +672,20 @@ class MainActivity : Activity() {
 
     private fun hideNotice() { notice.visibility = View.GONE }
 
-    private fun showError(message: String) {
-        AlertDialog.Builder(this).setMessage(message).setPositiveButton(android.R.string.ok, null).show()
-    }
+    private fun showError(message: String) { prompt(this, theme, "", message, getString(android.R.string.ok)) }
 
     private fun showLogs() {
         val text = Native.logs().ifEmpty { getString(R.string.no_logs) }
-        val view = TextView(this).apply {
-            setText(text)
-            setTextIsSelectable(true)
-            typeface = Typeface.MONOSPACE
-            textSize = 11f
-            setPadding(px(16f), px(8f), px(16f), px(8f))
-            movementMethod = ScrollingMovementMethod()
+        val log = ScrollView(this).apply {
+            background = Fill(dp(INNER)) { theme.ground }
+            addView(label(context, text, 11f, theme.text, Typeface.MONOSPACE).apply {
+                setTextIsSelectable(true)
+                setPadding(px(INNER), px(INNER), px(INNER), px(INNER))
+            })
         }
-        AlertDialog.Builder(this)
-            .setTitle(R.string.show_logs)
-            .setView(ScrollView(this).apply { addView(view) })
-            .setPositiveButton(android.R.string.ok, null)
-            .setNeutralButton(R.string.copy) { _, _ ->
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Mustela VPN log", text))
-            }
-            .show()
+        prompt(this, theme, getString(R.string.diagnostic_log), "", getString(android.R.string.ok), getString(R.string.copy), log, otherwise = {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Mustela VPN log", text))
+        })
     }
 
     // Status -----------------------------------------------------------------
@@ -705,69 +693,65 @@ class MainActivity : Activity() {
     private var lastError = ""
 
     private fun refresh() {
-        if (busy != null) return
+        if (busy) return
         val reply = JSONObject(Native.status())
         state = reply.optString("state", "disconnected")
-        val blocking = reply.optBoolean("kill_switch") && settings.killSwitch
-        var place = ""
-        var time = ""
-        when (state) {
-            "connected" -> {
-                stateText.setText(R.string.state_connected)
-                power.phase = Phase.ONLINE
-                endpoint.text = reply.optString("route")
-                place = locationText(reply)
-                val seconds = reply.optLong("connected_seconds")
-                time = getString(R.string.connected_for,
-                    String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60))
-                power.contentDescription = getString(R.string.disconnect_vpn)
+        val id = reply.optString("provider").ifEmpty { settings.provider }
+        val title = if (id == "auto") getString(R.string.fastest_provider) else provider(id).getString("title")
+        when {
+            state == "connected" -> {
+                val place = placeText(reply)
+                show(Phase.ONLINE, R.string.state_connected, if (place.isEmpty()) title else "$title, $place")
             }
-            "reconnecting" -> {
-                // The network or server went away and the tunnel is coming
-                // back; the kill switch, if on, blocks traffic meanwhile.
-                stateText.setText(R.string.state_reconnecting)
-                power.phase = Phase.CONNECTING
-                endpoint.text = reply.optString("route")
-                power.contentDescription = getString(R.string.disconnect_vpn)
-            }
-            "connecting" -> {
-                stateText.setText(R.string.state_connecting)
-                power.phase = Phase.CONNECTING
-                endpoint.text = chosenRoute()
-                power.contentDescription = getString(R.string.cancel_connection)
-            }
-            else -> {
-                stateText.setText(if (settings.wanted) R.string.state_reconnecting
-                    else if (blocking) R.string.state_blocked else R.string.state_disconnected)
-                power.phase = if (settings.wanted) Phase.CONNECTING else Phase.IDLE
-                endpoint.text = chosenRoute()
-                power.contentDescription = getString(if (settings.wanted) R.string.cancel_connection else R.string.connect_vpn)
-                // The last failure, until the next connect clears it.
-                val message = reply.optString("message")
-                if (message.isNotEmpty() && message != lastError) showNotice(message)
-                lastError = message
-            }
+            // The network or server went away and the tunnel is coming back;
+            // the kill switch, if on, blocks traffic meanwhile.
+            state == "reconnecting" || (state == "disconnected" && settings.wanted) ->
+                show(Phase.CONNECTING, R.string.state_reconnecting, getString(R.string.reaching, title))
+            state == "connecting" -> show(Phase.CONNECTING, R.string.state_connecting, getString(R.string.reaching, title))
+            reply.optBoolean("kill_switch") && settings.killSwitch -> show(Phase.IDLE, R.string.state_blocked, getString(R.string.blocked_line))
+            else -> show(Phase.IDLE, R.string.state_disconnected, getString(R.string.disconnected_line))
         }
-        if (state in ACTIVE_STATES) { hideNotice(); lastError = "" }
-        location.text = place
-        location.visibility = if (place.isEmpty()) View.GONE else View.VISIBLE
-        duration.text = time
-        duration.visibility = if (time.isEmpty()) View.GONE else View.VISIBLE
-        stateText.contentDescription = stateText.text
+        // Holding the line under the status shows the whole route, as the desktop does on hover.
+        lineText.explain(stateText.text.toString(), if (state in ACTIVE_STATES && state != "connecting") reply.optString("route") else chosenRoute())
+        val seconds = reply.optLong("connected_seconds")
+        clock.text = if (state == "connected") String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60) else ""
+        if (state in ACTIVE_STATES) { hideNotice(); lastError = "" } else {
+            // The last failure, until the next connect clears it.
+            val message = reply.optString("message")
+            if (message.isNotEmpty() && message != lastError) showNotice(message)
+            lastError = message
+        }
+    }
+
+    private fun show(phase: Phase, text: Int, line: String) {
+        ferret.phase = phase
+        green.to(if (phase == Phase.ONLINE) 1f else 0f)
+        if (stateText.text != getString(text)) stateText.setText(text)
+        if (lineText.text != line) lineText.text = line
+        connect.isEnabled = true
+        connect.main = phase == Phase.IDLE
+        val (name, action) = when (phase) {
+            Phase.IDLE -> R.string.connect to R.string.connect_vpn
+            Phase.CONNECTING -> R.string.cancel to R.string.cancel_connection
+            Phase.ONLINE -> R.string.disconnect to R.string.disconnect_vpn
+        }
+        if (connect.text != getString(name)) connect.setText(name)
+        connect.contentDescription = getString(action)
     }
 
     /** What a connect would use, worded by the library as the desktop's summary line is. */
     private fun chosenRoute(): String =
         JSONObject(Native.request("route_summary", settings.provider, settings.options())).optString("route")
 
-    /** "Location: Paris", or the country and Cloudflare data center for WARP. */
-    private fun locationText(reply: JSONObject): String {
+    /** Where the VPN comes out: "Paris", or the country and Cloudflare data center for WARP. */
+    private fun placeText(reply: JSONObject): String {
         val city = reply.optString("city")
-        if (city.isNotEmpty()) return getString(R.string.location, city)
-        val code = reply.optString("country")
-        val country = try { Locale.Builder().setRegion(code).build().getDisplayCountry(Locale.getDefault()) } catch (_: Exception) { "" }
+        if (city.isNotEmpty()) return city
         val colo = reply.optString("colo")
-        val parts = listOfNotNull(country.ifEmpty { null }, colo.ifEmpty { null }?.let { "Cloudflare $it" })
-        return if (parts.isEmpty()) "" else getString(R.string.location, parts.joinToString(" · "))
+        return listOf(countryName(reply.optString("country")), colo).filter(String::isNotEmpty).joinToString(" · ")
     }
 }
+
+/** The space around a page and between its cards. */
+private const val EDGE = 16f
+private const val GAP = 12f

@@ -24,6 +24,8 @@
 #[path = "../../../core/src/json.rs"] mod json;
 pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/fallback.rs"] mod fallback;
+#[path = "../../../core/src/design.rs"] mod design;
+#[path = "../../../core/src/map.rs"] mod map;
 #[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
 #[path = "../../../core/src/md5.rs"] mod md5;
 #[path = "../../../core/src/release.rs"] mod release;
