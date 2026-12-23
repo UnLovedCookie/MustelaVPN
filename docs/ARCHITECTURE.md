@@ -102,7 +102,7 @@ Shared modules reach the system only through `crate::sys::...` and `crate::diagn
 
 1. Write the provider's logic in `core/` as a function that returns data (a profile, a list, a JSON reply), and give a service-side request a handler in `core/src/service_api.rs` when the desktop reaches it through the service. Keep process, firewall and tunnel steps out of it: those go in `lib.rs` (desktop) and `android/native/src/controller.rs` (Android).
 2. Include the module in `android/native/src/lib.rs`. If it names a desktop-only module, add a small shim there rather than a `#[cfg]` in the shared file.
-3. Add the connect arm in `controller.rs` and the same action names the desktop UI sends, then the Kotlin screen. CI compiles the arm64 and x86_64 APKs. Run `.github/scripts/android-emulator-test.sh APK OUTPUT_DIR` locally with an emulator running to exercise the app.
+3. Add the connect arm in `controller.rs` and the same action names the desktop UI sends, then the Kotlin screen. CI compiles the arm64 APK only. To exercise the app, build the x86_64 APK (see [INSTALL.md](INSTALL.md#android)) and run `.github/scripts/android-emulator-test.sh APK OUTPUT_DIR` with an emulator running.
 
 ## Rules of thumb
 
