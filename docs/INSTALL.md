@@ -8,8 +8,8 @@ Details moved out of the README. Quick install commands are in the [README](../R
 Download the prebuilt x86-64 AppImage from [GitHub Releases](https://github.com/UnLovedCookie/MustelaVPN/releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
 
 ```sh
-chmod +x MustelaVPN-v1.15.0-x86_64.AppImage
-./MustelaVPN-v1.15.0-x86_64.AppImage
+chmod +x MustelaVPN-v1.16.0-x86_64.AppImage
+./MustelaVPN-v1.16.0-x86_64.AppImage
 ```
 
 The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
@@ -57,7 +57,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.2
 
 Android 10 or later. The Android app supports **Automatic** (the desktop's provider comparison), **Riseup** (OpenVPN UDP or TCP), **VPN Gate**, **Cloudflare WARP** over WireGuard or MASQUE, **Proton VPN** (signs in as a guest; WireGuard or Stealth) and **Windscribe** (a hashed account, with its captcha), with the desktop's encrypted DNS choices (Automatic DNS by default, or Quad9, AdGuard, Control D or Cloudflare with their filtering configurations, over Automatic, DoH3 or DoQ), the kill switch, **Auto connect**, **Start at login** and **Use Tor in app**. It uses the same Rust and OpenVPN 3 code as the desktop, inside Android's VPN service. The **Route through** setting is desktop-only for now; Automatic still routes VPN Gate through Warp MASQUE.
 
-Each release carries `MustelaVPN-<version>-android-arm64.apk` for phones, and Obtainium can install and update it from the repository. Without a release key, CI signs it with a debug key that it keeps between runs, so test builds install over each other. To sign with your own key, set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` for a local build, or add the keystore as base64 in the `MUSTELA_KEYSTORE_BASE64` repository secret, with the other three as secrets, for CI. Keep that key: Android only installs updates signed with the same key.
+Each release carries `MustelaVPN-<version>-android-arm64.apk` for phones, and the app keeps itself updated (**Auto update** in its settings). Obtainium can install and update it too. Without a release key, CI signs it with a debug key that it keeps between runs, so test builds install over each other. To sign with your own key, set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` for a local build, or add the keystore as base64 in the `MUSTELA_KEYSTORE_BASE64` repository secret, with the other three as secrets, for CI. Keep that key: Android only installs updates signed with the same key.
 
 How the Android app maps the desktop design:
 
@@ -75,11 +75,11 @@ To build it yourself, install JDK 17, the Android SDK with platform 35, Build To
 
 ## Update or uninstall
 
-On Linux, **Check for updates** verifies the new AppImage and replaces the running AppImage at its existing path. When running a source build, choose where to save the AppImage. Automatic checks are on by default. You can also update through your package manager. Reopen the updated AppImage to approve installation of its bundled system service.
+On Linux, **Check for updates** verifies the new AppImage and replaces the running AppImage at its existing path. When running a source build, choose where to save the AppImage. Automatic checks are on by default. You can also update through your package manager. The updated app then updates its system service.
 
 Update checks and downloads use the VPN when connected, and never Tor, because GitHub blocks it. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception.
 
-On Windows, Mustela VPN asks before each update, then verifies the downloaded installer’s SHA-256 digest and runs it. Source developers can use the dependency update options in `./install.sh --help`.
+On Windows, updates install without a question once 1.16.0 or later is installed. Source developers can use the dependency update options in `./install.sh --help`.
 
 **Linux** (run as your desktop user):
 

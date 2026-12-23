@@ -49,7 +49,7 @@ Each provider has three settings, all **Automatic** by default: **VPN region**, 
 ## Privacy and protection
 
 - **Kill switch** blocks normal traffic while disconnected, connecting, or after a tunnel failure, including LAN and Tailscale. Loopback, DHCP and the tunnel endpoints are allowed. Offline lookups (registrations, server lists) go through embedded Tor, or direct HTTPS if **Use Tor in app** is off.
-- **Use Tor in app** sends everything Mustela fetches itself through Tor. Where a network blocks Tor, it switches to a WebTunnel bridge by itself, which looks like an ordinary HTTPS website. Update checks always go direct, because GitHub blocks Tor. Windscribe's API also refuses Tor, so those requests go direct too.
+- **Use Tor in app** sends everything Mustela fetches itself through Tor. Where a network blocks Tor, it switches to a WebTunnel bridge by itself, which looks like an ordinary HTTPS website. Updates never use Tor, because GitHub blocks it: they use the VPN when it is connected. Windscribe's API also refuses Tor, so those requests go direct too.
 - **Automatic DNS** (default) tests resolvers through the VPN and uses the first that works. Choose **Ad Blocking**, **Malware Filtering** or **Unfiltered**, or pick a provider yourself: Quad9, AdGuard, Control D, Cloudflare 1.1.1.1, or the VPN's own resolver. If a resolver stops answering or starts refusing queries, Mustela switches without a reconnect.
 - **Automatic DNS protocol** uses DoH3 and falls back to DoH2 within 0.9 s, so a UDP-blocking network adds almost no delay. DoQ is available where supported. DNS sockets are bound to the tunnel.
 - **IPv6** works on the dual-stack transports. Riseup sessions block non-loopback IPv6 while connected.
@@ -70,13 +70,13 @@ irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 
 
 Both commands download the latest release from [GitHub Releases](../../releases), verify its SHA-256 checksums, and install nothing if they don't match. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
 
-To pick a version, use `... | sh -s -- --version v1.15.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.15.0'` first on Windows.
+To pick a version, use `... | sh -s -- --version v1.16.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.16.0'` first on Windows.
 
-**Android** (10 or later, arm64): download `MustelaVPN-v1.15.0-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
+**Android** (10 or later, arm64): download `MustelaVPN-v1.16.0-android-arm64.apk` from [Releases](../../releases), or add it to Obtainium. The app then updates itself:
 
 <a href="obtainium://add/https://github.com/UnLovedCookie/MustelaVPN"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="54"></a>
 
-**Manual install:** download `MustelaVPN-v1.15.0-x86_64.AppImage` (Linux) or `MustelaVPN-v1.15.0-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
+**Manual install:** download `MustelaVPN-v1.16.0-x86_64.AppImage` (Linux) or `MustelaVPN-v1.16.0-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
 
 **Uninstall:**
 

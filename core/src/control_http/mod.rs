@@ -466,11 +466,10 @@ where
 
 /// Release links can redirect to GitHub's asset servers. Restrict redirects
 /// before opening a socket and stream the body without buffering the installer.
-pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Result<(), String> {
+pub(crate) fn download(url: &str, file: &mut impl std::io::Write, limit: usize) -> Result<(), String> {
     // Releases come from GitHub, which blocks Tor, so downloads never use it.
     crate::kill_switch::with_control_https("github.com", |route| {
         wait(Duration::from_secs(300), async {
-            use std::io::Write;
             let mut url = url.to_owned();
             for _ in 0..4 {
                 let (host, path) = url.strip_prefix("https://").and_then(|value| value.split_once('/'))
@@ -516,24 +515,26 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "vpngate-servers" => "https://www.vpngate.net/api/iphone/",
         "release-mustela" => {
             static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
-                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"))).as_str()
+            RELEASE_URL.get_or_init(|| format!("https://github.com/{}/releases/latest/download/{}",
+                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"), crate::signing::ASSET)).as_str()
         }
         _ => return None,
     })
 }
 
 pub(crate) fn control_get(resource: &str) -> Result<String, String> {
-    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
-        .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
+    let url = control_url(resource).ok_or("Unknown VPN control request.")?;
+    let (host, path) = url.strip_prefix("https://").and_then(|url| url.split_once('/')).ok_or("Invalid VPN control address.")?;
     let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
+    if github_host(host) {
+        let mut body = Vec::new();
+        download(url, &mut body, limit)?;
+        return String::from_utf8(body).map_err(|error| error.to_string());
+    }
     let reply = if resource == crate::vpngate::RESOURCE {
         // VPN Gate's server offers only older ciphers, which curl's TLS profile accepts.
         request_like_curl(host, &format!("/{path}"), http::Method::GET, &[("accept", "*/*"),
             ("accept-encoding", "deflate, gzip"), ("user-agent", "curl/8.17.0")], "", limit)?
-    } else if github_host(host) {
-        // GitHub's API refuses a request without a User-Agent.
-        request_limited(host, &format!("/{path}"), http::Method::GET, &[("user-agent", "Mustela VPN")], "", limit)?
     } else {
         request_like_app(host, &format!("/{path}"), http::Method::GET, &[("user-agent", APP_AGENT)], "", limit)?
     };
