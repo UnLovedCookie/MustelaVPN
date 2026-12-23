@@ -26,7 +26,6 @@ class RegionScreen(context: Context, private val theme: Theme, map: JSONObject, 
     private val back = FrameLayout(context).apply {
         background = Fill(dp(INNER)) { pressed -> if (pressed) theme.menu else theme.surface }
         contentDescription = context.getString(R.string.back)
-        elevation = dp(2f)
         isFocusable = true
         setOnClickListener { back() }
         addView(IconView(context, Icon.BACK, 24f) { theme.text }, LayoutParams(MATCH_PARENT, MATCH_PARENT))

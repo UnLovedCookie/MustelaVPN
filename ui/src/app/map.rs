@@ -28,7 +28,6 @@ impl App {
         self.region_list(ui, screen, view);
         let back = Rect::from_min_size(screen.min + vec2(16.0, 16.0), vec2(32.0, 32.0));
         let response = widgets::press(ui, back, Id::unique("back"), true, &palette);
-        widgets::shadow(ui.painter(), back, widgets::INNER, 1.0);
         ui.painter().rect_filled(back, widgets::INNER, if response.hovered() { palette.menu } else { palette.surface });
         theme::paint_icon(ui.painter(), Icon::Back, back.center(), 22.0, palette.text);
         self.place(back, "back");

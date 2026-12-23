@@ -2,8 +2,10 @@
 //! minimize buttons float over the page.
 use super::*;
 
-/// How far down the window its top edge reaches: it moves the window and brings out the buttons.
+/// How far down the window its top edge reaches, which moves it.
 pub const EDGE: f32 = 16.0;
+/// The top right corner that brings out the buttons, a little larger than the close button.
+const CORNER: f32 = 44.0;
 /// Windows cuts the corners of a see-through window badly, so there the window stays square.
 pub const ROUNDED: f32 = if cfg!(windows) { 0.0 } else { widgets::OUTER };
 
@@ -33,13 +35,14 @@ pub fn resize_corner(ui: &Ui, window: Rect) {
 }
 
 /// The floating buttons. Draw them after the page. When not `always` shown, they come out while the
-/// pointer is at the top edge or on them.
+/// pointer is in the corner or on them.
 pub fn buttons(ui: &Ui, window: Rect, always: bool, minimize: bool, palette: &Palette) {
     let id = Id::unique("window-buttons");
     let count = if minimize { 2.0 } else { 1.0 };
     let area = Rect::from_min_max(pos2(window.max.x - 36.0 * count, window.min.y), pos2(window.max.x, window.min.y + 36.0));
     let was_out = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-    let reached = ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| at.y < window.min.y + EDGE || (was_out && area.contains(at)));
+    let corner = Rect::from_min_max(pos2(window.max.x - CORNER, window.min.y), pos2(window.max.x, window.min.y + CORNER));
+    let reached = ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| corner.contains(at) || (was_out && area.contains(at)));
     let out = always || reached;
     ui.data_mut(|d| d.insert_temp(id, out));
     let shown = widgets::tween(ui.ctx(), id.with("shown"), if out { 1.0 } else { 0.0 }, 0.28);
