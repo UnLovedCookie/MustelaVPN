@@ -29,7 +29,7 @@ use agent::*;
 use device::*;
 use guest::*;
 use servers::*;
-pub(crate) use agent::{agent_signin, start_refresh, AGENT_CONNECT};
+pub(crate) use agent::{agent_signin, agent_signin_in_process, start_refresh, AGENT_CONNECT};
 pub(crate) use dns_check::check_dns;
 pub(crate) use servers::{service_fastest, FASTEST};
 

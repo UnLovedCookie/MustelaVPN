@@ -261,11 +261,14 @@ fn without_offers(region: &str, chosen: &str, eligible: &[(&'static str, &'stati
 /// An offer's cost before its speed counts: the least it can end up costing.
 fn base(offer: &Offer) -> f64 { offer.cost.map_or(f64::INFINITY, |cost| cost * overhead(offer.protocol)) }
 
-/// The most the best tunnel tested in process can end up costing. A Riseup server whose base
-/// cost is above this loses at any speed, so its test (seconds, in a real tunnel) is skipped.
+/// What Riseup has to beat: the best other tunnel's final cost. A Riseup server whose base cost is
+/// above it is not tested (seconds, in a real tunnel), because it would have to be faster than
+/// every tunnel tested before it, and those already show the line's speed.
 fn beatable(offers: &[Offer]) -> f64 {
-    offers.iter().filter(|offer| offer.provider != "riseup" && offer.measured && !offer.needs_udp)
-        .map(|offer| base(offer) * MAX_SLOW).fold(f64::INFINITY, f64::min)
+    let mut settled = offers.to_vec();
+    settle(&mut settled);
+    settled.retain(|offer| offer.provider != "riseup" && offer.measured);
+    choose(&settled).and_then(|offer| offer.cost).unwrap_or(f64::INFINITY)
 }
 
 /// Applies what is known once every offer is in: WireGuard counts as measured
@@ -380,11 +383,13 @@ fn openvpn_offer(provider: &'static str, protocol: &'static str, best: Best, reg
 fn offers(provider: &'static str, protocols: &[&'static str], region: &str, probe: bool) -> Result<Vec<Offer>, String> {
     let mut out = Vec::new();
     match provider {
-        "proton" => if let Some((base, tunnels)) = proton(region, probe)? {
+        "proton" => if let Some((base, tunnels)) = proton(region, protocols, probe)? {
             for &protocol in protocols {
                 let (shown, mbps) = match protocol { "wireguard" => (tunnels.wireguard, tunnels.wireguard.flatten()), _ => (tunnels.stealth, tunnels.stealth.flatten()) };
                 // A tunnel that came up shows UDP (or TLS) passes; WireGuard silent while
                 // Stealth answered shows UDP does not reach Proton here.
+                // A good speed over WireGuard made a test of Stealth pointless, and so an offer of it.
+                if protocol == "stealth" && tunnels.stealth.is_none() && tunnels.wireguard.flatten().is_some() { continue; }
                 let udp_answer = match protocol { "wireguard" => if shown.is_some() { Some(true) } else { tunnels.stealth.map(|_| false) }, _ => None };
                 let detail = match (shown, mbps) { (Some(_), Some(mbps)) => format!("{}, {mbps:.0} Mbit/s", base.detail), _ => base.detail.clone() };
                 out.push(Offer { protocol, needs_udp: protocol == "wireguard" && shown.is_none(), udp_answer, mbps, detail, ..base.clone() });
@@ -409,8 +414,8 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
 #[derive(Default)]
 struct Tunnels { wireguard: Option<Option<f64>>, stealth: Option<Option<f64>> }
 
-fn proton(region: &str, probe: bool) -> Result<Option<(Offer, Tunnels)>, String> {
-    let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::proton::FASTEST, u8::from(probe)))?;
+fn proton(region: &str, protocols: &[&str], probe: bool) -> Result<Option<(Offer, Tunnels)>, String> {
+    let reply = crate::control::read_service_data(&format!("{}{region} {} {}", crate::proton::FASTEST, u8::from(probe), protocols.join(",")))?;
     let reply = crate::json::parse(&reply)?;
     if reply.get("none").is_some() { return Ok(None); }
     let cost = match reply.get("cost") { Some(crate::json::Json::Number(cost)) if cost.is_finite() && *cost >= 0.0 => Some(*cost), _ => None };
@@ -644,18 +649,17 @@ mod tests {
     }
 
     #[test]
-    fn riseup_is_tested_only_when_some_speed_could_make_it_win() {
-        let warp = Offer { mbps: Some(50.0), ..offer("warp", "wireguard", Some(15.0), true) };
-        for (cost, tested) in [(40.0, true), (50.0, false)] {
-            let riseup = Offer { mbps: Some(1000.0), ..offer("riseup", "udp", Some(cost), true) };
-            let mut offers = vec![warp.clone(), riseup];
-            assert_eq!(base(&offers[1]) < beatable(&offers), tested);
-            // Even far faster, the skipped one would have lost.
-            settle(&mut offers);
-            assert_eq!(choose(&offers).unwrap().provider == "riseup", tested);
+    fn riseup_is_tested_only_when_as_fast_as_the_others_it_would_win() {
+        let warp = |mbps| Offer { mbps, ..offer("warp", "wireguard", Some(15.0), true) };
+        let proton = |mbps| Offer { mbps, ..offer("proton", "wireguard", Some(20.0), true) };
+        let riseup = offer("riseup", "udp", Some(25.0), true);
+        // The best other one costs 15 at full speed, 30 without any speed, and 20 when WARP is slow.
+        for (others, beat) in [([warp(Some(50.0)), proton(Some(50.0))], 15.0), ([warp(None), proton(None)], 30.0), ([warp(Some(10.0)), proton(Some(50.0))], 20.0)] {
+            let [warp, proton] = others;
+            assert!((beatable(&[warp, proton, riseup.clone()]) - beat).abs() < 1e-9);
         }
         // Nothing else timed: always tested.
-        assert!(beatable(&[offer("warp", "wireguard", Some(15.0), false)]).is_infinite());
+        assert!(beatable(&[offer("warp", "wireguard", Some(15.0), false), riseup]).is_infinite());
     }
 
     #[test]

@@ -32,7 +32,7 @@ const STEALTH_BUDGET: Duration = Duration::from_millis(2500);
 pub(crate) fn service_warp() -> Result<String, String> {
     let Ok((profile, endpoint)) = crate::wireguard::pinned_profile(Provider::Warp, true) else { return Ok(none()) };
     let endpoints = crate::wireguard_profile::endpoints(Provider::Warp, endpoint);
-    Ok(match time(&profile, &endpoints, BUDGET, true, false) {
+    Ok(match time(&profile, &endpoints, BUDGET, true, false, None) {
         Some(found) => {
             let mut fields = vec![("ms", format!("{:.1}", found.handshake.as_secs_f64() * 1000.0)), ("port", found.endpoint.port().to_string())];
             if let Some(mbps) = found.mbps { fields.push(("mbps", format!("{mbps:.1}"))); }
@@ -48,15 +48,16 @@ fn none() -> String { crate::object(&[("none", "true".into())]) }
 pub(crate) struct Found { pub(crate) endpoint: SocketAddr, pub(crate) handshake: Duration, pub(crate) mbps: Option<f64> }
 
 /// A WireGuard `profile`'s handshake and speed burst, over UDP or, with `stealth`,
-/// inside Proton Stealth's TLS. None when nothing answered.
-pub(crate) fn profile(profile: &str, stealth: bool) -> Option<Found> {
+/// inside Proton Stealth's TLS. `agent` signs in to Proton's local agent before the burst.
+/// None when nothing answered.
+pub(crate) fn profile(profile: &str, stealth: bool, agent: Option<Arc<rustls::ClientConfig>>) -> Option<Found> {
     let endpoint = crate::wireguard_profile::field(profile, "Endpoint")?.parse().ok()?;
-    time(profile, &[endpoint], if stealth { STEALTH_BUDGET } else { PROFILE_BUDGET }, true, stealth)
+    time(profile, &[endpoint], if stealth { STEALTH_BUDGET } else { PROFILE_BUDGET }, true, stealth, agent)
 }
 
 /// The fastest completed handshake of `profile`'s peer over any of `endpoints`
 /// within `budget`, and with `speed`, a short download through that tunnel.
-fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, stealth: bool) -> Option<Found> {
+fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, stealth: bool, agent: Option<Arc<rustls::ClientConfig>>) -> Option<Found> {
     let key = crate::wireguard_profile::parse(profile, *endpoints.first()?).ok()?;
     let local = key.addresses.iter().find_map(|network| match network.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None });
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok()?;
@@ -68,7 +69,7 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
         let mut probes = tokio::task::JoinSet::new();
         for (index, &endpoint) in endpoints.iter().enumerate() {
             let (private, public, preshared) = (key.private_key, key.public_key, key.preshared_key);
-            let (server, won, cancel) = (server.clone(), won.clone(), cancel.clone());
+            let (server, won, cancel, agent) = (server.clone(), won.clone(), cancel.clone(), agent.clone());
             probes.spawn(async move {
                 // Each device costs tens of MB of buffers, so the next endpoint starts only when the
                 // ones before it have had a moment: the first usually answers and the rest never start.
@@ -93,12 +94,18 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                 // ports neither share the line nor answer first without a speed.
                 let found = if answered && !won.swap(true, Ordering::SeqCst) {
                     cancel.cancel();
-                    let mbps = match local {
-                        Some(local) if speed => {
+                    let tunnel = format!("{} to {endpoint}", if stealth { "Stealth" } else { "WireGuard" });
+                    let link = match (agent, local) {
+                        (Some(agent), Some(local)) => crate::proton::agent_signin_in_process(&tunnel, agent, link, local).await
+                            .inspect_err(|why| eprintln!("Mustela VPN speed test over {tunnel}: no speed, {why}")).ok(),
+                        _ => Some(link),
+                    };
+                    let mbps = match (local, link) {
+                        (Some(local), Some(link)) if speed => {
                             let lookup = server.lock().ok().and_then(|mut lookup| lookup.take());
                             tokio::task::spawn_blocking(move || {
                                 let servers = lookup?.join().ok()?;
-                                crate::auto::tunnel_speed::download(link, local, &servers)
+                                crate::auto::tunnel_speed::download(&tunnel, link, local, &servers)
                             }).await.ok().flatten()
                         }
                         _ => None,
