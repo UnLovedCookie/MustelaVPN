@@ -222,8 +222,11 @@ impl App {
         if self.menu == Some(name) && !enabled { self.menu = None; }
         let id = ui.scope_id().with(("menu", name));
         let shown = widgets::tween(ui.ctx(), id.with("shown"), if open { 1.0 } else { 0.0 }, 0.25);
-        if shown == 0.0 { return None; }
-        let picked = widgets::menu(ui, rect, id, items, current, unavailable, open, shown, &self.palette);
+        // Folded onto the choice after 0.25 s, the box then fades out over 0.2 s.
+        let left = widgets::tween(ui.ctx(), id.with("left"), if open { 1.0 } else { 0.0 }, if open { 0.1 } else { 0.45 });
+        if left == 0.0 { return None; }
+        let opacity = egui::emath::ease_in_ease_out((left.cbrt() * 0.45 / 0.2).min(1.0));
+        let picked = widgets::menu(ui, rect, id, items, current, unavailable, open, shown, opacity, &self.palette);
         if open && (picked.is_some() || (!clicked && ui.input(|i| i.pointer.any_click()))) { self.menu = None; }
         picked
     }

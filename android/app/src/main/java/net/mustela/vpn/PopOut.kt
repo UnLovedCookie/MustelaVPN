@@ -11,10 +11,11 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.ViewOutlineProvider
+import android.view.WindowManager.LayoutParams
+import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import kotlin.math.cbrt
 
 /**
  * A menu that pops out of [row]: the current one of [labels] lies exactly over the row's value, and the box opens up
@@ -65,6 +66,8 @@ internal class PopOut(
     override fun cancel() {
         if (closing) return
         closing = true
+        // Touches go to the app right away.
+        window!!.addFlags(LayoutParams.FLAG_NOT_TOUCHABLE or LayoutParams.FLAG_NOT_FOCUSABLE)
         if (shown.value == 0f) dismiss() else shown.to(0f)
     }
 
@@ -85,15 +88,16 @@ internal class PopOut(
     private fun inLine() = middle - entryTop() - entry().height / 2f
 
     private fun place(shown: Float) {
-        if (closing && shown == 0f) { if (box.isAttachedToWindow) dismiss(); return }
         fun mix(from: Float, to: Float) = from + (to - from) * shown
         box.translationY = mix(inLine(), top)
-        // Solid until it is nearly back in the row, with a shadow once it is open.
-        box.alpha = (cbrt(shown) * 5).coerceAtMost(1f)
+        box.alpha = 1f
         box.elevation = box.dp(8f) * (shown * 5 - 4).coerceAtLeast(0f)
         val inset = box.dp(INSET)
         box.reveal(RectF(mix(inset, 0f), mix(entryTop(), 0f), mix(box.width - inset, box.width.toFloat()),
             mix(entryTop() + entry().height, box.height.toFloat())), mix(box.dp(INNER), box.dp(OUTER)))
+        // Folded onto the choice, it fades into the row.
+        if (closing && shown == 0f) box.animate().alpha(0f).setDuration(200).setInterpolator(AccelerateDecelerateInterpolator())
+            .withEndAction { if (box.isAttachedToWindow) dismiss() }
     }
 
     /** The menu's box, of which only a part shows while it opens and closes. */

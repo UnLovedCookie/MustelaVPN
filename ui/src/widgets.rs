@@ -153,7 +153,7 @@ pub const ITEM: f32 = 34.0;
 /// down from there. Closing folds it back onto the entry then current. `shown` goes from 0 to 1, and entries can be
 /// picked while it is `open`, except the `unavailable` ones, which are dimmed. Returns the picked entry.
 #[allow(clippy::too_many_arguments)]
-pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavailable: &[usize], open: bool, shown: f32, palette: &Palette) -> Option<usize> {
+pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavailable: &[usize], open: bool, shown: f32, opacity: f32, palette: &Palette) -> Option<usize> {
     let window = ui.ctx().content_rect();
     let size = vec2(214.0, ITEM * items.len() as f32 + 2.0 * INSET);
     let place = |top: f32| Rect::from_min_size(pos2(row.max.x + INSET - size.x, top), size);
@@ -167,22 +167,21 @@ pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavai
     let rect = place(top + (in_line - top) * (1.0 - shown));
     let (face, radius) = (between(entry(rect, current), rect, shown), INNER + (OUTER - INNER) * shown);
     let mut picked = None;
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(place(top).min).default_size(size).constrain(false).interactable(open)
+    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(place(top).min).default_size(size).constrain(false).fade_in(false).interactable(open)
         .show(ui.ctx(), |ui| {
         ui.allocate_rect(place(top), Sense::hover());
-        // Solid until it is nearly back in the row.
-        ui.multiply_opacity((shown.cbrt() * 5.0).min(1.0));
         shadow(ui.painter(), face, radius, (shown * 5.0 - 4.0).max(0.0));
-        ui.painter().rect_filled(face, radius, palette.menu);
+        ui.painter().rect_filled(face, radius, palette.menu.gamma_multiply(opacity));
         ui.set_clip_rect(face);
         for (index, item) in items.iter().enumerate() {
             let entry = entry(rect, index);
             let available = !unavailable.contains(&index);
-            if index == current { ui.painter().rect_filled(entry, INNER, palette.pick()); }
+            if index == current { ui.painter().rect_filled(entry, INNER, palette.pick().gamma_multiply(opacity)); }
             if self::row(ui, entry, id.with(index), open && available, palette).clicked() { picked = Some(index); }
             let color = if available { palette.text } else { palette.off };
+            // The name stays: it already lies over the row's own.
             label(ui, entry.right_center() - vec2(36.0, 0.0), Align2::RIGHT_CENTER, item, theme::semibold(theme::REGULAR), color, 1.0);
-            if index == current { paint_icon(ui.painter(), Icon::Check, entry.right_center() - vec2(20.0, 0.0), 18.0, palette.accent_text); }
+            if index == current { paint_icon(ui.painter(), Icon::Check, entry.right_center() - vec2(20.0, 0.0), 18.0, palette.accent_text.gamma_multiply(opacity)); }
         }
     });
     picked
