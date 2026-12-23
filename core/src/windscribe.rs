@@ -22,7 +22,7 @@
 //! endpoints, form fields, `platform` / `app_version` parameters and captcha
 //! signature, and the same WireGuard address derivation.
 use crate::{json::{self, Json}, object, quote};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use sha2::{Digest, Sha256};
 use std::{fs, net::{Ipv4Addr, Ipv6Addr, SocketAddr}, path::PathBuf, sync::Mutex, time::{Duration, Instant}};
@@ -300,14 +300,22 @@ fn begin(signup: bool, hash: &str, rejected: bool) -> Result<String, String> {
     let token = text(&data, "token");
     if token.is_empty() || token.len() > 1024 { return Err(ERR.into()); }
     let Some(captcha) = data.get("captcha") else { return finish(signup, hash, token, "") };
-    let art = text(captcha, "ascii_art");
+    let art = captcha_art(text(captcha, "ascii_art"));
     if art.is_empty() {
         return Err("Windscribe asked for a picture captcha, which Mustela VPN cannot show. Try again in a few minutes.".into());
     }
     if let Ok(mut pending) = PENDING.lock() {
         *pending = Some(Pending { rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned(), at: Instant::now() });
     }
-    Ok(object(&[("captcha", quote(art)), ("signup", signup.to_string())]))
+    Ok(object(&[("captcha", quote(&art)), ("signup", signup.to_string())]))
+}
+
+/// The captcha's lines of text. Windscribe sends them in base64; text that is
+/// not base64 is shown as it came.
+fn captcha_art(sent: &str) -> String {
+    let packed: String = sent.trim().trim_end_matches('=').split(['\r', '\n']).collect();
+    let art = STANDARD_NO_PAD.decode(packed).ok().and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_else(|| sent.to_owned());
+    art.chars().filter(|c| *c == '\n' || !c.is_control()).collect()
 }
 
 /// `windscribe-captcha <solution>`: finishes the waiting sign-in or sign-up.
@@ -911,6 +919,15 @@ mod tests {
         for error in [SIGNED_OUT, "timeout", "disabled", "rate limited", KEY_REJECTED] {
             assert!(!rejected_hash(&account, error));
         }
+    }
+
+    #[test]
+    fn captcha_art_is_decoded_from_base64() {
+        let art = " +-+  +\\\n | |  | |\n";
+        assert_eq!(captcha_art(&STANDARD.encode(art)), art);
+        assert_eq!(captcha_art(&STANDARD_NO_PAD.encode(art)), art);
+        assert_eq!(captcha_art(&STANDARD.encode(art.replace('\n', "\r\n"))), art);
+        assert_eq!(captcha_art(art), art, "plain text stays as it is");
     }
 
     #[test]

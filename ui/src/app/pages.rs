@@ -352,7 +352,7 @@ impl App {
             ui.add(egui::Label::new(egui::RichText::new(&body).font(theme::regular(theme::REGULAR)).color(palette.text)).wrap());
             if let Some(art) = &art {
                 egui::ScrollArea::both().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(art).monospace().size(9.0).color(palette.text)).extend());
+                    ui.add(egui::Label::new(egui::RichText::new(art).monospace().size(14.0).color(palette.text)).extend());
                 });
             }
             if let Some(value) = input.as_mut() {
