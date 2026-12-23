@@ -252,13 +252,15 @@ pub extern "C" fn mustela_ovpn_connected(server: *const c_char) {
     // Through an entry layer the core sees only the loopback relay; `connected_through` names the server.
     let server = text(server).parse().ok().filter(|server: &Ipv4Addr| !server.is_loopback());
     let mut shared = state();
+    let mut returned = false;
     if shared.phase == Phase::Connecting || shared.phase == Phase::Connected {
         shared.server = server.or(shared.server);
         shared.phase = Phase::Connected;
-        shared.reconnecting = false;
+        returned = std::mem::take(&mut shared.reconnecting);
     }
     drop(shared);
     CHANGED.notify_all();
+    if returned { crate::bridge::status_changed(); }
 }
 
 #[no_mangle]
@@ -268,7 +270,9 @@ pub extern "C" fn mustela_ovpn_event(name: *const c_char, info: *const c_char, e
     if error != 0 || fatal != 0 { crate::log::warn(&message) } else { crate::log::info(&message) }
     if matches!(name.as_str(), "RECONNECTING" | "PAUSE") {
         let mut shared = state();
-        if shared.phase == Phase::Connected { shared.reconnecting = true; }
+        let started = shared.phase == Phase::Connected && !std::mem::replace(&mut shared.reconnecting, true);
+        drop(shared);
+        if started { crate::bridge::status_changed(); }
     }
     if name == "PAUSE" && (crate::controller::offline() || !crate::controller::server_silent()) {
         // A paused session waits for a network change; try again anyway after

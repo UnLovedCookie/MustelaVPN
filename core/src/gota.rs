@@ -145,7 +145,6 @@ impl Routes {
 /// egress probe's and Proton's connectivity check's. Left in place they would
 /// send the exit VPN's encrypted DNS (Quad9, Google) into the entry, where
 /// Proton refuses it (rcode 5) and which would see the lookups.
-#[cfg(unix)]
 pub(crate) fn probe_only() -> Vec<std::net::Ipv4Addr> {
     PROBE.into_iter().chain(crate::wireguard::PROTON_LAYER_ROUTES)
         .filter(|address| *address != std::net::Ipv4Addr::new(10, 2, 0, 1)).collect()
@@ -425,7 +424,6 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         crate::timing("WireGuard egress verification", verifying);
         if provider == Provider::Proton && mode == "default" && layer.is_none() { crate::proton::check_dns(iface)?; }
         crate::attempt::check()?;
-        #[cfg(unix)]
         if layer.is_some() { routes.remove_layer(&probe_only())?; }
         let uuid = crate::sys::random_uuid()?;
         // A Stealth layer says so, for the status line.
