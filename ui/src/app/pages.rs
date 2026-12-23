@@ -25,13 +25,11 @@ impl App {
         let window = ui.max_rect();
         title_bar::background(ui, palette.ground);
         if self.modals.is_empty() && title_bar::move_edge(ui, window) { self.drag_release = true; }
-        let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, 0.28);
-        if map < 1.0 { self.draw_pages(ui, window, &view); }
-        if map > 0.0 {
-            // While it slides away it no longer takes clicks meant for the page.
-            let screen = window.translate(vec2(window.width() * (1.0 - map), 0.0));
-            self.map_screen(ui, screen, &view);
-        }
+        // The Region screen comes in from the right and pushes the pages and their tabs out to the left.
+        let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, pager::SETTLE);
+        let screen = |at: f32| window.translate(vec2(window.width() * (at - map), 0.0));
+        if map < 1.0 { self.draw_pages(ui, screen(0.0), &view); }
+        if map > 0.0 { self.map_screen(ui, screen(1.0), &view); }
         let minimize = !(self.close_to_tray && self.tray.is_some());
         title_bar::buttons(ui, window, self.tab == 0 && !self.map_open, minimize, &palette);
         if !self.modals.is_empty() { title_bar::background(ui, Color32::from_black_alpha(120)); }

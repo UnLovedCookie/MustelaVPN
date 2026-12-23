@@ -2,7 +2,7 @@
 use super::*;
 
 /// How long the pages take to settle, in seconds.
-const SETTLE: f32 = 0.32;
+pub(super) const SETTLE: f32 = 0.32;
 /// A two-finger swipe is a burst of scroll events. It changes one page, then waits for a pause this long.
 const BURST: f64 = 0.14;
 
