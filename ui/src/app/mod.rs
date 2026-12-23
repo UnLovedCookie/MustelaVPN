@@ -1,5 +1,6 @@
 //! The Mustela VPN window. It holds no VPN logic: every action goes through
 //! `invoke()`, which calls the Rust core in-process.
+use crate::burrow::{Burrow, Cut, Glow, Pulse};
 use crate::diagnostics::{info, warn};
 use crate::settings::Settings;
 use crate::theme::{self, Icon, Images, Palette};
@@ -139,6 +140,7 @@ pub struct App {
     log_path: Option<PathBuf>,
     palette: Palette,
     images: Images,
+    burrow: Burrow,
     tray: Option<Tray>,
     window_visible: bool,
     /// Started in the tray. eframe shows the window after its first frame whatever the viewport asked for.
@@ -318,6 +320,7 @@ impl App {
             log_path,
             palette,
             images,
+            burrow: Burrow::load(ctx),
             tray,
             window_visible: visible,
             // On Wayland a start in the tray opens no window at all, see `run_windowless`.

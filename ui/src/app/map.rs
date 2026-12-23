@@ -1,11 +1,23 @@
 //! The Region screen: a dotted world map over the whole window, with the regions listed on the right.
 use super::*;
 use mustela_core::map;
+use egui::Vec2;
 use theme::FLAG;
 
 /// The list's width, and how far across the window the chosen region sits.
 const LIST: f32 = 204.0;
 const SPOT: f32 = 0.27;
+/// How much wider than the window the screen is, on its left. That part is only seen while it slides in.
+pub(super) const LEAD: f32 = 260.0;
+
+/// Where the map is: its top left corner from the screen's, and its scale.
+pub(super) struct Camera {
+    zoom: f32,
+    offset: Vec2,
+    spot: Option<(f32, f32)>,
+    /// How far it moved from where it is with no region chosen, on the map's own scale.
+    pub drift: Vec2,
+}
 
 /// The region list's scrolling: it follows a touchpad or finger, glides on after a flick, gathers speed the faster
 /// the wheel is turned, and springs back from past its ends.
@@ -84,6 +96,26 @@ impl Glide {
         if moved != 0.0 || self.held.is_some() || pulled != 0.0 { ui.ctx().request_repaint(); }
         end(self.at) + if moved != 0.0 { Self::MOST * pulled / (pulled.abs() + 200.0) } else { shown }
     }
+
+    /// The scroll bar at the right edge. Where everything fits, it only shows while the list is stretched.
+    fn bar(&mut self, ui: &Ui, screen: Rect, scrolled: f32, length: f32, palette: &Palette) {
+        let stretch = scrolled - scrolled.clamp(0.0, length);
+        let shown = widgets::tween(ui.ctx(), Id::unique("region-bar"), if length > 0.0 || stretch != 0.0 { 1.0 } else { 0.0 }, 0.3);
+        if shown == 0.0 { return; }
+        // Clear of the window buttons' corner. A stretched list pushes it together against that end.
+        let track = Rect::from_min_max(pos2(screen.max.x - 10.0, screen.min.y + 44.0), pos2(screen.max.x - 6.0, screen.max.y - 16.0));
+        let size = track.height() * screen.height() / (length + screen.height() + 4.0 * stretch.abs());
+        let room = track.height() - size;
+        let part = if length > 0.0 { (scrolled / length).clamp(0.0, 1.0) } else if stretch > 0.0 { 1.0 } else { 0.0 };
+        let bar = Rect::from_min_size(track.min + vec2(0.0, room * part), vec2(track.width(), size));
+        let sense = if length > 0.0 { Sense::drag() } else { Sense::hover() };
+        let response = ui.interact(bar.expand2(vec2(6.0, 0.0)), Id::unique("region-bar"), sense);
+        if response.dragged() {
+            *self = Self { at: (self.at + response.drag_delta().y * length / room).clamp(0.0, length), ..Default::default() };
+        }
+        let lit = widgets::tween(ui.ctx(), response.id.with("lit"), if length > 0.0 && (response.hovered() || response.dragged()) { 1.0 } else { 0.0 }, 0.2);
+        ui.painter().rect_filled(bar, 2.0, palette.muted.gamma_multiply((0.35 + 0.45 * lit) * shown));
+    }
 }
 
 impl App {
@@ -100,14 +132,28 @@ impl App {
         providers::VPN.iter().any(|card| card.id == self.selected_provider && !card.region_note.is_empty())
     }
 
-    pub(super) fn map_screen(&mut self, ui: &mut Ui, screen: Rect, view: &View) {
-        let palette = self.palette;
+    /// The map's camera, which flies to the chosen region.
+    pub(super) fn camera(&self, ui: &Ui, window: Rect) -> Camera {
         let spot = self.menus(&self.selected_provider).chosen().and_then(|region| region.spot);
-        draw_map(ui, screen, spot, &palette);
+        let fit = window.height() / map::SIZE.1;
+        let view = |(x, y): (f32, f32), zoom: f32| vec2(window.width() * SPOT - x * zoom,
+            (window.height() / 2.0 - y * zoom).clamp(window.height() - map::SIZE.1 * zoom, 0.0));
+        let (middle, start) = ((map::SIZE.0 / 2.0, 150.0), fit * 1.03);
+        let zoom = if spot.is_some() { fit * 1.4 } else { start };
+        let target = view(spot.unwrap_or(middle), zoom);
+        let fly = |name: &str, target: f32| widgets::tween(ui.ctx(), Id::unique(("map", name)), target, 0.9);
+        let offset = vec2(fly("left", target.x), fly("top", target.y));
+        Camera { zoom: fly("zoom", zoom), offset, spot, drift: (offset - view(middle, start)) / fit }
+    }
+
+    pub(super) fn map_screen(&mut self, ui: &mut Ui, screen: Rect, cut: &Cut, camera: &Camera, view: &View) {
+        let palette = self.palette;
+        draw_veil(ui, screen, cut, &palette);
+        draw_map(ui, screen, cut.window, camera, &palette);
         self.region_list(ui, screen, view);
         let back = Rect::from_min_size(screen.min + vec2(16.0, 16.0), vec2(32.0, 32.0));
         let response = widgets::press(ui, back, Id::unique("back"), true, &palette);
-        ui.painter().rect_filled(back, widgets::INNER, if response.hovered() { palette.menu } else { palette.surface });
+        ui.painter().rect_filled(back, widgets::INNER, theme::mix(palette.surface, palette.menu, widgets::lit(ui, &response)));
         theme::paint_icon(ui.painter(), Icon::Back, back.center(), 22.0, palette.text);
         self.place(back, "back");
         if response.clicked() || (self.modals.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape))) { self.map_open = false; }
@@ -125,7 +171,9 @@ impl App {
         let length = (height * names.len() as f32 + 2.0 * 16.0 - list.height()).max(0.0);
         let opened = ui.data_mut(|d| d.remove_temp::<bool>(Id::unique("region-scroll"))).is_some();
         if opened { self.regions = Glide { at: (16.0 + height * (current as f32 + 0.5) - list.height() / 2.0).clamp(0.0, length), ..Default::default() }; }
-        let top = list.min.y + 16.0 - self.regions.follow(ui, list, length);
+        let scrolled = self.regions.follow(ui, list, length);
+        self.regions.bar(ui, screen, scrolled, length, &palette);
+        let top = list.min.y + 16.0 - scrolled;
         let row = |at: f32| Rect::from_min_size(pos2(list.min.x, top + height * at), vec2(LIST, height));
         let glide = widgets::tween(ui.ctx(), Id::unique("region-glide"), current as f32, 0.32);
         let enabled = view.protocol_enabled;
@@ -151,28 +199,36 @@ impl App {
     }
 }
 
-/// The map, flying to `spot` when there is one. It fades out under the list.
-fn draw_map(ui: &Ui, screen: Rect, spot: Option<(f32, f32)>, palette: &Palette) {
-    let zoom = screen.height() / map::SIZE.1 * if spot.is_some() { 1.4 } else { 1.03 };
-    let look = spot.unwrap_or((map::SIZE.0 / 2.0, 150.0));
-    let left = screen.width() * SPOT - look.0 * zoom;
-    let top = (screen.height() / 2.0 - look.1 * zoom).clamp(screen.height() - map::SIZE.1 * zoom, 0.0);
-    let fly = |name: &str, target: f32| widgets::tween(ui.ctx(), Id::unique(("map", name)), target, 0.9);
-    let (zoom, left, top) = (fly("zoom", zoom), fly("left", left), fly("top", top));
-    let at = |(x, y): (f32, f32)| screen.min + vec2(left + x * zoom, top + y * zoom);
-    let painter = ui.painter().with_clip_rect(screen);
-    let radius = map::DOT * zoom;
+/// Draws the map where the `camera` has it. It fades in left of the screen, over the lead-in, and out under the list.
+fn draw_map(ui: &Ui, screen: Rect, window: Rect, camera: &Camera, palette: &Palette) {
+    let at = |(x, y): (f32, f32)| screen.min + camera.offset + vec2(x, y) * camera.zoom;
+    let painter = ui.painter().with_clip_rect(window);
+    let radius = map::DOT * camera.zoom;
     for dot in map::dots() {
         let center = at(dot);
-        if !screen.expand(radius).contains(center) { continue; }
+        if !window.expand(radius).contains(center) { continue; }
         // Solid on the left third, gone behind the list's right edge.
-        let fade = 1.0 - ((center.x - screen.min.x) / screen.width() - 0.35) / 0.5;
+        let x = center.x - screen.min.x;
+        let fade = (1.0 - (x / screen.width() - 0.35) / 0.5).min(1.0 + x / LEAD);
         if fade > 0.0 { painter.circle_filled(center, radius, palette.dots.gamma_multiply(fade.min(1.0))); }
     }
-    let Some(spot) = spot else { return };
+    let Some(spot) = camera.spot else { return };
     let size = widgets::tween(ui.ctx(), Id::unique(("spot", spot.0 as i32, spot.1 as i32)), 1.0, 0.3);
     painter.circle_filled(at(spot), 21.0 * size, palette.accent_text.gamma_multiply(0.25));
     painter.circle_filled(at(spot), 7.0 * size, palette.accent_text);
+}
+
+/// Dims the burrows behind the map: a veil that thickens over the lead-in, then covers the whole screen.
+fn draw_veil(ui: &Ui, screen: Rect, cut: &Cut, palette: &Palette) {
+    let (clear, veil) = (Color32::TRANSPARENT, palette.ground.gamma_multiply(0.76));
+    let mut mesh = egui::Mesh::default();
+    for (left, right, from) in [(screen.min.x - LEAD, screen.min.x, clear), (screen.min.x, screen.max.x, veil)] {
+        let vertex = |x: f32, y: f32, color: Color32| egui::epaint::Vertex { pos: pos2(x, y), uv: egui::epaint::WHITE_UV, color };
+        let (top, bottom) = (screen.min.y, screen.max.y);
+        cut.add(&mut mesh, [vertex(left, top, from), vertex(right, top, veil), vertex(right, bottom, veil)]);
+        cut.add(&mut mesh, [vertex(left, top, from), vertex(right, bottom, veil), vertex(left, bottom, from)]);
+    }
+    ui.painter().add(mesh);
 }
 
 #[cfg(test)]

@@ -76,6 +76,7 @@ impl App {
     /// Moves the app to a new window's context: textures, fonts and style belong to one context.
     pub fn attach(&mut self, ctx: &egui::Context) {
         (self.palette, self.images) = prepare_context(ctx);
+        self.burrow = Burrow::load(ctx);
         self.ctx = ctx.clone();
         self.waker.set_context(Some(ctx.clone()));
         self.closing_window = false;

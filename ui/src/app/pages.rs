@@ -20,17 +20,26 @@ impl App {
         self.placed.clear();
         let view = self.view();
         // Follow the system when it switches between light and dark.
-        let connected = widgets::tween(ui.ctx(), Id::unique("connected"), if view.online { 1.0 } else { 0.0 }, 0.3);
+        let connected = widgets::tween(ui.ctx(), Id::unique("connected"), if view.online { 1.0 } else { 0.0 }, widgets::STATE);
         let palette = Palette::new(ui.ctx().theme() == egui::Theme::Dark, connected);
         if palette != self.palette { self.palette = palette; apply_style(ui.ctx(), &palette); }
         let window = ui.max_rect();
         title_bar::background(ui, palette.ground);
         if self.modals.is_empty() && title_bar::move_window(ui, window) { self.drag_release = true; }
         // The Region screen comes in from the right and pushes the pages and their tabs out to the left.
-        let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, pager::SETTLE);
-        let screen = |at: f32| window.translate(vec2(window.width() * (at - map), 0.0));
-        if map < 1.0 { self.draw_pages(ui, screen(0.0), &view); }
-        if map > 0.0 { self.map_screen(ui, screen(1.0), &view); }
+        let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, 0.5);
+        let pushed = vec2((window.width() + map::LEAD) * map, 0.0);
+        let bar = Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE));
+        let position = self.page_position(ui, bar);
+        // The burrows run on behind every page and Region, where they drift along with the map.
+        let camera = self.camera(ui, window);
+        let burrows = |much: f32| camera.drift * much * map - pushed - vec2(position * window.width(), 0.0);
+        let pulse = match view.phase { Phase::Idle => Pulse::Off, Phase::Connecting => Pulse::Connecting, Phase::Online => Pulse::Connected };
+        let glow = Glow { pulse, loud: if self.map_open { 1.1 } else { 1.0 }, color: self.mark(ui.ctx(), &view) };
+        let cut = Cut { window, radius: title_bar::ROUNDED };
+        self.burrow.draw(ui, &cut, [burrows(0.2), burrows(0.1)], glow, &palette);
+        if map < 1.0 { self.draw_pages(ui, window.translate(-pushed), position, &view); }
+        if map > 0.0 { self.map_screen(ui, window.translate(vec2(window.width() + map::LEAD, 0.0) - pushed), &cut, &camera, &view); }
         let minimize = !(self.close_to_tray && self.tray.is_some());
         let tab = self.dragged_to().map_or(self.tab, |to| to.round() as usize);
         title_bar::buttons(ui, window, tab == 0 && !self.map_open, minimize, &palette);
@@ -39,10 +48,16 @@ impl App {
         self.draw_logs(ui.ctx());
     }
 
-    fn draw_pages(&mut self, ui: &mut Ui, window: Rect, view: &View) {
+    /// The color of the ferret and its pulses, which fades with the connection's state.
+    fn mark(&self, ctx: &egui::Context, view: &View) -> Color32 {
+        let palette = &self.palette;
+        let color = match view.phase { Phase::Online => palette.accent_text, Phase::Connecting => palette.busy, Phase::Idle => palette.idle };
+        widgets::tween_color(ctx, Id::unique("mark"), color, widgets::STATE)
+    }
+
+    fn draw_pages(&mut self, ui: &mut Ui, window: Rect, position: f32, view: &View) {
         let bar = Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE));
         let pages = window.with_max_y(bar.min.y - GAP);
-        let position = self.page_position(ui, bar);
         let dim = widgets::tween(ui.ctx(), Id::unique("settings-dim"), if view.changing { 0.55 } else { 1.0 }, 0.155);
         for tab in 0..TABS.len() {
             let offset = (tab as f32 - position) * window.width();
@@ -139,7 +154,7 @@ impl App {
         }
         let painter = ui.painter();
         painter.circle_filled(rect.center(), 71.0, palette.hole);
-        let color = match view.phase { Phase::Online => palette.accent_text, Phase::Connecting => palette.busy, Phase::Idle => palette.idle };
+        let color = self.mark(ui.ctx(), view);
         painter.image(self.images.ferret.id(), Rect::from_center_size(rect.center(), egui::Vec2::splat(120.0 * breath(ui, view.phase))),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), color);
         let ring = |radius: f32, opacity: f32| painter.circle_stroke(rect.center(), radius, Stroke::new(3.0, palette.accent_text.gamma_multiply(opacity)));

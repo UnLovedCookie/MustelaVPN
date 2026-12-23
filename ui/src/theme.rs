@@ -18,6 +18,9 @@ pub struct Palette {
     pub idle: Color32,
     pub busy: Color32,
     pub dots: Color32,
+    pub near: Color32,
+    pub deep: Color32,
+    pub lip: Color32,
 }
 
 impl Palette {
@@ -26,7 +29,8 @@ impl Palette {
         let color = |field: fn(&design::Palette) -> u32| mix(rgb(field(&off)), rgb(field(&on)), connected);
         Self { ground: color(|p| p.ground), hole: color(|p| p.hole), surface: color(|p| p.surface), menu: color(|p| p.menu),
             text: color(|p| p.text), muted: color(|p| p.muted), off: color(|p| p.off), accent: color(|p| p.accent), ink: color(|p| p.ink),
-            accent_text: color(|p| p.accent_text), idle: color(|p| p.idle), busy: color(|p| p.busy), dots: color(|p| p.dots) }
+            accent_text: color(|p| p.accent_text), idle: color(|p| p.idle), busy: color(|p| p.busy), dots: color(|p| p.dots),
+            near: color(|p| p.near), deep: color(|p| p.deep), lip: color(|p| p.lip) }
     }
     /// Behind the chosen row of a list.
     pub fn pick(&self) -> Color32 { self.accent_text.gamma_multiply(0.11) }

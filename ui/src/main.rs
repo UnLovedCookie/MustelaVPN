@@ -1,6 +1,7 @@
 //! Mustela VPN desktop app, built with egui.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod app;
+mod burrow;
 mod diagnostics;
 mod platform;
 mod settings;

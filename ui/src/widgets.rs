@@ -13,6 +13,9 @@ pub const INSET: f32 = 4.0;
 /// Animations are off in the headless smoke test, so every frame shows final values.
 pub static ANIMATE: AtomicBool = AtomicBool::new(true);
 
+/// How long everything takes to change color when the VPN's state does, in seconds.
+pub const STATE: f32 = 0.6;
+
 pub fn cubic_out(t: f32) -> f32 { 1.0 - (1.0 - t).powi(3) }
 /// Goes through `values` as `t` goes from 0 to 1, easing in and out between each two.
 pub fn keyframes(values: &[f32], t: f32) -> f32 {
@@ -53,6 +56,13 @@ pub fn tween(ctx: &egui::Context, id: Id, target: f32, seconds: f32) -> f32 {
     value
 }
 
+/// Fades to `target` over `seconds`.
+pub fn tween_color(ctx: &egui::Context, id: Id, target: Color32, seconds: f32) -> Color32 {
+    let [r, g, b, _] = target.to_array();
+    let part = |index: usize, value: u8| tween(ctx, id.with(index), value as f32, seconds).round() as u8;
+    Color32::from_rgb(part(0, r), part(1, g), part(2, b))
+}
+
 /// Restarts an animation from `from` toward `to`.
 pub fn restart(ctx: &egui::Context, id: Id, from: f32, to: f32, seconds: f32) {
     let now = ctx.input(|i| i.time);
@@ -84,10 +94,15 @@ pub fn press(ui: &Ui, rect: Rect, id: Id, enabled: bool, palette: &Palette) -> R
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
+/// How far a control is lit by the pointer over it, from 0 to 1.
+pub fn lit(ui: &Ui, response: &Response) -> f32 {
+    tween(ui.ctx(), response.id.with("lit"), if response.enabled() && response.sense.senses_click() && response.hovered() { 1.0 } else { 0.0 }, 0.2)
+}
+
 /// A row in a card: lit under the pointer.
 pub fn row(ui: &Ui, rect: Rect, id: Id, enabled: bool, palette: &Palette) -> Response {
     let response = press(ui, rect, id, enabled, palette);
-    if enabled && response.hovered() { ui.painter().rect_filled(rect, INNER, palette.hover()); }
+    ui.painter().rect_filled(rect, INNER, palette.hover().gamma_multiply(lit(ui, &response)));
     response
 }
 
@@ -110,8 +125,9 @@ pub fn choices(ui: &Ui, id: Id, count: usize, current: usize, enabled: bool, pla
 #[allow(clippy::too_many_arguments)]
 pub fn button(ui: &Ui, rect: Rect, id: Id, text: &str, font: FontId, enabled: bool, primary: bool, palette: &Palette) -> Response {
     let response = press(ui, rect, id, enabled, palette);
-    let (fill, ink) = if primary { (palette.accent, palette.ink) } else { (palette.menu, palette.text) };
-    let fill = if enabled && response.hovered() { mix(fill, Color32::WHITE, 0.12) } else { fill };
+    let primary = tween(ui.ctx(), id.with("primary"), if primary { 1.0 } else { 0.0 }, STATE);
+    let (fill, ink) = (mix(palette.menu, palette.accent, primary), mix(palette.text, palette.ink, primary));
+    let fill = mix(fill, Color32::WHITE, 0.12 * lit(ui, &response));
     let opacity = if enabled { 1.0 } else { 0.55 };
     ui.painter().rect_filled(rect, if rect.height() < 40.0 { INNER } else { OUTER }, fill.gamma_multiply(opacity));
     label(ui, rect.center(), Align2::CENTER_CENTER, text, font, ink, opacity);
@@ -200,15 +216,15 @@ pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavai
     picked
 }
 
-/// A floating window button. Tucked away (`shown` is 0) the buttons are one circle in the window's
+/// A floating window button. Tucked away (`shown` is 0) the buttons are one small bar in the window's
 /// corner: they shrink into it, those further left sliding under the last. `place` counts from the right.
 pub fn window_button(ui: &Ui, window: Rect, icon: Icon, place: usize, shown: f32, shade: f32, palette: &Palette) -> Response {
     let button = Rect::from_min_size(pos2(window.max.x - 36.0 * (place + 1) as f32, window.min.y + 4.0), vec2(32.0, 32.0));
-    let circle = Rect::from_min_size(pos2(window.max.x - 20.0, button.min.y), vec2(16.0, 16.0));
-    let (face, radius) = (between(circle, button, shown), 8.0 + 4.0 * shown);
+    let bar = Rect::from_min_size(pos2(window.max.x - 30.0, button.min.y), vec2(20.0, 4.0));
+    let (face, radius) = (between(bar, button, shown), 2.0 + 10.0 * shown);
     let response = press(ui, button.with_min_y(window.min.y), Id::unique(("window", place)), shown > 0.5, palette);
     let opacity = if place == 0 { 1.0 } else { shown };
-    let fill = if shown > 0.5 && response.hovered() { mix(palette.surface, Color32::WHITE, 0.08) } else { palette.surface };
+    let fill = mix(palette.surface, Color32::WHITE, 0.08 * lit(ui, &response));
     shadow(ui.painter(), face, radius, shown * shade);
     ui.painter().rect_filled(face, radius, fill.gamma_multiply(opacity));
     paint_icon(&ui.painter().with_clip_rect(face), icon, face.center(), 20.0, palette.text.gamma_multiply(shown * shown));
