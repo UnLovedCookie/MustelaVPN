@@ -247,14 +247,14 @@ pub(crate) fn check_updates<R: Runner>(r: &R) -> String {
     let response = if crate::control::available() {
         crate::control::fetch_https(resource)
     } else {
-        checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
+        checked(r, "curl", &["--disable", "--location", "--fail", "--silent", "--show-error", "--proto", "=https",
             "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
     };
     let text = match response {
         Ok(text) => text,
         Err(error) => return failure(&format!("Could not check for updates: {error}")),
     };
-    let release = quote(&release::latest_tag(&text).unwrap_or_default());
+    let release = quote(release::latest_tag(&text).unwrap_or_default());
     object(&[("ok", "true".into()), ("mustela", release)])
 }
 

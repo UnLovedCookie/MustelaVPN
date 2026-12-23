@@ -601,7 +601,7 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
         // The release newer than this app, or "", and its checked APK. No connect or cancel stops these.
         "check_updates" => crate::control_http::control_get("release-mustela").map(|reply| {
             let release = crate::release::latest_tag(&reply).filter(|tag| crate::release::newer_than_running(tag));
-            object(&[("ok", "true".into()), ("release", quote(&release.unwrap_or_default()))])
+            object(&[("ok", "true".into()), ("release", quote(release.unwrap_or_default()))])
         }),
         "download_update" => crate::release::stage(&format!("apk {first}"))
             .map(|path| object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))])),

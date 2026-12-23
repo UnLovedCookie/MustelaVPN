@@ -1,6 +1,6 @@
-//! Downloads release assets from the configured repository and verifies the
-//! digest published by GitHub and Mustela's own signature. The desktop's service and the Android app share it.
-use crate::{json, signing, sys};
+//! Downloads release files from the configured repository and checks Mustela's own signature on them.
+//! The desktop's service and the Android app share it.
+use crate::{signing, sys};
 use std::{fs, path::PathBuf, sync::Mutex};
 #[cfg(unix)]
 use std::path::Path;
@@ -58,36 +58,6 @@ fn sha256(mut input: impl std::io::Read) -> std::io::Result<String> {
 #[cfg(windows)]
 use crate::sys::update::sha256_file;
 
-/// The account that uploads release assets from the repository's release
-/// workflow. Assets uploaded any other way, such as by hand with a personal
-/// token, are not installed, even into the desktop's own download folder.
-const RELEASE_UPLOADER: &str = "github-actions[bot]";
-
-/// The SHA-256 digest that GitHub computed when the release workflow uploaded
-/// `name`, if the release has exactly that asset at `url`.
-fn release_digest<'a>(release: &'a json::Json, name: &str, url: &str) -> Option<&'a str> {
-    release.get("assets").and_then(json::Json::array).unwrap_or_default().iter()
-        .find(|asset| asset.get("name").and_then(json::Json::text) == Some(name) &&
-            asset.get("browser_download_url").and_then(json::Json::text) == Some(url))
-        .filter(|asset| asset.get("uploader").and_then(|uploader| uploader.get("login"))
-            .and_then(json::Json::text) == Some(RELEASE_UPLOADER))
-        .and_then(|asset| asset.get("digest")).and_then(json::Json::text)
-        .and_then(|digest| digest.strip_prefix("sha256:"))
-        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
-/// Refuses a file that Mustela's own release key did not sign, whatever GitHub says about it.
-fn verify_signature(repo: &str, tag: &str, name: &str, digest: &str) -> Result<(), String> {
-    let cache = sys::path(CACHE);
-    fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
-    let partial = Partial(cache.join(format!(".{}", sys::random_uuid()?)));
-    let mut file = sys::create_private_file(&partial.0).map_err(|error| error.to_string())?;
-    crate::control_http::download(&format!("https://github.com/{repo}/releases/download/{tag}/{}", signing::ASSET), &mut file, 64 * 1024)
-        .map_err(|error| format!("The release's signature could not be downloaded: {error}"))?;
-    drop(file);
-    signing::verify(&fs::read_to_string(&partial.0).map_err(|error| error.to_string())?, name, digest)
-}
-
 /// A file that is removed again unless it was renamed into place.
 struct Partial(PathBuf);
 impl Drop for Partial {
@@ -99,36 +69,33 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let (kind, tag) = request.split_once(' ').ok_or("Missing release package.")?;
     let name = asset_name(tag, kind)?;
     let repo = repository();
-    let metadata = crate::control_http::request("api.github.com", &format!("/repos/{repo}/releases/tags/{tag}"),
-        http::Method::GET, &[("user-agent", "Mustela VPN")], "")?;
-    if metadata.status != 200 {
-        return Err(format!("GitHub returned HTTP {} for Mustela VPN {tag}.", metadata.status));
-    }
-    let release = json::parse(&metadata.body)?;
-    let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
-    let digest = release_digest(&release, &name, &url).ok_or("The release package or checksum is missing.")?;
-    verify_signature(repo, tag, &name, digest)?;
+    let release = format!("https://github.com/{repo}/releases/download/{tag}");
+    let mut signatures = Vec::new();
+    crate::control_http::download(&format!("{release}/{}", signing::ASSET), &mut signatures, 64 * 1024)
+        .map_err(|error| format!("The release's signature could not be downloaded: {error}"))?;
+    let signatures = String::from_utf8(signatures).map_err(|error| error.to_string())?;
+    let signed = |path: &std::path::Path| signing::verify(&signatures, &name, &sha256_file(path)?);
 
     let cache = sys::path(CACHE);
     fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
-    let path = cache.join(name);
-    if path.is_file() && sha256_file(&path)?.eq_ignore_ascii_case(digest) { return Ok(path); }
+    let path = cache.join(&name);
+    if path.is_file() && signed(&path).is_ok() { return Ok(path); }
 
     let partial = Partial(cache.join(format!(".{}", sys::random_uuid()?)));
     let mut file = sys::create_private_file(&partial.0).map_err(|error| error.to_string())?;
-    crate::control_http::download(&url, &mut file, 150_000_000)?;
+    crate::control_http::download(&format!("{release}/{name}"), &mut file, 150_000_000)?;
     drop(file);
-    if !sha256_file(&partial.0)?.eq_ignore_ascii_case(digest) {
-        return Err("The release download did not match its SHA-256 digest.".into());
-    }
+    signed(&partial.0)?;
     sys::set_mode(&partial.0, 0o644).map_err(|error| error.to_string())?;
     fs::rename(&partial.0, &path).map_err(|error| error.to_string())?;
     Ok(path)
 }
 
-/// The version tag in GitHub's reply about the latest release (`control_url("release-mustela")`).
-pub(crate) fn latest_tag(reply: &str) -> Option<String> {
-    json::parse(reply).ok()?.get("tag_name")?.text().filter(|tag| tag.len() <= 30).map(str::to_owned)
+/// The version of the release that `signatures`, the text of its `signing::ASSET`, belongs to. The file
+/// names have it, so finding the latest release needs only that file and not GitHub's API, which
+/// refuses addresses that many people share, such as a VPN's.
+pub(crate) fn latest_tag(signatures: &str) -> Option<&str> {
+    signatures.split(['-', ' ']).find(|part| valid_tag(part))
 }
 
 fn version(tag: &str) -> Option<[u32; 3]> {
@@ -167,19 +134,9 @@ mod tests {
     }
 
     #[test]
-    fn takes_digests_only_from_assets_the_release_workflow_uploaded() {
-        let name = "MustelaService-v1.2.0-x86_64.tar.gz";
-        let url = format!("https://github.com/UnLovedCookie/MustelaVPN/releases/download/v1.2.0/{name}");
-        let digest = "d32fe68f9ffb6e8ac30986a2b3dcb5d141eadde9325bda45517a33cab41a9f80";
-        let release = |uploader: &str, url: &str, digest: &str| json::parse(&format!(
-            r#"{{"assets":[{{"name":"{name}","browser_download_url":"{url}","digest":"{digest}","uploader":{{"login":"{uploader}"}}}}]}}"#)).unwrap();
-        let accepted = release(RELEASE_UPLOADER, &url, &format!("sha256:{digest}"));
-        assert_eq!(release_digest(&accepted, name, &url), Some(digest));
-        assert_eq!(release_digest(&release("UnLovedCookie", &url, &format!("sha256:{digest}")), name, &url), None);
-        assert_eq!(release_digest(&release(RELEASE_UPLOADER, "https://example.com/x", &format!("sha256:{digest}")), name, &url), None);
-        assert_eq!(release_digest(&release(RELEASE_UPLOADER, &url, digest), name, &url), None);
-        assert_eq!(release_digest(&release(RELEASE_UPLOADER, &url, "sha256:abc"), name, &url), None);
-        assert_eq!(release_digest(&accepted, "MustelaService-v1.2.1-x86_64.tar.gz", &url), None);
+    fn reads_the_version_from_the_signed_file_names() {
+        assert_eq!(latest_tag("MustelaVPN-v1.15.0-x86_64.AppImage AAAA==\nMustelaVPN-1.15.0-windows-x64.exe BBBB==\n"), Some("v1.15.0"));
+        assert_eq!(latest_tag("Not Found"), None);
     }
 
     #[test]

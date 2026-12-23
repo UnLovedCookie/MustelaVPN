@@ -36,6 +36,7 @@ object Updater {
     private const val JOB = 1
     private const val CHANNEL = "updates"
     private const val NOTIFICATION = 3
+    const val RELEASE = "release"
 
     /** Starts or stops the automatic updates to match the setting. Safe to call again. */
     fun schedule(context: Context) {
@@ -62,8 +63,9 @@ object Updater {
      * With [ask], Android asks the user first.
      */
     fun install(context: Context, release: String, apk: File, ask: Boolean) {
-        Settings(context).triedUpdate = release
         val installer = context.packageManager.packageInstaller
+        // Those still waiting for an answer.
+        installer.mySessions.forEach { installer.abandonSession(it.sessionId) }
         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
         params.setAppPackageName(context.packageName)
         params.setSize(apk.length())
@@ -74,18 +76,17 @@ object Updater {
                 apk.inputStream().use { it.copyTo(output) }
                 session.fsync(output)
             }
-            apk.delete()
             // Android adds the result to this intent, so it must be mutable.
-            session.commit(PendingIntent.getBroadcast(context, 0, Intent(context, UpdateReceiver::class.java),
+            session.commit(PendingIntent.getBroadcast(context, 0, Intent(context, UpdateReceiver::class.java).putExtra(RELEASE, release),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE).intentSender)
         }
     }
 
-    /** Says that this version is running, when it was this app that installed it. */
-    fun announce(context: Context) {
+    /** After an update: removes the downloads and says which version is running. */
+    fun finish(context: Context) {
+        File(context.filesDir, "run/mustela-updates").deleteRecursively()
         val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        if (Settings(context).triedUpdate == "v$version")
-            notify(context, context.getString(R.string.update_installed, version), Intent(context, MainActivity::class.java))
+        notify(context, context.getString(R.string.update_installed, version), Intent(context, MainActivity::class.java))
     }
 
     fun notify(context: Context, text: String, open: Intent) {
@@ -97,6 +98,8 @@ object Updater {
             .setContentText(text)
             .setContentIntent(PendingIntent.getActivity(context, NOTIFICATION, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
             .setAutoCancel(true)
+            // Android would fold it into the VPN's own notification, where a tap opens the app.
+            .setGroup(CHANNEL)
             .build())
     }
 
@@ -107,7 +110,7 @@ object Updater {
     }
 }
 
-/** The automatic update. A release that failed to install once is left to the button in Settings. */
+/** The automatic update. A release that Android refused is left to the button in Settings. */
 class UpdateJob : JobService() {
     @Volatile private var stopped = false
 
@@ -122,7 +125,7 @@ class UpdateJob : JobService() {
     private fun update() {
         Native.ready(this)
         val release = Updater.newest() ?: return
-        if (release == Settings(this).triedUpdate) return
+        if (release == Settings(this).failedUpdate) return
         val apk = Updater.download(release)
         // Someone picked up the phone: next time.
         if (stopped) return
@@ -145,10 +148,11 @@ class UpdateReceiver : BroadcastReceiver() {
                 @Suppress("DEPRECATION")
                 val question = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
                 if (MainActivity.visible) context.startActivity(question.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                else Updater.notify(context, context.getString(R.string.update_ready), question)
+                else Updater.notify(context, context.getString(if (MustelaVpnService.guarding) R.string.update_ready_guarded else R.string.update_ready), question)
             }
             else -> {
                 val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
+                Settings(context).failedUpdate = intent.getStringExtra(Updater.RELEASE) ?: ""
                 Log.w(TAG, "Android did not install the update ($status): $message")
                 if (MainActivity.visible) Toast.makeText(context, context.getString(R.string.update_failed, message), Toast.LENGTH_LONG).show()
             }

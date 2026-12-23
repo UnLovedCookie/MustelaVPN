@@ -451,7 +451,7 @@ class MainActivity : Activity() {
         })
         column.addView(note(R.string.auto_update_note))
         column.addView(row(R.string.updates, PillButton(this, palette, getString(R.string.check_updates)).apply {
-            setOnClickListener { update(this) }
+            setOnClickListener { askToUpdate(this) }
         }, ViewGroup.LayoutParams.WRAP_CONTENT))
         column.addView(row(R.string.diagnostic_log, PillButton(this, palette, getString(R.string.show_logs)).apply {
             setOnClickListener { showLogs() }
@@ -630,6 +630,14 @@ class MainActivity : Activity() {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    /** While Android replaces the app, nothing of it is left to hold traffic back. */
+    private fun askToUpdate(button: PillButton) {
+        if (!MustelaVpnService.guarding) return update(button)
+        AlertDialog.Builder(this).setMessage(R.string.update_unguarded)
+            .setPositiveButton(R.string.continue_button) { _, _ -> update(button) }
+            .setNegativeButton(android.R.string.cancel, null).show()
     }
 
     /** Checks for an update and installs it at once. The new version connects again if this one was connected. */
