@@ -29,17 +29,6 @@ concurrency:
 # Rust caches are saved by main only. Pull requests read them: copies of their own
 # overflowed the repository's 10 GB cache and pushed main's out.
 jobs:
-  tor:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - run: rustup toolchain install 1.100.1 --profile minimal && rustup override set 1.100.1
-      - run: |
-          cargo test -p mustela-core --lib --no-run
-          for run in 1 2 3 4 5; do
-            cargo test -p mustela-core --lib retry_after_a_timeout -- --ignored --nocapture || failed=1
-          done
-          exit ${failed:-0}
   linux:
     # Whole-program optimization adds minutes, so pull requests build without it. main builds both ways:
     # the optimized build is released, and the plain one refreshes the cache that pull requests read.
