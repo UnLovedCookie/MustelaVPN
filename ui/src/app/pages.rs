@@ -216,12 +216,15 @@ impl App {
         let rect = self.place(*row, "option");
         *row = row.translate(vec2(0.0, OPTION));
         let value = items.get(current).cloned().unwrap_or_default();
-        let open = self.menu == Some(name);
+        let open = self.menu == Some(name) && enabled;
         let clicked = self.option(ui, rect, name, &value, Some(Icon::Down), enabled, if open { "" } else { tip }, theme::REGULAR);
         if clicked { self.menu = if open { None } else { Some(name) }; }
-        if !open || !enabled { if open { self.menu = None; } return None; }
-        let picked = widgets::menu(ui, rect, Id::unique("menu"), items, current, unavailable, &self.palette);
-        if picked.is_some() || (!clicked && ui.input(|i| i.pointer.any_click())) { self.menu = None; }
+        if self.menu == Some(name) && !enabled { self.menu = None; }
+        let id = ui.scope_id().with(("menu", name));
+        let shown = widgets::tween(ui.ctx(), id.with("shown"), if open { 1.0 } else { 0.0 }, 0.25);
+        if shown == 0.0 { return None; }
+        let picked = widgets::menu(ui, rect, id, items, current, unavailable, open, shown, &self.palette);
+        if open && (picked.is_some() || (!clicked && ui.input(|i| i.pointer.any_click()))) { self.menu = None; }
         picked
     }
 

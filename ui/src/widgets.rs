@@ -149,44 +149,53 @@ pub fn paint_switch(painter: &egui::Painter, rect: Rect, position: f32, enabled:
 /// The height of one entry of a menu.
 pub const ITEM: f32 = 34.0;
 
-/// An open menu: below `row`, or above it where it would run past the window. Entries listed in
-/// `unavailable` are dimmed and cannot be picked. Returns the picked entry.
-pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavailable: &[usize], palette: &Palette) -> Option<usize> {
+/// A menu that pops out of `row`: the current entry lies exactly over the row's value, and the box opens up and
+/// down from there. Closing folds it back onto the entry then current. `shown` goes from 0 to 1, and entries can be
+/// picked while it is `open`, except the `unavailable` ones, which are dimmed. Returns the picked entry.
+#[allow(clippy::too_many_arguments)]
+pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavailable: &[usize], open: bool, shown: f32, palette: &Palette) -> Option<usize> {
     let window = ui.ctx().content_rect();
-    let height = ITEM * items.len() as f32 + 2.0 * INSET;
-    let below = row.max.y + height <= window.max.y - 8.0;
-    let top = if below { row.max.y } else { (row.min.y - height).max(8.0) };
-    let rect = Rect::from_min_size(pos2(window.max.x - 16.0 - 214.0, top), vec2(214.0, height));
+    let size = vec2(214.0, ITEM * items.len() as f32 + 2.0 * INSET);
+    let place = |top: f32| Rect::from_min_size(pos2(row.max.x + INSET - size.x, top), size);
+    let entry = |rect: Rect, index: usize|
+        Rect::from_min_size(rect.min + vec2(INSET, INSET + ITEM * index as f32), vec2(size.x - 2.0 * INSET, ITEM));
+    // In line with the row, as far as the window allows. A new choice must not move the open box.
+    let in_line = row.min.y - INSET - ITEM * current as f32;
+    let top = if open { in_line.min(window.max.y - INSET - size.y).max(window.min.y + INSET) }
+        else { ui.data(|d| d.get_temp(id)).unwrap_or(in_line) };
+    ui.data_mut(|d| d.insert_temp(id, top));
+    let rect = place(top + (in_line - top) * (1.0 - shown));
+    let (face, radius) = (between(entry(rect, current), rect, shown), INNER + (OUTER - INNER) * shown);
     let mut picked = None;
-    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(rect.min).default_size(rect.size()).constrain(false)
+    egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(place(top).min).default_size(size).constrain(false).interactable(open)
         .show(ui.ctx(), |ui| {
-        ui.allocate_rect(rect, Sense::hover());
-        shadow(ui.painter(), rect, OUTER, 1.0);
-        ui.painter().rect_filled(rect, OUTER, palette.menu);
+        ui.allocate_rect(place(top), Sense::hover());
+        // Solid until it is nearly back in the row.
+        ui.multiply_opacity((shown.cbrt() * 5.0).min(1.0));
+        shadow(ui.painter(), face, radius, (shown * 5.0 - 4.0).max(0.0));
+        ui.painter().rect_filled(face, radius, palette.menu);
+        ui.set_clip_rect(face);
         for (index, item) in items.iter().enumerate() {
-            let at = rect.min + vec2(INSET, INSET + ITEM * index as f32);
-            let entry = Rect::from_min_size(at, vec2(rect.width() - 2.0 * INSET, ITEM));
+            let entry = entry(rect, index);
             let available = !unavailable.contains(&index);
             if index == current { ui.painter().rect_filled(entry, INNER, palette.pick()); }
-            if self::row(ui, entry, id.with(index), available, palette).clicked() { picked = Some(index); }
+            if self::row(ui, entry, id.with(index), open && available, palette).clicked() { picked = Some(index); }
             let color = if available { palette.text } else { palette.off };
-            label(ui, entry.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, item, theme::regular(theme::REGULAR), color, 1.0);
-            if index == current { paint_icon(ui.painter(), Icon::Check, entry.right_center() - vec2(22.0, 0.0), 20.0, palette.accent_text); }
+            label(ui, entry.right_center() - vec2(36.0, 0.0), Align2::RIGHT_CENTER, item, theme::semibold(theme::REGULAR), color, 1.0);
+            if index == current { paint_icon(ui.painter(), Icon::Check, entry.right_center() - vec2(20.0, 0.0), 18.0, palette.accent_text); }
         }
     });
     picked
 }
 
-/// A floating window button. Tucked away (`shown` is 0) the close button is a small handle at the window's
-/// top edge that grows into the button, and the others slide out from behind it. `place` counts from the right.
+/// A floating window button. Tucked away (`shown` is 0) the buttons are one circle in the window's
+/// corner: they shrink into it, those further left sliding under the last. `place` counts from the right.
 pub fn window_button(ui: &Ui, window: Rect, icon: Icon, place: usize, shown: f32, shade: f32, palette: &Palette) -> Response {
     let button = Rect::from_min_size(pos2(window.max.x - 36.0 * (place + 1) as f32, window.min.y + 4.0), vec2(32.0, 32.0));
-    let handle = Rect::from_min_size(button.min + vec2(6.0, 0.0), vec2(20.0, 4.0));
-    let last = place == 0;
-    let (face, radius) = if last { (between(handle, button, shown), 2.0 + 10.0 * shown) }
-        else { (button.translate(vec2(36.0 * place as f32 * (1.0 - shown), 0.0)), INNER) };
+    let circle = Rect::from_min_size(pos2(window.max.x - 20.0, button.min.y), vec2(16.0, 16.0));
+    let (face, radius) = (between(circle, button, shown), 8.0 + 4.0 * shown);
     let response = press(ui, button.with_min_y(window.min.y), Id::unique(("window", place)), shown > 0.5, palette);
-    let opacity = if last { 1.0 } else { shown };
+    let opacity = if place == 0 { 1.0 } else { shown };
     let fill = if shown > 0.5 && response.hovered() { mix(palette.surface, Color32::WHITE, 0.08) } else { palette.surface };
     shadow(ui.painter(), face, radius, shown * shade);
     ui.painter().rect_filled(face, radius, fill.gamma_multiply(opacity));

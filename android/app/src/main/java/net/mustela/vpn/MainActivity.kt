@@ -356,7 +356,7 @@ class MainActivity : Activity() {
         val current = menu.index(id)
         addView(OptionRow(context, theme, getString(name), Icon.DOWN).apply {
             value = menu.labels[current]
-            setOnClickListener { menu(context, theme, menu.labels, current, unavailable) { chosen(menu.ids[it]) } }
+            setOnClickListener { PopOut(this, theme, menu.labels, current, unavailable) { chosen(menu.ids[it]) } }
             explain(getString(name), note)
         })
     }

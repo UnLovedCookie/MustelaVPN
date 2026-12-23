@@ -16,7 +16,9 @@
         <item name="android:windowSoftInputMode">adjustResize</item>
         <item name="android:windowAnimationStyle">@android:style/Animation.Dialog</item>
     </style>
-    <style name="Sheet" parent="Popup">
-        <item name="android:windowAnimationStyle">@android:style/Animation.InputMethod</item>
+    <!-- PopOut.kt opens and folds its menu itself, over the app as it is. -->
+    <style name="PopOut" parent="Popup">
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@null</item>
     </style>
 </resources>

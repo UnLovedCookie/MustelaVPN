@@ -36,7 +36,7 @@ impl Harness {
     }
 }
 
-/// The middle of row `index` in the open dropdown list, below or above its box.
+/// The middle of row `index` in the open menu.
 fn popup_option(h: &mut Harness, index: f32) -> Pos2 {
     h.frames(2);
     let area = h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter()
