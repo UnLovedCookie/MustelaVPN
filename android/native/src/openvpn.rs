@@ -20,9 +20,9 @@ const SESSION: &str = "Mustela VPN · Riseup";
 
 #[cfg(target_os = "android")]
 mod native {
-    use std::ffi::c_char;
+    use std::ffi::{c_char, c_int};
     extern "C" {
-        pub fn mustela_ovpn_start(profile: *const c_char) -> *mut c_char;
+        pub fn mustela_ovpn_start(profile: *const c_char, seconds: c_int) -> *mut c_char;
         pub fn mustela_ovpn_stop();
         pub fn mustela_ovpn_network_changed();
         pub fn mustela_ovpn_resume();
@@ -32,8 +32,8 @@ mod native {
 /// Builds without Android do not link OpenVPN 3.
 #[cfg(not(target_os = "android"))]
 mod native {
-    use std::ffi::c_char;
-    pub unsafe fn mustela_ovpn_start(_: *const c_char) -> *mut c_char { c"No OpenVPN 3 in this build".as_ptr().cast_mut() }
+    use std::ffi::{c_char, c_int};
+    pub unsafe fn mustela_ovpn_start(_: *const c_char, _: c_int) -> *mut c_char { c"No OpenVPN 3 in this build".as_ptr().cast_mut() }
     pub unsafe fn mustela_ovpn_stop() {}
     pub unsafe fn mustela_ovpn_network_changed() {}
     pub unsafe fn mustela_ovpn_resume() {}
@@ -90,7 +90,7 @@ pub(crate) struct Connected {
 }
 
 /// Starts OpenVPN 3 with `profile` and waits up to `wait` until it is connected.
-/// The core itself gives up after 30 s.
+/// A session that loses its server pauses after trying as long to reconnect.
 /// `mode` is "default" for Riseup's resolver, or an encrypted DNS mode.
 pub(crate) fn start(profile: &str, mode: &str, guard: bool, wait: Duration) -> Result<Session, String> {
     let profile = CString::new(profile).map_err(|_| "Invalid OpenVPN profile.")?;
@@ -106,7 +106,7 @@ pub(crate) fn start(profile: &str, mode: &str, guard: bool, wait: Duration) -> R
         shared.error = None;
         shared.generation
     };
-    let error = unsafe { native::mustela_ovpn_start(profile.as_ptr()) };
+    let error = unsafe { native::mustela_ovpn_start(profile.as_ptr(), wait.as_secs() as c_int) };
     if !error.is_null() {
         let message = text(error);
         if cfg!(target_os = "android") { unsafe { native::mustela_ovpn_free(error) }; }
@@ -270,7 +270,7 @@ pub extern "C" fn mustela_ovpn_event(name: *const c_char, info: *const c_char, e
         let mut shared = state();
         if shared.phase == Phase::Connected { shared.reconnecting = true; }
     }
-    if name == "PAUSE" {
+    if name == "PAUSE" && (crate::controller::offline() || !crate::controller::server_silent()) {
         // A paused session waits for a network change; try again anyway after
         // a while, in case the server rather than the network was away.
         let generation = state().generation;

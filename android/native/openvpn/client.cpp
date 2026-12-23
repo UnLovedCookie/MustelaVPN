@@ -139,14 +139,14 @@ void finish() {
 extern "C" {
 
 // Starts a session for `profile` on a new thread. Returns null, or an error
-// the caller frees with mustela_ovpn_free.
-char *mustela_ovpn_start(const char *profile) {
+// the caller frees with mustela_ovpn_free. `seconds` limits a connect or reconnect.
+char *mustela_ovpn_start(const char *profile, int seconds) {
     std::lock_guard guard(lock);
     finish();
     try {
         Config config;
         config.content = profile;
-        config.connTimeout = 30;
+        config.connTimeout = seconds;
         config.compressionMode = "no";
         config.googleDnsFallback = false;
         config.dco = false;

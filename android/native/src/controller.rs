@@ -492,6 +492,14 @@ pub(crate) fn tunnel_failed(reason: &str) {
     });
 }
 
+/// Called when the OpenVPN server stays silent through a reconnect. A VPN Gate volunteer
+/// may be gone for good, so the app connects again, to one that answers; true when it does.
+pub(crate) fn server_silent() -> bool {
+    let volunteer = lock(&ACTIVE).as_ref().is_some_and(|active| active.provider == "vpngate");
+    if volunteer { tunnel_failed("The VPN Gate server stopped answering."); }
+    volunteer
+}
+
 /// The route summary for an active connection, naming the resolver Automatic DNS chose.
 fn route(active: &Active) -> String {
     let resolver = match &active.engine {

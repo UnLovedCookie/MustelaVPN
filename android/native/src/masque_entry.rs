@@ -11,7 +11,7 @@ use crate::masque::{follow_network, open};
 use crate::packet::{udp_packets, udp_payload};
 use crate::tunnel_stream::Dialer;
 use std::{io, net::{Ipv4Addr, SocketAddr, SocketAddrV4}, sync::{atomic::{AtomicUsize, Ordering::Relaxed}, mpsc, Arc, Mutex, PoisonError}};
-use tokio::{net::{TcpListener, UdpSocket}, runtime::Handle, sync::{mpsc as async_mpsc, Notify}, task::JoinHandle};
+use tokio::{net::{TcpListener, UdpSocket}, runtime::Handle, sync::{mpsc as async_mpsc, Notify}, task::{JoinHandle, JoinSet}};
 
 /// OpenVPN's interface MTU inside MASQUE: a full packet, with the most any cipher and digest
 /// VPN Gate may name adds (AES-CBC with SHA512), fits the entry tunnel's 1280 bytes.
@@ -109,13 +109,14 @@ type Relay = (SocketAddr, Deliver, JoinHandle<()>);
 async fn relay_udp(local: Ipv4Addr, server: SocketAddrV4, up: async_mpsc::UnboundedSender<Vec<u8>>) -> io::Result<Relay> {
     let socket = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?);
     let address = socket.local_addr()?;
-    let local = SocketAddrV4::new(local, address.port());
-    // OpenVPN opens a new socket each time it reconnects: answers go to the latest.
+    // OpenVPN opens a new socket each time it reconnects: answers go to the latest. Its port is
+    // kept through the tunnel, as a server may ignore a new session from a port it already knows.
     let client = Arc::new(Mutex::new(None::<SocketAddr>));
     let (answers, latest) = (socket.clone(), client.clone());
     let deliver = move |packet: &[u8]| {
         let client = *latest.lock().unwrap_or_else(PoisonError::into_inner);
-        if let (Some(client), Some(payload)) = (client, udp_payload(packet, server, local)) { let _ = answers.try_send_to(payload, client); }
+        let Some(client) = client else { return };
+        if let Some(payload) = udp_payload(packet, server, SocketAddrV4::new(local, client.port())) { let _ = answers.try_send_to(payload, client); }
     };
     let task = tokio::spawn(async move {
         let mut buffer = vec![0u8; 65535];
@@ -125,7 +126,7 @@ async fn relay_udp(local: Ipv4Addr, server: SocketAddrV4, up: async_mpsc::Unboun
             let Ok((size, from)) = socket.recv_from(&mut buffer).await else { continue };
             *client.lock().unwrap_or_else(PoisonError::into_inner) = Some(from);
             id = id.wrapping_add(1);
-            for packet in udp_packets(local, server, &buffer[..size], usize::from(crate::connect_ip::MTU), id) {
+            for packet in udp_packets(SocketAddrV4::new(local, from.port()), server, &buffer[..size], usize::from(crate::connect_ip::MTU), id) {
                 if up.send(packet).is_err() { return; }
             }
         }
@@ -137,14 +138,20 @@ async fn relay_tcp(local: Ipv4Addr, server: SocketAddrV4, up: async_mpsc::Unboun
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
     let (to_stack, from_tunnel) = mpsc::channel();
-    let dialer = Dialer::spawn(Link { from_tunnel, to_tunnel: up }, local).map_err(io::Error::other)?;
+    let dialer = Arc::new(Dialer::spawn(Link { from_tunnel, to_tunnel: up }, local).map_err(io::Error::other)?);
     let task = tokio::spawn(async move {
-        // One connection at a time: OpenVPN closes the last before it reconnects.
+        // A new connection ends the last one, which a network change can leave waiting for a
+        // server that no longer answers.
+        let mut connection = JoinSet::new();
         while let Ok((mut client, _)) = listener.accept().await {
-            match dialer.dial(*server.ip(), server.port()).await {
-                Ok(mut stream) => { let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await; }
-                Err(error) => crate::log::warn(&format!("{server} through Warp MASQUE: {error}")),
-            }
+            connection.abort_all();
+            let dialer = dialer.clone();
+            connection.spawn(async move {
+                match dialer.dial(*server.ip(), server.port()).await {
+                    Ok(mut stream) => { let _ = tokio::io::copy_bidirectional(&mut client, &mut stream).await; }
+                    Err(error) => crate::log::warn(&format!("{server} through Warp MASQUE: {error}")),
+                }
+            });
         }
     });
     Ok((address, Box::new(move |packet: &[u8]| { let _ = to_stack.send(packet.to_vec()); }), task))
@@ -165,7 +172,7 @@ mod tests {
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         client.send_to(b"hello", address).await.unwrap();
         let packet = sent.recv().await.unwrap();
-        let local = SocketAddrV4::new(LOCAL, address.port());
+        let local = SocketAddrV4::new(LOCAL, client.local_addr().unwrap().port());
         assert_eq!(udp_payload(&packet, local, server), Some(&b"hello"[..]));
         // Only the server's own datagrams come back.
         let other = "198.51.100.8:1194".parse().unwrap();
@@ -183,5 +190,9 @@ mod tests {
         let _client = tokio::net::TcpStream::connect(address).await.unwrap();
         let packet = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await.unwrap().unwrap();
         assert_eq!((packet[9], &packet[12..16], &packet[16..20], &packet[22..24]), (6, &LOCAL.octets()[..], &[198, 51, 100, 7][..], &443u16.to_be_bytes()[..]));
+        // A reconnect gets its own connection while the first still waits for the server.
+        let _again = tokio::net::TcpStream::connect(address).await.unwrap();
+        let first = packet[20..22].to_vec();
+        tokio::time::timeout(Duration::from_secs(3), async { while sent.recv().await.unwrap()[20..22] == first[..] {} }).await.unwrap();
     }
 }
