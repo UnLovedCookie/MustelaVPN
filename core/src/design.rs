@@ -41,7 +41,8 @@ pub fn palette(dark: bool, connected: bool) -> Palette {
     }
 }
 
-/// `{"ok":true,"dark":{...},"dark_on":{...},"light":{...},"light_on":{...},"map":{"width":,"height":,"dot":,"dots":[x,y,...]}}`,
+/// `{"ok":true,"dark":{...},"dark_on":{...},"light":{...},"light_on":{...},"map":{"width":,"height":,"dot":,"dots":[x,y,...]},
+/// "flags":"ad ae ..."}`,
 /// each palette with the fields of `Palette` as numbers.
 #[allow(dead_code)]
 pub fn json() -> String {
@@ -55,5 +56,6 @@ pub fn json() -> String {
     let map = crate::object(&[("width", map::SIZE.0.to_string()), ("height", map::SIZE.1.to_string()), ("dot", map::DOT.to_string()),
         ("dots", format!("[{}]", dots.join(",")))]);
     crate::object(&[("ok", "true".into()), ("dark", colors(true, false)), ("dark_on", colors(true, true)),
-        ("light", colors(false, false)), ("light_on", colors(false, true)), ("map", map)])
+        ("light", colors(false, false)), ("light_on", colors(false, true)), ("map", map),
+        ("flags", crate::quote(&map::flags().collect::<Vec<_>>().join(" ")))])
 }

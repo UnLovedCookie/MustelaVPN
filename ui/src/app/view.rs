@@ -144,17 +144,13 @@ impl App {
             }
         };
         let title = |provider: &str| if provider.is_empty() { "the fastest provider" } else { provider_title(provider) };
-        let line = match text {
+        let mut line = match text {
             "Connecting…" if self.picking => "Finding the fastest provider".into(),
             "Connecting…" | "Not connected" if self.windscribe_busy => "Setting up Windscribe".into(),
             "Connecting…" | "Reconnecting…" => format!("Reaching {}", title(self.provider())),
             "Internet blocked" => "The kill switch is on".into(),
             "Not connected" => "Your traffic isn’t protected".into(),
-            _ if online => {
-                let name = title(if self.active_provider.is_empty() { self.provider() } else { &self.active_provider });
-                let place = self.connected_place();
-                if place.is_empty() { name.into() } else { format!("{name}, {place}") }
-            }
+            _ if online => title(if self.active_provider.is_empty() { self.provider() } else { &self.active_provider }).into(),
             _ => String::new(),
         };
         let phase = if online { Phase::Online } else if connecting { Phase::Connecting } else { Phase::Idle };
@@ -177,6 +173,10 @@ impl App {
                 title.to_owned()
             }
         } else if self.default_dns() && online && !system_route { "VPN Default".into() } else { "System DNS".into() };
+        if online {
+            let dns = if dns_on { providers::resolver_title(id) } else { active_dns.as_str() };
+            if !dns.is_empty() { line = format!("{line} · {dns}"); }
+        }
         let endpoint = if online && !self.active_provider.is_empty() {
             let protocol = super::text(&self.dns_state, "protocol");
             let reported = if system_route {
@@ -217,28 +217,6 @@ impl App {
             tray_action: if can_cancel { "Cancel connection" } else if engaged { "Disconnect" } else { "Connect" },
             interval: if self.intent != Intent::None || (online && self.dns_setup == DnsSetup::Pending) || self.active_transition() {
                 Duration::from_millis(250) } else if self.window_visible { Duration::from_secs(5) } else { Duration::from_secs(30) },
-        }
-    }
-
-    /// Where the traffic leaves the VPN: Riseup reports its gateway's city; WireGuard and MASQUE report
-    /// the exit country and the Cloudflare data center seen by the egress check. The others report nothing, so
-    /// the region it was last connected to stands in.
-    fn connected_place(&self) -> String {
-        let provider = if self.active_provider.is_empty() { self.provider() } else { &self.active_provider };
-        if provider.is_empty() { return String::new(); }
-        let state = child(&self.latest, provider);
-        let via = match text(&state, "via").as_str() {
-            "masque" => " via Warp MASQUE", "stealth" => " via Proton Stealth", "warp" => " via Cloudflare WARP", "proton" => " via Proton VPN",
-            "windscribe" => " via Windscribe", _ => "",
-        };
-        let (city, code, colo) = (text(&state, "city"), text(&state, "country"), text(&state, "colo"));
-        if !city.is_empty() { return city + via; }
-        if !code.is_empty() { return mustela_core::country_name(&code); }
-        if provider == "warp" { return colo; }
-        let last = self.settings.text("connectedRegion", "");
-        match last.split_once(' ') {
-            Some((name, region)) if name == provider && region.len() == 2 => mustela_core::country_name(region),
-            _ => String::new(),
         }
     }
 

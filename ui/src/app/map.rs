@@ -1,45 +1,88 @@
 //! The Region screen: a dotted world map over the whole window, with the regions listed on the right.
 use super::*;
 use mustela_core::map;
+use theme::FLAG;
 
 /// The list's width, and how far across the window the chosen region sits.
-const LIST: f32 = 180.0;
+const LIST: f32 = 204.0;
 const SPOT: f32 = 0.27;
 
-/// The region list pulled past an end, which it springs back from.
+/// The region list's scrolling: it follows a touchpad or finger, glides on after a flick, gathers speed the faster
+/// the wheel is turned, and springs back from past its ends.
 #[derive(Default)]
-pub(super) struct Stretch {
-    /// How far it was scrolled past the end: positive at the top, negative at the bottom.
-    pulled: f32,
+pub(super) struct Glide {
+    /// How far down the list is scrolled. Past an end, it counts how far it was pulled.
+    at: f32,
+    /// In points per second.
+    speed: f32,
+    /// When a touchpad or finger last moved it. While it does, the list does not move by itself.
+    held: Option<f64>,
+    /// When it last moved past an end.
     pulled_at: f64,
-    /// The room left to scroll above and below.
-    above: f32,
-    below: f32,
 }
 
-impl Stretch {
-    /// The most the list moves, in points: it resists more the further it is pulled.
+impl Glide {
+    /// How far one notch of the wheel goes when turned slowly.
+    const NOTCH: f32 = 60.0;
+    /// Seconds in which most of the speed is lost, and past an end.
+    const COAST: f32 = 0.32;
+    const CATCH: f32 = 0.05;
+    /// Fingers that have not moved for this long have let go.
+    const LIFT: f64 = 0.05;
+    /// The most the list moves past an end: it resists more the further it is pulled.
     const MOST: f32 = 110.0;
-    /// Seconds without scrolling before it springs back, and how long that takes.
+    /// Seconds without moving before it springs back, and how long that takes.
     const PAUSE: f32 = 0.12;
     const SPRING: f32 = 0.5;
 
-    /// Takes the scrolling past an end of `list`, and returns how far to move the rows.
-    fn follow(&mut self, ui: &Ui, list: Rect) -> f32 {
-        let (now, scroll) = ui.input(|i| (i.time, i.smooth_scroll_delta.y));
-        let sprung = (((now - self.pulled_at) as f32 - Self::PAUSE) / Self::SPRING).clamp(0.0, 1.0);
-        let mut shift = Self::MOST * self.pulled / (self.pulled.abs() + 200.0) * (1.0 - widgets::back_out(sprung));
-        let past = if scroll > 0.0 { self.above < 0.5 } else { self.below < 0.5 };
-        if scroll != 0.0 && (past || shift.abs() > 0.5) && ui.rect_contains_pointer(list) {
-            // Pulls on from where it is now, also halfway through springing back.
-            let before = 200.0 * shift / (Self::MOST - shift.abs());
-            self.pulled = if before * (before + scroll) < 0.0 { 0.0 } else { before + scroll };
-            self.pulled_at = now;
-            shift = Self::MOST * self.pulled / (self.pulled.abs() + 200.0);
-            ui.input_mut(|i| i.smooth_scroll_delta.y = 0.0);
+    /// Moves the list, which can scroll by `length`, and returns where its top is.
+    fn follow(&mut self, ui: &Ui, list: Rect, length: f32) -> f32 {
+        let (now, passed) = ui.input(|i| (i.time, i.stable_dt.min(0.1)));
+        let end = |at: f32| at.clamp(0.0, length);
+        // Where it shows, also halfway through springing back.
+        let sprung = widgets::back_out((((now - self.pulled_at) as f32 - Self::PAUSE) / Self::SPRING).clamp(0.0, 1.0));
+        let pulled = self.at - end(self.at);
+        let shown = Self::MOST * pulled / (pulled.abs() + 200.0) * (1.0 - sprung);
+        let pulled = 200.0 * shown / (Self::MOST - shown.abs());
+
+        let (mut notches, mut moved) = (0.0, 0.0);
+        if ui.rect_contains_pointer(list) {
+            ui.input(|i| {
+                for event in &i.events {
+                    let egui::Event::MouseWheel { unit, delta, .. } = event else { continue };
+                    if *unit == egui::MouseWheelUnit::Point { moved -= delta.y } else { notches -= delta.y }
+                }
+                if i.any_touches() && i.pointer.primary_down() { moved -= i.pointer.delta().y; }
+            });
         }
-        if shift != 0.0 { ui.ctx().request_repaint(); }
-        shift
+        if notches != 0.0 {
+            // Turning back stops it first.
+            if notches * self.speed < 0.0 { self.speed = 0.0; }
+            let gain = (1.0 + self.speed.abs() / 500.0).min(5.0);
+            self.speed = (self.speed + notches * gain * Self::NOTCH / Self::COAST).clamp(-9000.0, 9000.0);
+            self.held = None;
+        }
+        if moved != 0.0 {
+            self.speed = if self.held.is_some() { egui::lerp(self.speed..=moved / passed.max(0.004), 0.5) } else { 0.0 };
+            self.held = Some(now);
+        } else if self.held.is_some_and(|at| now - at > Self::LIFT) { self.held = None; }
+        if self.held.is_none() {
+            let coast = if pulled == 0.0 { Self::COAST } else { Self::CATCH };
+            let left = (-passed / coast).exp();
+            moved = self.speed * coast * (1.0 - left);
+            self.speed *= left;
+            if self.speed.abs() < 20.0 { self.speed = 0.0; }
+        }
+
+        if moved != 0.0 {
+            let before = end(self.at) + pulled;
+            // Coming back from past an end stops there.
+            self.at = if pulled * (before + moved - end(self.at)) < 0.0 { end(self.at) } else { before + moved };
+            if self.at != end(self.at) { self.pulled_at = now; }
+        } else if sprung == 1.0 { self.at = end(self.at); }
+        let pulled = self.at - end(self.at);
+        if moved != 0.0 || self.held.is_some() || pulled != 0.0 { ui.ctx().request_repaint(); }
+        end(self.at) + if moved != 0.0 { Self::MOST * pulled / (pulled.abs() + 200.0) } else { shown }
     }
 }
 
@@ -74,34 +117,36 @@ impl App {
     fn region_list(&mut self, ui: &mut Ui, screen: Rect, view: &View) {
         let palette = self.palette;
         let provider = self.selected_provider.clone();
-        let (names, current) = (self.menus(&provider).region_labels(), self.menus(&provider).region_index());
+        let menus = self.menus(&provider);
+        let current = menus.region_index();
+        let names: Vec<_> = std::iter::once(("Automatic".to_owned(), None)).chain(menus.listed.iter().map(|region| (region.name.clone(), region.flag))).collect();
         let height = ((screen.height() - 2.0 * 16.0) / names.len() as f32).clamp(44.0, 72.0);
         let list = Rect::from_min_max(pos2(screen.max.x - 16.0 - LIST, screen.min.y), pos2(screen.max.x - 16.0, screen.max.y));
-        let glide = widgets::tween(ui.ctx(), Id::unique("region-glide"), current as f32, 0.32);
+        let length = (height * names.len() as f32 + 2.0 * 16.0 - list.height()).max(0.0);
         let opened = ui.data_mut(|d| d.remove_temp::<bool>(Id::unique("region-scroll"))).is_some();
-        let mut picked = None;
-        let shift = self.stretch.follow(ui, list);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
-            let scrolled = egui::ScrollArea::vertical().id_salt(("regions", &provider)).auto_shrink(false)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).show(ui, |ui| {
-                let (area, _) = ui.allocate_exact_size(vec2(LIST, height * names.len() as f32 + 32.0), Sense::hover());
-                let row = |at: f32| Rect::from_min_size(area.min + vec2(0.0, 16.0 + shift + height * at), vec2(LIST, height));
-                ui.painter().rect_filled(row(glide), widgets::INNER, palette.pick());
-                if opened { ui.scroll_to_rect(row(current as f32), Some(egui::Align::Center)); }
-                let enabled = view.protocol_enabled;
-                picked = widgets::choices(ui, Id::unique("regions"), names.len(), current, enabled, row, &palette);
-                for (index, name) in names.iter().enumerate() {
-                    let rect = row(index as f32);
-                    if !ui.is_rect_visible(rect) { continue; }
-                    let color = if enabled { palette.text } else { palette.muted };
-                    widgets::short_label(ui, rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, name, theme::semibold(15.0), color, LIST - 50.0);
-                    if index == current { theme::paint_icon(ui.painter(), Icon::Check, rect.left_center() + vec2(22.0, 0.0), 20.0, palette.accent_text); }
-                    if ui.clip_rect().contains_rect(rect) { self.place(rect, "region"); }
-                }
-            });
-            self.stretch.above = scrolled.state.clamped_offset().y;
-            self.stretch.below = scrolled.content_size.y - scrolled.inner_rect.height() - scrolled.state.clamped_offset().y;
-        });
+        if opened { self.regions = Glide { at: (16.0 + height * (current as f32 + 0.5) - list.height() / 2.0).clamp(0.0, length), ..Default::default() }; }
+        let top = list.min.y + 16.0 - self.regions.follow(ui, list, length);
+        let row = |at: f32| Rect::from_min_size(pos2(list.min.x, top + height * at), vec2(LIST, height));
+        let glide = widgets::tween(ui.ctx(), Id::unique("region-glide"), current as f32, 0.32);
+        let enabled = view.protocol_enabled;
+        let picked = ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+            ui.shrink_clip_rect(list);
+            ui.painter().rect_filled(row(glide), widgets::INNER, palette.pick());
+            let picked = widgets::choices(ui, Id::unique("regions"), names.len(), current, enabled, row, &palette);
+            for (index, (name, flag)) in names.iter().enumerate() {
+                let rect = row(index as f32);
+                if !ui.is_rect_visible(rect) { continue; }
+                let color = if enabled { palette.text } else { palette.muted };
+                // The flags line up at the right, with a globe for Automatic.
+                let left = rect.right_center() - vec2(12.0 + FLAG.x, 0.0);
+                if index == 0 { theme::paint_icon(ui.painter(), Icon::Globe, left + vec2(FLAG.x / 2.0, 0.0), 20.0, color); }
+                if let Some(flag) = flag { self.images.paint_flag(ui.painter(), *flag, left, if enabled { 1.0 } else { 0.5 }); }
+                widgets::short_label(ui, left - vec2(10.0, 0.0), Align2::RIGHT_CENTER, name, theme::semibold(15.0), color, LIST - 82.0);
+                if index == current { theme::paint_icon(ui.painter(), Icon::Check, rect.left_center() + vec2(22.0, 0.0), 20.0, palette.accent_text); }
+                if list.contains_rect(rect) { self.place(rect, "region"); }
+            }
+            picked
+        }).inner;
         if let Some(index) = picked { self.set_region(index); }
     }
 }
@@ -128,4 +173,36 @@ fn draw_map(ui: &Ui, screen: Rect, spot: Option<(f32, f32)>, palette: &Palette) 
     let size = widgets::tween(ui.ctx(), Id::unique(("spot", spot.0 as i32, spot.1 as i32)), 1.0, 0.3);
     painter.circle_filled(at(spot), 21.0 * size, palette.accent_text.gamma_multiply(0.25));
     painter.circle_filled(at(spot), 7.0 * size, palette.accent_text);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Turns the wheel once every `every` frames, `notches` times, and returns where the list was in each frame.
+    fn turn(notches: usize, every: usize, length: f32) -> Vec<f32> {
+        let (ctx, mut glide, screen) = (egui::Context::default(), Glide::default(), Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 544.0)));
+        (0..300).map(|frame| {
+            let mut events = vec![egui::Event::PointerMoved(screen.center())];
+            if frame > 0 && frame % every == 0 && frame / every <= notches {
+                events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: vec2(0.0, -1.0), phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown, modifiers: Default::default() });
+            }
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(frame as f64 / 60.0), events, ..Default::default() };
+            let mut top = 0.0;
+            ctx.run_ui(input, |ui| top = glide.follow(ui, screen, length)).textures_delta.clear();
+            top
+        }).collect()
+    }
+
+    #[test]
+    fn a_flick_glides_far_and_the_ends_spring_back() {
+        let far = |notches, every| *turn(notches, every, 5000.0).last().unwrap();
+        assert!((50.0..70.0).contains(&far(1, 1)), "one notch went {}", far(1, 1));
+        assert!(far(8, 2) > 2.0 * far(8, 20), "a flick went {}, slow turning {}", far(8, 2), far(8, 20));
+        let tops = turn(8, 2, 300.0);
+        let most = tops.iter().fold(0.0, |most: f32, top| most.max(*top));
+        assert!(most > 310.0 && most <= 410.0, "pulled to {most}");
+        assert_eq!(*tops.last().unwrap(), 300.0);
+    }
 }

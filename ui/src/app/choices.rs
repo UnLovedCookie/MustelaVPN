@@ -2,13 +2,13 @@
 //! refreshing the region lists behind them.
 use super::*;
 
-/// A country or place a provider lists, and where it is on the map.
-pub(crate) struct Region { name: String, id: String, pub(super) spot: Option<(f32, f32)> }
+/// A country or place a provider lists, with its flag and where it is on the map.
+pub(crate) struct Region { pub(super) name: String, id: String, pub(super) flag: Option<usize>, pub(super) spot: Option<(f32, f32)> }
 
 impl Region {
     fn new(name: String, id: String, country: &str) -> Self {
-        let spot = mustela_core::map::place(&if country.is_empty() { id.to_lowercase() } else { country.to_owned() }, &name);
-        Self { name, id, spot }
+        let country = if country.is_empty() { id.to_lowercase() } else { country.to_owned() };
+        Self { flag: mustela_core::map::flag(&country), spot: mustela_core::map::place(&country, &name), name, id }
     }
 }
 
@@ -17,10 +17,10 @@ impl Region {
 #[derive(Default)]
 pub(crate) struct Menus {
     /// The regions the provider listed, without Automatic.
-    listed: Vec<Region>,
+    pub(super) listed: Vec<Region>,
     /// What `listed` was requested with: Riseup's regions differ between UDP and TCP.
     listed_for: String,
-    /// The chosen entry of `region_labels`: 0 is Automatic.
+    /// The chosen region: 0 is Automatic, 1 the first of `listed`.
     region_index: usize,
     refreshed: Option<Instant>,
     requested: bool,
@@ -41,16 +41,13 @@ impl Menus {
             .map(|id| if card.id == AUTO && id == "masque" { "stealth" } else { id });
         Self { protocol_index: choice(card.protocols, saved), route: saved_route(settings, card.id), ..Self::default() }
     }
-    pub(super) fn region_labels(&self) -> Vec<String> {
-        std::iter::once("Automatic".to_owned()).chain(self.listed.iter().map(|region| region.name.clone())).collect()
-    }
     pub(super) fn region_index(&self) -> usize { self.region_index }
     pub(super) fn chosen(&self) -> Option<&Region> { self.region_index.checked_sub(1).and_then(|index| self.listed.get(index)) }
-    /// The chosen region's name. Before the list has loaded, a saved country's.
-    pub(super) fn region_name(&self, settings: &Settings, provider: &str) -> String {
+    /// The chosen region's flag and name. Before the list has loaded, a saved country's.
+    pub(super) fn region_name(&self, settings: &Settings, provider: &str) -> (Option<usize>, String) {
         let saved = self.region(settings, provider);
-        if let Some(region) = self.chosen() { region.name.clone() }
-        else if saved.len() == 2 { mustela_core::country_name(&saved) } else { "Automatic".into() }
+        if let Some(region) = self.chosen() { (region.flag, region.name.clone()) }
+        else if saved.len() == 2 { (mustela_core::map::flag(&saved), mustela_core::country_name(&saved)) } else { (None, "Automatic".into()) }
     }
     /// The chosen region's id, or the saved one until the provider's list has loaded.
     pub(super) fn region(&self, settings: &Settings, provider: &str) -> String {

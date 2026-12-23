@@ -28,7 +28,7 @@ impl App {
             }
             let had_account = flag(&app.windscribe, "signed_in");
             app.windscribe = reply;
-            if app.windscribe_ready() && (!had_account || app.menus("windscribe").region_labels().len() <= 1) {
+            if app.windscribe_ready() && (!had_account || app.menus("windscribe").listed.is_empty()) {
                 app.menus_mut("windscribe").expire();
                 app.refresh_regions();
             }

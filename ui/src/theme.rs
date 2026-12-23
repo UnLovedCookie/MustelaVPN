@@ -108,7 +108,11 @@ pub struct Images {
     pub adguard: egui::TextureHandle,
     pub controld: egui::TextureHandle,
     pub cloudflare: egui::TextureHandle,
+    flags: egui::TextureHandle,
 }
+
+/// A flag's size.
+pub const FLAG: Vec2 = Vec2::new(20.0, 14.0);
 
 pub const LOGO: &[u8] = include_bytes!("../assets/mustela.png");
 
@@ -125,6 +129,14 @@ impl Images {
             "vpngate" => &self.vpngate, "quad9" => &self.quad9, "adguard" => &self.adguard, "controld" => &self.controld,
             "cloudflare" => &self.cloudflare, _ => return None,
         })
+    }
+    /// Draws a country's flag (`mustela_core::map::flag`) with the middle of its left edge at `left`.
+    pub fn paint_flag(&self, painter: &egui::Painter, flag: usize, left: Pos2, opacity: f32) {
+        let cell = Pos2::new((flag % 16) as f32 * 64.0 + 2.0, (flag / 16) as f32 * 46.0 + 2.0);
+        let part = Rect::from_min_size(cell, Vec2::new(60.0, 42.0));
+        let sheet = self.flags.resolution_vec2();
+        let uv = Rect::from_min_max((part.min.to_vec2() / sheet).to_pos2(), (part.max.to_vec2() / sheet).to_pos2());
+        painter.image(self.flags.id(), Rect::from_min_size(left - Vec2::new(0.0, FLAG.y / 2.0), FLAG), uv, Color32::WHITE.gamma_multiply(opacity));
     }
     pub fn load(ctx: &egui::Context) -> Self {
         let options = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
@@ -146,12 +158,13 @@ impl Images {
             adguard: texture("adguard", include_bytes!("../assets/adguard.png")),
             controld: texture("controld", include_bytes!("../assets/controld.png")),
             cloudflare: texture("cloudflare", include_bytes!("../assets/cloudflare.png")),
+            flags: texture("flags", include_bytes!("../assets/flags.png")),
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Icon { Bolt, Shield, Pin, Check, Right, Down, Back, Minimize, Close }
+pub enum Icon { Bolt, Shield, Pin, Globe, Check, Right, Down, Back, Minimize, Close }
 
 /// Draws a line icon, designed on a 24 by 24 grid, in a square of `size` around `center`.
 pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
@@ -164,6 +177,12 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
             (17.0, 15.3), (14.8, 18.1), (12.0, 21.0)],
             &[(14.5, 10.0), (14.0, 11.5), (12.8, 12.4), (11.2, 12.4), (10.0, 11.5), (9.5, 10.0), (10.0, 8.5), (11.2, 7.6),
             (12.8, 7.6), (14.0, 8.5), (14.5, 10.0)]],
+        Icon::Globe => &[&[(21.0, 12.0), (20.6, 14.8), (19.3, 17.3), (17.3, 19.3), (14.8, 20.6), (12.0, 21.0), (9.2, 20.6), (6.7, 19.3),
+            (4.7, 17.3), (3.4, 14.8), (3.0, 12.0), (3.4, 9.2), (4.7, 6.7), (6.7, 4.7), (9.2, 3.4), (12.0, 3.0),
+            (14.8, 3.4), (17.3, 4.7), (19.3, 6.7), (20.6, 9.2), (21.0, 12.0)],
+            &[(3.0, 12.0), (21.0, 12.0)],
+            &[(12.0, 3.0), (13.7, 5.6), (14.7, 8.7), (15.0, 12.0), (14.7, 15.3), (13.7, 18.4), (12.0, 21.0)],
+            &[(12.0, 3.0), (10.3, 5.6), (9.3, 8.7), (9.0, 12.0), (9.3, 15.3), (10.3, 18.4), (12.0, 21.0)]],
         Icon::Check => &[&[(5.0, 12.5), (9.5, 17.0), (19.0, 7.5)]],
         Icon::Right => &[&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]],
         Icon::Down => &[&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]],

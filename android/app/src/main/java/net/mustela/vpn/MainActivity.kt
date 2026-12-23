@@ -63,6 +63,7 @@ class MainActivity : Activity() {
 
     private lateinit var settings: Settings
     private lateinit var theme: Theme
+    private lateinit var flags: Flags
     private val main = Handler(Looper.getMainLooper())
     private val background = Executors.newSingleThreadExecutor()
     private var state = "disconnected"
@@ -110,7 +111,10 @@ class MainActivity : Activity() {
     }
 
     /** A place a provider lists. [country] is empty where the id already is the country. */
-    private class Region(val id: String, val name: String, val country: String)
+    private class Region(val id: String, val name: String, country: String) {
+        /** The code of the country whose flag it has. */
+        val flag = country.ifEmpty { id }
+    }
 
     private val poll = object : Runnable {
         override fun run() {
@@ -125,6 +129,7 @@ class MainActivity : Activity() {
         Native.ready(this)
         val design = JSONObject(Native.request("design", "", ""))
         theme = Theme(this, design)
+        flags = Flags(this, design.getString("flags"))
         tab = savedInstanceState?.getInt("tab") ?: 0
         // Draw edge to edge on every version, as Android 15 does anyway, and
         // pad for the system bars ourselves.
@@ -214,7 +219,7 @@ class MainActivity : Activity() {
             under(notice, WRAP_CONTENT)
             under(tabs, px(56f))
         }
-        regionScreen = RegionScreen(this, theme, map, back = { showRegions(false) }, chosen = ::setRegion)
+        regionScreen = RegionScreen(this, theme, flags, map, back = { showRegions(false) }, chosen = ::setRegion)
         root = FrameLayout(this).apply {
             background = Fill(0f) { theme.ground }
             addView(app)
@@ -553,11 +558,12 @@ class MainActivity : Activity() {
         val saved = settings.region()
         val region = regions.getOrNull(regionIndex() - 1)
         // Before the list has loaded, a saved country still has a name.
-        val name = region?.name ?: if (regions.isEmpty() && saved.length == 2) countryName(saved) else getString(R.string.region_auto)
+        val name = if (region != null) flags.named(region.flag, region.name)
+            else if (regions.isEmpty() && saved.length == 2) flags.named(saved, countryName(saved)) else getString(R.string.region_auto)
         homeRegion.value = if (homeRegion.isEnabled) name else getString(R.string.region_auto)
         vpnRegion?.value = name
-        val spot = region?.let { JSONObject(Native.request("map_spot", it.country.ifEmpty { it.id }, it.name)) }?.takeIf { it.has("x") }
-        regionScreen.show(listOf(getString(R.string.region_auto)) + regions.map { it.name }, regionIndex(),
+        val spot = region?.let { JSONObject(Native.request("map_spot", it.flag, it.name)) }?.takeIf { it.has("x") }
+        regionScreen.show(listOf(getString(R.string.region_auto)) + regions.map { it.name }, listOf("") + regions.map { it.flag }, regionIndex(),
             spot?.let { PointF(it.getDouble("x").toFloat(), it.getDouble("y").toFloat()) })
     }
 
@@ -702,8 +708,8 @@ class MainActivity : Activity() {
         val title = if (id == "auto") getString(R.string.fastest_provider) else provider(id).getString("title")
         when {
             state == "connected" -> {
-                val place = placeText(reply)
-                show(Phase.ONLINE, R.string.state_connected, if (place.isEmpty()) title else "$title, $place")
+                val dns = reply.optString("dns_provider")
+                show(Phase.ONLINE, R.string.state_connected, if (dns.isEmpty()) title else "$title · $dns")
             }
             // The network or server went away and the tunnel is coming back;
             // the kill switch, if on, blocks traffic meanwhile.
@@ -744,14 +750,6 @@ class MainActivity : Activity() {
     /** What a connect would use, worded by the library as the desktop's summary line is. */
     private fun chosenRoute(): String =
         JSONObject(Native.request("route_summary", settings.provider, settings.options())).optString("route")
-
-    /** Where the VPN comes out: "Paris", or the country and Cloudflare data center for WARP. */
-    private fun placeText(reply: JSONObject): String {
-        val city = reply.optString("city")
-        if (city.isNotEmpty()) return city
-        val colo = reply.optString("colo")
-        return listOf(countryName(reply.optString("country")), colo).filter(String::isNotEmpty).joinToString(" · ")
-    }
 }
 
 /** The space around a page and between its cards. */

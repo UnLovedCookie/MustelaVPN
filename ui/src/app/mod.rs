@@ -105,7 +105,7 @@ pub struct Modal {
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub text: String,
-    /// The line under `text`: the provider and place, or what is going on.
+    /// The line under `text`: the VPN and DNS providers in use, or what is going on.
     pub line: String,
     pub phase: Phase,
     pub online: bool,
@@ -166,7 +166,7 @@ pub struct App {
     pub(crate) map_open: bool,
     swipe: pager::Swipe,
     tab_drag: Option<pager::TabDrag>,
-    stretch: map::Stretch,
+    regions: map::Glide,
     pub(crate) selected_provider: String,
     pub(crate) vpn_state: String,
     pub(crate) latest: Object,
@@ -338,7 +338,7 @@ impl App {
             map_open: false,
             swipe: Default::default(),
             tab_drag: None,
-            stretch: Default::default(),
+            regions: Default::default(),
             selected_provider: settings.text("provider", AUTO),
             vpn_state: "unknown".into(),
             latest: Object::new(),

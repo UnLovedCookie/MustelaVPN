@@ -14,6 +14,12 @@ pub const INSET: f32 = 4.0;
 pub static ANIMATE: AtomicBool = AtomicBool::new(true);
 
 pub fn cubic_out(t: f32) -> f32 { 1.0 - (1.0 - t).powi(3) }
+/// Goes through `values` as `t` goes from 0 to 1, easing in and out between each two.
+pub fn keyframes(values: &[f32], t: f32) -> f32 {
+    let at = t.clamp(0.0, 1.0) * (values.len() - 1) as f32;
+    let index = (at as usize).min(values.len() - 2);
+    egui::lerp(values[index]..=values[index + 1], egui::emath::ease_in_ease_out(at - index as f32))
+}
 /// Like `cubic_out`, but goes a twentieth too far before it settles.
 pub fn back_out(t: f32) -> f32 { 1.0 + 2.2 * (t - 1.0).powi(3) + 1.2 * (t - 1.0).powi(2) }
 

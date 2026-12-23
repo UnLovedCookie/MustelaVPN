@@ -500,18 +500,17 @@ pub(crate) fn server_silent() -> bool {
     volunteer
 }
 
-/// The route summary for an active connection, naming the resolver Automatic DNS chose.
-fn route(active: &Active) -> String {
+/// The route summary for an active connection and the name of its DNS provider, both naming the resolver Automatic DNS chose.
+fn route(active: &Active) -> (String, &'static str) {
     let resolver = match &active.engine {
         Engine::WireGuard(session) => session.resolver.clone(),
         Engine::Masque(session) => session.resolver.clone(),
         Engine::OpenVpn => crate::openvpn::resolver(),
     }.and_then(|resolver| resolver.status());
     let (configuration, configured) = active.mode.split_once('-').unwrap_or((&active.mode, ""));
-    let reported = (active.mode != "default").then(|| (
-        resolver.as_ref().and_then(|status| status.resolver).unwrap_or(configuration),
-        resolver.as_ref().map_or(configured, |status| status.protocol)));
-    crate::providers::route_summary_with_dns(&active.provider, &active.options, reported)
+    let id = resolver.as_ref().and_then(|status| status.resolver).unwrap_or(configuration);
+    let reported = (active.mode != "default").then(|| (id, resolver.as_ref().map_or(configured, |status| status.protocol)));
+    (crate::providers::route_summary_with_dns(&active.provider, &active.options, reported), crate::providers::resolver_title(id))
 }
 
 pub(crate) fn status() -> String {
@@ -529,7 +528,8 @@ pub(crate) fn status() -> String {
         fields.push(("message", quote(&active.message)));
         fields.push(("dns", quote(&active.mode)));
         fields.push(("connected_seconds", active.since.elapsed().as_secs().to_string()));
-        fields.push(("route", quote(&route(active))));
+        let (route, dns_provider) = route(active);
+        fields.extend([("route", quote(&route)), ("dns_provider", quote(dns_provider))]);
         if let Some((country, colo)) = &active.exit {
             if !country.is_empty() { fields.push(("country", quote(country))); }
             if !colo.is_empty() { fields.push(("colo", quote(colo))); }

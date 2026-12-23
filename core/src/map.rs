@@ -65,7 +65,7 @@ const LAND: [&str; 55] = [
     "                         ##",
 ];
 
-/// Country code:latitude:longitude, of the middle of a large country or the capital of a small one.
+/// Country code:latitude:longitude, in the order of the flags, of the middle of a large country or the capital of a small one.
 const COUNTRIES: &str = "ad:42:2 ae:25:55 af:35:69 ag:17:-62 ai:18:-63 al:41:20 am:40:44 ao:-9:13 ar:-35:-65 as:-14:-171 at:47:14 \
     au:-25:134 aw:12:-70 ax:60:20 az:40:50 ba:44:18 bb:13:-60 bd:24:90 be:51:4 bf:12:-2 bg:43:25 bh:26:51 \
     bi:-3:29 bj:6:3 bl:18:-63 bm:32:-65 bn:5:115 bo:-17:-65 bq:12:-68 br:-10:-52 bs:25:-77 bt:27:90 bw:-25:26 \
@@ -96,6 +96,13 @@ const CITIES: [(&str, i16, i16); 11] = [
     ("miami", 26, -80), ("montreal", 46, -74), ("new york", 41, -74), ("paris", 49, 2), ("san francisco", 38, -122),
     ("seattle", 48, -122),
 ];
+
+/// The country codes in the order of the flags in ui/assets/flags.png, 16 in a row. Each flag is 60 by 42 in a cell of 64 by 46.
+pub fn flags() -> impl Iterator<Item = &'static str> { COUNTRIES.split_whitespace().map(|entry| &entry[..2]) }
+
+/// The place of a country's flag in that picture.
+#[allow(dead_code)]
+pub fn flag(country: &str) -> Option<usize> { flags().position(|code| code.eq_ignore_ascii_case(country)) }
 
 /// The middle of every land dot.
 pub fn dots() -> impl Iterator<Item = (f32, f32)> {

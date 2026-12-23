@@ -111,6 +111,12 @@ pub fn provider_title(id: &str) -> &'static str { card(id).title }
 
 pub fn dns_title(id: &str) -> &'static str { DNS.iter().find(|card| card.id == id).map_or("Encrypted DNS", |card| card.title) }
 
+/// The provider of a resolver such as "quad9_ecs". Empty while Automatic has not picked one.
+pub fn resolver_title(id: &str) -> &'static str {
+    let provider = id.split_once('_').map_or(id, |(provider, _)| provider);
+    if provider == AUTO { "" } else { dns_title(provider) }
+}
+
 /// The table as JSON: `{"ok":true,"vpn":[...],"dns":[...],"dns_protocols":[{id,label}]}`,
 /// each card with the fields of `Card`.
 pub fn table() -> String {

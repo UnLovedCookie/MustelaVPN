@@ -8,10 +8,14 @@ import android.graphics.ColorFilter
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.drawable.BitmapDrawable
 import android.graphics.drawable.Drawable
 import android.os.SystemClock
+import android.text.SpannableStringBuilder
 import android.text.TextUtils
+import android.text.style.ImageSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -23,6 +27,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.DecelerateInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.util.Locale
 import kotlin.math.abs
 
 /*
@@ -71,6 +76,14 @@ internal class Tween(start: Float, private val millis: Long, private val changed
     }
 }
 
+/** Goes through [values] as [t] goes from 0 to 1, easing in and out between each two. */
+internal fun keyframes(t: Float, vararg values: Float): Float {
+    val at = t.coerceIn(0f, 1f) * (values.size - 1)
+    val index = at.toInt().coerceAtMost(values.size - 2)
+    val part = at - index
+    return values[index] + (values[index + 1] - values[index]) * part * part * (3 - 2 * part)
+}
+
 /** A rounded background whose color is looked up when it draws. */
 internal class Fill(private val radius: Float, private val color: (pressed: Boolean) -> Int) : Drawable() {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -96,6 +109,12 @@ enum class Icon(vararg val lines: FloatArray) {
         17f, 15.3f, 14.8f, 18.1f, 12f, 21f),
         floatArrayOf(14.5f, 10f, 14f, 11.5f, 12.8f, 12.4f, 11.2f, 12.4f, 10f, 11.5f, 9.5f, 10f, 10f, 8.5f, 11.2f, 7.6f,
         12.8f, 7.6f, 14f, 8.5f, 14.5f, 10f)),
+    GLOBE(floatArrayOf(21f, 12f, 20.6f, 14.8f, 19.3f, 17.3f, 17.3f, 19.3f, 14.8f, 20.6f, 12f, 21f, 9.2f, 20.6f, 6.7f, 19.3f,
+        4.7f, 17.3f, 3.4f, 14.8f, 3f, 12f, 3.4f, 9.2f, 4.7f, 6.7f, 6.7f, 4.7f, 9.2f, 3.4f, 12f, 3f,
+        14.8f, 3.4f, 17.3f, 4.7f, 19.3f, 6.7f, 20.6f, 9.2f, 21f, 12f),
+        floatArrayOf(3f, 12f, 21f, 12f),
+        floatArrayOf(12f, 3f, 13.7f, 5.6f, 14.7f, 8.7f, 15f, 12f, 14.7f, 15.3f, 13.7f, 18.4f, 12f, 21f),
+        floatArrayOf(12f, 3f, 10.3f, 5.6f, 9.3f, 8.7f, 9f, 12f, 9.3f, 15.3f, 10.3f, 18.4f, 12f, 21f)),
     CHECK(floatArrayOf(5f, 12.5f, 9.5f, 17f, 19f, 7.5f)),
     RIGHT(floatArrayOf(9f, 6f, 15f, 12f, 9f, 18f)),
     DOWN(floatArrayOf(6f, 9f, 12f, 15f, 18f, 9f)),
@@ -105,6 +124,38 @@ enum class Icon(vararg val lines: FloatArray) {
 
 /** The size of the arrow at the end of a row, and of the room for a menu's check over it. */
 internal const val ARROW = 14f
+
+/** The flags both apps share (core/src/map.rs), by country code. */
+class Flags(context: Context, codes: String) {
+    private val codes = codes.split(' ')
+    private val density = context.resources.displayMetrics.density
+    private val sheet = (context.getDrawable(R.drawable.logo_flags) as BitmapDrawable).bitmap
+
+    /** The flag of [country], 20 by 14 dp with [gap] after it. */
+    fun of(country: String, gap: Float = 0f): Drawable? {
+        val index = codes.indexOf(country.lowercase(Locale.ROOT))
+        return if (index < 0) null else Flag(index % 16 * 64 + 2, index / 16 * 46 + 2, 20 * density, 14 * density, gap * density)
+    }
+
+    /** [name] after the flag of [country], when that has one. */
+    fun named(country: String, name: String): CharSequence {
+        val flag = of(country, 8f)?.apply { setBounds(0, 0, intrinsicWidth, intrinsicHeight) } ?: return name
+        return SpannableStringBuilder("\uFFFC").append(name).apply { setSpan(ImageSpan(flag, ImageSpan.ALIGN_CENTER), 0, 1, 0) }
+    }
+
+    private inner class Flag(left: Int, top: Int, private val wide: Float, private val high: Float, private val gap: Float) : Drawable() {
+        private val part = Rect(left, top, left + 60, top + 42)
+        private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
+        override fun getIntrinsicWidth() = (wide + gap).toInt()
+        override fun getIntrinsicHeight() = high.toInt()
+        override fun draw(canvas: Canvas) =
+            canvas.drawBitmap(sheet, part, RectF(0f, 0f, wide, high).apply { offset(bounds.left.toFloat(), bounds.top.toFloat()) }, paint)
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(filter: ColorFilter?) { paint.colorFilter = filter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity() = PixelFormat.TRANSLUCENT
+    }
+}
 
 /** Draws [icon] at [size] dp in the middle of itself. */
 @SuppressLint("ViewConstructor")
@@ -361,15 +412,32 @@ class Ferret(context: Context, private val theme: Theme) : View(context) {
             if (field == value) return
             from = field
             field = value
+            // From the size it has. Already connected when the app opened, there is nothing to celebrate.
+            size = breath(from)
+            since = if (from == Phase.IDLE && value == Phase.ONLINE) 0 else SystemClock.uptimeMillis()
             change.snap(0f); change.to(1f)
             if (value == Phase.ONLINE) { ripple.snap(0f); ripple.to(1f) }
         }
+    /** The ferret's size when the phase changed, and when that was. */
+    private var size = 1f
+    private var since = 0L
     private val change = Tween(1f, 300) { invalidate() }
     private val ripple = Tween(1f, 800) { invalidate() }
     private val image = context.getDrawable(R.drawable.logo_mustela)!!.mutate()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) = setMeasuredDimension(dpi(232f), dpi(172f))
+
+    /** The ferret's size: it shrinks and grows while connecting, and bounces once connected. */
+    private fun breath(phase: Phase): Float {
+        if (!ValueAnimator.areAnimatorsEnabled()) return 1f
+        val passed = (SystemClock.uptimeMillis() - since).toFloat()
+        return when (phase) {
+            Phase.CONNECTING -> keyframes(passed / 1100 % 1f, 1f, 0.9f, 1f)
+            Phase.ONLINE -> keyframes(passed / 750, size, 1.2f, 0.95f, 1f)
+            Phase.IDLE -> keyframes(passed / 200, size, 1f)
+        }
+    }
 
     private fun color(phase: Phase) = when (phase) {
         Phase.ONLINE -> theme.accentText
@@ -386,7 +454,12 @@ class Ferret(context: Context, private val theme: Theme) : View(context) {
         val half = dpi(60f)
         image.setBounds(x.toInt() - half, y.toInt() - half, x.toInt() + half, y.toInt() + half)
         image.setTint(Theme.mix(color(from), color(phase), change.value))
+        val breath = breath(phase)
+        canvas.save()
+        canvas.scale(breath, breath, x, y)
         image.draw(canvas)
+        canvas.restore()
+        if (SystemClock.uptimeMillis() - since < 800) postInvalidateOnAnimation()
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = dp(3f)
         fun ring(radius: Float, opacity: Float) {

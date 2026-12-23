@@ -12,12 +12,13 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import org.json.JSONObject
 
 /** The Region screen (ui/src/app/map.rs on the desktop): a dotted map over the whole screen, with the regions down its right side. */
 @SuppressLint("ViewConstructor")
-class RegionScreen(context: Context, private val theme: Theme, map: JSONObject, back: () -> Unit,
+class RegionScreen(context: Context, private val theme: Theme, private val flags: Flags, map: JSONObject, back: () -> Unit,
                    private val chosen: (Int) -> Unit) : FrameLayout(context) {
     private val map = MapView(context, theme, map)
     private val list = ChoiceList(context, theme)
@@ -35,7 +36,7 @@ class RegionScreen(context: Context, private val theme: Theme, map: JSONObject, 
         // Nothing behind the map takes its touches.
         isClickable = true
         addView(this.map, LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        addView(scroll, LayoutParams(dpi(196f), MATCH_PARENT, Gravity.END).apply { marginEnd = dpi(16f) })
+        addView(scroll, LayoutParams(dpi(212f), MATCH_PARENT, Gravity.END).apply { marginEnd = dpi(16f) })
         addView(this.back, LayoutParams(dpi(48f), dpi(48f)).apply { marginStart = dpi(16f) })
     }
 
@@ -54,12 +55,12 @@ class RegionScreen(context: Context, private val theme: Theme, map: JSONObject, 
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
 
-    /** Lists [names] with the one at [current] chosen. [spot] is where that region is on the map, when it is a place. */
-    fun show(names: List<String>, current: Int, spot: PointF?) {
+    /** Lists [names], each before the flag of its [countries], with the one at [current] chosen. [spot] is where that region is on the map, when it is a place. */
+    fun show(names: List<String>, countries: List<String>, current: Int, spot: PointF?) {
         if (names != this.names) {
             this.names = names
             list.removeAllViews()
-            names.forEachIndexed { index, name -> list.addView(row(index, name)) }
+            names.forEachIndexed { index, name -> list.addView(row(index, name, countries[index])) }
         }
         list.choose(current)
         map.look(spot)
@@ -70,11 +71,14 @@ class RegionScreen(context: Context, private val theme: Theme, map: JSONObject, 
         list.getChildAt(current)?.let { scroll.scrollTo(0, (it.top + it.bottom - scroll.height) / 2) }
     }
 
-    private fun row(index: Int, name: String) = ChoiceRow(context, theme, 56f).apply {
+    private fun row(index: Int, name: String, country: String) = ChoiceRow(context, theme, 56f).apply {
         addView(check)
         addView(label(context, name, 17f, theme.text, Theme.SEMIBOLD).apply {
             gravity = Gravity.END; maxLines = 2
-        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply { marginEnd = dpi(10f) })
+        // The flags line up at the right, with a globe for Automatic.
+        addView(if (index == 0) IconView(context, Icon.GLOBE, 20f) { theme.text } else ImageView(context).apply { setImageDrawable(flags.of(country)) },
+            LinearLayout.LayoutParams(dpi(20f), dpi(20f)))
         setOnClickListener { chosen(index) }
     }
 }

@@ -2,6 +2,7 @@
 // Row helpers take the painter, the layout position and the control's state.
 #![allow(clippy::too_many_arguments)]
 use super::*;
+use theme::FLAG;
 use widgets::{ARROW, INNER, INSET, OUTER};
 
 /// The space around a page, and between its cards.
@@ -118,8 +119,8 @@ impl App {
         if widgets::button(ui, connect, Id::unique("connect"), text, theme::bold(16.0), view.power_enabled, primary, &palette).clicked() { self.toggle_vpn(false); }
 
         ui.painter().rect_filled(region, OUTER, palette.surface);
-        let name = self.menus(&self.selected_provider).region_name(&self.settings, &self.selected_provider);
-        if self.option(ui, region, Some(Icon::Pin), "Region", &name, Icon::Right, self.has_regions(), "", 15.0) { self.open_map(); }
+        let (flag, name) = self.menus(&self.selected_provider).region_name(&self.settings, &self.selected_provider);
+        if self.option(ui, region, Some(Icon::Pin), "Region", (flag, &name), Icon::Right, self.has_regions(), "", 15.0) { self.open_map(); }
     }
 
     /// The ferret in its circle. It changes color with the connection, and is the connect button too.
@@ -139,7 +140,7 @@ impl App {
         let painter = ui.painter();
         painter.circle_filled(rect.center(), 71.0, palette.hole);
         let color = match view.phase { Phase::Online => palette.accent_text, Phase::Connecting => palette.busy, Phase::Idle => palette.idle };
-        painter.image(self.images.ferret.id(), Rect::from_center_size(rect.center(), vec2(120.0, 120.0)),
+        painter.image(self.images.ferret.id(), Rect::from_center_size(rect.center(), egui::Vec2::splat(120.0 * breath(ui, view.phase))),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), color);
         let ring = |radius: f32, opacity: f32| painter.circle_stroke(rect.center(), radius, Stroke::new(3.0, palette.accent_text.gamma_multiply(opacity)));
         match view.phase {
@@ -195,8 +196,9 @@ impl App {
         Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, OPTION))
     }
 
-    /// A row with a name on the left, after an `icon` if it has one, and the current choice on the right. True when clicked.
-    fn option(&mut self, ui: &Ui, rect: Rect, icon: Option<Icon>, name: &'static str, value: &str, arrow: Icon, enabled: bool, tip: &str, size: f32) -> bool {
+    /// A row with a name on the left, after an `icon` if it has one, and the current choice on the right, after its flag if
+    /// it has one. True when clicked.
+    fn option(&mut self, ui: &Ui, rect: Rect, icon: Option<Icon>, name: &'static str, (flag, value): (Option<usize>, &str), arrow: Icon, enabled: bool, tip: &str, size: f32) -> bool {
         let palette = self.palette;
         let response = widgets::row(ui, rect, ui.scope_id().with(("option", name)), enabled, &palette);
         let response = if tip.is_empty() { response } else { response.on_hover_text(tip) };
@@ -209,7 +211,9 @@ impl App {
         let name = widgets::label(ui, left, Align2::LEFT_CENTER, name, theme::regular(size), palette.muted, 1.0);
         theme::paint_icon(ui.painter(), arrow, right - vec2(ARROW / 2.0, 0.0), ARROW, palette.muted);
         right.x -= ARROW + 8.0;
-        widgets::short_label(ui, right, Align2::RIGHT_CENTER, value, theme::semibold(size), if enabled { palette.text } else { palette.muted }, right.x - name.max.x - 12.0);
+        let room = right.x - name.max.x - 12.0 - if flag.is_some() { FLAG.x + 8.0 } else { 0.0 };
+        let value = widgets::short_label(ui, right, Align2::RIGHT_CENTER, value, theme::semibold(size), if enabled { palette.text } else { palette.muted }, room);
+        if let Some(flag) = flag { self.images.paint_flag(ui.painter(), flag, pos2(value.min.x - 8.0 - FLAG.x, rect.center().y), if enabled { 1.0 } else { 0.5 }); }
         response.clicked()
     }
 
@@ -219,7 +223,7 @@ impl App {
         *row = row.translate(vec2(0.0, OPTION));
         let value = items.get(current).cloned().unwrap_or_default();
         let open = self.menu == Some(name) && enabled;
-        let clicked = self.option(ui, rect, None, name, &value, Icon::Down, enabled, if open { "" } else { tip }, theme::REGULAR);
+        let clicked = self.option(ui, rect, None, name, (None, &value), Icon::Down, enabled, if open { "" } else { tip }, theme::REGULAR);
         if clicked { self.menu = if open { None } else { Some(name) }; }
         if self.menu == Some(name) && !enabled { self.menu = None; }
         let id = ui.scope_id().with(("menu", name));
@@ -259,8 +263,8 @@ impl App {
         if has[0] {
             let rect = self.place(row, "option");
             row = row.translate(vec2(0.0, OPTION));
-            let name = self.menus(card.id).region_name(&self.settings, card.id);
-            if self.option(ui, rect, None, "Region", &name, Icon::Right, true, card.region_note, theme::REGULAR) { self.open_map(); }
+            let (flag, name) = self.menus(card.id).region_name(&self.settings, card.id);
+            if self.option(ui, rect, None, "Region", (flag, &name), Icon::Right, true, card.region_note, theme::REGULAR) { self.open_map(); }
         }
         if has[1] {
             let labels: Vec<String> = card.protocols.iter().map(|protocol| protocol.1.to_owned()).collect();
@@ -417,6 +421,30 @@ pub(super) fn apply_style(ctx: &egui::Context, palette: &Palette) {
     });
 }
 
+
+/// The ferret's size. It shrinks and grows while connecting, and bounces once connected, always from the size it has.
+fn breath(ui: &Ui, phase: Phase) -> f32 {
+    #[derive(Clone, Copy)]
+    struct Breath { phase: Phase, since: f64, from: f32 }
+    let (id, now) = (Id::unique("ferret-breath"), ui.input(|i| i.time));
+    let size = |breath: Breath| {
+        let passed = (now - breath.since) as f32;
+        match breath.phase {
+            Phase::Connecting => widgets::keyframes(&[1.0, 0.9, 1.0], (passed / 1.1).fract()),
+            Phase::Online => widgets::keyframes(&[breath.from, 1.2, 0.95, 1.0], passed / 0.75),
+            Phase::Idle => widgets::keyframes(&[breath.from, 1.0], passed / 0.2),
+        }
+    };
+    // Already connected when the app opened: nothing to celebrate.
+    let still = Breath { phase, since: f64::NEG_INFINITY, from: 1.0 };
+    let mut breath = ui.data(|d| d.get_temp::<Breath>(id)).unwrap_or(still);
+    if breath.phase != phase {
+        breath = if breath.phase == Phase::Idle && phase == Phase::Online { still } else { Breath { phase, since: now, from: size(breath) } };
+    }
+    ui.data_mut(|d| d.insert_temp(id, breath));
+    if now - breath.since < 0.8 { ui.ctx().request_repaint(); }
+    if widgets::ANIMATE.load(std::sync::atomic::Ordering::Relaxed) { size(breath) } else { 1.0 }
+}
 
 /// Fades text back in from 45% opacity whenever it changes.
 pub(super) fn fade(ctx: &egui::Context, name: &str, value: &str) -> f32 {
