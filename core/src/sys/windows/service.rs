@@ -108,13 +108,15 @@ fn stop(service: &Service) {
     }
 }
 
-/// Stops and removes the service. Its shutdown removes firewall filters,
-/// routes and DNS policy.
+/// Stops and removes the service. Its shutdown removes routes and DNS
+/// policy, but keeps an enabled kill switch, which is turned off here.
 pub(crate) fn uninstall() -> Result<(), String> {
-    let Some(service) = open(SERVICE_ALL_ACCESS)? else { return Ok(()); };
-    stop(&service);
+    let service = open(SERVICE_ALL_ACCESS)?;
+    if let Some(service) = &service { stop(service); }
+    let unblocked = crate::kill_switch::apply(&crate::System, "unlock");
+    let Some(service) = service else { return unblocked; };
     if unsafe { DeleteService(service.0) } == 0 { return Err("Could not remove the Mustela VPN service.".into()); }
-    Ok(())
+    unblocked
 }
 
 struct Control { run: fn() -> Result<(), String>, stop: fn() }

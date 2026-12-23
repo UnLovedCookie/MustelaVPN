@@ -7,11 +7,16 @@
 //! the service's own setup connections. Filters are replaced in one
 //! transaction, so there is never a moment without a block.
 //!
-//! Filters are not persistent: after a reboot the service re-applies the
-//! saved kill switch state when it starts.
+//! While the kill switch is on, the block and its loopback and DHCP permits
+//! also hold across a reboot, before the service runs. Boot-time copies apply
+//! from the moment the TCP/IP driver starts, and Windows swaps them for the
+//! persistent copies without a gap. The service's own permits outweigh the
+//! persistent block, so a connect works as usual. Windows skips the persistent
+//! copies if the service is disabled or gone, so they cannot outlive it.
 use super::net::{luid, wide};
 use ipnetwork::IpNetwork;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::*;
@@ -20,11 +25,16 @@ const PROVIDER: GUID = GUID::from_u128(0x6f1e1a4e_5b0c_4c2e_9a51_52757374564e);
 const SUBLAYER: GUID = GUID::from_u128(0x6f1e1a4f_5b0c_4c2e_9a51_52757374564e);
 /// Filters that keep traffic inside the tunnel, separate from the kill switch.
 const TUNNEL: Scope = Scope { provider: GUID::from_u128(0x6f1e1a50_5b0c_4c2e_9a51_52757374564e),
-    sublayer: GUID::from_u128(0x6f1e1a51_5b0c_4c2e_9a51_52757374564e) };
-const KILL_SWITCH: Scope = Scope { provider: PROVIDER, sublayer: SUBLAYER };
+    sublayer: GUID::from_u128(0x6f1e1a51_5b0c_4c2e_9a51_52757374564e), persistent: false };
+const KILL_SWITCH: Scope = Scope { provider: PROVIDER, sublayer: SUBLAYER, persistent: true };
+/// A provider and sublayer. Persistent filters need both to be persistent too.
 #[derive(Clone, Copy)]
-struct Scope { provider: GUID, sublayer: GUID }
+struct Scope { provider: GUID, sublayer: GUID, persistent: bool }
+/// Filter flags: gone after a reboot, or when the session that added them ends.
+const UNTIL_REBOOT: u32 = 0;
 const ALREADY_EXISTS: u32 = 0x8032_0009;
+const PROVIDER_NOT_FOUND: u32 = 0x8032_0005;
+const SUBLAYER_NOT_FOUND: u32 = 0x8032_0007;
 const LAYERS: [(GUID, bool); 4] = [
     (FWPM_LAYER_ALE_AUTH_CONNECT_V4, false), (FWPM_LAYER_ALE_AUTH_CONNECT_V6, true),
     (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, false), (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, true),
@@ -75,7 +85,7 @@ fn permit(weight: u8, conditions: Vec<Condition>) -> Rule { Rule { permit: true,
 
 fn block(weight: u8, conditions: Vec<Condition>) -> Rule { Rule { permit: false, weight, conditions } }
 
-fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> Result<(), String> {
+fn add(engine: &Engine, scope: Scope, lifetime: u32, layer: GUID, rule: &Rule, app: &AppId) -> Result<(), String> {
     let mut wide_values: Vec<Box<u64>> = Vec::new();
     let mut v4: Vec<Box<FWP_V4_ADDR_AND_MASK>> = Vec::new();
     let mut v6: Vec<Box<FWP_V6_ADDR_AND_MASK>> = Vec::new();
@@ -126,6 +136,7 @@ fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> 
     let mut provider = scope.provider;
     let mut filter = FWPM_FILTER0::default();
     filter.displayData.name = name.as_mut_ptr();
+    filter.flags = lifetime;
     filter.providerKey = &mut provider;
     filter.layerKey = layer;
     filter.subLayerKey = scope.sublayer;
@@ -138,7 +149,7 @@ fn add(engine: &Engine, scope: Scope, layer: GUID, rule: &Rule, app: &AppId) -> 
 }
 
 /// Adds every rule to the `layers` of its address family.
-fn add_all(engine: &Engine, scope: Scope, layers: &[(GUID, bool)], rules: &[Rule], app: &AppId) -> Result<(), String> {
+fn add_all(engine: &Engine, scope: Scope, lifetime: u32, layers: &[(GUID, bool)], rules: &[Rule], app: &AppId) -> Result<(), String> {
     for rule in rules {
         for (layer, ipv6) in layers {
             let family_matches = rule.conditions.iter().all(|condition| match condition {
@@ -146,7 +157,7 @@ fn add_all(engine: &Engine, scope: Scope, layers: &[(GUID, bool)], rules: &[Rule
                 Condition::Protocol(ICMPV6) => *ipv6,
                 _ => true,
             });
-            if family_matches { add(engine, scope, *layer, rule, app)?; }
+            if family_matches { add(engine, scope, lifetime, *layer, rule, app)?; }
         }
     }
     Ok(())
@@ -157,6 +168,12 @@ fn ensure_sublayer(engine: &Engine, scope: Scope) -> Result<(), String> {
     let mut provider = FWPM_PROVIDER0::default();
     provider.providerKey = scope.provider;
     provider.displayData.name = name.as_mut_ptr();
+    // Windows loads persistent filters at boot only while this service is set to start automatically.
+    let mut service = wide(super::service::NAME);
+    if scope.persistent {
+        provider.flags = FWPM_PROVIDER_FLAG_PERSISTENT;
+        provider.serviceName = service.as_mut_ptr();
+    }
     let code = unsafe { FwpmProviderAdd0(engine.0, &provider, std::ptr::null_mut()) };
     if code != ALREADY_EXISTS { check(code, "Registering the Mustela VPN filter provider")?; }
     let mut key = scope.provider;
@@ -165,14 +182,15 @@ fn ensure_sublayer(engine: &Engine, scope: Scope) -> Result<(), String> {
     sublayer.displayData.name = name.as_mut_ptr();
     sublayer.providerKey = &mut key;
     sublayer.weight = u16::MAX;
+    if scope.persistent { sublayer.flags = FWPM_SUBLAYER_FLAG_PERSISTENT; }
     let code = unsafe { FwpmSubLayerAdd0(engine.0, &sublayer, std::ptr::null_mut()) };
     if code != ALREADY_EXISTS { check(code, "Registering the Mustela VPN filter sublayer")?; }
     Ok(())
 }
 
-/// Filter ids that Mustela VPN owns, in every layer it uses.
-fn owned(engine: &Engine) -> Result<Vec<u64>, String> {
-    let mut ids = Vec::new();
+/// The kill switch's filters, as id and flags, in every layer it uses.
+fn owned(engine: &Engine) -> Result<Vec<(u64, u32)>, String> {
+    let mut filters = Vec::new();
     for (layer, _) in LAYERS {
         let mut provider = PROVIDER;
         let mut template = FWPM_FILTER_ENUM_TEMPLATE0::default();
@@ -180,38 +198,70 @@ fn owned(engine: &Engine) -> Result<Vec<u64>, String> {
         template.layerKey = layer;
         template.enumType = FWP_FILTER_ENUM_OVERLAPPING;
         template.actionMask = u32::MAX;
+        // Windows leaves these out unless asked, and a filter missed here could never be removed.
+        template.flags = FWP_FILTER_ENUM_FLAG_INCLUDE_BOOTTIME | FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED;
         let mut handle = std::ptr::null_mut();
         check(unsafe { FwpmFilterCreateEnumHandle0(engine.0, &template, &mut handle) }, "Listing kill switch filters")?;
         loop {
             let mut entries: *mut *mut FWPM_FILTER0 = std::ptr::null_mut();
             let mut count = 0;
             let code = unsafe { FwpmFilterEnum0(engine.0, handle, 64, &mut entries, &mut count) };
-            if code != 0 { unsafe { FwpmFilterDestroyEnumHandle0(engine.0, handle) }; return check(code, "Listing kill switch filters").map(|_| ids); }
-            for index in 0..count as usize { ids.push(unsafe { (**entries.add(index)).filterId }); }
+            if code != 0 { unsafe { FwpmFilterDestroyEnumHandle0(engine.0, handle) }; return check(code, "Listing kill switch filters").map(|_| filters); }
+            for index in 0..count as usize { let filter = unsafe { &**entries.add(index) }; filters.push((filter.filterId, filter.flags)); }
             if !entries.is_null() { unsafe { FwpmFreeMemory0((&mut entries as *mut *mut *mut FWPM_FILTER0).cast()) }; }
             if count < 64 { break; }
         }
         unsafe { FwpmFilterDestroyEnumHandle0(engine.0, handle) };
     }
-    Ok(ids)
+    Ok(filters)
 }
 
-/// Replaces Mustela VPN's filters with `rules` in one transaction.
-fn replace(rules: &[Rule]) -> Result<(), String> {
+/// Whether this process wrote the filters that hold across a reboot.
+static STORED: AtomicBool = AtomicBool::new(false);
+
+/// Replaces the kill switch's filters in one transaction: nothing for `None`, otherwise the base
+/// rules and `permits`. With the kill switch on, the base rules also apply from the next boot on.
+/// Windows takes about 80 ms to store those, so they are written once per run of the service
+/// (an update may have changed them) and kept while only the permits change.
+fn replace(permits: Option<&[Rule]>) -> Result<(), String> {
     let engine = Engine::open()?;
     let app = AppId::current()?;
     check(unsafe { FwpmTransactionBegin0(engine.0, 0) }, "Starting a firewall transaction")?;
+    let across_reboots = permits.is_some() && crate::kill_switch::locked();
     let result = (|| {
-        ensure_sublayer(&engine, KILL_SWITCH)?;
-        for id in owned(&engine)? {
-            check(unsafe { FwpmFilterDeleteById0(engine.0, id) }, "Removing a kill switch filter")?;
+        let filters = owned(&engine)?;
+        let stored = |flags: u32| flags & (FWPM_FILTER_FLAG_BOOTTIME | FWPM_FILTER_FLAG_PERSISTENT) != 0;
+        let keep = across_reboots && STORED.load(Ordering::Relaxed) && filters.iter().any(|(_, flags)| stored(*flags));
+        for (id, _) in filters.iter().filter(|(_, flags)| !(keep && stored(*flags))) {
+            check(unsafe { FwpmFilterDeleteById0(engine.0, *id) }, "Removing a kill switch filter")?;
         }
-        add_all(&engine, KILL_SWITCH, &LAYERS, rules, &app)
+        if !keep { remove_sublayer(&engine)?; }
+        let Some(permits) = permits else { return Ok(()); };
+        if !keep {
+            ensure_sublayer(&engine, KILL_SWITCH)?;
+            let lifetimes: &[u32] = if across_reboots { &[FWPM_FILTER_FLAG_BOOTTIME, FWPM_FILTER_FLAG_PERSISTENT] } else { &[UNTIL_REBOOT] };
+            for lifetime in lifetimes { add_all(&engine, KILL_SWITCH, *lifetime, &LAYERS, &base_rules(), &app)?; }
+        }
+        add_all(&engine, KILL_SWITCH, UNTIL_REBOOT, &LAYERS, permits, &app)
     })();
     match result {
-        Ok(()) => check(unsafe { FwpmTransactionCommit0(engine.0) }, "Applying the kill switch"),
+        Ok(()) => {
+            check(unsafe { FwpmTransactionCommit0(engine.0) }, "Applying the kill switch")?;
+            STORED.store(across_reboots, Ordering::Relaxed);
+            Ok(())
+        }
         Err(error) => { unsafe { FwpmTransactionAbort0(engine.0) }; Err(error) }
     }
+}
+
+/// Removes the kill switch's sublayer and provider. Versions before 1.15 made them
+/// non-persistent, and persistent filters cannot use those.
+fn remove_sublayer(engine: &Engine) -> Result<(), String> {
+    let code = unsafe { FwpmSubLayerDeleteByKey0(engine.0, &SUBLAYER) };
+    if code != SUBLAYER_NOT_FOUND { check(code, "Removing the kill switch sublayer")?; }
+    let code = unsafe { FwpmProviderDeleteByKey0(engine.0, &PROVIDER) };
+    if code != PROVIDER_NOT_FOUND { check(code, "Removing the kill switch provider")?; }
+    Ok(())
 }
 
 /// Blocks every connection but the loopback's and DHCP's.
@@ -231,37 +281,37 @@ pub(crate) fn installed() -> Result<bool, String> { Ok(!owned(&Engine::open()?)?
 /// Blocks everything except loopback, DHCP and the open setup routes: the
 /// service's Tor relay connections, its direct HTTPS requests and, for Automatic's comparison, anything it sends.
 pub(crate) fn block_offline(tor: bool, direct: bool, probe: bool) -> Result<(), String> {
-    let mut rules = base_rules();
+    let mut permits = Vec::new();
     // Automatic's comparison runs in the service, which may send anything for its moment.
-    if probe { rules.push(permit(13, vec![Condition::App])); }
-    if tor { rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP)])); }
+    if probe { permits.push(permit(13, vec![Condition::App])); }
+    if tor { permits.push(permit(13, vec![Condition::App, Condition::Protocol(TCP)])); }
     // Tor's rule already admits every TCP port of the service.
-    if direct && !tor { rules.push(permit(13, vec![Condition::App, Condition::Protocol(TCP), Condition::RemotePort(443)])); }
-    replace(&rules)
+    if direct && !tor { permits.push(permit(13, vec![Condition::App, Condition::Protocol(TCP), Condition::RemotePort(443)])); }
+    replace(Some(&permits))
 }
 
 /// Blocks everything except the tunnel adapter and its endpoints.
 pub(crate) fn block_except_tunnel(tunnels: &[&str], endpoints: &[Endpoint]) -> Result<(), String> {
-    let mut rules = base_rules();
+    let mut permits = Vec::new();
     // An adapter may not exist yet while a guarded connection starts; the
     // service re-applies the rules once it has created the adapter.
     for tunnel in tunnels {
-        if let Some(id) = luid(tunnel) { rules.push(permit(15, vec![Condition::Interface(unsafe { id.Value })])); }
+        if let Some(id) = luid(tunnel) { permits.push(permit(15, vec![Condition::Interface(unsafe { id.Value })])); }
     }
     if endpoints.iter().any(|endpoint| endpoint.address.is_ipv6()) {
         // IPv6 neighbor discovery: router solicitation, neighbor solicitation and advertisement.
-        for kind in [133, 135, 136] { rules.push(permit(14, vec![Condition::Protocol(ICMPV6), Condition::LocalPort(kind)])); }
+        for kind in [133, 135, 136] { permits.push(permit(14, vec![Condition::Protocol(ICMPV6), Condition::LocalPort(kind)])); }
     }
     for endpoint in endpoints {
         // Every transport, OpenVPN's included, runs in the service process.
-        rules.push(permit(13, vec![Condition::App, Condition::Remote(endpoint.address.ip().into()),
+        permits.push(permit(13, vec![Condition::App, Condition::Remote(endpoint.address.ip().into()),
             Condition::Protocol(if endpoint.tcp { TCP } else { UDP }), Condition::RemotePort(endpoint.address.port())]));
     }
-    replace(&rules)
+    replace(Some(&permits))
 }
 
 /// Removes every Mustela VPN filter.
-pub(crate) fn clear() -> Result<(), String> { replace(&[]) }
+pub(crate) fn clear() -> Result<(), String> { replace(None) }
 
 /// Networks that stay reachable beside a tunnel: private, link-local, multicast and broadcast addresses.
 const LOCAL: [&str; 9] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "224.0.0.0/4",
@@ -292,14 +342,14 @@ impl TunnelGuard {
         let engine = Engine::open_session(FWPM_SESSION_FLAG_DYNAMIC)?;
         let app = AppId::current()?;
         ensure_sublayer(&engine, TUNNEL)?;
-        add_all(&engine, TUNNEL, &LAYERS[..2], &rules, &app)?;
+        add_all(&engine, TUNNEL, UNTIL_REBOOT, &LAYERS[..2], &rules, &app)?;
         Ok(Self(engine))
     }
 }
 
 /// Filters that drop IPv6 while Riseup, which is IPv4-only, connects and runs.
 const IPV6: Scope = Scope { provider: GUID::from_u128(0x6f1e1a52_5b0c_4c2e_9a51_52757374564e),
-    sublayer: GUID::from_u128(0x6f1e1a53_5b0c_4c2e_9a51_52757374564e) };
+    sublayer: GUID::from_u128(0x6f1e1a53_5b0c_4c2e_9a51_52757374564e), persistent: false };
 
 /// Blocks every IPv6 connection except loopback, the Windows form of the
 /// Linux `mustela_ipv6` nftables table. Like `TunnelGuard`, the filters belong
@@ -315,7 +365,7 @@ impl Ipv6Guard {
         let app = AppId::current()?;
         ensure_sublayer(&engine, IPV6)?;
         for rule in &rules {
-            for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6] { add(&engine, IPV6, layer, rule, &app)?; }
+            for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6] { add(&engine, IPV6, UNTIL_REBOOT, layer, rule, &app)?; }
         }
         Ok(Self(engine))
     }
@@ -325,13 +375,33 @@ impl Ipv6Guard {
 mod tests {
     use super::*;
 
+    fn other_app() -> bool {
+        std::process::Command::new("curl.exe").args(["-s", "-o", "NUL", "-m", "5", "https://1.1.1.1/"]).status().unwrap().success()
+    }
+    fn service() -> bool {
+        std::net::TcpStream::connect_timeout(&"1.1.1.1:443".parse().unwrap(), std::time::Duration::from_secs(5)).is_ok()
+    }
+
+    /// Like the test below. Run the two one at a time.
+    #[test]
+    #[ignore]
+    fn service_connects_through_the_persistent_block_and_removes_it() {
+        let lock = crate::sys::path("/usr/local/mustela/state/block-offline");
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        std::fs::write(&lock, "1").unwrap();
+        block_offline(false, false, false).unwrap();
+        assert!(!other_app() && !service(), "the kill switch let traffic out");
+        block_offline(false, true, false).unwrap();
+        assert!(!other_app() && service(), "only the service may connect");
+        std::fs::remove_file(&lock).unwrap();
+        clear().unwrap();
+        assert!(!installed().unwrap() && other_app(), "the kill switch left filters behind");
+    }
+
     /// Changes the firewall for a few seconds, so run it as administrator, with Internet access.
     #[test]
     #[ignore]
     fn other_apps_stay_in_the_tunnel() {
-        let other_app = || std::process::Command::new("curl.exe").args(["-s", "-o", "NUL", "-m", "5", "https://1.1.1.1/"])
-            .status().unwrap().success();
-        let service = || std::net::TcpStream::connect_timeout(&"1.1.1.1:443".parse().unwrap(), std::time::Duration::from_secs(5)).is_ok();
         assert!(other_app() && service());
         // Any adapter other than the one that carries traffic stands in for the tunnel.
         let guard = TunnelGuard::new("Loopback Pseudo-Interface 1").unwrap();

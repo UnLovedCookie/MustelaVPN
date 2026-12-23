@@ -40,8 +40,8 @@ use std::{
 /// ties: the open source, no-logs providers first, and within a provider the
 /// protocol with the least overhead first. VPN Gate is left out (Aiden,
 /// 2026-12-18): its volunteer servers take seconds to connect and often fail,
-/// which stalls Automatic's connects and speed comparisons. It stays
-/// available on its own page.
+/// which stalls Automatic's connects and speed comparisons. It only serves
+/// the countries no provider here has (see `without_offers`).
 const PAIRS: [(&str, &str); 7] = [
     ("proton", "wireguard"), ("proton", "stealth"), ("warp", "wireguard"), ("warp", "masque"), ("windscribe", "wireguard"),
     ("riseup", "udp"), ("riseup", "tcp"),
@@ -82,10 +82,6 @@ const WARP_UNTIMED_MS: f64 = 15.0;
 /// - Riseup runs OpenVPN, which is slower in user space than WireGuard, and its
 ///   few donated gateways carry everyone with no load figure to weigh. So its
 ///   round trip counts a quarter more.
-/// - VPN Gate's volunteer servers are often home lines that are slow or gone,
-///   and they keep connection logs. Its own hint already counts the listed line
-///   speed, and its round trip counts half again on top of that, so it wins
-///   only when it is clearly the closest, or is the only one in the region.
 /// - Windscribe runs WireGuard too, but a free account has a small monthly
 ///   data allowance, so it counts a tenth more: on a tie, the providers
 ///   without a cap carry the traffic. Its short speed burst spends a little
@@ -128,6 +124,13 @@ struct Offer {
     /// The download speed of a short burst through the tunnel in Mbit/s, when one ran.
     mbps: Option<f64>,
     detail: String,
+}
+
+impl Offer {
+    /// A choice made without a comparison.
+    fn untimed(provider: &'static str, protocol: &'static str, region: &str, detail: &str) -> Self {
+        Self { provider, protocol, region: region.into(), cost: None, measured: false, needs_udp: false, udp_answer: None, mbps: None, detail: detail.into() }
+    }
 }
 
 /// Whether the protocol `chosen` in Automatic's setting covers a provider's
@@ -199,15 +202,13 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
     settle(&mut offers);
     let choice = match choose(&offers) {
         Some(choice) => choice.clone(),
-        // In a chosen country, no answer means no provider has a server there.
-        None if region != "auto" => return Err("No VPN provider has a server in that region right now. Choose another region.".into()),
+        None if region != "auto" => without_offers(region, chosen, &eligible, &listed_countries())?,
         // Nothing answered in time: WARP needs no list, so take it when it
         // can serve, else the first eligible pair in tie order, and let its
         // own connect pick the server.
         None => {
             let (provider, protocol) = eligible.iter().copied().find(|(provider, _)| *provider == "warp").unwrap_or(eligible[0]);
-            Offer { provider, protocol, region: "auto".into(), cost: None, measured: false, needs_udp: false, udp_answer: None, mbps: None,
-                detail: "no provider answered in time".into() }
+            Offer::untimed(provider, protocol, "auto", "no provider answered in time")
         }
     };
     let mut ranked: Vec<&Offer> = offers.iter().collect();
@@ -226,6 +227,35 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
         ("protocol", crate::quote(choice.protocol)),
         ("message", crate::quote(&format!("Automatic chose {} {}.", choice.provider, choice.protocol))),
     ]))
+}
+
+/// What connects in a chosen country when no compared provider offered a server
+/// there. VPN Gate does only if none of them lists the country: one that lists it
+/// but did not answer must not hand the traffic to a volunteer's server.
+/// The apps run VPN Gate through Warp MASQUE here, so it also suits "stealth".
+fn without_offers(region: &str, chosen: &str, eligible: &[(&'static str, &'static str)], listed: &[Listed]) -> Result<Offer, String> {
+    // The country as that provider spells it (Proton's "uk" is "gb").
+    let served = |provider: &str| listed.iter().filter(|(id, _)| *id == provider)
+        .find_map(|(_, countries)| countries.as_ref().ok()?.iter().find(|code| iso(code) == region));
+    // Riseup connects by location rather than country, so it cannot go without its offer.
+    if let Some((provider, protocol, code)) = eligible.iter().filter(|(provider, _)| *provider != "riseup")
+        .find_map(|(provider, protocol)| Some((provider, protocol, served(provider)?))) {
+        return Ok(Offer::untimed(provider, protocol, code, "did not answer in time"));
+    }
+    if listed.iter().any(|(provider, _)| served(provider).is_some()) {
+        return Err("No provider that Automatic compares has a server for that region and protocol right now. Choose another region or protocol, or VPN Gate itself.".into());
+    }
+    if let Some((provider, Err(error))) = listed.iter().find(|(_, countries)| countries.is_err()) {
+        return Err(format!("Could not check whether {} serves that region, so Automatic did not use VPN Gate's volunteer servers: {error}",
+            crate::providers::provider_title(provider)));
+    }
+    let protocol = match chosen {
+        "udp" => "udp",
+        "tcp" => "tcp",
+        "wireguard" => return Err("Only VPN Gate serves that region, over OpenVPN. Choose Automatic or OpenVPN as the VPN protocol.".into()),
+        _ => "auto",
+    };
+    Ok(Offer::untimed("vpngate", protocol, region, "the only provider in this region"))
 }
 
 /// An offer's cost before its speed counts: the least it can end up costing.
@@ -489,11 +519,14 @@ fn service_speed(request: &str) -> Option<(Duration, Option<f64>)> {
 /// `auto_regions`: the countries any provider serves, for the Automatic
 /// region menu. Proton's list comes from the service, which signs up a guest
 /// for it when none is warm, so Proton is compared by the time the user connects.
+/// VPN Gate's countries are listed too, though it is never compared.
 pub(crate) fn regions() -> Result<String, String> {
-    let (riseup, proton) = std::thread::scope(|scope| {
-        let proton = scope.spawn(proton_countries);
-        (crate::riseup::countries(), proton.join().unwrap_or_default())
+    let (riseup, proton, vpngate) = std::thread::scope(|scope| {
+        let proton = scope.spawn(|| service_countries(crate::proton::REGIONS));
+        let vpngate = scope.spawn(crate::vpngate::servers);
+        (crate::riseup::countries(), proton.join().unwrap_or_else(|_| Ok(Vec::new())).unwrap_or_default(), vpngate.join().unwrap_or_else(|_| Ok(Vec::new())))
     });
+    let vpngate = vpngate.unwrap_or_else(|error| { crate::diagnostic("WARN", &format!("Automatic's regions leave out VPN Gate: {error}")); Vec::new() });
     let mut countries: Vec<(String, String)> = Vec::new();
     let mut add = |code: &str, name: Option<&str>| {
         let code = iso(code);
@@ -504,6 +537,11 @@ pub(crate) fn regions() -> Result<String, String> {
     // Proton's and Riseup's names first, as the other region menus show them.
     for code in &proton { add(code, None); }
     for code in riseup.as_deref().unwrap_or_default() { add(code, None); }
+    // VPN Gate names the countries Mustela has no name for.
+    for server in &vpngate {
+        let unnamed = crate::proton::country_title(&server.country).len() == 2;
+        add(&server.country, unnamed.then_some(server.country_name.as_str()));
+    }
     if countries.is_empty() {
         return Err(riseup.err().unwrap_or_else(|| "No provider listed any regions yet.".into()));
     }
@@ -514,12 +552,25 @@ pub(crate) fn regions() -> Result<String, String> {
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
-/// Proton's free countries, from the service's region list.
-fn proton_countries() -> Vec<String> {
-    let Ok(reply) = crate::control::read_service_data(crate::proton::REGIONS) else { return Vec::new() };
-    let Ok(reply) = crate::json::parse(&reply) else { return Vec::new() };
-    reply.get("regions").and_then(crate::json::Json::array).into_iter().flatten()
-        .filter_map(|region| region.get("id").and_then(crate::json::Json::text).map(str::to_owned)).collect()
+/// A compared provider and the countries it lists, or why its list is missing.
+type Listed = (&'static str, Result<Vec<String>, String>);
+
+/// The countries of every compared provider that has any. Windscribe lists none without an account.
+fn listed_countries() -> Vec<Listed> {
+    std::thread::scope(|scope| {
+        let service = [("proton", crate::proton::REGIONS), ("windscribe", crate::windscribe::REGIONS)]
+            .map(|(provider, request)| (provider, scope.spawn(move || service_countries(request))));
+        let mut listed = vec![("riseup", crate::riseup::countries())];
+        listed.extend(service.map(|(provider, list)| (provider, list.join().unwrap_or_else(|_| Err("its region list failed".into())))));
+        listed
+    })
+}
+
+/// The country codes in one of the service's region lists.
+fn service_countries(request: &str) -> Result<Vec<String>, String> {
+    let reply = crate::json::parse(&crate::control::read_service_data(request)?)?;
+    Ok(reply.get("regions").and_then(crate::json::Json::array).ok_or("Invalid region list")?.iter()
+        .filter_map(|region| region.get("id").and_then(crate::json::Json::text)).map(str::to_owned).collect())
 }
 
 #[cfg(test)]
@@ -605,6 +656,29 @@ mod tests {
         }
         // Nothing else timed: always tested.
         assert!(beatable(&[offer("warp", "wireguard", Some(15.0), false)]).is_infinite());
+    }
+
+    #[test]
+    fn vpn_gate_serves_only_countries_nobody_else_lists() {
+        let listed = |proton: Result<&[&str], &str>| -> Vec<Listed> {
+            let own = |codes: &[&str]| codes.iter().map(|code| (*code).to_owned()).collect::<Vec<_>>();
+            vec![("riseup", Ok(own(&["FR", "CA"]))), ("proton", proton.map(own).map_err(str::to_owned)), ("windscribe", Ok(Vec::new()))]
+        };
+        let known = listed(Ok(&["jp", "uk"]));
+        let choose = |region, chosen, listed: &[Listed]| {
+            let eligible: Vec<_> = PAIRS.iter().copied().filter(|(provider, protocol)| *provider != "warp" && covers(chosen, protocol)).collect();
+            without_offers(region, chosen, &eligible, listed).map(|offer| (offer.provider, offer.protocol, offer.region))
+        };
+        let gate = |protocol| Ok(("vpngate", protocol, "vn".to_owned()));
+        for (chosen, protocol) in [("auto", "auto"), ("stealth", "auto"), ("udp", "udp"), ("tcp", "tcp")] {
+            assert_eq!(choose("vn", chosen, &known), gate(protocol));
+        }
+        assert!(choose("vn", "wireguard", &known).is_err());
+        // Listed elsewhere: that provider, or an error, never VPN Gate.
+        assert_eq!(choose("gb", "auto", &known).unwrap(), ("proton", "wireguard", "uk".to_owned()));
+        assert!(choose("jp", "tcp", &known).is_err() && choose("fr", "auto", &known).is_err());
+        // An unknown list could hold the country.
+        assert!(choose("vn", "auto", &listed(Err("offline"))).is_err());
     }
 
     #[test]

@@ -41,7 +41,7 @@ pub(crate) struct Session {
 }
 
 /// Opens the tunnel with its sockets protected, so they reach WARP outside the VPN.
-async fn open() -> Result<Tunnel, String> { crate::connect_ip::open::open(&Identity::load()?, true, &exempt).await }
+pub(crate) async fn open() -> Result<Tunnel, String> { crate::connect_ip::open::open(&Identity::load()?, true, &exempt).await }
 
 fn exempt(socket: socket2::SockRef<'_>, _: crate::connect_ip::open::Transport) -> Result<(), String> {
     crate::sys::protect(socket.as_raw_fd()).map_err(|error| error.to_string())
@@ -63,17 +63,19 @@ impl Host for App {
     /// Queries for the tunnel's resolver are answered here.
     fn intercept(&self, packet: &[u8]) -> bool { self.resolver.as_ref().is_some_and(|resolver| resolver.intercept(packet)) }
     async fn network_returned(&self) { self.network.notified().await; }
-    /// Moves a QUIC tunnel onto a new socket on the new network. An HTTP/2
-    /// tunnel's TCP connection cannot move, and a move WARP never confirms
-    /// means reconnecting.
-    async fn roam(&self, tunnel: &Tunnel) -> String {
-        loop {
-            self.network.notified().await;
-            if matches!(tunnel, Tunnel::Http2(_)) { return "the network changed".into(); }
-            match tunnel.migrate(|| crate::connect_ip::open::quic_socket(&exempt)).await {
-                Ok(attempt) => crate::log::info(&format!("MASQUE moved to the new network without reconnecting (attempt {attempt}).")),
-                Err(error) => return format!("could not move to the new network: {error}"),
-            }
+    async fn roam(&self, tunnel: &Tunnel) -> String { follow_network(tunnel, &self.network).await }
+}
+
+/// Moves a QUIC tunnel onto a new socket whenever `network` changes. An HTTP/2
+/// tunnel's TCP connection cannot move, and a move WARP never confirms
+/// means reconnecting.
+pub(crate) async fn follow_network(tunnel: &Tunnel, network: &Notify) -> String {
+    loop {
+        network.notified().await;
+        if matches!(tunnel, Tunnel::Http2(_)) { return "the network changed".into(); }
+        match tunnel.migrate(|| crate::connect_ip::open::quic_socket(&exempt)).await {
+            Ok(attempt) => crate::log::info(&format!("MASQUE moved to the new network without reconnecting (attempt {attempt}).")),
+            Err(error) => return format!("could not move to the new network: {error}"),
         }
     }
 }

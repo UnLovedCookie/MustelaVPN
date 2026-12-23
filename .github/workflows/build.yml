@@ -326,6 +326,26 @@ jobs:
           $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(MustelaVPN VERSION ([\d.]+)').Groups[1].Value
           if (-not $version) { throw 'Could not read the version from CMakeLists.txt' }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" "/DVersion=$version" packaging\windows\mustela.iss
+      - name: Uninstall with the kill switch on
+        # The kill switch outlives the service and a reboot, so check that uninstalling takes it off.
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          function Online { curl.exe -s -o NUL -m 6 https://1.1.1.1/; $LASTEXITCODE -eq 0 }
+          $setup = (Get-Item packaging\windows\Output\*.exe).FullName
+          Start-Process $setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          Get-Process mustela -ErrorAction SilentlyContinue | Stop-Process -Force
+          Set-Content "$env:ProgramData\MustelaVPN\block-offline" 1
+          Restart-Service MustelaVPN; Start-Sleep 5
+          $blocked = -not (Online)
+          Stop-Service MustelaVPN
+          $kept = -not (Online)
+          Start-Process "$env:ProgramFiles\Mustela VPN\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          $restored = Online
+          "blocked: $blocked, kept without the service: $kept, back online after uninstalling: $restored"
+          if (-not ($blocked -and $kept -and $restored)) { exit 1 }
+          exit 0
       - name: Upload the unsigned installer
         if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7

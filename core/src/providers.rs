@@ -47,7 +47,7 @@ pub const VPN: [Card; 6] = [
         note: "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol.", policy: None,
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth / MASQUE"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")],
         protocol_note: "Automatic times every provider's protocols on this network and connects with the fastest, then moves to the next fastest if it fails. Stealth / MASQUE (Proton Stealth or Warp MASQUE) gets through networks that block VPNs. Choosing a protocol compares only the providers that offer it.",
-        region_note: "Countries any provider serves. Automatic compares every provider's fastest server anywhere. A country leaves out Cloudflare WARP, which has no regions." },
+        region_note: "Countries any provider serves. Automatic compares every provider's fastest server anywhere, except VPN Gate's. A country leaves out Cloudflare WARP, which has no regions. One that only VPN Gate serves uses its volunteer servers, through Warp MASQUE." },
     Card { id: "riseup", title: "Riseup VPN", tags: &["Open Source", "No Logs"], note: "",
         policy: Some("https://riseup.net/en/about-us/policy/privacy-policy"),
         protocols: OPENVPN, protocol_note: "Automatic uses UDP and retries over TCP when this network blocks UDP.",

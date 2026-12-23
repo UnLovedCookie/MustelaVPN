@@ -24,6 +24,8 @@ struct Active {
     provider: String,
     options: String,
     engine: Engine,
+    /// The layer the engine's connection runs through. Closed after it.
+    entry: Option<crate::masque_entry::Entry>,
     interface: Option<Interface>,
     since: Instant,
     exit: Option<(String, String)>,
@@ -41,6 +43,7 @@ impl Active {
             Engine::Masque(session) => session.stop(),
             Engine::OpenVpn => crate::openvpn::stop(),
         }
+        drop(self.entry);
         drop(self.interface);
     }
 }
@@ -242,9 +245,11 @@ fn start_auto(value: &str) -> Result<Active, String> {
         };
         let text = |key: &str| pick.get(key).and_then(crate::json::Json::text).unwrap_or("").to_owned();
         let (provider, chosen_region, chosen) = (text("provider"), text("region"), text("protocol"));
-        // Riseup and Proton take the region in the options; WARP and Windscribe use their saved profile.
-        let target = if matches!(provider.as_str(), "riseup" | "proton") { chosen_region.as_str() } else { "endpoint" };
+        // WARP and Windscribe use their saved profile; the others take the region in the options.
+        let target = if matches!(provider.as_str(), "riseup" | "proton" | "vpngate") { chosen_region.as_str() } else { "endpoint" };
         let value = connect_value(target, &chosen, mode, guard);
+        // Automatic keeps the user's address from VPN Gate's volunteers, as on the desktop.
+        let value = if provider == "vpngate" { format!("{MASQUE_ENTRY}{value}") } else { value };
         crate::log::info(&format!("Automatic: connecting {provider} ({value})."));
         let attempt = match provider.as_str() {
             "windscribe" => windscribe_profile(&chosen_region).and_then(|()| start_once(&provider, &value)),
@@ -255,7 +260,8 @@ fn start_auto(value: &str) -> Result<Active, String> {
         match attempt {
             Ok(active) => return Ok(active),
             Err(error) => {
-                if crate::attempt::cancelled() { return Err(error); }
+                // VPN Gate was the only provider there, so nothing is left to try.
+                if crate::attempt::cancelled() || provider == "vpngate" { return Err(error); }
                 crate::log::warn(&format!("{error} Automatic tries the next best."));
                 skip.push(format!("{provider}:{chosen}"));
                 last = error;
@@ -308,14 +314,18 @@ fn verify_dns(resolver: &Option<std::sync::Arc<crate::tunnel_dns::Resolver>>) ->
     select_dns(resolver).map(|_| ()).map_err(|error| format!("{error} {}", dns_advice(&error)))
 }
 
+/// The desktop's prefix for a connection routed through Warp MASQUE. Only VPN Gate has it here.
+const MASQUE_ENTRY: &str = "masque>";
+
 fn start_once(provider: &str, value: &str) -> Result<Active, String> {
-    let parsed = options(value)?;
+    let layered = value.strip_prefix(MASQUE_ENTRY);
+    let parsed = options(layered.unwrap_or(value))?;
     let encrypted = parsed.custom_dns();
     let Options { region, protocol, mode, guard } = parsed;
     crate::kill_switch::set(guard, crate::kill_switch::tor_setup_enabled());
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let active = |engine, interface, exit: Option<(String, String)>, city, message: String| Active {
-        id, provider: provider.to_owned(), options: value.to_owned(), engine, interface,
+        id, provider: provider.to_owned(), options: value.to_owned(), engine, entry: None, interface,
         since: Instant::now(), exit, city, mode: mode.to_owned(), message,
     };
     match provider {
@@ -345,9 +355,10 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
             Ok(active(Engine::Masque(session), Some(interface), exit, None, "MASQUE tunnel egress verified.".into()))
         }
         "vpngate" => {
-            openvpn_rounds("VPN Gate server", &active, || crate::vpngate_connect::connect(region, protocol, mode, guard),
+            let entry = layered.map(|_| crate::masque_entry::Entry::open()).transpose()?;
+            openvpn_rounds("VPN Gate server", &active, || crate::vpngate_connect::connect(region, protocol, mode, guard, entry.as_ref()),
                 |server| server.and_then(crate::vpngate_connect::location),
-                |_| crate::vpngate::record_dns_failure(""))
+                |_| crate::vpngate::record_dns_failure("")).map(|active| Active { entry, ..active })
         }
         "warp" | "proton" | "windscribe" if region == "endpoint" && (protocol == "wireguard" || (provider == "proton" && protocol == "stealth")) => {
             if provider == "warp" { warp_profile()?; }
@@ -451,6 +462,7 @@ pub(crate) fn network_changed() {
     NO_NETWORK.store(false, std::sync::atomic::Ordering::Release);
     crate::riseup::network_changed();
     if let Some(active) = lock(&ACTIVE).as_ref() {
+        if let Some(entry) = &active.entry { entry.network_changed(); }
         match &active.engine {
             Engine::Masque(session) => session.network_changed(),
             Engine::OpenVpn => crate::openvpn::network_changed(),
@@ -478,6 +490,14 @@ pub(crate) fn tunnel_failed(reason: &str) {
         *lock(&LAST_ERROR) = Some(reason.clone());
         crate::bridge::tunnel_down(&reason);
     });
+}
+
+/// Called when the OpenVPN server stays silent through a reconnect. A VPN Gate volunteer
+/// may be gone for good, so the app connects again, to one that answers; true when it does.
+pub(crate) fn server_silent() -> bool {
+    let volunteer = lock(&ACTIVE).as_ref().is_some_and(|active| active.provider == "vpngate");
+    if volunteer { tunnel_failed("The VPN Gate server stopped answering."); }
+    volunteer
 }
 
 /// The route summary for an active connection, naming the resolver Automatic DNS chose.

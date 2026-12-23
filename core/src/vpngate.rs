@@ -260,7 +260,7 @@ pub(crate) const SERVER_WAIT: Duration = Duration::from_secs(10);
 /// Most servers asked at once, which an entry layer has to route one by one.
 const MAX_ASKED: usize = 48;
 /// How long servers get to answer: a far TCP server takes two round trips.
-const ANSWER_WAIT: Duration = Duration::from_millis(1500);
+pub(crate) const ANSWER_WAIT: Duration = Duration::from_millis(1500);
 /// How much longer to listen once `MAX_TRIES` servers have answered.
 const LAST_CALL: Duration = Duration::from_millis(200);
 /// The service request for `answering`, followed by a region and a protocol.
