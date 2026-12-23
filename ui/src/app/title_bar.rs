@@ -1,0 +1,50 @@
+//! The app's own title bar: the window has none from the system. Its top edge moves it, and the close and
+//! minimize buttons float over the page.
+use super::*;
+
+/// How far down the window its top edge reaches: it moves the window and brings out the buttons.
+pub const EDGE: f32 = 16.0;
+/// Windows cuts the corners of a see-through window badly, so there the window stays square.
+pub const ROUNDED: f32 = if cfg!(windows) { 0.0 } else { widgets::OUTER };
+
+/// Every window of the app: no system title bar, and see-through so that the corners can be round.
+pub fn viewport(title: &str, size: [f32; 2]) -> egui::ViewportBuilder {
+    egui::ViewportBuilder::default().with_title(title).with_app_id("mustela").with_inner_size(size)
+        .with_resizable(false).with_maximize_button(false).with_decorations(false).with_transparent(ROUNDED > 0.0)
+}
+
+/// Paints the window's background.
+pub fn background(ui: &Ui, color: Color32) { ui.painter().rect_filled(ui.max_rect(), ROUNDED, color); }
+
+/// The edge that moves the window. Draw it before the page. True when a move began, after which the
+/// button's release never arrives.
+pub fn move_edge(ui: &Ui, window: Rect) -> bool {
+    let edge = ui.interact(window.with_max_y(window.min.y + EDGE), Id::unique("window-drag"), Sense::click());
+    let began = edge.hovered() && ui.input(|i| i.pointer.primary_pressed());
+    if began { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
+    began
+}
+
+/// The bottom right corner, which resizes a window that can be.
+pub fn resize_corner(ui: &Ui, window: Rect) {
+    let corner = Rect::from_min_max(window.max - vec2(16.0, 16.0), window.max);
+    let response = ui.interact(corner, Id::unique("window-resize"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+    if response.drag_started() { ui.ctx().send_viewport_cmd(ViewportCommand::BeginResize(egui::ResizeDirection::SouthEast)); }
+}
+
+/// The floating buttons. Draw them after the page. When not `always` shown, they come out while the
+/// pointer is at the top edge or on them.
+pub fn buttons(ui: &Ui, window: Rect, always: bool, minimize: bool, palette: &Palette) {
+    let id = Id::unique("window-buttons");
+    let count = if minimize { 2.0 } else { 1.0 };
+    let area = Rect::from_min_max(pos2(window.max.x - 36.0 * count, window.min.y), pos2(window.max.x, window.min.y + 36.0));
+    let was_out = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let reached = ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| at.y < window.min.y + EDGE || (was_out && area.contains(at)));
+    let out = always || reached;
+    ui.data_mut(|d| d.insert_temp(id, out));
+    let shown = widgets::tween(ui.ctx(), id.with("shown"), if out { 1.0 } else { 0.0 }, 0.28);
+    if minimize && widgets::window_button(ui, window, Icon::Minimize, 1, shown, palette).clicked() {
+        ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
+    }
+    if widgets::window_button(ui, window, Icon::Close, 0, shown, palette).clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Close); }
+}

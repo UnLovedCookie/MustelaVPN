@@ -103,12 +103,7 @@ fn main() -> std::process::ExitCode {
             }
         }
         if app.borrow().quitting() { break; }
-        let viewport = egui::ViewportBuilder::default()
-            .with_title("Mustela VPN")
-            .with_app_id("mustela")
-            .with_inner_size([app::WIDTH, app::HEIGHT])
-            .with_resizable(false)
-            .with_maximize_button(false)
+        let viewport = app::title_bar::viewport("Mustela VPN", [app::WIDTH, app::HEIGHT])
             .with_visible(app.borrow().window_wanted())
             .with_icon(icon.clone());
         let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
@@ -206,6 +201,7 @@ fn update_service() -> Result<(), String> {
 
 /// Stand-alone dialogs, shown in their own small window.
 mod dialog {
+    use crate::app::title_bar;
     use crate::theme::{self, Palette};
     use crate::widgets;
     use eframe::egui::{self, vec2};
@@ -225,9 +221,11 @@ mod dialog {
     impl Dialog {
         /// Draws the dialog and returns the height it needs.
         fn draw(&mut self, ui: &mut egui::Ui) -> f32 {
-            let palette = *self.palette.get_or_insert_with(|| Palette::new(ui.ctx().theme() == egui::Theme::Dark));
-            ui.painter().rect_filled(ui.max_rect(), 0.0, palette.window);
-            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
+            let palette = *self.palette.get_or_insert_with(|| Palette::new(ui.ctx().theme() == egui::Theme::Dark, 0.0));
+            let window = ui.max_rect();
+            title_bar::background(ui, palette.ground);
+            title_bar::move_edge(ui, window);
+            let height = egui::Frame::NONE.inner_margin(16.0).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 ui.label(egui::RichText::new(&self.title).font(theme::semibold(17.0)).color(palette.text));
                 ui.add(egui::Label::new(egui::RichText::new(&self.body).font(theme::regular(theme::REGULAR)).color(palette.text)).wrap());
@@ -237,7 +235,9 @@ mod dialog {
                     *self.answer.lock().unwrap() = Some(answer);
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-            }).response.rect.height().ceil()
+            }).response.rect.height().ceil();
+            title_bar::buttons(ui, window, true, false, &palette);
+            height
         }
 
         /// The height the dialog needs, measured without a window so that it opens at the right size.
@@ -260,12 +260,12 @@ mod dialog {
             }
             self.draw(ui);
         }
+        fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] { [0.0; 4] }
     }
 
     fn run(mut dialog: Dialog, title: &str) -> Option<bool> {
         let answer = dialog.answer.clone();
-        let viewport = egui::ViewportBuilder::default().with_title(title).with_app_id("mustela")
-            .with_inner_size([WIDTH, dialog.height()]).with_resizable(false).with_maximize_button(false);
+        let viewport = title_bar::viewport(title, [WIDTH, dialog.height()]);
         let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
         eframe::run_native(title, options, Box::new(move |cc| {
             theme::install_fonts(&cc.egui_ctx);

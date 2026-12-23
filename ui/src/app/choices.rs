@@ -2,12 +2,22 @@
 //! refreshing the region lists behind them.
 use super::*;
 
+/// A country or place a provider lists, and where it is on the map.
+pub(crate) struct Region { name: String, id: String, pub(super) spot: Option<(f32, f32)> }
+
+impl Region {
+    fn new(name: String, id: String, country: &str) -> Self {
+        let spot = mustela_core::map::place(&if country.is_empty() { id.to_lowercase() } else { country.to_owned() }, &name);
+        Self { name, id, spot }
+    }
+}
+
 /// One provider's choices on the VPN page: its region menu, and the index of
 /// its "VPN protocol" and "Route through" choices.
 #[derive(Default)]
 pub(crate) struct Menus {
-    /// The countries or places the provider listed, as (label, id), without Automatic.
-    listed: Vec<(String, String)>,
+    /// The regions the provider listed, without Automatic.
+    listed: Vec<Region>,
     /// What `listed` was requested with: Riseup's regions differ between UDP and TCP.
     listed_for: String,
     /// The chosen entry of `region_labels`: 0 is Automatic.
@@ -32,13 +42,20 @@ impl Menus {
         Self { protocol_index: choice(card.protocols, saved), route: saved_route(settings, card.id), ..Self::default() }
     }
     pub(super) fn region_labels(&self) -> Vec<String> {
-        std::iter::once("Automatic".to_owned()).chain(self.listed.iter().map(|region| region.0.clone())).collect()
+        std::iter::once("Automatic".to_owned()).chain(self.listed.iter().map(|region| region.name.clone())).collect()
     }
     pub(super) fn region_index(&self) -> usize { self.region_index }
+    pub(super) fn chosen(&self) -> Option<&Region> { self.region_index.checked_sub(1).and_then(|index| self.listed.get(index)) }
+    /// The chosen region's name. Before the list has loaded, a saved country's.
+    pub(super) fn region_name(&self, settings: &Settings, provider: &str) -> String {
+        let saved = self.region(settings, provider);
+        if let Some(region) = self.chosen() { region.name.clone() }
+        else if saved.len() == 2 { mustela_core::country_name(&saved) } else { "Automatic".into() }
+    }
     /// The chosen region's id, or the saved one until the provider's list has loaded.
     pub(super) fn region(&self, settings: &Settings, provider: &str) -> String {
         if self.listed.is_empty() { return settings.text(&region_key(provider), "auto"); }
-        self.region_index.checked_sub(1).and_then(|index| self.listed.get(index)).map_or("auto".into(), |region| region.1.clone())
+        self.chosen().map_or("auto".into(), |region| region.id.clone())
     }
     pub(super) fn protocol_index(&self) -> usize { self.protocol_index }
     /// The "VPN protocol" setting. A provider without that menu has one protocol, which "auto" names.
@@ -89,7 +106,7 @@ impl App {
     pub(super) fn menus_mut(&mut self, provider: &str) -> &mut Menus { &mut self.menus[slot(provider)] }
 
     /// The region `provider` connects to: Automatic's pick, or its page's choice.
-    pub(super) fn region(&self, provider: &str) -> String {
+    pub(crate) fn region(&self, provider: &str) -> String {
         self.auto_pick_region().unwrap_or_else(|| self.menus(provider).region(&self.settings, provider))
     }
 
@@ -194,7 +211,6 @@ impl App {
     /// warms a Proton guest session, so Proton is compared on connect.
     pub(super) fn refresh_regions(&mut self) {
         let provider = self.selected_provider.clone();
-        let title = provider_title(&provider);
         if self.smoke || !providers::VPN.iter().any(|card| card.id == provider && !card.region_note.is_empty())
             || (provider == "windscribe" && !self.windscribe_ready()) { return; }
         let detail = if provider == "riseup" { self.protocol() } else { "" };
@@ -204,26 +220,31 @@ impl App {
         menus.requested = true;
         let action = format!("{provider}_regions");
         self.background(move || invoke(&action, detail, ""), move |app, reply| {
-            let saved = app.settings.text(&region_key(&provider), "auto");
-            let menus = app.menus_mut(&provider);
-            menus.requested = false;
-            menus.refreshed = Some(Instant::now());
-            if flag(&reply, "ok") {
-                menus.listed = reply.get("regions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
-                    .map(|region| (text(region, "name"), text(region, "id"))).collect();
-                // VPN Gate's countries come and go. Dropping the chosen one would quietly connect anywhere.
-                if provider == AUTO && saved != "auto" && !menus.listed.iter().any(|region| region.1 == saved) {
-                    menus.listed.push((mustela_core::country_name(&saved), saved.clone()));
-                }
-                menus.region_index = menus.listed.iter().position(|region| region.1 == saved).map_or(0, |index| index + 1);
-            } else {
-                warn(&format!("{title} regions: {}", text(&reply, "message")));
-                if menus.listed_for != detail { menus.listed.clear(); menus.region_index = 0; }
-            }
-            menus.listed_for = detail.to_owned();
+            app.set_regions(&provider, detail, &reply);
             // Riseup's protocol changed meanwhile.
             app.refresh_regions();
         });
+    }
+
+    /// Fills `provider`'s region menu from the reply to its `regions` request, asked with `detail`.
+    pub(crate) fn set_regions(&mut self, provider: &str, detail: &str, reply: &Object) {
+        let saved = self.settings.text(&region_key(provider), "auto");
+        let menus = self.menus_mut(provider);
+        menus.requested = false;
+        menus.refreshed = Some(Instant::now());
+        if flag(reply, "ok") {
+            menus.listed = reply.get("regions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
+                .map(|region| Region::new(text(region, "name"), text(region, "id"), &text(region, "country"))).collect();
+            // VPN Gate's countries come and go. Dropping the chosen one would quietly connect anywhere.
+            if provider == AUTO && saved != "auto" && !menus.listed.iter().any(|region| region.id == saved) {
+                menus.listed.push(Region::new(mustela_core::country_name(&saved), saved.clone(), ""));
+            }
+            menus.region_index = menus.listed.iter().position(|region| region.id == saved).map_or(0, |index| index + 1);
+        } else {
+            warn(&format!("{} regions: {}", provider_title(provider), text(reply, "message")));
+            if menus.listed_for != detail { menus.listed.clear(); menus.region_index = 0; }
+        }
+        menus.listed_for = detail.to_owned();
     }
 
     /// Start a Proton guest enrollment for the selected region. Each connect

@@ -1,112 +1,133 @@
-//! Drawing: the header, the four pages, modals and the log viewer.
+//! Drawing: the window, its four pages and the notice.
 // Row helpers take the painter, the layout position and the control's state.
 #![allow(clippy::too_many_arguments)]
 use super::*;
+use widgets::{INNER, INSET, OUTER};
+
+/// The space around a page, and between its cards.
+const EDGE: f32 = 16.0;
+const GAP: f32 = 12.0;
+/// The height of a button, a provider or a setting, and of an option under the providers.
+const ROW: f32 = 48.0;
+const OPTION: f32 = 34.0;
 
 impl App {
-    /// The VPN and DNS pages' space above the list, card height and space before the settings.
-    /// The window fits the tallest page exactly, so a notice makes them tighter.
-    fn provider_spacing(&self) -> (f32, f32, f32) {
-        if self.notice.is_some() { (2.0, 36.0, 4.0) } else { (12.0, 42.0, 8.0) }
-    }
-
+    /// Notes where a control is, for the smoke test.
     pub(super) fn place(&mut self, rect: Rect, name: &'static str) -> Rect { self.placed.push((self.tab, name, rect)); rect }
 
     pub fn draw(&mut self, ui: &mut Ui) {
         self.placed.clear();
-        // Follow the system when it switches between light and dark.
-        let palette = Palette::new(ui.ctx().theme() == egui::Theme::Dark);
-        if palette != self.palette { self.palette = palette; apply_style(ui.ctx(), &palette); }
-        let palette = self.palette;
-        let full = ui.max_rect();
-        ui.painter().rect_filled(full, 0.0, palette.window);
-        // Only empty space moves the window, so presses on controls always reach them.
-        let background = ui.interact(full, Id::unique("window-drag"), Sense::click());
-        if background.hovered() && ui.input(|i| i.pointer.primary_pressed()) && self.modals.is_empty() {
-            ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-            self.drag_release = true;
-        }
-        let content = Rect::from_min_max(full.min + vec2(18.0, 14.0), full.max - vec2(18.0, if self.notice.is_some() { 8.0 } else { 18.0 }));
         let view = self.view();
-        self.draw_header(ui, content);
-        let mut top = content.min.y + 36.0 + 8.0;
-        if self.notice.is_some() {
-            let rect = Rect::from_min_size(pos2(content.min.x, top), vec2(content.width(), 52.0));
-            self.draw_notice(ui, rect);
-            top += 52.0 + 8.0;
+        // Follow the system when it switches between light and dark.
+        let connected = widgets::tween(ui.ctx(), Id::unique("connected"), if view.online { 1.0 } else { 0.0 }, 0.3);
+        let palette = Palette::new(ui.ctx().theme() == egui::Theme::Dark, connected);
+        if palette != self.palette { self.palette = palette; apply_style(ui.ctx(), &palette); }
+        let window = ui.max_rect();
+        title_bar::background(ui, palette.ground);
+        if self.modals.is_empty() && title_bar::move_edge(ui, window) { self.drag_release = true; }
+        let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, 0.28);
+        if map < 1.0 { self.draw_pages(ui, window, &view); }
+        if map > 0.0 {
+            // While it slides away it no longer takes clicks meant for the page.
+            let screen = window.translate(vec2(window.width() * (1.0 - map), 0.0));
+            self.map_screen(ui, screen, &view);
         }
-        let page = Rect::from_min_max(pos2(content.min.x, top), content.max);
-        self.page_rect = page;
-        let offset = widgets::tween(ui.ctx(), Id::unique("page-offset"), 0.0, 0.145);
-        let dim = widgets::tween(ui.ctx(), Id::unique("settings-dim"), if view.changing { 0.55 } else { 1.0 }, 0.155);
-        let tab = self.tab;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(page.translate(vec2(offset, 0.0))), |ui| {
-            ui.set_clip_rect(page.expand2(vec2(18.0, 0.0)));
-            if tab > 0 { ui.multiply_opacity(dim); }
-            let page = ui.max_rect();
-            match tab {
-                0 => self.connection_page(ui, page, &view),
-                1 => self.provider_page(ui, page, &view),
-                2 => self.dns_page(ui, page, &view),
-                _ => self.settings_page(ui, page, &view),
-            }
-        });
-        let offset = vec2(offset, 0.0);
-        for entry in &mut self.placed { entry.2 = entry.2.translate(-offset); }
+        let minimize = !(self.close_to_tray && self.tray.is_some());
+        title_bar::buttons(ui, window, self.tab == 0 && !self.map_open, minimize, &palette);
+        if !self.modals.is_empty() { title_bar::background(ui, Color32::from_black_alpha(120)); }
         self.draw_modal(ui.ctx());
         self.draw_logs(ui.ctx());
     }
 
-    pub(super) fn draw_header(&mut self, ui: &mut Ui, content: Rect) {
-        let palette = self.palette;
-        let y = content.min.y;
-        let logo = Rect::from_min_size(pos2(content.min.x, y + 6.0), vec2(24.0, 24.0));
-        ui.painter().image(self.images.mustela.id(), logo, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-        let title = ["Mustela VPN", "VPN Settings", "DNS Settings", "Settings"][self.tab];
-        let opacity = widgets::tween(ui.ctx(), Id::unique("title-fade"), 1.0, 0.145);
-        widgets::label(ui, pos2(logo.max.x + 10.0, y + 18.0), Align2::LEFT_CENTER, title, theme::bold(23.0), palette.text, opacity);
-        let width = widgets::pill_width(ui, &TABS) + 6.0;
-        let pill = Rect::from_min_size(pos2(content.max.x - width, y), vec2(width, 36.0));
-        ui.painter().rect_filled(pill, 17.0, palette.alternate);
-        let mut tab = self.tab;
-        if widgets::pill_tabs(ui, pill.shrink(3.0), &TABS, &mut tab, &palette) { self.set_tab(tab); }
+    fn draw_pages(&mut self, ui: &mut Ui, window: Rect, view: &View) {
+        let bar = Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE));
+        let pages = window.with_max_y(bar.min.y - GAP);
+        let position = self.page_position(ui, pages);
+        let dim = widgets::tween(ui.ctx(), Id::unique("settings-dim"), if view.changing { 0.55 } else { 1.0 }, 0.155);
+        for tab in 0..TABS.len() {
+            let offset = (tab as f32 - position) * window.width();
+            if offset.abs() >= window.width() - 0.5 { continue; }
+            let page = pages.translate(vec2(offset, 0.0));
+            let content = Rect::from_min_max(page.min + vec2(EDGE, EDGE), page.max - vec2(EDGE, 0.0));
+            if tab == self.tab { self.page_rect = content; }
+            ui.scope_builder(egui::UiBuilder::new().id_salt(("page", tab)).max_rect(content), |ui| {
+                ui.set_clip_rect(page.intersect(window));
+                if tab == 1 || tab == 2 { ui.multiply_opacity(dim); }
+                match tab {
+                    0 => self.home_page(ui, content, view),
+                    1 => self.vpn_page(ui, content, view),
+                    2 => self.dns_page(ui, content, view),
+                    _ => self.settings_page(ui, content, view),
+                }
+                if tab > 0 && self.notice.is_some() {
+                    self.draw_notice(ui, content.with_min_y(content.max.y - 56.0));
+                }
+            });
+        }
+        if let Some(tab) = widgets::tab_bar(ui, bar, &TABS, position, &self.palette) { self.set_tab(tab); }
+        if self.menu.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.menu = None; }
     }
 
-    pub(super) fn draw_notice(&mut self, ui: &mut Ui, rect: Rect) {
+    /// What went wrong, over the page until it is closed.
+    fn draw_notice(&mut self, ui: &mut Ui, rect: Rect) {
         let palette = self.palette;
         let (short, full) = self.notice.clone().unwrap_or_default();
-        ui.painter().rect(rect, 10.0, palette.alternate, Stroke::new(1.0, theme::NOTICE_BORDER), StrokeKind::Inside);
-        let logs_width = widgets::button_width(ui, "Logs");
-        let logs_at = pos2(rect.max.x - 8.0 - logs_width, rect.center().y - 15.0);
-        if widgets::button(ui, logs_at, Id::unique("logs"), "Logs", true, &palette)
-            .on_hover_text("Open the Mustela VPN diagnostic log.").clicked() { self.open_logs(); }
-        let area = Rect::from_min_max(rect.min + vec2(12.0, 8.0), pos2(logs_at.x - 6.0, rect.max.y - 8.0));
-        let galley = ui.painter().layout(short, theme::regular(theme::REGULAR), palette.muted, area.width());
-        let at = pos2(area.min.x, area.center().y - galley.size().y.min(area.height()) / 2.0);
-        ui.painter().with_clip_rect(area).galley(at, galley, palette.muted);
-        widgets::tip(ui, area, Id::unique("notice-text"), &full);
+        ui.interact(rect, ui.scope_id().with("notice"), Sense::click());
+        widgets::shadow(ui.painter(), rect, OUTER, 1.0);
+        ui.painter().rect_filled(rect, OUTER, palette.menu);
+        let close = Rect::from_center_size(rect.right_center() - vec2(24.0, 0.0), vec2(32.0, 32.0));
+        let log = Rect::from_center_size(close.center() - vec2(42.0, 0.0), vec2(44.0, 32.0));
+        if widgets::row(ui, log, ui.scope_id().with("notice-log"), true, &palette).on_hover_text("Open the diagnostic log.").clicked() { self.open_logs(); }
+        widgets::label(ui, log.center(), Align2::CENTER_CENTER, "Log", theme::semibold(13.0), palette.accent_text, 1.0);
+        if widgets::row(ui, close, ui.scope_id().with("notice-close"), true, &palette).clicked() { self.notice = None; }
+        theme::paint_icon(ui.painter(), Icon::Close, close.center(), 18.0, palette.muted);
+        let area = Rect::from_min_max(rect.min + vec2(16.0, 6.0), pos2(log.min.x - 6.0, rect.max.y - 6.0));
+        let mut job = egui::text::LayoutJob::simple(short, theme::regular(13.0), palette.text, area.width());
+        job.wrap.max_rows = 2;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        ui.painter().galley(pos2(area.min.x, area.center().y - galley.size().y / 2.0), galley, palette.text);
+        widgets::tip(ui, area, ui.scope_id().with("notice-text"), &full);
     }
 
-    pub(super) fn connection_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
+    fn home_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let palette = self.palette;
-        let inner = Rect::from_min_max(page.min + vec2(12.0, 12.0 + 8.0), page.max - vec2(12.0, 8.0));
-        let state_font = theme::semibold(25.0);
-        let muted_font = theme::regular(theme::REGULAR);
-        let state_h = widgets::text_height(ui, &state_font);
-        let line = widgets::text_height(ui, &muted_font);
-        let ctx = ui.ctx().clone();
-        let location_reveal = widgets::tween(&ctx, Id::unique("reveal-location"), if view.location.is_empty() { 0.0 } else { 1.0 }, 0.145);
-        let duration_reveal = widgets::tween(&ctx, Id::unique("reveal-duration"), if view.show_duration { 1.0 } else { 0.0 }, 0.145);
-        let location_text = if view.location.is_empty() {
-            ctx.data(|d| d.get_temp::<String>(Id::unique("last-location"))).unwrap_or_default()
-        } else { ctx.data_mut(|d| d.insert_temp(Id::unique("last-location"), view.location.clone())); view.location.clone() };
-        let rows = [(line, 1.0), (line, location_reveal), (line, duration_reveal), (line, if view.profile_missing { 1.0 } else { 0.0 })];
-        let mut total = 108.0 + 26.0 + state_h + 6.0 + line;
-        for (height, factor) in &rows[1..] { total += (height + 6.0) * factor; }
-        let mut y = inner.min.y + ((inner.height() - total) / 2.0).max(0.0);
-        let cx = inner.center().x;
-        let power = self.place(Rect::from_center_size(pos2(cx, y + 54.0), vec2(108.0, 108.0)), "power");
-        let response = widgets::power_button(ui, power, view.phase, view.power_enabled, &palette).on_hover_text(&view.power_tip);
+        let region = self.place(page.with_min_y(page.max.y - ROW), "region-row");
+        let connect = self.place(region.translate(vec2(0.0, -ROW - GAP)), "power");
+        let mut middle = page.with_max_y(connect.min.y - GAP);
+        if self.notice.is_some() {
+            let notice = middle.with_min_y(middle.max.y - 56.0);
+            self.draw_notice(ui, notice);
+            self.place(notice, "notice");
+            middle.max.y = notice.min.y - GAP;
+        }
+        let top = pos2(middle.center().x, middle.center().y - 126.0);
+        self.ferret(ui, Rect::from_center_size(top + vec2(0.0, 80.0), vec2(160.0, 160.0)), view);
+        let opacity = fade(ui.ctx(), "state", &view.text);
+        let state = widgets::label(ui, top + vec2(0.0, 193.0), Align2::CENTER_CENTER, &view.text, theme::bold(26.0), palette.text, opacity);
+        self.place(state, "state");
+        widgets::tip(ui, state, Id::unique("state-tip"), &view.state_tip);
+        let opacity = fade(ui.ctx(), "line", &view.line);
+        let line = widgets::label(ui, top + vec2(0.0, 222.0), Align2::CENTER_CENTER, &view.line, theme::regular(theme::REGULAR), palette.muted, opacity);
+        self.place(line, "line");
+        if view.online { widgets::tip(ui, line, Id::unique("line-tip"), &format!("{}\n{}", view.endpoint, view.endpoint_tip)); }
+        if view.show_duration {
+            let clock = widgets::label(ui, top + vec2(0.0, 242.0), Align2::CENTER_CENTER, &self.duration_text(), theme::regular(theme::REGULAR), palette.muted, 1.0);
+            self.place(clock, "duration");
+        }
+
+        let (text, primary) = if view.can_cancel { ("Cancel", false) } else if view.engaged { ("Disconnect", false) } else { ("Connect", true) };
+        if widgets::button(ui, connect, Id::unique("connect"), text, theme::bold(16.0), view.power_enabled, primary, &palette).clicked() { self.toggle_vpn(false); }
+
+        ui.painter().rect_filled(region, OUTER, palette.surface);
+        let name = self.menus(&self.selected_provider).region_name(&self.settings, &self.selected_provider);
+        if self.option(ui, region, "Region", &name, Some(Icon::Right), self.has_regions(), "", 15.0) { self.open_map(); }
+    }
+
+    /// The ferret in its circle. It changes color with the connection, and is the connect button too.
+    fn ferret(&mut self, ui: &mut Ui, rect: Rect, view: &View) {
+        let palette = self.palette;
+        let response = ui.interact(rect, Id::unique("ferret"), if view.power_enabled { Sense::click() } else { Sense::hover() })
+            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(view.power_name);
         if response.clicked() { self.toggle_vpn(false); }
         if view.wireguard_setup_visible {
             let enabled = view.wireguard_setup_enabled;
@@ -116,159 +137,160 @@ impl App {
             });
             if choose { self.choose_wireguard_profile(); }
         }
-        y += 108.0 + 26.0;
-        let opacity = fade(&ctx, "state", &view.text);
-        let rect = widgets::label(ui, pos2(cx, y), Align2::CENTER_TOP, &view.text, state_font, palette.text, opacity);
-        self.place(rect, "state");
-        widgets::tip(ui, rect, Id::unique("state-tip"), &view.state_tip);
-        y += state_h + 6.0;
-        let opacity = fade(&ctx, "endpoint", &view.endpoint);
-        let rect = widgets::label(ui, pos2(cx, y), Align2::CENTER_TOP, &view.endpoint, muted_font.clone(), palette.muted, opacity);
-        self.place(rect, "endpoint");
-        widgets::tip(ui, rect, Id::unique("endpoint-tip"), &view.endpoint_tip);
-        y += line;
-        let reveal = |app: &mut App, ui: &mut Ui, y: &mut f32, factor: f32, text: &str, tip: &str, color: Color32, name: &'static str| {
-            if factor <= 0.0 { return; }
-            *y += 6.0 * factor;
-            let rect = widgets::label(ui, pos2(cx, *y), Align2::CENTER_TOP, text, muted_font.clone(), color, factor);
-            app.place(rect, name);
-            widgets::tip(ui, rect, Id::unique(name), tip);
-            *y += line * factor;
-        };
-        reveal(self, ui, &mut y, location_reveal, &location_text, "Where your traffic leaves the VPN", palette.muted, "location");
-        let duration = self.duration_text();
-        reveal(self, ui, &mut y, duration_reveal, &duration, "Time since the current VPN tunnel connected.", palette.muted, "duration");
-        if view.profile_missing {
-            reveal(self, ui, &mut y, 1.0, "WireGuard Profile Missing", "", theme::PROFILE_NOTICE, "profile-notice");
+        let painter = ui.painter();
+        painter.circle_filled(rect.center(), 71.0, palette.hole);
+        let color = match view.phase { Phase::Online => palette.accent_text, Phase::Connecting => palette.busy, Phase::Idle => palette.idle };
+        painter.image(self.images.ferret.id(), Rect::from_center_size(rect.center(), vec2(120.0, 120.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), color);
+        let ring = |radius: f32, opacity: f32| painter.circle_stroke(rect.center(), radius, Stroke::new(3.0, palette.accent_text.gamma_multiply(opacity)));
+        match view.phase {
+            Phase::Connecting => {
+                let turn = (ui.input(|i| i.time) / 1.1).fract() as f32;
+                let points = (0..=24).map(|step| rect.center() + 77.0 * egui::Vec2::angled((turn + step as f32 / 96.0) * std::f32::consts::TAU));
+                painter.add(egui::Shape::line(points.collect(), Stroke::new(4.0, palette.busy)));
+                ui.ctx().request_repaint();
+            }
+            Phase::Online => {
+                ring(77.5, 1.0);
+                // A ripple when the VPN comes up.
+                let ripple = widgets::tween(ui.ctx(), Id::unique("ripple"), 1.0, 0.8);
+                if ripple < 1.0 { ring(77.5 + 35.0 * ripple, 0.7 * (1.0 - ripple)); }
+            }
+            Phase::Idle => {}
         }
+        if view.phase != Phase::Online { widgets::restart_at(ui.ctx(), Id::unique("ripple"), 0.0); }
     }
 
-    pub(super) fn cards(&mut self, ui: &mut Ui, page: Rect, y: &mut f32, cards: &[(&'static str, &'static str, &[&'static str], &str)], selected: &str, enabled: bool, dimmed: bool) -> Option<&'static str> {
+    /// A card of providers, one of them chosen. Returns the one clicked.
+    fn providers(&mut self, ui: &mut Ui, page: Rect, name: &'static str, cards: &'static [providers::Card], selected: &str, enabled: bool) -> Option<&'static str> {
         let palette = self.palette;
+        let card = page.with_max_y(page.min.y + ROW * cards.len() as f32 + 2.0 * INSET);
+        ui.painter().rect_filled(card, OUTER, palette.surface);
+        let row = |at: f32| Rect::from_min_size(card.min + vec2(INSET, INSET + ROW * at), vec2(card.width() - 2.0 * INSET, ROW));
+        let current = cards.iter().position(|card| card.id == selected).unwrap_or(0);
+        ui.painter().rect_filled(row(widgets::tween(ui.ctx(), Id::unique((name, "glide")), current as f32, 0.32)), INNER, palette.pick());
         let mut chosen = None;
-        // VPN and DNS providers share one row size so both lists look the same.
-        let (height, gap) = (self.provider_spacing().1, 6.0);
-        for (id, title, tags, tip) in cards {
-            let rect = self.place(Rect::from_min_size(pos2(page.min.x, *y), vec2(page.width(), height)), "card");
-            let image = match *id {
-                "riseup" => Some(&self.images.riseup), "warp" => Some(&self.images.warp), "proton" => Some(&self.images.proton),
-                "windscribe" => Some(&self.images.windscribe),
-                "vpngate" => Some(&self.images.vpngate),
-                "quad9" => Some(&self.images.quad9), "adguard" => Some(&self.images.adguard),
-                "controld" => Some(&self.images.controld), "cloudflare" => Some(&self.images.cloudflare),
-                _ => None,
-            };
-            let response = widgets::card(ui, rect, Card { id, title, tags, policy: privacy_policy(id), image,
-                selected: selected == *id, enabled, dimmed }, &palette);
-            let choice = if tip.is_empty() { response.choice } else { response.choice.on_hover_text(*tip) };
-            if choice.clicked() { chosen = Some(*id); }
-            if response.policy.is_some_and(|p| p.clicked()) {
-                if let Some(url) = privacy_policy(id) { platform::open_url(url); }
+        for (index, card) in cards.iter().enumerate() {
+            let rect = self.place(row(index as f32), "card");
+            let response = widgets::row(ui, rect, Id::unique((name, card.id)), enabled, &palette);
+            let response = if card.note.is_empty() { response } else { response.on_hover_text(card.note) };
+            if response.clicked() { chosen = Some(card.id); }
+            let logo = rect.left_center() + vec2(23.0, 0.0);
+            match (self.images.logo(card.id), card.id) {
+                (Some(image), _) => { ui.painter().image(image.id(), Rect::from_center_size(logo, vec2(22.0, 22.0)),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE); }
+                (None, AUTO) => theme::paint_icon(ui.painter(), Icon::Bolt, logo, 22.0, palette.text),
+                (None, _) => theme::paint_icon(ui.painter(), Icon::Shield, logo, 22.0, palette.text),
             }
-            *y += height + gap;
+            let text = rect.min + vec2(46.0, 0.0);
+            widgets::label(ui, text + vec2(0.0, 16.0), Align2::LEFT_CENTER, card.title, theme::semibold(15.0), palette.text, 1.0);
+            widgets::label(ui, text + vec2(0.0, 34.0), Align2::LEFT_CENTER, card.summary, theme::regular(12.0), palette.muted, 1.0);
+            if index == current { theme::paint_icon(ui.painter(), Icon::Check, rect.right_center() - vec2(22.0, 0.0), 20.0, palette.accent_text); }
         }
         chosen
     }
 
-    /// A settings row: the name on the left, with the control's tooltip, and the control on the right.
-    pub(super) fn row_label(&mut self, ui: &mut Ui, left: f32, center_y: f32, name: &str, tip: &str) {
-        let rect = widgets::label(ui, pos2(left, center_y), Align2::LEFT_CENTER, name, theme::regular(theme::REGULAR), self.palette.text, 1.0);
-        self.place(rect, "label");
-        widgets::tip(ui, rect.expand2(vec2(0.0, 4.0)), Id::unique(("row-label", name)), tip);
+    /// The card under the providers, with room for `rows` options. Returns where its first row goes.
+    fn options_card(&self, ui: &Ui, page: Rect, cards: usize, rows: usize) -> Rect {
+        let top = page.min.y + ROW * cards as f32 + 2.0 * INSET + GAP;
+        let card = Rect::from_min_size(pos2(page.min.x, top), vec2(page.width(), OPTION * rows as f32 + 2.0 * INSET));
+        if rows > 0 { ui.painter().rect_filled(card, OUTER, self.palette.surface); }
+        Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, OPTION))
     }
 
-    pub(super) fn combo_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, name: &'static str, items: &[String], current: usize, enabled: bool, tip: &str) -> Option<usize> {
-        self.combo_row_with(ui, panel, y, name, items, current, enabled, tip, &[])
-    }
-
-    /// A combo row whose `unavailable` items are shown dimmed and cannot be picked.
-    pub(super) fn combo_row_with(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, name: &'static str, items: &[String], current: usize, enabled: bool, tip: &str, unavailable: &[usize]) -> Option<usize> {
-        self.row_label(ui, panel.min.x, *y + 16.0, name, tip);
-        let rect = self.place(Rect::from_min_size(pos2(panel.max.x - 180.0, *y), vec2(180.0, 32.0)), "combo");
-        let (_, chosen) = widgets::combo(ui, rect, Id::unique(("combo", name, self.selected_provider.as_str())), items, current, enabled, &self.palette, tip, unavailable);
-        *y += 32.0 + 6.0;
-        chosen
-    }
-
-    pub(super) fn switch_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, name: &'static str, on: bool, enabled: bool, tip: &str) -> bool {
-        self.row_label(ui, panel.min.x, *y + 14.0, name, tip);
-        let rect = self.place(Rect::from_min_size(pos2(panel.max.x - 48.0, *y), vec2(48.0, 28.0)), "switch");
-        let clicked = widgets::switch(ui, rect, Id::unique(("switch", name)), on, enabled, &self.palette).on_hover_text(tip).clicked();
-        *y += 28.0 + 6.0;
-        clicked && enabled
-    }
-
-    /// "Route through": runs the connection inside Warp MASQUE or Proton
-    /// Stealth, or directly.
-    /// Every provider has it; choices that cannot carry this provider are shown
-    /// but cannot be picked.
-    pub(super) fn route_row(&mut self, ui: &mut Ui, panel: Rect, y: &mut f32, view: &View, benefit: &str) {
-        let labels: Vec<String> = ROUTES.iter().map(|r| r.1.to_owned()).collect();
-        let unavailable: Vec<usize> = (0..ROUTES.len()).filter(|index| !self.route_usable(*index)).collect();
-        let current = if self.layer_entry().is_empty() { 0 } else { self.route(&self.selected_provider) };
-        let tip = format!("Run this VPN inside another one, such as You → Proton Stealth → VPN. {benefit}");
-        if let Some(index) = self.combo_row_with(ui, panel, y, "Route through", &labels, current, view.protocol_enabled, &tip, &unavailable) {
-            self.set_route(index);
+    /// A row with a name on the left and the current choice on the right. True when clicked.
+    fn option(&mut self, ui: &Ui, rect: Rect, name: &'static str, value: &str, icon: Option<Icon>, enabled: bool, tip: &str, size: f32) -> bool {
+        let palette = self.palette;
+        let response = widgets::row(ui, rect, ui.scope_id().with(("option", name)), enabled, &palette);
+        let response = if tip.is_empty() { response } else { response.on_hover_text(tip) };
+        let left = rect.left_center() + vec2(if rect.height() > OPTION { 16.0 } else { 12.0 }, 0.0);
+        let name = widgets::label(ui, left, Align2::LEFT_CENTER, name, theme::regular(size), palette.muted, 1.0);
+        let mut right = pos2(rect.max.x - (left.x - rect.min.x), rect.center().y);
+        if let Some(icon) = icon {
+            theme::paint_icon(ui.painter(), icon, right - vec2(8.0, 0.0), if icon == Icon::Down { 14.0 } else { 16.0 }, palette.muted);
+            right.x -= 24.0;
         }
+        widgets::short_label(ui, right, Align2::RIGHT_CENTER, value, theme::semibold(size), if enabled { palette.text } else { palette.muted }, right.x - name.max.x - 12.0);
+        response.clicked()
     }
 
-    pub(super) fn provider_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let (list_top, _, settings_gap) = self.provider_spacing();
-        let mut y = page.min.y + list_top;
+    /// An option that opens a menu. Moves `row` down and returns the entry picked. `unavailable` ones cannot be.
+    fn menu_option(&mut self, ui: &Ui, row: &mut Rect, name: &'static str, items: &[String], current: usize, enabled: bool, tip: &str, unavailable: &[usize]) -> Option<usize> {
+        let rect = self.place(*row, "option");
+        *row = row.translate(vec2(0.0, OPTION));
+        let value = items.get(current).cloned().unwrap_or_default();
+        let open = self.menu == Some(name);
+        let clicked = self.option(ui, rect, name, &value, Some(Icon::Down), enabled, if open { "" } else { tip }, theme::REGULAR);
+        if clicked { self.menu = if open { None } else { Some(name) }; }
+        if !open || !enabled { if open { self.menu = None; } return None; }
+        let picked = widgets::menu(ui, rect, Id::unique("menu"), items, current, unavailable, &self.palette);
+        if picked.is_some() || (!clicked && ui.input(|i| i.pointer.any_click())) { self.menu = None; }
+        picked
+    }
+
+    fn policy_option(&mut self, ui: &Ui, row: Rect, url: &str) {
+        let rect = self.place(row, "policy");
+        if widgets::row(ui, rect, ui.scope_id().with("policy"), true, &self.palette).on_hover_text("Open the provider’s privacy policy in your browser.").clicked() {
+            platform::open_url(url);
+        }
+        widgets::label(ui, rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "Privacy policy", theme::semibold(theme::REGULAR), self.palette.accent_text, 1.0);
+    }
+
+    fn vpn_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let selected = self.selected_provider.clone();
-        let cards: Vec<(&'static str, &'static str, &[&'static str], &str)> =
-            mustela_core::providers::VPN.iter().map(|card| (card.id, card.title, card.tags, card.note)).collect();
-        if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.providers_enabled, !view.changing && !view.providers_enabled) {
-            if view.providers_enabled { self.select_provider(id); }
-        }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
-        let mut y = panel.min.y;
-        // Every provider shows the same rows in the same order: VPN region
-        // (where the provider has regions), VPN protocol, Route through.
+        if let Some(id) = self.providers(ui, page, "vpn", &providers::VPN, &selected, view.providers_enabled) { self.select_provider(id); }
+        // Every provider shows the same rows in the same order, those it has: Region, Protocol, Route through.
         let Some(card) = providers::VPN.iter().find(|card| card.id == selected) else { return };
-        if !card.region_note.is_empty() {
-            let (regions, current) = (self.menus(card.id).region_labels(), self.menus(card.id).region_index());
-            if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN region", &regions, current, view.protocol_enabled && regions.len() > 1, card.region_note) {
-                self.set_region(index);
-            }
-        }
-        if !card.protocols.is_empty() {
-            let labels: Vec<String> = card.protocols.iter().map(|protocol| protocol.1.to_owned()).collect();
-            let current = self.menus(card.id).protocol_index();
-            if let Some(index) = self.combo_row(ui, panel, &mut y, "VPN protocol", &labels, current, view.protocol_enabled, card.protocol_note) {
-                self.set_protocol(index);
-            }
-        }
         let benefit = match card.id {
             "riseup" => "Riseup then sees the entry VPN's address instead of yours. Automatic keeps to UDP there.",
             "vpngate" => "Recommended for VPN Gate: the volunteer server then sees the entry VPN's address instead of yours. Automatic keeps to UDP there.",
             "warp" => "WARP already is Cloudflare, and runs on the same WireGuard engine as Proton Stealth, so it runs only inside Proton Stealth, over MASQUE.",
             "windscribe" => "Through Warp MASQUE, Windscribe sees Cloudflare's address instead of yours.",
             "proton" => "Through Warp MASQUE, Proton sees Cloudflare's address instead of yours. For Proton Stealth, choose Stealth as the VPN protocol.",
-            _ => return,
+            _ => "",
         };
-        self.route_row(ui, panel, &mut y, view, benefit);
+        let has = [!card.region_note.is_empty(), !card.protocols.is_empty(), !benefit.is_empty(), card.policy.is_some()];
+        let mut row = self.options_card(ui, page, providers::VPN.len(), has.iter().filter(|has| **has).count());
+        if has[0] {
+            let rect = self.place(row, "option");
+            row = row.translate(vec2(0.0, OPTION));
+            let name = self.menus(card.id).region_name(&self.settings, card.id);
+            if self.option(ui, rect, "Region", &name, Some(Icon::Right), true, card.region_note, theme::REGULAR) { self.open_map(); }
+        }
+        if has[1] {
+            let labels: Vec<String> = card.protocols.iter().map(|protocol| protocol.1.to_owned()).collect();
+            let current = self.menus(card.id).protocol_index();
+            if let Some(index) = self.menu_option(ui, &mut row, "Protocol", &labels, current, view.protocol_enabled, card.protocol_note, &[]) {
+                self.set_protocol(index);
+            }
+        }
+        if has[2] {
+            // Choices that cannot carry this provider are shown but cannot be picked.
+            let labels: Vec<String> = ROUTES.iter().map(|route| route.1.to_owned()).collect();
+            let unavailable: Vec<usize> = (0..ROUTES.len()).filter(|index| !self.route_usable(*index)).collect();
+            let current = if self.layer_entry().is_empty() { 0 } else { self.route(card.id) };
+            let tip = format!("Run this VPN inside another one, such as You → Proton Stealth → VPN. {benefit}");
+            if let Some(index) = self.menu_option(ui, &mut row, "Route through", &labels, current, view.protocol_enabled, &tip, &unavailable) {
+                self.set_route(index);
+            }
+        }
+        if let Some(url) = card.policy { self.policy_option(ui, row, url); }
     }
 
-    pub(super) fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
-        let (list_top, _, settings_gap) = self.provider_spacing();
-        let mut y = page.min.y + list_top;
+    fn dns_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let selected = self.dns_provider.clone();
-        let cards: Vec<_> = mustela_core::providers::DNS.iter().map(|card| (card.id, card.title, card.tags, card.note)).collect();
-        if let Some(id) = self.cards(ui, page, &mut y, &cards, &selected, view.dns_editable, !view.changing && !view.dns_editable) {
-            self.select_dns(id);
-        }
+        if let Some(id) = self.providers(ui, page, "dns", &providers::DNS, &selected, view.dns_editable) { self.select_dns(id); }
         if !self.custom_dns() { return; }
-        let panel = Rect::from_min_max(pos2(page.min.x + 12.0, y + settings_gap), pos2(page.max.x - 12.0, page.max.y));
-        let mut y = panel.min.y;
+        let configurations: Vec<_> = mustela_core::dns_configurations(&self.dns_provider).collect();
+        let policy = privacy_policy(&self.dns_provider);
+        let rows = 1 + usize::from(!configurations.is_empty()) + usize::from(policy.is_some());
+        let mut row = self.options_card(ui, page, providers::DNS.len(), rows);
         let modes: Vec<String> = DNS_PROTOCOLS.iter().map(|(_, label)| (*label).to_owned()).collect();
         let unavailable: Vec<usize> = (0..DNS_PROTOCOLS.len()).filter(|index| !self.dns_protocol_available(*index)).collect();
-        if let Some(index) = self.combo_row_with(ui, panel, &mut y, "DNS protocol", &modes, self.dns_protocol_index(), view.dns_editable,
+        if let Some(index) = self.menu_option(ui, &mut row, "Protocol", &modes, self.dns_protocol_index(), view.dns_editable,
             "Automatic times every protocol the resolver offers on each connection and keeps the fastest, falling back to a TCP protocol if UDP stops working. Over Proton Stealth it only uses DoH2 and DoT. DoQ is unavailable for Cloudflare, and DNSCrypt is only offered by Quad9 and AdGuard.", &unavailable) {
             self.set_dns_mode(index);
         }
-
-        let configurations: Vec<_> = mustela_core::dns_configurations(&self.dns_provider).collect();
         if !configurations.is_empty() {
             let labels: Vec<_> = configurations.iter().map(|(_, label)| (*label).to_owned()).collect();
             let selected = self.dns_configuration();
@@ -278,31 +300,57 @@ impl App {
                 "quad9" => "Choose Quad9’s filtering policy. The ECS presets share part of your VPN exit’s subnet with authoritative DNS servers for closer CDN answers.",
                 _ => "Choose the provider’s filtering policy.",
             };
-            if let Some(index) = self.combo_row(ui, panel, &mut y, "DNS filtering", &labels, current, view.dns_editable, tip) {
+            if let Some(index) = self.menu_option(ui, &mut row, "Filtering", &labels, current, view.dns_editable, tip, &[]) {
                 self.set_dns_configuration(configurations[index].0);
             }
         }
+        if let Some(url) = policy { self.policy_option(ui, row, url); }
     }
 
-    pub(super) fn settings_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
+    /// A settings card with `rows` rows, `down` from the top. Returns its first row and moves `down` past it.
+    fn settings_card(&self, ui: &Ui, page: Rect, down: &mut f32, rows: usize) -> Rect {
+        let card = Rect::from_min_size(pos2(page.min.x, page.min.y + *down), vec2(page.width(), ROW * rows as f32 + 2.0 * INSET));
+        ui.painter().rect_filled(card, OUTER, self.palette.surface);
+        *down += card.height() + GAP;
+        Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, ROW))
+    }
+
+    /// A setting that is on or off, with `note` under its name. Moves `row` down. True when clicked.
+    fn switch(&mut self, ui: &Ui, row: &mut Rect, name: &'static str, note: &str, on: bool, enabled: bool, tip: &str) -> bool {
         let palette = self.palette;
-        let panel = Rect::from_min_max(pos2(page.min.x, page.min.y + 12.0), page.max);
-        let mut y = panel.min.y;
-        if self.switch_row(ui, panel, &mut y, "Kill switch", self.offline_lock, view.offline_lock_enabled,
+        let rect = self.place(*row, "switch");
+        *row = row.translate(vec2(0.0, ROW));
+        let id = Id::unique(("switch", name));
+        let response = widgets::row(ui, rect, id, enabled, &palette).on_hover_text(tip);
+        let text = rect.left_center() + vec2(12.0, 0.0);
+        let up = if note.is_empty() { 0.0 } else { 9.0 };
+        widgets::label(ui, text - vec2(0.0, up), Align2::LEFT_CENTER, name, theme::semibold(15.0), palette.text, 1.0);
+        if !note.is_empty() { widgets::label(ui, text + vec2(0.0, up), Align2::LEFT_CENTER, note, theme::regular(12.0), palette.muted, 1.0); }
+        let switch = Rect::from_center_size(rect.right_center() - vec2(12.0 + 21.0, 0.0), vec2(42.0, 24.0));
+        widgets::paint_switch(ui.painter(), switch, widgets::tween(ui.ctx(), id.with("slide"), if on { 1.0 } else { 0.0 }, 0.2), enabled, &palette);
+        response.clicked()
+    }
+
+    fn settings_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
+        let palette = self.palette;
+        let mut down = 0.0;
+        let mut row = self.settings_card(ui, page, &mut down, 2);
+        if self.switch(ui, &mut row, "Kill switch", "Blocks internet whenever the VPN is off", self.offline_lock, view.offline_lock_enabled,
             "Block internet access even after disconnecting and at startup.") {
             self.run(if self.offline_lock { "lock_off" } else { "lock_on" }, "", "");
         }
-        if self.switch_row(ui, panel, &mut y, "Use Tor in app", self.tor_setup, view.tor_enabled,
+        if self.switch(ui, &mut row, "Use Tor in app", "Hides setup and server lookups", self.tor_setup, view.tor_enabled,
             "Send everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Update checks and downloads go directly to GitHub, which blocks Tor. Your VPN traffic does not use Tor.") {
             self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
         }
-        if self.switch_row(ui, panel, &mut y, "Auto connect", self.auto_connect, true,
+        let mut row = self.settings_card(ui, page, &mut down, 4);
+        if self.switch(ui, &mut row, "Auto connect", "", self.auto_connect, true,
             "Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection.") {
             self.auto_connect = !self.auto_connect;
             if !self.auto_connect { self.cancel_auto_connect(); }
             self.settings.set_flag("autoConnect", self.auto_connect);
         }
-        if self.switch_row(ui, panel, &mut y, "Start at login", self.start_at_login, true,
+        if self.switch(ui, &mut row, "Start at login", "", self.start_at_login, true,
             "Start Mustela VPN when you log in. With Auto connect it also connects.") {
             let enabled = !self.start_at_login;
             if !self.smoke && !platform::set_start_at_login(enabled) {
@@ -312,88 +360,29 @@ impl App {
                 self.settings.set_flag("startAtLogin", enabled);
             }
         }
-        let update_tip = "Download and install new versions by itself, then restart into them. While the VPN is connected, an update waits until it is off.";
-        if self.switch_row(ui, panel, &mut y, "Auto update", self.auto_update, true, update_tip) {
+        if self.switch(ui, &mut row, "Auto update", "", self.auto_update, true,
+            "Download and install new versions by itself, then restart into them. While the VPN is connected, an update waits until it is off.") {
             self.auto_update = !self.auto_update;
             self.settings.set_flag("autoUpdate", self.auto_update);
             if self.auto_update { self.update_checked = None; self.update_tick_at = Some(Instant::now()); }
         }
-        if self.switch_row(ui, panel, &mut y, "Close to tray", self.close_to_tray, true,
+        if self.switch(ui, &mut row, "Close to tray", "", self.close_to_tray, true,
             "Keep Mustela VPN in the system tray when the window is closed.") {
             self.close_to_tray = !self.close_to_tray;
             self.settings.set_flag("closeToTray", self.close_to_tray);
         }
-        y += 8.0 - 6.0;
-        let label = widgets::label(ui, pos2(panel.min.x, y + 15.0), Align2::LEFT_CENTER, &format!("Mustela VPN {VERSION}"),
-            theme::regular(theme::REGULAR), palette.text, 1.0);
-        self.place(label, "version");
-        let text = self.updates_label.clone();
-        let rect = self.place(Rect::from_min_size(pos2(panel.max.x - widgets::button_width(ui, &text), y), vec2(widgets::button_width(ui, &text), 30.0)), "button");
-        if widgets::button(ui, rect.min, Id::unique("updates"), &text, self.updates_enabled, &palette).clicked() && self.updates_enabled {
-            self.update_clicked();
-        }
-    }
-
-    pub(super) fn draw_modal(&mut self, ctx: &egui::Context) {
-        let palette = self.palette;
-        let Some(modal) = self.modals.front() else { return };
-        let (id, progress) = (modal.id, modal.progress);
-        let (title, body, action, decline) = (modal.title.clone(), modal.body.clone(), modal.action.clone(), modal.decline.clone());
-        let art = modal.art.clone();
-        let mut input = modal.input.clone();
-        let mut answer = None;
-        let frame = egui::Frame::NONE.fill(palette.window).stroke(Stroke::new(1.0, palette.card_border))
-            .corner_radius(12.0).inner_margin(egui::Margin::symmetric(18, 16));
-        let response = egui::Modal::new(Id::unique(("modal", id))).frame(frame).backdrop_color(Color32::from_black_alpha(90)).show(ctx, |ui| {
-            ui.set_width(384.0 - 36.0);
-            ui.spacing_mut().item_spacing.y = 12.0;
-            ui.label(egui::RichText::new(&title).font(theme::semibold(17.0)).color(palette.text));
-            ui.add(egui::Label::new(egui::RichText::new(&body).font(theme::regular(theme::REGULAR)).color(palette.text)).wrap());
-            if let Some(art) = &art {
-                egui::ScrollArea::both().max_height(180.0).auto_shrink([false, true]).show(ui, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(art).monospace().size(14.0).color(palette.text)).extend());
-                });
-            }
-            if let Some(value) = input.as_mut() {
-                let field = ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY).font(egui::TextStyle::Monospace));
-                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { answer = Some(true); }
-                else if !field.has_focus() && art.is_some() && value.is_empty() { field.request_focus(); }
-            }
-            if progress {
-                widgets::busy_bar(ui, &palette);
-                return;
-            }
-            let decline = action.is_some().then_some(decline.as_str());
-            answer = widgets::dialog_buttons(ui, action.as_deref().unwrap_or("Done"), decline, &palette).or(answer);
-        });
-        if !progress && answer.is_none() && response.should_close() { answer = Some(false); }
-        if let (Some(value), Some(modal)) = (input, self.modals.front_mut()) { modal.input = Some(value); }
-        if let Some(accepted) = answer {
-            self.modal_text = self.modals.front().and_then(|modal| modal.input.clone());
-            if let Some(mut modal) = self.modals.pop_front() {
-                if let Some(callback) = modal.answer.take() { callback(self, accepted); }
-            }
-        }
-    }
-
-    pub(super) fn draw_logs(&mut self, ctx: &egui::Context) {
-        let Some(contents) = self.logs.as_ref() else { return };
-        let palette = self.palette;
-        let mut close = false;
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("mustela-logs"),
-            egui::ViewportBuilder::default().with_title("Mustela VPN logs").with_inner_size([720.0, 440.0]),
-            |ui, _| {
-                egui::Frame::NONE.fill(palette.window).inner_margin(10).show(ui, |ui| {
-                    ui.set_min_size(ui.available_size());
-                    egui::Frame::NONE.fill(palette.base).stroke(Stroke::new(1.0, palette.card_border)).inner_margin(6).show(ui, |ui| {
-                        egui::ScrollArea::both().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
-                            ui.add(egui::Label::new(egui::RichText::new(contents.as_str()).monospace().color(palette.text)).extend());
-                        });
-                    });
-                });
-                if ui.input(|i| i.viewport().close_requested()) { close = true; }
-            });
-        if close { self.logs = None; }
+        let row = self.settings_card(ui, page, &mut down, 2);
+        if widgets::row(ui, row, Id::unique("log"), true, &palette).clicked() { self.open_logs(); }
+        widgets::label(ui, row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "Diagnostic log", theme::semibold(15.0), palette.text, 1.0);
+        theme::paint_icon(ui.painter(), Icon::Right, row.right_center() - vec2(20.0, 0.0), 16.0, palette.muted);
+        let row = self.place(row.translate(vec2(0.0, ROW)), "version");
+        widgets::label(ui, row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, &format!("Version {VERSION}"), theme::regular(theme::REGULAR), palette.muted, 1.0);
+        let font = theme::semibold(theme::REGULAR);
+        let button = row.with_min_x(row.max.x - widgets::text_width(ui, &self.updates_label, font.clone()) - 24.0);
+        let clicked = widgets::row(ui, button, Id::unique("updates"), self.updates_enabled, &palette).clicked();
+        let color = if self.updates_enabled { palette.accent_text } else { palette.muted };
+        widgets::label(ui, button.center(), Align2::CENTER_CENTER, &self.updates_label, font, color, 1.0);
+        if clicked { self.update_clicked(); }
     }
 }
 
@@ -402,7 +391,7 @@ pub(super) fn prepare_context(ctx: &egui::Context) -> (Palette, Images) {
     if let Ok(choice) = std::env::var("MUSTELA_THEME") {
         ctx.set_theme(if choice == "light" { egui::Theme::Light } else { egui::Theme::Dark });
     }
-    let palette = Palette::new(ctx.theme() == egui::Theme::Dark);
+    let palette = Palette::new(ctx.theme() == egui::Theme::Dark, 0.0);
     let images = Images::load(ctx);
     apply_style(ctx, &palette);
     (palette, images)
@@ -412,12 +401,12 @@ pub(super) fn apply_style(ctx: &egui::Context, palette: &Palette) {
     let palette = *palette;
     ctx.global_style_mut(move |style| {
         style.interaction.tooltip_delay = 0.5;
-        style.visuals.window_fill = palette.base;
-        style.visuals.panel_fill = palette.window;
+        style.visuals.window_fill = palette.menu;
+        style.visuals.panel_fill = palette.ground;
         style.visuals.override_text_color = Some(palette.text);
-        style.visuals.window_stroke = Stroke::new(1.0, palette.card_border);
-        style.visuals.window_corner_radius = 8.into();
-        style.visuals.menu_corner_radius = 8.into();
+        style.visuals.window_stroke = Stroke::NONE;
+        style.visuals.window_corner_radius = 12.into();
+        style.visuals.menu_corner_radius = 12.into();
     });
 }
 

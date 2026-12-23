@@ -2,12 +2,12 @@
 //! `invoke()`, which calls the Rust core in-process.
 use crate::diagnostics::{info, warn};
 use crate::settings::Settings;
-use crate::theme::{self, Images, Palette};
+use crate::theme::{self, Icon, Images, Palette};
 use crate::tray::{self, Tray};
 use crate::wake::Waker;
-use crate::widgets::{self, Card, Phase};
+use crate::widgets;
 use crate::platform;
-use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, StrokeKind, Ui, ViewportCommand};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, Ui, ViewportCommand};
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -16,7 +16,11 @@ use std::time::{Duration, Instant};
 
 mod choices;
 mod connection;
+mod dialogs;
+mod map;
+mod pager;
 mod pages;
+pub mod title_bar;
 mod updates;
 mod view;
 mod windscribe;
@@ -26,11 +30,11 @@ use choices::Menus;
 use pages::prepare_context;
 
 pub const VERSION: &str = mustela_core::VERSION;
-pub const WIDTH: f32 = 548.0;
-/// Just tall enough for the tallest page, VPN with three settings rows.
-pub const HEIGHT: f32 = 492.0;
+pub const WIDTH: f32 = 400.0;
+/// Just tall enough for the tallest page, VPN with four rows under the providers.
+pub const HEIGHT: f32 = 544.0;
 
-const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
+const TABS: [&str; 4] = ["Home", "VPN", "DNS", "Settings"];
 /// The number of cards on the VPN page: Automatic, then the providers.
 const PROVIDERS: usize = providers::VPN.len();
 /// The providers a connection can use: every card but Automatic.
@@ -71,6 +75,8 @@ fn state_object(state: &str) -> Value { serde_json::json!({ "state": state }) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Intent { None, Connect, Disconnect }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase { Idle, Online, Connecting }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DnsSetup { Pending, Confirmed, Failed }
 
 /// What Automatic chose for this connect: a provider, the region id its
@@ -99,6 +105,8 @@ pub struct Modal {
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub text: String,
+    /// The line under `text`: the provider and place, or what is going on.
+    pub line: String,
     pub phase: Phase,
     pub online: bool,
     pub engaged: bool,
@@ -106,12 +114,9 @@ pub struct View {
     pub can_cancel: bool,
     pub power_enabled: bool,
     pub power_name: &'static str,
-    pub power_tip: String,
-    pub profile_missing: bool,
     pub state_tip: String,
     pub endpoint: String,
     pub endpoint_tip: String,
-    pub location: String,
     pub show_duration: bool,
     pub offline_lock_enabled: bool,
     pub tor_enabled: bool,
@@ -155,6 +160,11 @@ pub struct App {
     pub(crate) page_rect: Rect,
 
     pub(crate) tab: usize,
+    /// The option row whose menu is open.
+    pub(crate) menu: Option<&'static str>,
+    /// The Region screen covers the window.
+    pub(crate) map_open: bool,
+    swipe: pager::Swipe,
     pub(crate) selected_provider: String,
     pub(crate) vpn_state: String,
     pub(crate) latest: Object,
@@ -322,6 +332,9 @@ impl App {
             placed: Vec::new(),
             page_rect: Rect::NOTHING,
             tab: 0,
+            menu: None,
+            map_open: false,
+            swipe: Default::default(),
             selected_provider: settings.text("provider", AUTO),
             vpn_state: "unknown".into(),
             latest: Object::new(),

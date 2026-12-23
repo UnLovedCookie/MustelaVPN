@@ -192,7 +192,7 @@ pub(crate) fn regions(text: &str, protocol: &str) -> Result<String, String> {
     entries.sort_by(|a, b| a.label.cmp(&b.label).then(a.region.cmp(&b.region)));
     entries.dedup_by(|a, b| a.region == b.region);
     let rows = entries.iter().map(|entry| crate::object(&[
-        ("id", crate::quote(&entry.region)), ("name", crate::quote(&entry.label)),
+        ("id", crate::quote(&entry.region)), ("name", crate::quote(&entry.label)), ("country", crate::quote(&entry.country)),
     ])).collect::<Vec<_>>().join(",");
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }

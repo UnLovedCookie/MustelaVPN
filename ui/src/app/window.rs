@@ -192,7 +192,9 @@ impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) { self.tick(); }
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) { self.draw(ui); }
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) { self.release_after_drag(raw_input); }
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] { self.palette.window.to_normalized_gamma_f32() }
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if title_bar::ROUNDED > 0.0 { [0.0; 4] } else { self.palette.ground.to_normalized_gamma_f32() }
+    }
 }
 
 /// One window of the app. The app itself is shared, so it lives on after the window closes.
