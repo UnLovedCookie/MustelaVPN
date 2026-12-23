@@ -281,6 +281,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
           cmake --build build --config Release --parallel 4
           if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+      - name: Try the entry layer's routes on real Windows
+        run: cargo test -p mustela-core --lib an_entry_layer_stops -- --ignored --nocapture
       - name: Stage the installation
         if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         shell: pwsh
