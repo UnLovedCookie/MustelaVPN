@@ -50,6 +50,7 @@ impl App {
         if self.windowless { self.waker.wake(); } else { self.ctx.send_viewport_cmd(ViewportCommand::Close); }
     }
 
+    pub fn window_size(&self) -> [f32; 2] { [WIDTH, self.height] }
     pub fn window_wanted(&self) -> bool { self.window_visible }
     /// Nothing is in flight that restarting the app would cut short.
     pub fn idle(&self) -> bool {

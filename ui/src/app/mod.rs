@@ -27,7 +27,6 @@ use pages::prepare_context;
 
 pub const VERSION: &str = mustela_core::VERSION;
 pub const WIDTH: f32 = 548.0;
-pub const HEIGHT: f32 = 550.0;
 
 const TABS: [&str; 4] = ["Connection", "VPN", "DNS", "Settings"];
 /// The number of cards on the VPN page: Automatic, then the providers.
@@ -146,12 +145,14 @@ pub struct App {
     jobs: (Sender<Job>, Receiver<Job>),
     /// Background jobs whose result has not been handled yet.
     jobs_running: std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    modals: VecDeque<Modal>,
+    pub(crate) modals: VecDeque<Modal>,
     next_modal: u64,
     logs: Option<String>,
     drag_release: bool,
     pub(crate) placed: Vec<(usize, &'static str, Rect)>,
     pub(crate) page_rect: Rect,
+    /// The window's height, which follows its content.
+    height: f32,
 
     pub(crate) tab: usize,
     pub(crate) selected_provider: String,
@@ -320,6 +321,7 @@ impl App {
             drag_release: false,
             placed: Vec::new(),
             page_rect: Rect::NOTHING,
+            height: 336.0,
             tab: 0,
             selected_provider: settings.text("provider", AUTO),
             vpn_state: "unknown".into(),
@@ -433,7 +435,7 @@ impl App {
 
     /// A prompt with a text field, and `art` (monospace) above it when given.
     /// `answer` gets the field's text when the action is chosen, else None.
-    pub(super) fn ask(&mut self, title: &str, body: &str, art: Option<&str>, value: &str, action: &str,
+    pub(crate) fn ask(&mut self, title: &str, body: &str, art: Option<&str>, value: &str, action: &str,
         answer: impl FnOnce(&mut App, Option<String>) + 'static) {
         self.next_modal += 1;
         self.modals.push_back(Modal { title: title.into(), body: body.into(), action: Some(action.into()), decline: "Cancel".into(),

@@ -286,3 +286,37 @@ pub fn tip(ui: &mut Ui, rect: Rect, id: Id, text: &str) -> Response {
     let response = ui.interact(rect, id, Sense::hover());
     if text.is_empty() { response } else { response.on_hover_text(text) }
 }
+
+/// A bar that keeps moving while work of unknown length runs.
+pub fn busy_bar(ui: &mut Ui, palette: &Palette) {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
+    ui.painter().rect_filled(rect, 4.0, palette.alternate);
+    let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
+    let chunk = rect.width() * 0.3;
+    let x = rect.min.x - chunk + (rect.width() + chunk) * t;
+    let bar = Rect::from_min_max(pos2(x.max(rect.min.x), rect.min.y), pos2((x + chunk).min(rect.max.x), rect.max.y));
+    ui.painter().rect_filled(bar, 4.0, ACCENT);
+    ui.ctx().request_repaint();
+}
+
+/// A prompt's buttons, right-aligned. Returns true for `accept` and false for `decline` once clicked.
+pub fn dialog_buttons(ui: &mut Ui, accept: &str, decline: Option<&str>, palette: &Palette) -> Option<bool> {
+    let row = vec2(ui.available_width(), 30.0);
+    ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        let accepted = dialog_button(ui, accept, true, palette).clicked();
+        let declined = decline.is_some_and(|text| dialog_button(ui, text, false, palette).clicked());
+        if accepted { Some(true) } else { declined.then_some(false) }
+    }).inner
+}
+
+fn dialog_button(ui: &mut Ui, text: &str, primary: bool, palette: &Palette) -> Response {
+    let font = theme::regular(theme::REGULAR);
+    let size = vec2(text_width(ui, text, font.clone()) + 28.0, 30.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (fill, ink, border) = if primary { (ACCENT, ACCENT_INK, ACCENT) }
+        else { (palette.alternate, palette.text, if response.hovered() { ACCENT } else { palette.mid }) };
+    ui.painter().rect(rect.shrink(0.5), 10.0, fill, Stroke::new(1.0, border), StrokeKind::Middle);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, font, ink);
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}

@@ -1,6 +1,6 @@
 //! `mustela --smoke-test`: drives the window headlessly through its states
-//! and checks the derived text, the fixed-size page layout and interaction.
-use crate::app::{App, DnsSetup, Intent, HEIGHT, WIDTH};
+//! and checks the derived text, the page layout and interaction.
+use crate::app::{App, DnsSetup, Intent};
 use crate::settings::Settings;
 use crate::widgets::{Phase, ANIMATE};
 use eframe::egui::{self, pos2, Event, Pos2, Rect};
@@ -14,7 +14,7 @@ impl Harness {
     fn frame(&mut self) {
         self.time += 0.05;
         let mut input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(WIDTH, HEIGHT))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.app.window_size().into())),
             time: Some(self.time),
             events: std::mem::take(&mut self.events),
             ..Default::default()
@@ -136,7 +136,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.intent = Intent::None;
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
-    // Every fixed-size page fits with each provider's options and the error banner.
+    // The window fits every page with each provider's options and the error banner.
     for provider in ["auto", "riseup", "warp", "proton", "windscribe", "vpngate"] {
         for warning in [false, true] {
             h.app.select_provider(provider);
@@ -148,10 +148,29 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
                 for (_, name, rect) in &h.app.placed {
                     check(page.expand(0.5).contains_rect(*rect), &format!("page {tab} overflow: {provider} {name} {rect:?} outside {page:?}"))?;
                 }
+                let last = h.app.placed.iter().map(|(_, _, rect)| rect.max.y).fold(0.0, f32::max);
+                check(tab == 0 || page.max.y - last < 1.5, &format!("page {tab} leaves empty space below: {provider}"))?;
             }
         }
     }
     h.app.notice = None;
+
+    // The window grows for a prompt taller than its page and shrinks back.
+    h.app.tab = 3;
+    h.frames(2);
+    let page_height = h.app.window_size()[1];
+    h.app.tell("Title", &"A long message. ".repeat(100));
+    h.frames(4);
+    check(h.app.window_size()[1] > page_height, "the window did not grow for a tall prompt")?;
+    h.events.push(Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+    h.frames(3);
+    check(h.app.window_size()[1] == page_height, "the window did not shrink after the prompt")?;
+    // A captcha prompt gets its full picture height on a short page.
+    h.app.ask("Title", "Body", Some(&"#\n".repeat(20)), "", "Continue", |_, _| {});
+    h.frames(6);
+    check(h.app.window_size()[1] > 360.0, &format!("the captcha prompt is cramped: {:?}", h.app.window_size()))?;
+    h.app.modals.clear();
+    h.frames(3);
 
     // Every provider shows the same rows: its regions, VPN protocol and Route through, and no fallback switches.
     for (provider, rows) in [("auto", 2), ("riseup", 3), ("warp", 2), ("proton", 3), ("windscribe", 2), ("vpngate", 3)] {
@@ -308,7 +327,8 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(tooltip, "hovering a setting's name did not show its tooltip")?;
 
     // Pressing empty space starts a window move; hover works again right after it.
-    let empty = pos2(WIDTH / 2.0, HEIGHT - 4.0);
+    let [width, height] = h.app.window_size();
+    let empty = pos2(width / 2.0, height - 4.0);
     h.move_to(empty);
     h.button(empty, true);
     h.frame();
@@ -331,7 +351,7 @@ pub fn run() -> ExitCode {
     let result = scenario(&mut harness);
     let _ = std::fs::remove_dir_all(&dir);
     match result {
-        Ok(()) => { println!("Fixed-window page layout smoke passed"); ExitCode::SUCCESS }
+        Ok(()) => { println!("Window page layout smoke passed"); ExitCode::SUCCESS }
         Err(message) => { eprintln!("Smoke test failed: {message}"); ExitCode::FAILURE }
     }
 }
