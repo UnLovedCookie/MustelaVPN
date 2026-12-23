@@ -62,7 +62,7 @@ impl App {
                 }
             });
         }
-        if let Some(tab) = widgets::tab_bar(ui, bar, &TABS, position, &self.palette) { self.set_tab(tab); }
+        if let Some(tab) = widgets::tab_bar(ui, bar, &TABS, self.tab, position, &self.palette) { self.set_tab(tab); }
         if self.menu.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.menu = None; }
     }
 
