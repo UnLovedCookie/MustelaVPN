@@ -146,7 +146,7 @@ impl Routes {
 /// send the exit VPN's encrypted DNS (Quad9, Google) into the entry, where
 /// Proton refuses it (rcode 5) and which would see the lookups.
 #[cfg(unix)]
-fn probe_only() -> Vec<std::net::Ipv4Addr> {
+pub(crate) fn probe_only() -> Vec<std::net::Ipv4Addr> {
     PROBE.into_iter().chain(crate::wireguard::PROTON_LAYER_ROUTES)
         .filter(|address| *address != std::net::Ipv4Addr::new(10, 2, 0, 1)).collect()
 }
