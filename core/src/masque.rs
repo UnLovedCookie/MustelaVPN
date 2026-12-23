@@ -284,7 +284,7 @@ mod native {
         name: &'static str,
         /// Whether the device may grow past 1280 bytes.
         widens: bool,
-        /// Counts connections and moves, so a raise for an older one is dropped.
+        /// Counts connections, so a raise for an older one is dropped.
         generation: Arc<AtomicU64>,
     }
 
@@ -292,7 +292,7 @@ mod native {
         async fn open(&self) -> Result<connect_ip::Tunnel, String> { open(&Identity::load()?, self.inside).await }
         async fn read(&self, packet: &mut [u8]) -> std::io::Result<usize> { self.tun.device.recv(packet).await }
         async fn write(&self, packet: &[u8]) -> std::io::Result<()> { self.tun.device.send(packet).await.map(drop) }
-        async fn roam(&self, tunnel: &connect_ip::Tunnel) -> String { roam(tunnel, self).await }
+        async fn roam(&self) -> String { roam(self).await }
         /// Raises the device to what this connection's path carries.
         fn connected(&self, _tunnel: &connect_ip::Tunnel) {
             #[cfg(unix)]
@@ -341,14 +341,10 @@ mod native {
         }
     }
 
-    /// Follows the computer onto another network without reconnecting. When
-    /// the uplink or its address changes (another Wi-Fi network, Ethernet
-    /// plugged in), an HTTP/3 tunnel moves its QUIC connection to a new socket
-    /// on the new uplink: the CONNECT-IP session, the device and every
-    /// connection inside stay, and QUIC validates the new path. An HTTP/2
-    /// tunnel's TCP connection cannot move, so it ends at once and reconnects
-    /// instead of waiting for PING to time out. Returns only to end the tunnel.
-    async fn roam(tunnel: &connect_ip::Tunnel, service: &Service) -> String {
+    /// Waits until the uplink or its address changes (another Wi-Fi network,
+    /// Ethernet plugged in), so the tunnel reconnects at once instead of
+    /// waiting for its keep-alive to time out.
+    async fn roam(service: &Service) -> String {
         if service.inside { return std::future::pending().await; }
         let peer = service.identity.endpoint;
         let path = || async move { tokio::task::spawn_blocking(move || crate::sys::transport::path(peer)).await.ok().flatten() };
@@ -357,22 +353,9 @@ mod native {
         loop {
             changes.next().await;
             let Some(next) = path().await else { continue };
-            if current.as_ref() == Some(&next) { continue; }
-            let (device, source) = &next;
-            if current.is_none() { current = Some(next); continue; }
-            current = Some(next.clone());
-            if matches!(tunnel, connect_ip::Tunnel::Http2(_)) {
-                return format!("the network changed to {device} ({source})");
-            }
-            let exempt = exempt(Some(device.clone()));
-            match tunnel.migrate(|| crate::connect_ip::open::quic_socket(&exempt)).await {
-                Ok(attempt) => {
-                    eprintln!("Mustela VPN MASQUE: moved the tunnel to {device} ({source}) without reconnecting (attempt {attempt})");
-                    // The new path may carry less; measure it again.
-                    service.lost().await;
-                    service.connected(tunnel);
-                }
-                Err(error) => return format!("could not move to {device}: {error}"),
+            match current.replace(next.clone()) {
+                Some(old) if old != next => return format!("the network changed to {} ({})", next.0, next.1),
+                _ => {}
             }
         }
     }

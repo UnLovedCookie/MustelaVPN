@@ -59,9 +59,8 @@ pub(crate) async fn open(identity: &Identity, http2: bool, exempt: Exempt<'_>) -
     }
 }
 
-/// A UDP socket for QUIC, made to reach WARP directly. Also the new socket
-/// an HTTP/3 tunnel moves to when the network changes.
-pub(crate) fn quic_socket(exempt: Exempt<'_>) -> Result<std::net::UdpSocket, String> {
+/// A UDP socket for QUIC, made to reach WARP directly.
+fn quic_socket(exempt: Exempt<'_>) -> Result<std::net::UdpSocket, String> {
     let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
         .map_err(|error| error.to_string())?;
     socket.bind(&std::net::SocketAddr::from(([0, 0, 0, 0], 0)).into()).map_err(|error| error.to_string())?;

@@ -298,21 +298,12 @@ mod tests {
             assert!(answers(&tunnel, identity.ipv4, 0x1111).await, "DNS over the HTTP/2 tunnel");
             drop(tunnel);
 
-            let socket = || {
-                let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
-                socket.set_nonblocking(true).unwrap();
-                socket
-            };
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
             let started = std::time::Instant::now();
-            let tunnel = crate::connect_ip::connect(&identity, socket()).await.expect("CONNECT-IP over HTTP/3");
+            let tunnel = crate::connect_ip::connect(&identity, socket).await.expect("CONNECT-IP over HTTP/3");
             eprintln!("HTTP/3 tunnel to {} in {:?}", identity.peer(), started.elapsed());
             assert!(answers(&tunnel, identity.ipv4, 0x2222).await, "DNS over the HTTP/3 tunnel");
-            // As on another network: a new socket, same connection.
-            let started = std::time::Instant::now();
-            let attempt = tunnel.migrate(|| Ok(socket())).await.expect("move the QUIC connection");
-            eprintln!("HTTP/3 tunnel moved to a new socket in {:?} (attempt {attempt})", started.elapsed());
-            assert!(answers(&tunnel, identity.ipv4, 0x3333).await, "DNS after moving the QUIC connection");
-            eprintln!("HTTP/3 tunnel kept working after moving to a new socket");
         });
     }
 
