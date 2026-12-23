@@ -596,7 +596,7 @@ class MainActivity : Activity() {
     private fun askCaptcha(art: String, signup: Boolean, solved: (String) -> Unit) {
         val input = android.widget.EditText(this).apply { setSingleLine(); setHint(R.string.windscribe_captcha_title) }
         val picture = TextView(this).apply {
-            text = art; typeface = Typeface.MONOSPACE; textSize = 6f; setTextIsSelectable(false)
+            text = art; typeface = Typeface.MONOSPACE; textSize = 14f; setTextIsSelectable(false)
         }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -617,6 +617,7 @@ class MainActivity : Activity() {
     }
 
     private fun setBusy(text: Int) {
+        hideNotice()
         busy = text
         stateText.setText(text)
         power.phase = Phase.CONNECTING

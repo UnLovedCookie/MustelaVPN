@@ -19,6 +19,8 @@ impl App {
         self.windscribe_checked = Some(Instant::now());
         self.background(|| invoke("windscribe_account", "", ""), |app, reply| {
             app.windscribe_checking = false;
+            // A sign-up began meanwhile; it asks for a new summary when it ends.
+            if app.windscribe_busy { return; }
             if !flag(&reply, "ok") {
                 let message = format!("Windscribe account: {}", text(&reply, "message"));
                 if std::mem::take(&mut app.windscribe_connect_after) { app.error(&message); } else { warn(&message); }
@@ -71,6 +73,7 @@ impl App {
     /// Makes a new hashed account. `connect` connects once it is ready.
     pub(crate) fn create_windscribe_account(&mut self, connect: bool) {
         if self.windscribe_busy || self.smoke { return; }
+        self.notice = None;
         self.windscribe_busy = true;
         self.windscribe_connect_after = connect;
         self.background(|| invoke("windscribe_signup", "", ""), |app, reply| app.windscribe_answer(true, reply));
@@ -100,8 +103,9 @@ impl App {
             return;
         }
         self.windscribe_busy = false;
-        // Do not inspect a stale pre-signup summary here. The service
-        // already saved the new session, so request its profile directly.
+        // The service saved the account. Note that now: until the new summary
+        // arrives, the old one would start a second sign-up.
+        for field in ["account", "signed_in"] { self.windscribe.insert(field.into(), true.into()); }
         let connect = std::mem::take(&mut self.windscribe_connect_after);
         self.windscribe_checked = None;
         self.menus_mut("windscribe").expire();

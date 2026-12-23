@@ -22,7 +22,7 @@
 //! endpoints, form fields, `platform` / `app_version` parameters and captcha
 //! signature, and the same WireGuard address derivation.
 use crate::{json::{self, Json}, object, quote};
-use base64::{engine::general_purpose::STANDARD, Engine as _};
+use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use sha2::{Digest, Sha256};
 use std::{fs, net::{Ipv4Addr, Ipv6Addr, SocketAddr}, path::PathBuf, sync::Mutex, time::{Duration, Instant}};
@@ -65,6 +65,7 @@ pub(crate) const ACCOUNT: &str = "windscribe-account";
 pub(crate) const REGIONS: &str = "windscribe-regions";
 pub(crate) const FASTEST: &str = "windscribe-fastest ";
 const HASH_REJECTED: &str = "Windscribe did not accept this account hash.";
+const CAPTCHA_EXPIRED: &str = "The captcha expired. Try again.";
 const SIGNED_OUT: &str = "Windscribe signed this account out.";
 pub(crate) const SIGNUP: &str = "windscribe-signup";
 pub(crate) const LOGIN: &str = "windscribe-login ";
@@ -178,7 +179,7 @@ fn api_error(reply: &Json) -> Option<String> {
         702 | 502 => HASH_REJECTED.into(),
         703 | 706 => format!("Windscribe disabled this account: {detail}"),
         707 => "Windscribe is limiting sign-ins from this address. Try again in a few minutes.".into(),
-        708 => "The captcha expired. Try again.".into(),
+        708 => CAPTCHA_EXPIRED.into(),
         1340 | 1341 => "This Windscribe account uses two-factor authentication, which Mustela VPN does not support yet.".into(),
         _ if detail.is_empty() => format!("Windscribe API error {code}."),
         _ => format!("Windscribe: {detail}"),
@@ -250,16 +251,24 @@ fn forget_session(bearer: &str) {
 }
 
 /// A sign-in or sign-up waiting for the user to solve its captcha.
-struct Pending { rejected: bool, previous: Option<Account>, signup: bool, hash: String, token: String, at: Instant }
+struct Pending { rejected: bool, previous: Option<Account>, signup: bool, hash: String, token: String }
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 /// `windscribe-signup`: makes a new hashed account. Replies with the captcha
 /// to solve, or, when Windscribe asks for none, with the finished account.
+/// The app may ask again before it has heard that the account exists (Connect
+/// pressed right after the sign-up): that carries on with the saved account.
 pub(crate) fn signup() -> Result<String, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
-    if load_account().is_some() { return Err("A Windscribe account is already saved.".into()); }
-    begin(true, &new_hash()?, false)
+    match load_account() {
+        None => begin(true, &new_hash()?, false),
+        Some(account) if account.session.is_empty() => authenticate(&account.hash),
+        Some(_) => Ok(done(false)),
+    }
 }
+
+/// The reply once an account is signed in; `rotated` when it is a new one.
+fn done(rotated: bool) -> String { object(&[("done", "true".into()), ("rotated", rotated.to_string())]) }
 
 /// `windscribe-login <hash>`: signs in with an existing account hash, or with
 /// the saved one when `hash` is empty.
@@ -292,14 +301,22 @@ fn begin(signup: bool, hash: &str, rejected: bool) -> Result<String, String> {
     let token = text(&data, "token");
     if token.is_empty() || token.len() > 1024 { return Err(ERR.into()); }
     let Some(captcha) = data.get("captcha") else { return finish(signup, hash, token, "") };
-    let art = text(captcha, "ascii_art");
+    let art = captcha_art(text(captcha, "ascii_art"));
     if art.is_empty() {
         return Err("Windscribe asked for a picture captcha, which Mustela VPN cannot show. Try again in a few minutes.".into());
     }
     if let Ok(mut pending) = PENDING.lock() {
-        *pending = Some(Pending { rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned(), at: Instant::now() });
+        *pending = Some(Pending { rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned() });
     }
-    Ok(object(&[("captcha", quote(art)), ("signup", signup.to_string())]))
+    Ok(object(&[("captcha", quote(&art)), ("signup", signup.to_string())]))
+}
+
+/// The captcha's lines of text. Windscribe sends them in base64; text that is
+/// not base64 is shown as it came.
+fn captcha_art(sent: &str) -> String {
+    let packed: String = sent.trim().trim_end_matches('=').split(['\r', '\n']).collect();
+    let art = STANDARD_NO_PAD.decode(packed).ok().and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_else(|| sent.to_owned());
+    art.chars().filter(|c| *c == '\n' || !c.is_control()).collect()
 }
 
 /// `windscribe-captcha <solution>`: finishes the waiting sign-in or sign-up.
@@ -309,9 +326,7 @@ pub(crate) fn solve(solution: &str) -> Result<String, String> {
         return Err("Type the characters shown in the captcha.".into());
     }
     let _lock = AUTH.lock().map_err(|_| ERR)?;
-    let pending = PENDING.lock().ok().and_then(|mut pending| pending.take())
-        .filter(|pending| pending.at.elapsed() < Duration::from_secs(600))
-        .ok_or("The captcha expired. Try again.")?;
+    let pending = PENDING.lock().ok().and_then(|mut pending| pending.take()).ok_or(CAPTCHA_EXPIRED)?;
     if pending.previous != load_account() { return Err("The Windscribe account changed. Connect again.".into()); }
     if pending.signup && !pending.rejected && pending.previous.is_some() {
         let account = signed_in()?;
@@ -320,6 +335,8 @@ pub(crate) fn solve(solution: &str) -> Result<String, String> {
         }
     }
     let result = finish(pending.signup, &pending.hash, &pending.token, solution);
+    // Windscribe takes an answer for about a minute. After that, show a new captcha.
+    if result.as_ref().is_err_and(|error| error == CAPTCHA_EXPIRED) { return begin(pending.signup, &pending.hash, pending.rejected); }
     if pending.signup { result } else { recover_login(&pending.hash, result) }
 }
 
@@ -349,7 +366,7 @@ fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<Strin
         if let Ok(mut failed) = FAILED.lock() { failed.clear(); }
     }
     if let Ok(mut status) = STATUS.lock() { *status = parse_status(&data).map(|status| (status, Instant::now())); }
-    Ok(object(&[("done", "true".into()), ("rotated", signup.to_string())]))
+    Ok(done(signup))
 }
 
 /// `windscribe-forget`: signs out and removes the saved account and key.
@@ -903,6 +920,15 @@ mod tests {
         for error in [SIGNED_OUT, "timeout", "disabled", "rate limited", KEY_REJECTED] {
             assert!(!rejected_hash(&account, error));
         }
+    }
+
+    #[test]
+    fn captcha_art_is_decoded_from_base64() {
+        let art = " +-+  +\\\n | |  | |\n";
+        assert_eq!(captcha_art(&STANDARD.encode(art)), art);
+        assert_eq!(captcha_art(&STANDARD_NO_PAD.encode(art)), art);
+        assert_eq!(captcha_art(&STANDARD.encode(art.replace('\n', "\r\n"))), art);
+        assert_eq!(captcha_art(art), art, "plain text stays as it is");
     }
 
     #[test]
