@@ -110,4 +110,4 @@ CI builds Linux, Windows and Android for code changes. Tests run locally. Every 
 
 ## License
 
-Original code is [MIT](LICENSE). OpenVPN 3 Core is used under its MPL-2.0 option, with compatibility patches in `packaging/`. The MASQUE transport is Mustela's own Rust code, following the protocol behaviour [usque](https://github.com/Diniboy1123/usque) documented. Upstream projects keep their own licenses.
+Original code is [MIT](LICENSE). OpenVPN 3 Core is used under its MPL-2.0 option, with compatibility patches in `packaging/`. The MASQUE transport is Mustela's own Rust code, following the protocol behaviour [usque](https://github.com/Diniboy1123/usque) documented. The flags are drawn from [flag-icons](https://github.com/lipis/flag-icons) (MIT). Upstream projects keep their own licenses.
