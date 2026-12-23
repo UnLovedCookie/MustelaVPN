@@ -106,6 +106,10 @@ pub(crate) fn release_idle() {
     }
 }
 
+/// A client that knows the Tor network. Only one that finished its setup is
+/// kept: Arti cannot resume a setup cut off by a timeout or a cancel, and every
+/// later request on that client fails. A new one reads what was already
+/// downloaded from Arti's cache.
 async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
     let mut cached = CLIENT.lock().await;
     let path = relay_path();
@@ -117,6 +121,7 @@ async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
         // A tunnel went up or down since the client was made: start afresh
         // rather than send the request over relay connections that are dead.
         crate::diagnostic("INFO", "The network path changed; Tor setup starts a new client.");
+        *cached = None;
     }
     let runtime = PreferredRuntime::current().map_err(|error| error.to_string())?;
     // Unit tests run unprivileged, so they keep Tor's state in a temp dir.
@@ -134,13 +139,13 @@ async fn client() -> Result<Arc<TorClient<Runtime>>, String> {
     let config = builder.build().map_err(|error| error.to_string())?;
     let client = TorClient::with_runtime(runtime.with_tcp_provider(RelaySockets))
         .config(config).create_unbootstrapped().map_err(|error| error.to_string())?;
+    client.bootstrap().await.map_err(|error| format!("Tor bootstrap failed: {error}"))?;
     *cached = Some(CachedClient {client: Arc::clone(&client), used: Instant::now(), path});
     Ok(client)
 }
 
 pub(crate) async fn connect(host: &str) -> Result<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin, String> {
     let client = client().await?;
-    client.bootstrap().await.map_err(|error| format!("Tor bootstrap failed: {error}"))?;
     // Each setup connection gets its own circuit, so two registrations never
     // share an exit address, even when they run within minutes of each other.
     let mut prefs = arti_client::StreamPrefs::new();
@@ -154,5 +159,18 @@ mod tests {
     #[test]
     fn relay_path_is_stable_while_routes_stay_put() {
         assert_eq!(super::relay_path(), super::relay_path());
+    }
+
+    /// Over the real Tor network: `cargo test -p mustela-core --lib retry_after_a_timeout -- --ignored`.
+    #[test]
+    #[ignore]
+    fn a_retry_after_a_timeout_connects() {
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("mustela-test-arti-cache"));
+        let connect = |limit| crate::control_http::wait(std::time::Duration::from_secs(limit), async {
+            super::connect("www.torproject.org").await.map(drop)
+        });
+        // Too short to learn the Tor network from an empty cache.
+        connect(1).expect_err("the first try was not cut off");
+        connect(40).expect("the retry");
     }
 }
