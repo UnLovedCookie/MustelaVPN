@@ -152,10 +152,12 @@ impl App {
             });
             if choose { self.choose_wireguard_profile(); }
         }
+        // Under the pointer it rests a little larger.
+        let rest = 1.0 + 0.06 * widgets::tween(ui.ctx(), Id::unique("ferret-hover"), if response.hovered() { 1.0 } else { 0.0 }, 0.2);
         let painter = ui.painter();
         painter.circle_filled(rect.center(), 71.0, palette.hole);
         let color = self.mark(ui.ctx(), view);
-        painter.image(self.images.ferret.id(), Rect::from_center_size(rect.center(), egui::Vec2::splat(120.0 * breath(ui, view.phase))),
+        painter.image(self.images.ferret.id(), Rect::from_center_size(rect.center(), egui::Vec2::splat(120.0 * breath(ui, view.phase, rest))),
             Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), color);
         let ring = |radius: f32, opacity: f32| painter.circle_stroke(rect.center(), radius, Stroke::new(3.0, palette.accent_text.gamma_multiply(opacity)));
         match view.phase {
@@ -450,17 +452,17 @@ pub(super) fn apply_style(ctx: &egui::Context, palette: &Palette) {
 }
 
 
-/// The ferret's size. It shrinks and grows while connecting, and bounces once connected, always from the size it has.
-fn breath(ui: &Ui, phase: Phase) -> f32 {
+/// The ferret's size, `rest` while nothing happens. It shrinks and grows while connecting, and bounces once connected, always from the size it has.
+fn breath(ui: &Ui, phase: Phase, rest: f32) -> f32 {
     #[derive(Clone, Copy)]
     struct Breath { phase: Phase, since: f64, from: f32 }
     let (id, now) = (Id::unique("ferret-breath"), ui.input(|i| i.time));
     let size = |breath: Breath| {
         let passed = (now - breath.since) as f32;
         match breath.phase {
-            Phase::Connecting => widgets::keyframes(&[1.0, 0.9, 1.0], (passed / 1.1).fract()),
-            Phase::Online => widgets::keyframes(&[breath.from, 1.2, 0.95, 1.0], passed / 0.75),
-            Phase::Idle => widgets::keyframes(&[breath.from, 1.0], passed / 0.2),
+            Phase::Connecting => widgets::keyframes(&[rest, 0.9, rest], (passed / 1.1).fract()),
+            Phase::Online => widgets::keyframes(&[breath.from, 1.2, 0.95, rest], passed / 0.75),
+            Phase::Idle => widgets::keyframes(&[breath.from, rest], passed / 0.2),
         }
     };
     // Already connected when the app opened: nothing to celebrate.
@@ -471,7 +473,7 @@ fn breath(ui: &Ui, phase: Phase) -> f32 {
     }
     ui.data_mut(|d| d.insert_temp(id, breath));
     if now - breath.since < 0.8 { ui.ctx().request_repaint(); }
-    if widgets::ANIMATE.load(std::sync::atomic::Ordering::Relaxed) { size(breath) } else { 1.0 }
+    if widgets::ANIMATE.load(std::sync::atomic::Ordering::Relaxed) { size(breath) } else { rest }
 }
 
 /// Fades text back in from 45% opacity whenever it changes.
