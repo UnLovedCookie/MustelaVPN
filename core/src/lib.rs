@@ -49,6 +49,7 @@ pub mod openvpn3_client;
 mod user;
 mod wireguard;
 mod wireguard_profile;
+pub mod signing;
 mod update;
 pub use update::service_version;
 mod warp;

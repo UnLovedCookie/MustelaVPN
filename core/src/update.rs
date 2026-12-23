@@ -1,6 +1,6 @@
 //! Downloads release assets from the configured repository and verifies the
-//! digest published by GitHub before making them available to the desktop.
-use crate::{json, sys};
+//! digest published by GitHub and Mustela's own signature before making them available to the desktop.
+use crate::{json, signing, sys};
 use std::{fs, path::PathBuf, sync::Mutex};
 #[cfg(unix)]
 use std::path::Path;
@@ -76,6 +76,24 @@ fn release_digest<'a>(release: &'a json::Json, name: &str, url: &str) -> Option<
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+/// Refuses a file that Mustela's own release key did not sign, whatever GitHub says about it.
+fn verify_signature(repo: &str, tag: &str, name: &str, digest: &str) -> Result<(), String> {
+    let cache = sys::path(CACHE);
+    fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
+    let partial = Partial(cache.join(format!(".{}", sys::random_uuid()?)));
+    let mut file = sys::create_private_file(&partial.0).map_err(|error| error.to_string())?;
+    crate::control_http::download(&format!("https://github.com/{repo}/releases/download/{tag}/{}", signing::ASSET), &mut file, 64 * 1024)
+        .map_err(|error| format!("The release's signature could not be downloaded: {error}"))?;
+    drop(file);
+    signing::verify(&fs::read_to_string(&partial.0).map_err(|error| error.to_string())?, name, digest)
+}
+
+/// A file that is removed again unless it was renamed into place.
+struct Partial(PathBuf);
+impl Drop for Partial {
+    fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
+}
+
 pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let _download = DOWNLOAD.try_lock().map_err(|_| "An update download is already running.")?;
     let (kind, tag) = request.split_once(' ').ok_or("Missing release package.")?;
@@ -89,16 +107,13 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let release = json::parse(&metadata.body)?;
     let url = format!("https://github.com/{repo}/releases/download/{tag}/{name}");
     let digest = release_digest(&release, &name, &url).ok_or("The release package or checksum is missing.")?;
+    verify_signature(repo, tag, &name, digest)?;
 
     let cache = sys::path(CACHE);
     fs::create_dir_all(&cache).map_err(|error| error.to_string())?;
     let path = cache.join(name);
     if path.is_file() && sha256_file(&path)?.eq_ignore_ascii_case(digest) { return Ok(path); }
 
-    struct Partial(PathBuf);
-    impl Drop for Partial {
-        fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
-    }
     let partial = Partial(cache.join(format!(".{}", sys::random_uuid()?)));
     let mut file = sys::create_private_file(&partial.0).map_err(|error| error.to_string())?;
     crate::control_http::download(&url, &mut file, 150_000_000)?;
