@@ -45,7 +45,7 @@
     <string name="up_to_date">You have the latest version.</string>
     <string name="update_ready">An update is ready. Tap to install it.</string>
     <string name="update_ready_guarded">An update is ready. Traffic is not blocked for about a second while it installs. Tap to install it.</string>
-    <string name="update_unguarded">If there is an update, it installs now. The kill switch cannot block traffic for about a second while Android replaces the app. To avoid that, turn on Block connections without VPN in Android\'s VPN settings.</string>
+    <string name="update_unguarded">If there is an update, it installs now. The kill switch cannot block traffic for about a second while Android replaces the app. To close almost all of that gap, turn on Block connections without VPN in Android\'s VPN settings.</string>
     <string name="update_installed">Updated to %1$s</string>
     <string name="update_failed">Could not update: %1$s</string>
     <string name="show_logs">Logs</string>
