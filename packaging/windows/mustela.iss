@@ -55,7 +55,7 @@ Type: files; Name: "{autoprograms}\RustVPN.lnk"
 Type: filesandordirs; Name: "{commonappdata}\RustVPN"
 
 [UninstallRun]
-; Stopping the service removes its firewall filters, routes and DNS policy.
+; Stops and removes the service with its kill switch filters, routes and DNS policy.
 Filename: "{app}\mustela-service.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
 
 [UninstallDelete]
