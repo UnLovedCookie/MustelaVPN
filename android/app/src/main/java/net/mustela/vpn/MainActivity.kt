@@ -72,13 +72,15 @@ class MainActivity : Activity() {
     private var tab = 0
 
     private lateinit var root: FrameLayout
+    private lateinit var burrow: Burrow
+    private lateinit var app: View
     private lateinit var tabs: TabBar
     private lateinit var pager: Pager
     private lateinit var regionScreen: RegionScreen
     /** How far the Region screen has pushed the app out to the left: 1 when it fills the screen. */
-    private val slide = Tween(0f, Pager.SETTLE, ::placeScreens)
+    private val slide = Tween(0f, 500, ::placeScreens)
     private var choosingRegion = false
-    private val green = Tween(0f, 300) { theme.connected = it; root.repaint() }
+    private val green = Tween(0f, Theme.STATE) { theme.connected = it; root.repaint() }
 
     private lateinit var ferret: Ferret
     private lateinit var stateText: TextView
@@ -210,7 +212,7 @@ class MainActivity : Activity() {
     private fun build(map: JSONObject): View {
         val titles = listOf(R.string.tab_home, R.string.tab_vpn, R.string.tab_dns, R.string.tab_settings).map(::getString)
         tabs = TabBar(this, theme, titles, chosen = { pager.turn(it) }, dragged = { pager.hold(it) }, dropped = { pager.release() })
-        pager = Pager(this, moved = { tabs.position = it }, turned = { tab = it; tabs.select(it) })
+        pager = Pager(this, moved = { tabs.position = it; placeScreens(slide.value) }, turned = { tab = it; tabs.select(it) })
         listOf(homePage(), vpnPage(), dnsPage(), settingsPage()).forEach { pager.addView(scroll(it)) }
         buildNotice()
         val app = LinearLayout(this).apply {
@@ -221,9 +223,15 @@ class MainActivity : Activity() {
             under(notice, WRAP_CONTENT)
             under(tabs, px(56f))
         }
-        regionScreen = RegionScreen(this, theme, flags, map, back = { showRegions(false) }, chosen = ::setRegion)
+        regionScreen = RegionScreen(this, theme, flags, map, back = { showRegions(false) }, chosen = ::setRegion,
+            moved = { placeScreens(slide.value) })
+        burrow = Burrow(this, theme) { ferret.tint }
+        this.app = app
         root = FrameLayout(this).apply {
             background = Fill(0f) { theme.ground }
+            // The Region screen's lead-in lies outside it.
+            clipChildren = false
+            addView(burrow)
             addView(app)
             addView(regionScreen)
             setOnApplyWindowInsetsListener { _, insets ->
@@ -241,12 +249,20 @@ class MainActivity : Activity() {
         return root
     }
 
-    /** The app at the left and the Region screen at its right, which pushes it out as [at] goes to 1. */
+    /**
+     * The app at the left and the Region screen at its right, which pushes it out as [at] goes to 1. The burrows run on
+     * behind both and every page, and drift along with the Region screen's map.
+     */
     private fun placeScreens(at: Float) {
-        for (index in 0..1) root.getChildAt(index).apply {
-            translationX = (index - at) * root.width
-            visibility = if (abs(index - at) < 1f) View.VISIBLE else View.INVISIBLE
-        }
+        if (!::root.isInitialized) return
+        val step = root.width + px(RegionScreen.LEAD)
+        val density = resources.displayMetrics.density
+        app.translationX = -at * step
+        app.visibility = if (at < 1f) View.VISIBLE else View.INVISIBLE
+        regionScreen.translationX = (1 - at) * step
+        regionScreen.visibility = if (at > 0f) View.VISIBLE else View.INVISIBLE
+        val drift = regionScreen.drift.apply { x *= at * density; y *= at * density }
+        burrow.place(at * step + tabs.position * root.width, drift, if (choosingRegion) 1.1f else 1f)
     }
 
     private fun showRegions(show: Boolean) {
@@ -739,6 +755,7 @@ class MainActivity : Activity() {
 
     private fun show(phase: Phase, text: Int, line: String) {
         ferret.phase = phase
+        burrow.phase = phase
         green.to(if (phase == Phase.ONLINE) 1f else 0f)
         if (stateText.text != getString(text)) stateText.setText(text)
         if (lineText.text != line) lineText.text = line

@@ -19,10 +19,18 @@ import org.json.JSONObject
 /** The Region screen (ui/src/app/map.rs on the desktop): a dotted map over the whole screen, with the regions down its right side. */
 @SuppressLint("ViewConstructor")
 class RegionScreen(context: Context, private val theme: Theme, private val flags: Flags, map: JSONObject, back: () -> Unit,
-                   private val chosen: (Int) -> Unit) : FrameLayout(context) {
-    private val map = MapView(context, theme, map)
+                   private val chosen: (Int) -> Unit, moved: () -> Unit) : FrameLayout(context) {
+    companion object {
+        /** How much wider than the window it is, on its left, in dp. That part is only seen while it slides in. */
+        const val LEAD = 260f
+    }
+
+    private val map = MapView(context, theme, map, moved)
     private val list = ChoiceList(context, theme)
-    private val scroll = BounceScroll(context, list)
+    private val bar: ScrollBar = ScrollBar(context, theme) { scroll }
+    private val scroll: BounceScroll = BounceScroll(context, list) { bar.update() }
+    /** How far the map's camera is from where it is with no region chosen, on the map's own scale. */
+    val drift get() = map.drift()
     private val back = FrameLayout(context).apply {
         background = Fill(dp(INNER)) { pressed -> if (pressed) theme.menu else theme.surface }
         contentDescription = context.getString(R.string.back)
@@ -35,8 +43,10 @@ class RegionScreen(context: Context, private val theme: Theme, private val flags
     init {
         // Nothing behind the map takes its touches.
         isClickable = true
+        clipChildren = false
         addView(this.map, LayoutParams(MATCH_PARENT, MATCH_PARENT))
         addView(scroll, LayoutParams(dpi(212f), MATCH_PARENT, Gravity.END).apply { marginEnd = dpi(16f) })
+        addView(bar, LayoutParams(dpi(16f), MATCH_PARENT, Gravity.END))
         addView(this.back, LayoutParams(dpi(48f), dpi(48f)).apply { marginStart = dpi(16f) })
     }
 
@@ -53,6 +63,11 @@ class RegionScreen(context: Context, private val theme: Theme, private val flags
         val share = (room / list.childCount.coerceAtLeast(1)).coerceIn(dpi(56f), dpi(84f))
         for (index in 0 until list.childCount) list.getChildAt(index).minimumHeight = share
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        bar.update()
     }
 
     /** Lists [names], each before the flag of its [countries], with the one at [current] chosen. [spot] is where that region is on the map, when it is a place. */
@@ -83,9 +98,9 @@ class RegionScreen(context: Context, private val theme: Theme, private val flags
     }
 }
 
-/** The world in dots, fading out under the list. It flies to the chosen region and marks it. */
+/** The world in dots, over a veil that dims the burrows. It fades in over the lead-in, and out under the list. It flies to the chosen region and marks it. */
 @SuppressLint("ViewConstructor")
-private class MapView(context: Context, private val theme: Theme, map: JSONObject) : View(context) {
+private class MapView(context: Context, private val theme: Theme, map: JSONObject, private val moved: () -> Unit) : View(context) {
     private val size = PointF(map.getDouble("width").toFloat(), map.getDouble("height").toFloat())
     private val radius = map.getDouble("dot").toFloat()
     private val dots = map.getJSONArray("dots").let { list -> FloatArray(list.length()) { list.getDouble(it).toFloat() } }
@@ -96,7 +111,7 @@ private class MapView(context: Context, private val theme: Theme, map: JSONObjec
     /** The map's zoom and offset: where it was, where it goes, and how far it has got. */
     private var from = floatArrayOf(1f, 0f, 0f)
     private var to = from
-    private val flight = Tween(1f, 900) { invalidate() }
+    private val flight = Tween(1f, 900) { invalidate(); moved() }
     private val mark = Tween(1f, 300) { invalidate() }
 
     fun look(spot: PointF?) {
@@ -111,10 +126,21 @@ private class MapView(context: Context, private val theme: Theme, map: JSONObjec
     private fun fly() {
         if (height == 0) return
         from = view()
+        to = view(spot)
+        flight.snap(0f); flight.to(1f)
+    }
+
+    /** The view of a region's [spot], or of the whole map. */
+    private fun view(spot: PointF?): FloatArray {
         val zoom = height / size.y * if (spot != null) 1.4f else 1.03f
         val look = spot ?: PointF(size.x / 2, 150f)
-        to = floatArrayOf(zoom, width * 0.27f - look.x * zoom, (height / 2f - look.y * zoom).coerceIn(height - size.y * zoom, 0f))
-        flight.snap(0f); flight.to(1f)
+        return floatArrayOf(zoom, width * 0.27f - look.x * zoom, (height / 2f - look.y * zoom).coerceIn(height - size.y * zoom, 0f))
+    }
+
+    fun drift(): PointF {
+        if (height == 0) return PointF()
+        val (now, start) = view() to view(null)
+        return PointF((now[1] - start[1]) * size.y / height, (now[2] - start[2]) * size.y / height)
     }
 
     private fun view() = FloatArray(3) { from[it] + (to[it] - from[it]) * flight.value }
@@ -125,8 +151,13 @@ private class MapView(context: Context, private val theme: Theme, map: JSONObjec
             points[at] = left + dots[at] * zoom
             points[at + 1] = top + dots[at + 1] * zoom
         }
+        val lead = dp(RegionScreen.LEAD)
+        paint.shader = LinearGradient(-lead, 0f, 0f, 0f, Theme.fade(theme.ground, 0f), Theme.fade(theme.ground, 0.76f), Shader.TileMode.CLAMP)
+        canvas.drawRect(-lead, 0f, width.toFloat(), height.toFloat(), paint)
         // Solid on the left third, gone behind the list's right edge.
-        paint.shader = LinearGradient(width * 0.35f, 0f, width * 0.85f, 0f, theme.dots, Theme.fade(theme.dots, 0f), Shader.TileMode.CLAMP)
+        val (clear, end) = Theme.fade(theme.dots, 0f) to width * 0.85f
+        paint.shader = LinearGradient(-lead, 0f, end, 0f, intArrayOf(clear, theme.dots, theme.dots, clear),
+            floatArrayOf(0f, lead / (lead + end), (lead + width * 0.35f) / (lead + end), 1f), Shader.TileMode.CLAMP)
         paint.color = theme.dots
         paint.strokeWidth = radius * zoom * 2
         canvas.drawPoints(points, paint)

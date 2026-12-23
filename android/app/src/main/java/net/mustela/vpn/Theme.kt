@@ -30,6 +30,9 @@ class Theme(context: Context, design: JSONObject) {
     val idle by shade("idle")
     val busy by shade("busy")
     val dots by shade("dots")
+    val near by shade("near")
+    val deep by shade("deep")
+    val lip by shade("lip")
     /** Over a card: the chosen row, and one that is pressed. */
     val pick get() = fade(accentText, 0.11f)
     val press get() = fade(text, 0.08f)
@@ -42,6 +45,9 @@ class Theme(context: Context, design: JSONObject) {
     }
 
     companion object {
+        /** How long everything takes to change color when the VPN's state does, in milliseconds. */
+        const val STATE = 600L
+
         val REGULAR: Typeface = Typeface.create(Typeface.DEFAULT, 400, false)
         val SEMIBOLD: Typeface = Typeface.create(Typeface.DEFAULT, 600, false)
         val BOLD: Typeface = Typeface.create(Typeface.DEFAULT, 700, false)

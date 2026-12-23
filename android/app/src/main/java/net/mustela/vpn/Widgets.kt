@@ -306,7 +306,9 @@ class SwitchRow(context: Context, private val theme: Theme, private val name: St
 @SuppressLint("ViewConstructor", "AppCompatCustomView")
 class Button(context: Context, private val theme: Theme, text: CharSequence, main: Boolean, height: Float = 56f) : TextView(context) {
     var main = main
-        set(value) { field = value; restyle() }
+        set(value) { field = value; primary.to(if (value) 1f else 0f) }
+    /** How far it has the main button's colors. */
+    private val primary = Tween(if (main) 1f else 0f, Theme.STATE) { restyle() }
 
     init {
         this.text = text
@@ -318,14 +320,14 @@ class Button(context: Context, private val theme: Theme, text: CharSequence, mai
         isClickable = true
         isFocusable = true
         background = Fill(dp(if (height < 56f) INNER else OUTER)) { pressed ->
-            val fill = if (this.main) theme.accent else theme.menu
+            val fill = Theme.mix(theme.menu, theme.accent, primary.value)
             if (pressed) Theme.mix(fill, theme.text, 0.12f) else fill
         }
         restyle()
     }
 
     override fun setEnabled(enabled: Boolean) { super.setEnabled(enabled); alpha = if (enabled) 1f else 0.5f }
-    private fun restyle() { setTextColor(if (main) theme.ink else theme.text); invalidate() }
+    private fun restyle() { setTextColor(Theme.mix(theme.text, theme.ink, primary.value)); invalidate() }
     override fun getAccessibilityClassName(): CharSequence = android.widget.Button::class.java.name
 }
 
@@ -424,7 +426,7 @@ class Ferret(context: Context, private val theme: Theme) : View(context) {
     /** The ferret's size when the phase changed, and when that was. */
     private var size = 1f
     private var since = 0L
-    private val change = Tween(1f, 300) { invalidate() }
+    private val change = Tween(1f, Theme.STATE) { invalidate() }
     private val ripple = Tween(1f, 800) { invalidate() }
     private val image = context.getDrawable(R.drawable.logo_mustela)!!.mutate()
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeCap = Paint.Cap.ROUND }
@@ -442,6 +444,9 @@ class Ferret(context: Context, private val theme: Theme) : View(context) {
         }
     }
 
+    /** Its color now, fading from one phase's to the next. */
+    val tint get() = Theme.mix(color(from), color(phase), change.value)
+
     private fun color(phase: Phase) = when (phase) {
         Phase.ONLINE -> theme.accentText
         Phase.CONNECTING -> theme.busy
@@ -456,7 +461,7 @@ class Ferret(context: Context, private val theme: Theme) : View(context) {
         canvas.drawCircle(x, y, dp(71f), paint)
         val half = dpi(60f)
         image.setBounds(x.toInt() - half, y.toInt() - half, x.toInt() + half, y.toInt() + half)
-        image.setTint(Theme.mix(color(from), color(phase), change.value))
+        image.setTint(tint)
         val breath = breath(phase)
         canvas.save()
         canvas.scale(breath, breath, x, y)
