@@ -7,7 +7,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 pub const ASSET: &str = "SIGNATURES";
 
 /// The public keys that may sign releases: the one in use, then a spare kept offline for when it is lost.
-const KEYS: &[&str] = &[];
+const KEYS: &[&str] = &["h9+GzG4+Th5pMyJi+gduYGbkgee/BUb6r+xVoEj0CR4=", "juz2lGGlGSJxfc+2HmkM89HlqH+TS18NEPV3rFd0w58="];
 
 /// What is signed. File names carry the version, so an old file cannot pass as a new release.
 fn message(name: &str, sha256: &str) -> Vec<u8> {
@@ -65,5 +65,13 @@ mod tests {
         assert!(verify_with(&keys, &renamed, "MustelaVPN-v9.0.0-x86_64.AppImage", &digest).is_err());
         assert!(verify_with(&keys, "", name, &digest).is_err());
         assert!(verify_with(&[], &signed(&key), name, &digest).is_err());
+    }
+
+    #[test]
+    fn the_built_in_keys_are_valid() {
+        for key in KEYS { assert_eq!(STANDARD.decode(key).unwrap().len(), 32); }
+        // The first signed release, checked as the updater does.
+        let line = "MustelaVPN-v1.15.0-x86_64.AppImage zI//p/+0rAk6qji1/yEwme6Yo+jvVrvNi3xcg8wSg+IREiRtJHq73gLVXDzm6odtABSas3nPFEmBCIO2D5kwCQ==";
+        assert!(verify(line, "MustelaVPN-v1.15.0-x86_64.AppImage", "e75a7d784def29f6fb37978297fb1045a265b01690813c8123f28f94d630906d").is_ok());
     }
 }
