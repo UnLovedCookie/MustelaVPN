@@ -145,8 +145,10 @@ pub(crate) fn release_idle() {
 
 /// Where Tor keeps `name`. Unit tests run unprivileged, so they use a temp dir.
 pub(super) fn state(name: &str) -> std::path::PathBuf {
-    if cfg!(test) { std::env::temp_dir().join(format!("mustela-test-{name}")) }
-    else { crate::sys::path(&format!("/usr/local/mustela/state/{name}")) }
+    if !cfg!(test) { return crate::sys::path(&format!("/usr/local/mustela/state/{name}")); }
+    let folder = std::env::temp_dir().join("mustela-test-state");
+    let _ = std::fs::create_dir_all(&folder);
+    folder.join(name)
 }
 
 /// A client that knows the Tor network. Only one that finished its setup is
@@ -272,7 +274,7 @@ mod tests {
     #[test]
     #[ignore]
     fn a_retry_after_a_timeout_connects() {
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join("mustela-test-arti-cache"));
+        let _ = std::fs::remove_dir_all(super::state("arti-cache"));
         let connect = |limit| crate::control_http::wait(std::time::Duration::from_secs(limit), async {
             super::connect("www.torproject.org").await.map(drop)
         });

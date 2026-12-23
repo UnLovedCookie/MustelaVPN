@@ -144,7 +144,7 @@ pub(super) async fn take() -> Result<Vec<Bridge>, String> {
 pub(super) fn keep(bridges: &[Bridge]) {
     let lines: Vec<String> = bridges.iter().map(|bridge|
         format!("webtunnel {} {} url=https://{}{}", bridge.address, bridge.fingerprint, bridge.host, bridge.path)).collect();
-    let _ = crate::atomic::write_with_mode(&saved(), lines.join("\n"), Some(0o600));
+    let _ = crate::user::write_private_file(&saved(), lines.join("\n").as_bytes());
 }
 
 #[cfg(test)]
@@ -169,6 +169,14 @@ mod tests {
             &LINE.replace("AB3D", "XY"), &LINE.replace("example.com", "exa\u{7f}mple"), &LINE.replace("example.com", "")] {
             assert_eq!(Bridge::parse(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn saved_bridges_are_taken_once() {
+        let bridges = parse(LINE);
+        keep(&bridges);
+        assert_eq!(crate::control_http::runtime().unwrap().block_on(take()).unwrap(), bridges);
+        assert!(!saved().exists());
     }
 
     /// `cargo test -p mustela-core --lib live_bridge_service -- --ignored`
