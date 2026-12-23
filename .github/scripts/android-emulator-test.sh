@@ -61,6 +61,16 @@ pages() {
   for page in 1 2 3 0; do tab $page; shot "$1-page-$page"; done
 }
 pages light-disconnected
+# The Region screen slides in over the app and Back returns, and a swipe turns the page.
+adb shell input tap $(center "Region") || fail "No Region row on Home."
+sleep 2; shot regions
+adb shell input tap $(center "Back") || fail "The Region screen did not open."
+sleep 1
+read -r width height < <(adb shell wm size | grep -o '[0-9]*x[0-9]*' | tail -1 | tr x ' ')
+adb shell input swipe $((width * 4 / 5)) $((height / 3)) $((width / 5)) $((height / 3)) 150
+sleep 1; shot swiped
+center "Privacy policy\|Protocol" >/dev/null || fail "Swiping did not open the VPN page."
+tab 0
 
 # Tap the power button, with the default settings (Automatic VPN and DNS).
 point=$(center "Connect VPN") || fail "No power button on screen."
