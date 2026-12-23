@@ -226,7 +226,6 @@ pub fn start_layer(list:&str) -> Result<(),String> {
         probe().or_else(|error| if crate::is_timeout(&error) { probe() } else { Err(error) })
             .map_err(|error| format!("WARP egress verification failed through the MASQUE entry layer: {error}"))?;
         // Left in place, sites on the probe's addresses would leave through WARP, not the exit VPN.
-        #[cfg(unix)]
         if let Some(routes)=ROUTES.lock().map_err(|_|"MASQUE route state unavailable")?.as_mut() { routes.remove_layer(&crate::gota::probe_only())?; }
         // The layer has no status file of its own: the exit VPN reports the connection.
         fs::write(crate::sys::path(LAYER),crate::LAYER_TUNNEL).map_err(|e|e.to_string())
