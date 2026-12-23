@@ -399,6 +399,8 @@ pub(super) fn apply_style(ctx: &egui::Context, palette: &Palette) {
     let palette = *palette;
     ctx.global_style_mut(move |style| {
         style.interaction.tooltip_delay = 0.5;
+        // egui's own width is wider than the window.
+        style.spacing.tooltip_width = 300.0;
         style.visuals.window_fill = palette.menu;
         style.visuals.panel_fill = palette.ground;
         style.visuals.override_text_color = Some(palette.text);

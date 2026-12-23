@@ -221,7 +221,8 @@ impl App {
     }
 
     /// Where the traffic leaves the VPN: Riseup reports its gateway's city; WireGuard and MASQUE report
-    /// the exit country and the Cloudflare data center seen by the egress check.
+    /// the exit country and the Cloudflare data center seen by the egress check. The others report nothing, so
+    /// the chosen region stands in.
     fn connected_place(&self) -> String {
         let provider = if self.active_provider.is_empty() { self.provider() } else { &self.active_provider };
         if provider.is_empty() { return String::new(); }
@@ -233,7 +234,9 @@ impl App {
         let (city, code, colo) = (text(&state, "city"), text(&state, "country"), text(&state, "colo"));
         if !city.is_empty() { return city + via; }
         if !code.is_empty() { return mustela_core::country_name(&code); }
-        if provider == "warp" { colo } else { String::new() }
+        if provider == "warp" { return colo; }
+        let region = self.region(provider);
+        if region.len() == 2 { mustela_core::country_name(&region) } else { String::new() }
     }
 
     /// How long the VPN has been connected, as 00:12:47.
