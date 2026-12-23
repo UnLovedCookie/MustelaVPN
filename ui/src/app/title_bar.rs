@@ -44,8 +44,10 @@ pub fn buttons(ui: &Ui, window: Rect, always: bool, minimize: bool, palette: &Pa
     let out = always || reached;
     ui.data_mut(|d| d.insert_temp(id, out));
     let shown = widgets::tween(ui.ctx(), id.with("shown"), if out { 1.0 } else { 0.0 }, 0.28);
-    if minimize && widgets::window_button(ui, window, Icon::Minimize, 1, shown, palette).clicked() {
+    // Flat where they always show, with a shadow where they come out over a page.
+    let shade = widgets::tween(ui.ctx(), id.with("shade"), if always { 0.0 } else { 1.0 }, 0.28);
+    if minimize && widgets::window_button(ui, window, Icon::Minimize, 1, shown, shade, palette).clicked() {
         ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true));
     }
-    if widgets::window_button(ui, window, Icon::Close, 0, shown, palette).clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Close); }
+    if widgets::window_button(ui, window, Icon::Close, 0, shown, shade, palette).clicked() { ui.ctx().send_viewport_cmd(ViewportCommand::Close); }
 }

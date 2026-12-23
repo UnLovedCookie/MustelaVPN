@@ -169,7 +169,7 @@ pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavai
 
 /// A floating window button. Tucked away (`shown` is 0) the close button is a small handle at the window's
 /// top edge that grows into the button, and the others slide out from behind it. `place` counts from the right.
-pub fn window_button(ui: &Ui, window: Rect, icon: Icon, place: usize, shown: f32, palette: &Palette) -> Response {
+pub fn window_button(ui: &Ui, window: Rect, icon: Icon, place: usize, shown: f32, shade: f32, palette: &Palette) -> Response {
     let button = Rect::from_min_size(pos2(window.max.x - 36.0 * (place + 1) as f32, window.min.y + 4.0), vec2(32.0, 32.0));
     let handle = Rect::from_min_size(button.min + vec2(6.0, 0.0), vec2(20.0, 4.0));
     let last = place == 0;
@@ -178,6 +178,7 @@ pub fn window_button(ui: &Ui, window: Rect, icon: Icon, place: usize, shown: f32
     let response = press(ui, button.with_min_y(window.min.y), Id::unique(("window", place)), shown > 0.5, palette);
     let opacity = if last { 1.0 } else { shown };
     let fill = if shown > 0.5 && response.hovered() { mix(palette.surface, Color32::WHITE, 0.08) } else { palette.surface };
+    shadow(ui.painter(), face, radius, shown * shade);
     ui.painter().rect_filled(face, radius, fill.gamma_multiply(opacity));
     paint_icon(&ui.painter().with_clip_rect(face), icon, face.center(), 20.0, palette.text.gamma_multiply(shown * shown));
     response
