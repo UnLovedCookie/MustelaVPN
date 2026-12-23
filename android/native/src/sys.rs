@@ -45,6 +45,13 @@ pub(crate) fn path(path: &str) -> PathBuf {
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn data_root() -> Result<PathBuf, String> { Ok(root().join("data")) }
 
+/// A random name for a temporary file, as Android may not let apps read the kernel's UUIDs.
+pub(crate) fn random_uuid() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    random(&mut bytes).map_err(|error| error.to_string())?;
+    Ok(format!("{:032x}", u128::from_ne_bytes(bytes)))
+}
+
 /// Bionic's allocator returns freed memory itself.
 pub(crate) fn release_memory() {}
 

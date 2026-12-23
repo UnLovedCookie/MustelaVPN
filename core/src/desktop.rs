@@ -254,10 +254,7 @@ pub(crate) fn check_updates<R: Runner>(r: &R) -> String {
         Ok(text) => text,
         Err(error) => return failure(&format!("Could not check for updates: {error}")),
     };
-    let release = (|| {
-        let result = json::parse(&text).ok()?;
-        result.get("tag_name")?.text().filter(|tag| tag.len() <= 30).map(quote)
-    })().unwrap_or_else(|| quote(""));
+    let release = quote(&release::latest_tag(&text).unwrap_or_default());
     object(&[("ok", "true".into()), ("mustela", release)])
 }
 

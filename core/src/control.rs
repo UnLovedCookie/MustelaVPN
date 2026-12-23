@@ -122,7 +122,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                     if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix("release-download ")) {
                         let args = args.to_owned();
                         thread::spawn(move || {
-                            let reply = crate::attempt::scoped(stream.source(), || crate::update::stage(&args))
+                            let reply = crate::attempt::scoped(stream.source(), || crate::release::stage(&args))
                                 .map(|path| format!("data\n{}", path.display()))
                                 .unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());

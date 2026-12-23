@@ -72,7 +72,7 @@ Both commands download the latest release from [GitHub Releases](../../releases)
 
 To pick a version, use `... | sh -s -- --version v1.15.0` on Linux, or set `$env:MUSTELA_VERSION = 'v1.15.0'` first on Windows.
 
-**Android** (10 or later, arm64): download `MustelaVPN-v1.15.0-android-arm64.apk` from [Releases](../../releases), or let Obtainium keep it updated:
+**Android** (10 or later, arm64): download `MustelaVPN-v1.15.0-android-arm64.apk` from [Releases](../../releases), or add it to Obtainium. The app then updates itself:
 
 <a href="obtainium://add/https://github.com/UnLovedCookie/MustelaVPN"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="54"></a>
 

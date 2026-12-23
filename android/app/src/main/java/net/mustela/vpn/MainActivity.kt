@@ -30,6 +30,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.concurrent.thread
 
 /**
  * The app's screen, laid out as the desktop app: a header with the
@@ -38,13 +39,17 @@ import java.util.concurrent.Executors
  * app does.
  */
 class MainActivity : Activity() {
-    private companion object {
-        const val REQUEST_VPN = 1
-        const val REQUEST_NOTIFICATIONS = 3
+    companion object {
+        /** Whether the user is looking at this app. */
+        @Volatile var visible = false
+            private set
+
+        private const val REQUEST_VPN = 1
+        private const val REQUEST_NOTIFICATIONS = 3
         /** States in which a tunnel is up or on its way up. */
-        val ACTIVE_STATES = setOf("connected", "connecting", "reconnecting")
+        private val ACTIVE_STATES = setOf("connected", "connecting", "reconnecting")
         /** Provider logos, by the ids the library's table uses. */
-        val LOGOS = mapOf(
+        private val LOGOS = mapOf(
             "riseup" to R.drawable.logo_riseup, "warp" to R.drawable.logo_warp, "proton" to R.drawable.logo_proton,
             "windscribe" to R.drawable.logo_windscribe, "vpngate" to R.drawable.logo_vpngate,
             "quad9" to R.drawable.logo_quad9, "adguard" to R.drawable.logo_adguard, "controld" to R.drawable.logo_controld,
@@ -127,6 +132,7 @@ class MainActivity : Activity() {
         }
         loadRegions()
         AutoConnect.apply(this)
+        Updater.schedule(this)
         // A new start of the app connects with Auto connect; a rotation does not.
         if (savedInstanceState == null && settings.autoConnect && !settings.wanted) AutoConnect.connect(this)
     }
@@ -138,6 +144,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        visible = true
         resumeWanted()
         main.post(poll)
     }
@@ -158,6 +165,7 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        visible = false
         main.removeCallbacks(poll)
         super.onPause()
     }
@@ -437,6 +445,14 @@ class MainActivity : Activity() {
             setOnClickListener { startActivity(Intent(SystemSettings.ACTION_VPN_SETTINGS)) }
         }, ViewGroup.LayoutParams.WRAP_CONTENT))
         column.addView(note(R.string.always_on_note))
+        column.addView(switchRow(R.string.auto_update, SwitchView(this, palette).apply { setChecked(settings.autoUpdate, false) }) { value ->
+            settings.autoUpdate = value
+            Updater.schedule(this)
+        })
+        column.addView(note(R.string.auto_update_note))
+        column.addView(row(R.string.updates, PillButton(this, palette, getString(R.string.check_updates)).apply {
+            setOnClickListener { update(this) }
+        }, ViewGroup.LayoutParams.WRAP_CONTENT))
         column.addView(row(R.string.diagnostic_log, PillButton(this, palette, getString(R.string.show_logs)).apply {
             setOnClickListener { showLogs() }
         }, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -614,6 +630,28 @@ class MainActivity : Activity() {
             }
             .setNegativeButton(android.R.string.cancel, null)
             .show()
+    }
+
+    /** Checks for an update and installs it at once. The new version connects again if this one was connected. */
+    private fun update(button: PillButton) {
+        fun show(text: Int, enabled: Boolean = false) { button.setText(text); button.isEnabled = enabled }
+        show(R.string.checking)
+        thread(name = "mustela-update") {
+            val message = try {
+                when (val release = Updater.newest()) {
+                    null -> getString(R.string.up_to_date)
+                    else -> {
+                        main.post { show(R.string.downloading) }
+                        Updater.install(applicationContext, release, Updater.download(release), ask = false)
+                        null
+                    }
+                }
+            } catch (error: Exception) { getString(R.string.update_failed, error.message) }
+            main.post {
+                show(R.string.check_updates, enabled = true)
+                if (message != null && !isDestroyed) showError(message)
+            }
+        }
     }
 
     private fun setBusy(text: Int) {

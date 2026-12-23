@@ -56,9 +56,11 @@ class MustelaVpnService : VpnService() {
         /** How long a socket waits for Android to list a new tunnel's network. */
         private const val TUNNEL_NETWORK_WAIT_MS = 5000L
 
-        /** True while the service exists in this process. */
-        @Volatile var running = false
-            private set
+        /** The service, while it exists in this process. */
+        @Volatile private var instance: MustelaVpnService? = null
+        val running get() = instance != null
+        /** Whether only this app holds traffic back, so it would get out if the app stopped. */
+        val guarding get() = instance?.let { it.settings.killSwitch && !it.isLockdownEnabled } ?: false
 
         fun start(context: Context, action: String) {
             val intent = Intent(context, MustelaVpnService::class.java).setAction(action)
@@ -86,8 +88,8 @@ class MustelaVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
-        running = true
         settings = Settings(this)
+        instance = this
         Native.ready(this)
         Native.attach(this)
         createChannel()
@@ -136,7 +138,7 @@ class MustelaVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        running = false
+        instance = null
         callback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         networkSettled?.let { main.removeCallbacks(it) }
         cancelRetry()

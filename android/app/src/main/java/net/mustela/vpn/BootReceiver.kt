@@ -14,6 +14,8 @@ import android.net.VpnService
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_BOOT_COMPLETED && intent.action != Intent.ACTION_MY_PACKAGE_REPLACED) return
+        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) Updater.announce(context)
+        Updater.schedule(context)
         val settings = Settings(context)
         // The callbacks do not survive a restart.
         if (settings.autoConnect) AutoConnect.apply(context)

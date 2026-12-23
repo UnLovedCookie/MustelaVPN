@@ -36,6 +36,16 @@
     <string name="tor_setup">Use Tor in app</string>
     <string name="tor_setup_note">Sends everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Your VPN traffic does not use Tor.</string>
     <string name="always_on_note">To stay protected when this app is not running, open Android\'s VPN settings, tap the gear next to Mustela VPN, and turn on Always-on VPN and Block connections without VPN.</string>
+    <string name="auto_update">Auto update</string>
+    <string name="auto_update_note">Installs new versions while you are not using the phone. The VPN stops for a few seconds and connects again. With the kill switch on, you are asked first, unless Android blocks connections without VPN.</string>
+    <string name="updates">Updates</string>
+    <string name="check_updates">Check for updates</string>
+    <string name="checking">Checking…</string>
+    <string name="downloading">Downloading…</string>
+    <string name="up_to_date">You have the latest version.</string>
+    <string name="update_ready">An update is ready. Tap to install it.</string>
+    <string name="update_installed">Updated to %1$s</string>
+    <string name="update_failed">Could not update: %1$s</string>
     <string name="show_logs">Logs</string>
     <string name="no_logs">No log entries yet.</string>
     <string name="vpn_permission_denied">Mustela VPN needs permission to set up a VPN.</string>
