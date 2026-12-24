@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.ColorFilter
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -92,6 +93,8 @@ internal class Fill(private val radius: Float, private val color: (pressed: Bool
         paint.color = color(android.R.attr.state_pressed in state)
         canvas.drawRoundRect(RectF(bounds), radius, radius, paint)
     }
+    /** The shape of the shadow under a view with an elevation. */
+    override fun getOutline(outline: Outline) = outline.setRoundRect(bounds, radius)
     override fun isStateful() = true
     override fun onStateChange(state: IntArray): Boolean { invalidateSelf(); return true }
     override fun setAlpha(alpha: Int) {}

@@ -136,8 +136,10 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.intent = Intent::None;
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
-    // Every fixed-size page fits with each provider's options and the error banner.
+    // Every fixed-size page fits with each provider's options and an error, which floats over
+    // them and moves nothing.
     let mut spare = f32::INFINITY;
+    let mut calm = Vec::new();
     for provider in ["auto", "riseup", "warp", "proton", "windscribe", "vpngate"] {
         for warning in [false, true] {
             h.app.select_provider(provider);
@@ -146,7 +148,13 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
                 h.app.tab = tab;
                 h.frames(2);
                 let page = h.app.page_rect;
-                for (_, name, rect) in &h.app.placed {
+                let mut places = h.app.placed.clone();
+                places.retain(|(_, name, _)| !name.starts_with("notice"));
+                if !warning { calm.push(places); } else {
+                    check(h.placed("notice").len() == 1, "the error is not shown")?;
+                    check(places == calm.remove(0), &format!("page {tab} moved for an error: {provider}"))?;
+                }
+                for (_, name, rect) in h.app.placed.iter().filter(|(_, name, _)| !name.starts_with("notice")) {
                     check(page.expand(0.5).contains_rect(*rect), &format!("page {tab} overflow: {provider} {name} {rect:?} outside {page:?}"))?;
                     if !warning { spare = spare.min(page.max.y - rect.max.y); }
                 }
@@ -340,6 +348,20 @@ fn navigation(h: &mut Harness) -> Result<(), String> {
         check(h.app.tab == 0 && h.app.intent == Intent::None, "dragging turned the page, or pressed Connect")?;
     }
     h.click(tab(1.0));
+    // An error takes the place of the window's buttons. The window moves by it, and its own button closes it.
+    let corner = pos2(WIDTH - 20.0, 6.0);
+    h.app.error("A connection error");
+    h.frame();
+    h.click(corner);
+    check(h.app.notice.is_some(), "a click above the error closed it")?;
+    let text = h.placed("notice")[0].left_center() + egui::vec2(30.0, 0.0);
+    h.move_to(text);
+    h.button(text, true);
+    check(h.app.drag_release, "a drag on the error should move the window")?;
+    h.button(text, false);
+    let close = h.placed("notice-close")[0].center();
+    h.click(close);
+    check(h.app.notice.is_none() && h.placed("notice").is_empty() && h.app.tab == 1, "the error did not close")?;
     // One two-finger swipe turns one page however long it is.
     for _ in 0..8 {
         h.events.push(Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(-40.0, 0.0),

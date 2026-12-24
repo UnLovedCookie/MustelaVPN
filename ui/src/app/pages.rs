@@ -11,6 +11,8 @@ const GAP: f32 = 12.0;
 /// The height of a button, a provider or a setting, and of an option under the providers.
 const ROW: f32 = 48.0;
 const OPTION: f32 = 34.0;
+/// The space around a notice, which leaves the ferret's circle clear.
+const NOTICE_EDGE: f32 = 8.0;
 
 impl App {
     /// Notes where a control is, for the smoke test.
@@ -25,7 +27,7 @@ impl App {
         if palette != self.palette { self.palette = palette; apply_style(ui.ctx(), &palette); }
         let window = ui.max_rect();
         title_bar::background(ui, palette.ground);
-        if self.modals.is_empty() && title_bar::move_window(ui, window) { self.drag_release = true; }
+        if self.modals.is_empty() && title_bar::move_window(ui, window, "window-drag") { self.drag_release = true; }
         // The Region screen comes in from the right and pushes the pages and their tabs out to the left.
         let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, 0.5);
         let pushed = vec2((window.width() + map::LEAD) * map, 0.0);
@@ -42,7 +44,12 @@ impl App {
         if map > 0.0 { self.map_screen(ui, window.translate(vec2(window.width() + map::LEAD, 0.0) - pushed), &cut, &camera, &view); }
         let minimize = !(self.close_to_tray && self.tray.is_some());
         let tab = self.dragged_to().map_or(self.tab, |to| to.round() as usize);
-        title_bar::buttons(ui, window, tab == 0 && !self.map_open, minimize, &palette);
+        // A notice slides in at the top as the window's buttons slide out above it.
+        let notice = widgets::tween(ui.ctx(), Id::unique("notice-shown"), if self.notice.is_some() { 1.0 } else { 0.0 }, 0.28);
+        if notice < 1.0 {
+            title_bar::buttons(ui, window.translate(vec2(0.0, -title_bar::CORNER * notice)), tab == 0 && !self.map_open, minimize, &palette);
+        }
+        if notice > 0.0 { self.draw_notice(ui, window, notice); }
         if !self.modals.is_empty() { title_bar::background(ui, Color32::from_black_alpha(120)); }
         self.draw_modal(ui.ctx());
         self.draw_logs(ui.ctx());
@@ -74,29 +81,35 @@ impl App {
                     2 => self.dns_page(ui, content, view),
                     _ => self.settings_page(ui, content, view),
                 }
-                if tab > 0 && self.notice.is_some() {
-                    self.draw_notice(ui, content.with_min_y(content.max.y - 56.0));
-                }
             });
         }
         if let Some(tab) = widgets::tab_bar(ui, bar, &TABS, self.tab, position, self.dragged_to().is_some(), &self.palette) { self.set_tab(tab); }
         if self.menu.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) { self.menu = None; }
     }
 
-    /// What went wrong, over the page until it is closed.
-    fn draw_notice(&mut self, ui: &mut Ui, rect: Rect) {
+    /// What went wrong, floating over the top of every screen until it is closed. `shown` goes from 0 to 1.
+    fn draw_notice(&mut self, ui: &mut Ui, window: Rect, shown: f32) {
         let palette = self.palette;
-        let (short, full) = self.notice.clone().unwrap_or_default();
-        ui.interact(rect, ui.scope_id().with("notice"), Sense::click());
+        // Once closed, it keeps its text while it slides out.
+        let last = Id::unique("notice-last");
+        if let Some(notice) = &self.notice { ui.data_mut(|d| d.insert_temp(last, notice.clone())); }
+        let (short, full) = ui.data(|d| d.get_temp::<(String, String)>(last)).unwrap_or_default();
+        let rect = Rect::from_min_size(window.min + vec2(NOTICE_EDGE, NOTICE_EDGE), vec2(window.width() - 2.0 * NOTICE_EDGE, ROW));
+        self.place(rect, "notice");
+        // It covers the top edge, so the window moves by it too. Its place stays taken until it is gone, so that
+        // a double click on its close button does not reach the window's.
+        if self.modals.is_empty() && title_bar::move_window(ui, rect, "notice-drag") { self.drag_release = true; }
+        let rect = rect.translate(vec2(0.0, -(ROW + 2.0 * NOTICE_EDGE) * (1.0 - shown)));
         widgets::shadow(ui.painter(), rect, OUTER, 1.0);
         ui.painter().rect_filled(rect, OUTER, palette.menu);
         let close = Rect::from_center_size(rect.right_center() - vec2(24.0, 0.0), vec2(32.0, 32.0));
         let log = Rect::from_center_size(close.center() - vec2(42.0, 0.0), vec2(44.0, 32.0));
         if widgets::row(ui, log, ui.scope_id().with("notice-log"), true, &palette).on_hover_text("Open the diagnostic log.").clicked() { self.open_logs(); }
         widgets::label(ui, log.center(), Align2::CENTER_CENTER, "Log", theme::semibold(13.0), palette.accent_text, 1.0);
+        self.place(close, "notice-close");
         if widgets::row(ui, close, ui.scope_id().with("notice-close"), true, &palette).clicked() { self.notice = None; }
         theme::paint_icon(ui.painter(), Icon::Close, close.center(), 18.0, palette.muted);
-        let area = Rect::from_min_max(rect.min + vec2(16.0, 6.0), pos2(log.min.x - 6.0, rect.max.y - 6.0));
+        let area = Rect::from_min_max(rect.min + vec2(16.0, 0.0), pos2(log.min.x - 6.0, rect.max.y));
         let mut job = egui::text::LayoutJob::simple(short, theme::regular(13.0), palette.text, area.width());
         job.wrap.max_rows = 2;
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
@@ -108,13 +121,7 @@ impl App {
         let palette = self.palette;
         let region = self.place(page.with_min_y(page.max.y - ROW), "region-row");
         let connect = self.place(region.translate(vec2(0.0, -ROW - GAP)), "power");
-        let mut middle = page.with_max_y(connect.min.y - GAP);
-        if self.notice.is_some() {
-            let notice = middle.with_min_y(middle.max.y - 56.0);
-            self.draw_notice(ui, notice);
-            self.place(notice, "notice");
-            middle.max.y = notice.min.y - GAP;
-        }
+        let middle = page.with_max_y(connect.min.y - GAP);
         let top = pos2(middle.center().x, middle.center().y - 126.0);
         self.ferret(ui, Rect::from_center_size(top + vec2(0.0, 80.0), vec2(160.0, 160.0)), view);
         let opacity = fade(ui.ctx(), "state", &view.text);

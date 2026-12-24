@@ -87,6 +87,8 @@ class MainActivity : Activity() {
     private lateinit var lineText: TextView
     private lateinit var clock: TextView
     private lateinit var notice: View
+    /** How far the notice has slid in from above the screen. */
+    private val noticeShown = Tween(0f, 280, ::placeNotice)
     private lateinit var noticeText: TextView
     private lateinit var connect: Button
 
@@ -218,10 +220,7 @@ class MainActivity : Activity() {
         val app = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(pager, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-            fun under(view: View, height: Int) =
-                addView(view, LinearLayout.LayoutParams(MATCH_PARENT, height).apply { setMargins(px(EDGE), px(GAP), px(EDGE), 0) })
-            under(notice, WRAP_CONTENT)
-            under(tabs, px(56f))
+            addView(tabs, LinearLayout.LayoutParams(MATCH_PARENT, px(56f)).apply { setMargins(px(EDGE), px(GAP), px(EDGE), 0) })
         }
         regionScreen = RegionScreen(this, theme, flags, map, back = { showRegions(false) }, chosen = ::setRegion,
             moved = { placeScreens(slide.value) })
@@ -234,11 +233,15 @@ class MainActivity : Activity() {
             addView(burrow)
             addView(app)
             addView(regionScreen)
+            addView(notice, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             setOnApplyWindowInsetsListener { _, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 app.setPadding(bars.left, bars.top, bars.right, (bars.bottom + px(6f)).coerceAtLeast(px(EDGE)))
                 regionScreen.setPadding(bars.left, 0, bars.right, 0)
                 regionScreen.inset(bars.top, bars.bottom)
+                val edge = px(NOTICE_EDGE)
+                (notice.layoutParams as FrameLayout.LayoutParams).setMargins(bars.left + edge, bars.top + edge, bars.right + edge, 0)
+                notice.requestLayout()
                 insets
             }
             addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> placeScreens(slide.value) }
@@ -307,14 +310,17 @@ class MainActivity : Activity() {
         }
     }
 
-    /** What went wrong. It stays over the tabs, on every page, until it is closed. */
+    /** What went wrong. It floats over the top of every screen until it is closed. */
     private fun buildNotice() {
         noticeText = label(this, "", 14f, theme.text).apply { maxLines = 4; ellipsize = TextUtils.TruncateAt.END }
         notice = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             background = Fill(dp(OUTER)) { theme.menu }
+            elevation = dp(8f)
             setPadding(px(EDGE), px(4f), px(4f), px(4f))
-            visibility = View.GONE
+            visibility = View.INVISIBLE
+            // Taps on it stay off what is underneath.
+            isClickable = true
             addView(noticeText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             addView(link(R.string.show_logs) { showLogs() })
             addView(Row(this@MainActivity, theme, 48f).apply {
@@ -695,10 +701,15 @@ class MainActivity : Activity() {
 
     private fun showNotice(message: String) {
         noticeText.text = message
-        notice.visibility = View.VISIBLE
+        noticeShown.to(1f)
     }
 
-    private fun hideNotice() { notice.visibility = View.GONE }
+    private fun hideNotice() = noticeShown.to(0f)
+
+    private fun placeNotice(shown: Float) {
+        notice.visibility = if (shown > 0f) View.VISIBLE else View.INVISIBLE
+        notice.translationY = -notice.bottom * (1 - shown)
+    }
 
     private fun showError(message: String) { prompt(this, theme, "", message, getString(android.R.string.ok)) }
 
@@ -778,3 +789,5 @@ class MainActivity : Activity() {
 /** The space around a page and between its cards. */
 private const val EDGE = 16f
 private const val GAP = 12f
+/** The space around the notice. */
+private const val NOTICE_EDGE = 8f
