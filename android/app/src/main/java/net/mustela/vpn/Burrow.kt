@@ -26,9 +26,10 @@ import kotlin.math.sin
 @SuppressLint("ViewConstructor")
 class Burrow(context: Context, private val theme: Theme, private val glow: () -> Int) : View(context) {
     private companion object {
-        /** The page the burrows were drawn for, in dp, and the cells of their grid. */
+        /** The page the burrows were drawn for, in dp, how far down it the ferret's den is, and the cells of their grid. */
         const val WIDE = 390f
         const val HIGH = 844f
+        const val DEN = 292f
         const val CELL = 6f
         const val OVER = 48f
         const val STEP = 8f
@@ -50,6 +51,10 @@ class Burrow(context: Context, private val theme: Theme, private val glow: () ->
     private var gain = 0f
     private var drawn = 0L
 
+    /** The middle of the ferret, and the size of the window, that the tunnels are sized for. */
+    private var den = PointF()
+    private var fitted = 0 to 0
+
     /** How far the burrows are pushed out to the left, how far the map's camera moved them, and how strongly the pulses show. */
     private var pushed = 0f
     private var drift = PointF()
@@ -64,8 +69,15 @@ class Burrow(context: Context, private val theme: Theme, private val glow: () ->
             invalidate()
         }
 
-    fun place(pushed: Float, drift: PointF, loud: Float) {
-        if (pushed == this.pushed && drift == this.drift) return
+    /** Moves the burrows, with the ferret's den at [den] on the first page. */
+    fun place(den: PointF, pushed: Float, drift: PointF, loud: Float) {
+        val size = width to height
+        val fits = den == this.den && size == fitted
+        if (fits && pushed == this.pushed && drift == this.drift) return
+        if (!fits) {
+            this.den = den; fitted = size
+            for (layer in listOf(near, deep)) layer.fit()
+        }
         this.pushed = pushed; this.drift = drift; this.loud = loud
         invalidate()
     }
@@ -116,10 +128,11 @@ class Burrow(context: Context, private val theme: Theme, private val glow: () ->
             colors = IntArray(count * 2)
         }
 
-        /** Stretches the tunnels to pages of this size. */
-        fun fit(width: Float, height: Float) {
+        /** Sizes the tunnels evenly, so that the den stays round, until they fill the window from the ferret out. */
+        fun fit() {
+            val scale = maxOf(width / WIDE, den.y / DEN, (height - den.y) / (HIGH - DEN))
             for (at in points.indices) {
-                places[at] = points[at] * if (at % 2 == 0) width / WIDE else height / HIGH
+                places[at] = if (at % 2 == 0) den.x + (points[at] - WIDE / 2) * scale else den.y + (points[at] - DEN) * scale
                 places[points.size + at] = places[at] + ways[at]
             }
         }
@@ -146,10 +159,6 @@ class Burrow(context: Context, private val theme: Theme, private val glow: () ->
             colors.fill(color and 0xffffff, colors.size / 2, colors.size)
             canvas.drawVertices(Canvas.VertexMode.TRIANGLES, places.size, places, 0, cells, 0, colors, 0, indices, 0, indices.size, paint)
         }
-    }
-
-    override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
-        for (layer in listOf(near, deep)) layer.fit(width.toFloat(), height.toFloat())
     }
 
     override fun onDraw(canvas: Canvas) {

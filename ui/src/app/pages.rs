@@ -14,6 +14,13 @@ const OPTION: f32 = 34.0;
 /// The space around a notice, which leaves the ferret's circle clear.
 const NOTICE_EDGE: f32 = 8.0;
 
+/// Where a page's content goes in the window.
+fn content(window: Rect) -> Rect {
+    Rect::from_min_max(window.min + vec2(EDGE, EDGE), window.max - vec2(EDGE, EDGE + ROW + GAP))
+}
+/// The middle of the ferret on the Home page, which its den in the burrows follows.
+fn ferret_center(page: Rect) -> egui::Pos2 { page.center() - vec2(0.0, ROW + GAP + 46.0) }
+
 impl App {
     /// Notes where a control is, for the smoke test.
     pub(super) fn place(&mut self, rect: Rect, name: &'static str) -> Rect { self.placed.push((self.tab, name, rect)); rect }
@@ -35,7 +42,8 @@ impl App {
         let position = self.page_position(ui, bar);
         // The burrows run on behind every page and Region, where they drift along with the map.
         let camera = self.camera(ui, window);
-        let burrows = |much: f32| camera.drift * much * map - pushed - vec2(position * window.width(), 0.0);
+        let den = ferret_center(content(window)) - window.min - DEN;
+        let burrows = |much: f32| den + camera.drift * much * map - pushed - vec2(position * window.width(), 0.0);
         let pulse = match view.phase { Phase::Idle => Pulse::Off, Phase::Connecting => Pulse::Connecting, Phase::Online => Pulse::Connected };
         let glow = Glow { pulse, loud: if self.map_open { 1.1 } else { 1.0 }, color: self.mark(ui.ctx(), &view) };
         let cut = Cut { window, radius: title_bar::ROUNDED };
@@ -64,13 +72,12 @@ impl App {
 
     fn draw_pages(&mut self, ui: &mut Ui, window: Rect, position: f32, view: &View) {
         let bar = Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE));
-        let pages = window.with_max_y(bar.min.y - GAP);
         let dim = widgets::tween(ui.ctx(), Id::unique("settings-dim"), if view.changing { 0.55 } else { 1.0 }, 0.155);
         for tab in 0..TABS.len() {
             let offset = (tab as f32 - position) * window.width();
             if offset.abs() >= window.width() - 0.5 { continue; }
-            let page = pages.translate(vec2(offset, 0.0));
-            let content = Rect::from_min_max(page.min + vec2(EDGE, EDGE), page.max - vec2(EDGE, 0.0));
+            let page = window.with_max_y(bar.min.y - GAP).translate(vec2(offset, 0.0));
+            let content = content(window).translate(vec2(offset, 0.0));
             if tab == self.tab { self.page_rect = content; }
             ui.scope_builder(egui::UiBuilder::new().id_salt(("page", tab)).max_rect(content), |ui| {
                 ui.set_clip_rect(page.intersect(window));
@@ -121,9 +128,9 @@ impl App {
         let palette = self.palette;
         let region = self.place(page.with_min_y(page.max.y - ROW), "region-row");
         let connect = self.place(region.translate(vec2(0.0, -ROW - GAP)), "power");
-        let middle = page.with_max_y(connect.min.y - GAP);
-        let top = pos2(middle.center().x, middle.center().y - 126.0);
-        self.ferret(ui, Rect::from_center_size(top + vec2(0.0, 80.0), vec2(160.0, 160.0)), view);
+        let ferret = ferret_center(page);
+        let top = ferret - vec2(0.0, 80.0);
+        self.ferret(ui, Rect::from_center_size(ferret, vec2(160.0, 160.0)), view);
         let opacity = fade(ui.ctx(), "state", &view.text);
         let state = widgets::label(ui, top + vec2(0.0, 193.0), Align2::CENTER_CENTER, &view.text, theme::bold(26.0), palette.text, opacity);
         self.place(state, "state");

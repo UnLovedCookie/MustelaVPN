@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.PointF
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.net.Uri
 import android.net.VpnService
@@ -265,7 +266,9 @@ class MainActivity : Activity() {
         regionScreen.translationX = (1 - at) * step
         regionScreen.visibility = if (at > 0f) View.VISIBLE else View.INVISIBLE
         val drift = regionScreen.drift.apply { x *= at * density; y *= at * density }
-        burrow.place(at * step + tabs.position * root.width, drift, if (choosingRegion) 1.1f else 1f)
+        // Where the ferret is laid out on the Home page, wherever that page has moved.
+        val place = Rect(0, 0, ferret.width, ferret.height).also { root.offsetDescendantRectToMyCoords(ferret, it) }
+        burrow.place(PointF(place.exactCenterX(), place.exactCenterY()), at * step + tabs.position * root.width, drift, if (choosingRegion) 1.1f else 1f)
     }
 
     private fun showRegions(show: Boolean) {
@@ -278,6 +281,8 @@ class MainActivity : Activity() {
         isVerticalScrollBarEnabled = false
         isFillViewport = true
         overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        // The burrows follow the ferret.
+        setOnScrollChangeListener { _, _, _, _, _ -> placeScreens(slide.value) }
         addView(content)
     }
 
