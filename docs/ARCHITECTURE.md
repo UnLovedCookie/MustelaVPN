@@ -53,6 +53,7 @@ Cargo builds both executables in one run. CMake (`packaging/cmake/`) only adds O
 | `core/src/connect_ip/` | WARP MASQUE: HTTP/3 CONNECT-IP (RFC 9484) on quinn, with the client certificate, key pinning and datagram framing |
 | `core/src/route_guard.rs` | Linux: a policy rule (priority 11028, table 42425) that keeps OpenVPN and MASQUE traffic in the tunnel when a network's DHCP server pushes more specific routes (TunnelVision). Private addresses still follow the main table |
 | `core/src/firewall_watch.rs` | Linux: puts the kill switch and the IPv6 block back when another program removes them, as `nft flush ruleset` does |
+| `core/src/nft.rs` | Linux: applies those rules. It loads their kernel modules at service start, because a system update can delete them, and uses stricter rules if one is missing |
 | `core/src/mtu.rs` | Linux: lets a full WARP tunnel (WireGuard or MASQUE) use packets above 1280 bytes once a full-size echo crosses it. The device starts large while the routes hold traffic at 1280, so nothing waits on the probe |
 | `packaging/` | CMake modules (`OpenVPN3*.cmake` for the C++ library, `Rust.cmake` for Cargo), the systemd unit, the AppImage, and the Inno Setup installer. `OpenVPN3Revision.cmake` pins OpenVPN 3 for the desktop and Android; GotaTun is pinned in both `Cargo.toml` files |
 | `.github/workflows/build.yml` | Builds and releases |

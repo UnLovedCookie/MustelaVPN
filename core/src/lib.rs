@@ -44,6 +44,8 @@ mod mtu;
 mod route_guard;
 #[cfg(unix)]
 mod firewall_watch;
+#[cfg_attr(windows, allow(dead_code))]
+mod nft;
 mod connect_ip;
 mod openvpn;
 mod openvpn_profile;

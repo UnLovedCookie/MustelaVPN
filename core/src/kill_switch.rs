@@ -119,7 +119,7 @@ static CURRENT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 #[cfg(unix)]
 fn install<R: Runner>(r: &R, rules: String) -> Result<(), String> {
     let replace = if exists(r)? { format!("delete table inet {TABLE}\n") } else { String::new() };
-    checked(r, "nft", &[&(replace + &rules)], 6)?;
+    crate::nft::apply(r, &(replace + &rules))?;
     *CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = rules;
     Ok(())
 }
@@ -293,9 +293,9 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     let _ = write!(script, r#"    }}
     chain transit {{ type filter hook forward priority filter; policy drop;
         oifname "{device}" accept;
-        iifname "{device}" ct state {{ established, related }} accept;
+        iifname "{device}" {}
     }}
-}}"#);
+}}"#, crate::nft::REPLIES);
     script
 }
 

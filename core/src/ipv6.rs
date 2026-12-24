@@ -7,12 +7,14 @@ use std::{fs, io::ErrorKind};
 const STATUS: &str = "/run/mustela-riseup-ipv6";
 const TABLE: &str = "mustela_ipv6";
 const OWNER: &str = "Mustela VPN Riseup IPv6 guard";
-const RULES: &str = r#"table ip6 mustela_ipv6 {
-    comment "Mustela VPN Riseup IPv6 guard";
-    chain inbound { type filter hook input priority filter; policy accept; iifname != "lo" drop; }
-    chain outbound { type filter hook output priority filter; policy accept; oifname != "lo" reject with icmpv6 type no-route; }
-    chain transit { type filter hook forward priority filter; policy drop; }
-}"#;
+fn rules() -> String {
+    format!(r#"table ip6 {TABLE} {{
+    comment "{OWNER}";
+    chain inbound {{ type filter hook input priority filter; policy accept; iifname != "lo" drop; }}
+    chain outbound {{ type filter hook output priority filter; policy accept; oifname != "lo" {} }}
+    chain transit {{ type filter hook forward priority filter; policy drop; }}
+}}"#, crate::nft::REFUSE)
+}
 
 fn installed<R: Runner>(r: &R) -> Result<bool, String> {
     let reply = match r.run("nft", &["list", "table", "ip6", TABLE], 5) {
@@ -75,7 +77,7 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
     let present = installed(r)?;
     if blocked && !present {
         clear_confirmation()?;
-        checked(r, "nft", &[RULES], 5)?;
+        crate::nft::apply(r, &rules())?;
         eprintln!("Mustela VPN blocked non-loopback IPv6 for OpenVPN");
     }
     if blocked {
