@@ -466,9 +466,8 @@ pub(crate) fn network_changed() {
         match &active.engine {
             Engine::Masque(session) => session.network_changed(),
             Engine::OpenVpn => crate::openvpn::network_changed(),
-            // GotaTun's protected socket follows the new default network,
-            // and WireGuard roams on its next authenticated packet.
-            Engine::WireGuard(_) => {}
+            // The new network may block the port in use, so WireGuard does not just roam.
+            Engine::WireGuard(session) => session.network_changed(),
         }
     }
 }
@@ -521,7 +520,11 @@ pub(crate) fn status() -> String {
     let active = lock(&ACTIVE);
     if let Some(active) = active.as_ref() {
         let reconnecting = offline()
-            || matches!(active.engine, Engine::OpenVpn) && crate::openvpn::reconnecting();
+            || match &active.engine {
+                Engine::OpenVpn => crate::openvpn::reconnecting(),
+                Engine::WireGuard(session) => session.reconnecting(),
+                Engine::Masque(_) => false,
+            };
         fields.push(("state", quote(if reconnecting { "reconnecting" } else { "connected" })));
         fields.push(("provider", quote(&active.provider)));
         fields.push(("options", quote(&active.options)));

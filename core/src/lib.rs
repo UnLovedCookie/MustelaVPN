@@ -53,6 +53,7 @@ pub mod openvpn3_client;
 mod user;
 mod wireguard;
 mod wireguard_profile;
+mod wireguard_watch;
 pub mod signing;
 mod release;
 mod update;

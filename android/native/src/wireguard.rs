@@ -2,7 +2,8 @@
 //! same userspace WireGuard the desktop service runs.
 use crate::tunnel_dns::Resolver;
 use crate::tun::{Config, FdSink, Interface, Tun};
-use gotatun::device::{Device, Peer};
+use crate::wireguard_watch::{Host, Kept, Link, Tunnel, Watched};
+use gotatun::device::Peer;
 use gotatun::udp::socket::{UdpSocket, UdpSocketFactory};
 use gotatun::udp::{UdpTransportFactory, UdpTransportFactoryParams};
 use gotatun::x25519::{PublicKey, StaticSecret};
@@ -10,11 +11,12 @@ use ipnetwork::IpNetwork;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::AsRawFd;
-
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 
-type Transports = (crate::proton::stealth::Factory, Tun, Tun);
+type Transports = (Watched<crate::proton::stealth::Factory>, Tun, Tun);
 
 /// GotaTun's UDP sockets, excluded from the tunnel they carry. Larger socket
 /// buffers keep bursts at high throughput from being dropped.
@@ -54,19 +56,44 @@ pub(crate) fn pinned_profile(provider: Provider, _: bool) -> Result<(String, Soc
 /// Recovering a revoked WARP registration is the desktop service's job.
 pub(crate) fn recover_warp() -> Result<bool, String> { Ok(false) }
 
+/// Rounds of handshakes, over about 20 s, before the app connects anew. That may
+/// use another protocol, such as WARP over MASQUE on a network that blocks WireGuard.
+const ROUNDS: u32 = 3;
+
+/// What the app tells a running tunnel, and learns from it.
+#[derive(Default)]
+struct Phone { network: Notify, reconnecting: AtomicBool }
+
+impl Host for Arc<Phone> {
+    fn online(&self) -> bool { !crate::controller::no_network() }
+    async fn network_changed(&self) { self.network.notified().await; }
+    fn reconnecting(&self, now: bool) {
+        self.reconnecting.store(now, Ordering::Release);
+        crate::bridge::status_changed();
+    }
+    fn give_up(&self, rounds: u32) -> bool {
+        if rounds < ROUNDS { return false; }
+        crate::controller::tunnel_failed("The WireGuard server stopped answering.");
+        true
+    }
+}
+
 pub(crate) struct Session {
     runtime: tokio::runtime::Runtime,
-    device: Option<Device<Transports>>,
+    tunnel: Kept<Transports>,
+    phone: Arc<Phone>,
     pub(crate) resolver: Option<Arc<Resolver>>,
     pub(crate) exit: (String, String),
 }
 
 impl Session {
-    pub(crate) fn stop(mut self) {
-        if let Some(resolver) = self.resolver.take() { resolver.stop(); }
-        if let Some(device) = self.device.take() {
-            self.runtime.block_on(async { let _ = tokio::time::timeout(Duration::from_secs(5), device.stop()).await; });
-        }
+    /// The device moved to another network: the tunnel handshakes again there.
+    pub(crate) fn network_changed(&self) { self.phone.network.notify_one(); }
+    pub(crate) fn reconnecting(&self) -> bool { self.phone.reconnecting.load(Ordering::Acquire) }
+
+    pub(crate) fn stop(self) {
+        if let Some(resolver) = self.resolver { resolver.stop(); }
+        self.runtime.block_on(async { let _ = tokio::time::timeout(Duration::from_secs(5), self.tunnel.stop()).await; });
         self.runtime.shutdown_timeout(Duration::from_secs(1));
     }
 }
@@ -129,10 +156,13 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
         let sink = Arc::new(FdSink::new(interface.duplicate().map_err(|e| e.to_string())?));
         Some(Resolver::start(mode, sink, usize::from(profile.mtu))?)
     } else { None };
+    let outer = if stealth { crate::proton::stealth::Factory::Stealth(profile.endpoint) }
+        else { crate::proton::stealth::Factory::Udp(ProtectedUdp::default()) };
+    let link = Link::new();
     let device = {
         let _context = runtime.enter();
         Tun::new(fd, profile.mtu, resolver.clone()).map_err(|error| format!("Could not open the VPN interface: {error}"))
-    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(if stealth { crate::proton::stealth::Factory::Stealth(profile.endpoint) } else { crate::proton::stealth::Factory::Udp(ProtectedUdp::default()) }).with_ip(tun)
+    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(Watched(outer, link.clone())).with_ip(tun)
         .with_private_key(profile.private_key).with_peer(peer.clone()).build())
         .map_err(|error| format!("Could not start GotaTun: {error}")));
     let device = match device {
@@ -142,8 +172,12 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
             return Err(error);
         }
     };
-    let mut session = Session { runtime, device: Some(device), resolver, exit: Default::default() };
-    match handshake(&session, provider, &profile.public_key, &peer, profile.endpoint).and_then(|()| {
+    let tunnel = Tunnel { device, link, peer, endpoints: crate::wireguard_profile::endpoints(provider, profile.endpoint) };
+    let connected = runtime.block_on(tunnel.connect());
+    let phone = Arc::new(Phone::default());
+    let tunnel = Kept::start(&runtime, tunnel, phone.clone());
+    let mut session = Session { runtime, tunnel, phone, resolver, exit: Default::default() };
+    match connected.and_then(|_| {
         if provider == Provider::Proton {
             // Proton jails a new guest until its local agent accepts the
             // enrollment certificate (core/src/proton/agent.rs); the desktop
@@ -167,43 +201,6 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
         }
         Err(error) => { session.stop(); Err(error) }
     }
-}
-
-/// Tries the endpoint and, for WARP, the same address on Cloudflare's other
-/// ports, until one completes a handshake (see `handshake_attempts`).
-fn handshake(session: &Session, provider: Provider, key: &PublicKey, peer: &Peer, endpoint: SocketAddr) -> Result<(), String> {
-    let device = session.device.as_ref().ok_or("WireGuard stopped.")?;
-    let endpoints = crate::wireguard_profile::endpoints(provider, endpoint);
-    let count = endpoints.len();
-    let attempts = crate::wireguard_profile::handshake_attempts(&endpoints);
-    let tries = attempts.len();
-    for (index, (candidate, timeout)) in attempts.into_iter().enumerate() {
-        let result = session.runtime.block_on(async {
-            if index != 0 {
-                // A fresh peer sends the next handshake at once, to the next port or again.
-                device.remove_peer(key).await.map_err(|error| error.to_string())?;
-                device.add_peer(peer.clone().with_endpoint(candidate)).await.map_err(|error| error.to_string())?;
-            }
-            tokio::select! {
-                handshake = tokio::time::timeout(timeout, device.force_handshake(key)) => {
-                    handshake.map_err(|_| format!("WireGuard handshake with {candidate} timed out."))?
-                        .map_err(|error| format!("WireGuard handshake with {candidate} failed: {error}"))
-                }
-                cancelled = async {
-                    loop {
-                        if crate::attempt::cancelled() { break Err(crate::attempt::CANCELLED.to_owned()); }
-                        tokio::time::sleep(Duration::from_millis(80)).await;
-                    }
-                } => cancelled,
-            }
-        });
-        match result {
-            Ok(()) => { crate::log::info(&format!("WireGuard handshake complete with {candidate}.")); return Ok(()); }
-            Err(error) if crate::attempt::cancelled() || (count == 1 && index + 1 == tries) => return Err(error),
-            Err(error) => crate::log::warn(&format!("{error} (attempt {}/{tries})", index + 1)),
-        }
-    }
-    Err(format!("WireGuard could not handshake with {} on any of {count} UDP ports.", endpoint.ip()))
 }
 
 #[cfg(test)]

@@ -35,6 +35,7 @@ pub(crate) use json::{failure, object, quote, success};
 #[allow(dead_code)] #[path = "../../../core/src/user.rs"] mod user;
 #[allow(dead_code)] #[path = "../../../core/src/warp.rs"] mod warp;
 #[path = "../../../core/src/wireguard_profile.rs"] mod wireguard_profile;
+#[path = "../../../core/src/wireguard_watch.rs"] mod wireguard_watch;
 
 #[path = "../../../core/src/setup_hops.rs"] mod setup_hops;
 #[path = "../../../core/src/tunnel_stream.rs"] mod tunnel_stream;
