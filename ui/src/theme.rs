@@ -2,41 +2,17 @@
 use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Shape, Stroke, Vec2};
 use mustela_core::design;
 
-/// The system's light or dark theme, greener the more `connected` (0 to 1) the VPN is.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Palette {
-    pub ground: Color32,
-    pub hole: Color32,
-    pub surface: Color32,
-    pub menu: Color32,
-    pub text: Color32,
-    pub muted: Color32,
-    pub off: Color32,
-    pub accent: Color32,
-    pub ink: Color32,
-    pub accent_text: Color32,
-    pub idle: Color32,
-    pub busy: Color32,
-    pub dots: Color32,
-    pub near: Color32,
-    pub deep: Color32,
-    pub lip: Color32,
-}
+/// The colors of the system's light or dark theme.
+pub type Palette = design::Palette<Color32>;
 
-impl Palette {
-    pub fn new(dark: bool, connected: f32) -> Self {
-        let (off, on) = (design::palette(dark, false), design::palette(dark, true));
-        let color = |field: fn(&design::Palette) -> u32| mix(rgb(field(&off)), rgb(field(&on)), connected);
-        Self { ground: color(|p| p.ground), hole: color(|p| p.hole), surface: color(|p| p.surface), menu: color(|p| p.menu),
-            text: color(|p| p.text), muted: color(|p| p.muted), off: color(|p| p.off), accent: color(|p| p.accent), ink: color(|p| p.ink),
-            accent_text: color(|p| p.accent_text), idle: color(|p| p.idle), busy: color(|p| p.busy), dots: color(|p| p.dots),
-            near: color(|p| p.near), deep: color(|p| p.deep), lip: color(|p| p.lip) }
-    }
-    /// Behind the chosen row of a list.
-    pub fn pick(&self) -> Color32 { self.accent_text.gamma_multiply(0.11) }
-    /// Behind the row under the pointer.
-    pub fn hover(&self) -> Color32 { self.muted.gamma_multiply(0.13) }
+/// The palette, greener the more `connected` (0 to 1) the VPN is.
+pub fn palette(dark: bool, connected: f32) -> Palette {
+    design::palette(dark, false).with(&design::palette(dark, true), |off, on| mix(rgb(off), rgb(on), connected))
 }
+/// Behind the chosen row of a list.
+pub fn pick(palette: &Palette) -> Color32 { palette.accent_text.gamma_multiply(0.11) }
+/// Behind the row under the pointer.
+pub fn hover(palette: &Palette) -> Color32 { palette.muted.gamma_multiply(0.13) }
 
 fn rgb(color: u32) -> Color32 { let [_, r, g, b] = color.to_be_bytes(); Color32::from_rgb(r, g, b) }
 

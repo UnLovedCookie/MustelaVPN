@@ -102,7 +102,7 @@ pub fn lit(ui: &Ui, response: &Response) -> f32 {
 /// A row in a card: lit under the pointer.
 pub fn row(ui: &Ui, rect: Rect, id: Id, enabled: bool, palette: &Palette) -> Response {
     let response = press(ui, rect, id, enabled, palette);
-    ui.painter().rect_filled(rect, INNER, palette.hover().gamma_multiply(lit(ui, &response)));
+    ui.painter().rect_filled(rect, INNER, theme::hover(palette).gamma_multiply(lit(ui, &response)));
     response
 }
 
@@ -117,7 +117,7 @@ pub fn choices(ui: &Ui, id: Id, count: usize, current: usize, enabled: bool, pla
     }
     let at = tween(ui.ctx(), id.with("hover"), hovered as f32, 0.32);
     let shown = tween(ui.ctx(), id.with("shown"), if hovered == current { 0.0 } else { 1.0 }, 0.2);
-    ui.painter().rect_filled(place(at), INNER, palette.hover().gamma_multiply(shown));
+    ui.painter().rect_filled(place(at), INNER, theme::hover(palette).gamma_multiply(shown));
     clicked
 }
 
@@ -205,7 +205,7 @@ pub fn menu(ui: &Ui, row: Rect, id: Id, items: &[String], current: usize, unavai
         for (index, item) in items.iter().enumerate() {
             let entry = entry(rect, index);
             let available = !unavailable.contains(&index);
-            if index == current { ui.painter().rect_filled(entry, INNER, palette.pick().gamma_multiply(opacity)); }
+            if index == current { ui.painter().rect_filled(entry, INNER, theme::pick(palette).gamma_multiply(opacity)); }
             if self::row(ui, entry, id.with(index), open && available, palette).clicked() { picked = Some(index); }
             let color = if available { palette.text } else { palette.off };
             // The name stays: it already lies over the row's own.
@@ -255,7 +255,7 @@ pub fn tip(ui: &mut Ui, rect: Rect, id: Id, text: &str) -> Response {
 /// A bar that keeps moving while work of unknown length runs.
 pub fn busy_bar(ui: &mut Ui, palette: &Palette) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), Sense::hover());
-    ui.painter().rect_filled(rect, 4.0, palette.hover());
+    ui.painter().rect_filled(rect, 4.0, theme::hover(palette));
     let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
     let chunk = rect.width() * 0.3;
     let x = rect.min.x - chunk + (rect.width() + chunk) * t;

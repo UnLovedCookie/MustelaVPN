@@ -67,7 +67,7 @@ MainActivity / MustelaVpnService (Kotlin)  ──JNI──>  libmustela.so (andr
         ▲ establishTunnel, blockTraffic, protect          ├─ GotaTun (WARP, Proton)     src/wireguard.rs
         └──────────────────────────────────────────────── ├─ OpenVPN 3 TunBuilder       openvpn/client.cpp, src/openvpn.rs
                                                           ├─ MASQUE (CONNECT-IP)        core connect_ip/, src/masque.rs
-                                                          └─ tunnel DNS (UDP and TCP)   core dns.rs, src/tunnel_dns.rs, src/tcp_dns.rs, src/packet.rs
+                                                          └─ tunnel DNS (UDP and TCP)   core dns/, src/tunnel_dns.rs, src/tcp_dns.rs, src/packet.rs
 ```
 
 | Path | What it does |
@@ -97,7 +97,7 @@ Both apps build the same files from `core/src/`: a fix there reaches the desktop
 | `setup_hops.rs`, `tunnel_stream.rs` | How Windscribe's account calls avoid the user's address: the hops (WARP MASQUE, then Proton Stealth servers) and their order, shared by the desktop service (`setup_route.rs`, real entry layers) and Android (`android/native/src/setup_route.rs`), which opens an in-process tunnel and carries the one HTTPS exchange over a userspace TCP/IP stack (`tunnel_stream.rs`, a `DuplexStream` per connection) with no VPN interface | none |
 | `auto/` | Automatic: compares every provider's protocols afresh on every connect, remembering nothing, with in-process tunnels and download bursts (Android skips only Riseup's system-tunnel test). Android runs it in `controller.rs` (`start_auto`), with the network id from the app (`network` request) | none |
 | `fallback.rs` | `next(&Failure)`: what to try after a failed connect (Riseup TCP, Proton Stealth or another server, Windscribe another server, WARP MASQUE); the desktop and `android/native/src/controller.rs` both ask it | none |
-| `warp.rs`, `control_http.rs`, `control_http/tor.rs`, `json.rs`, `user.rs`, `attempt.rs` | WARP registration, the app's own HTTPS (with Tor), JSON, settings files, connect attempts | none |
+| `warp.rs`, `control_http/`, `json.rs`, `user.rs`, `attempt.rs` | WARP registration, the app's own HTTPS (with Tor), JSON, settings files, connect attempts | none |
 
 Shared modules reach the system only through `crate::sys::...` and `crate::diagnostic`: each crate supplies its own `sys` (`core/src/sys/` on the desktop, `android/native/src/sys.rs` on Android) with the same function names. When a shared module needs a new system call, add it to both, with a no-op where a platform has nothing to do. Small shims (`android/native/src/routing_service.rs`, `gota.rs`, `control.rs`, and the `chrome_tls`, `layer` and `stealth` stubs in `lib.rs`) stand in for desktop modules that shared code names.
 

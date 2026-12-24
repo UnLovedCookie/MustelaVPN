@@ -43,7 +43,7 @@ pub(crate) struct Resolver {
     stopped: Arc<AtomicBool>,
 }
 
-/// Set when Automatic DNS should look at its resolver: dns.rs asks when it
+/// Set when Automatic DNS should look at its resolver: core/src/dns/ asks when it
 /// stops answering or starts refusing queries, and `stop` when it ends.
 static CHANGED: (Mutex<bool>, std::sync::Condvar) = (Mutex::new(false), std::sync::Condvar::new());
 

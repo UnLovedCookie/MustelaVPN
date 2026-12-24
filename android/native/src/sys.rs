@@ -5,7 +5,6 @@
 #[allow(dead_code)]
 #[path = "../../../core/src/sys/posix.rs"] mod posix;
 pub(crate) use posix::*;
-#[allow(dead_code)]
 #[path = "../../../core/src/sys/limits.rs"] mod limits;
 use std::fs;
 use std::io;

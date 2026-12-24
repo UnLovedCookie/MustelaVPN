@@ -35,7 +35,6 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
-import kotlin.math.abs
 
 /**
  * The app's screen, laid out as the desktop app: Home, VPN, DNS and Settings

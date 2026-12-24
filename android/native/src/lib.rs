@@ -16,7 +16,7 @@
 #[path = "../../../core/src/connect_ip/mod.rs"] mod connect_ip;
 #[path = "../../../core/src/connect_options.rs"] mod connect_options;
 // Shared modules carry desktop-only helpers too.
-#[allow(dead_code)] #[path = "../../../core/src/control_http/mod.rs"] mod control_http;
+#[path = "../../../core/src/control_http/mod.rs"] mod control_http;
 #[allow(dead_code)] #[path = "../../../core/src/dns/mod.rs"] mod dns;
 // Automatic's in-process tunnel tests (handshakes and download bursts) are the desktop's own code;
 // their sockets are excluded from the VPN like the tunnels' (see `sys::mark_socket`).
@@ -34,8 +34,6 @@ pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/openvpn_profile.rs"] mod openvpn_profile;
 #[allow(dead_code)] #[path = "../../../core/src/user.rs"] mod user;
 #[allow(dead_code)] #[path = "../../../core/src/warp.rs"] mod warp;
-// The app picks the provider itself, so the ids that name it go unused.
-#[allow(dead_code)]
 #[path = "../../../core/src/wireguard_profile.rs"] mod wireguard_profile;
 
 #[path = "../../../core/src/setup_hops.rs"] mod setup_hops;

@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static GUARD: AtomicBool = AtomicBool::new(false);
 static TOR: AtomicBool = AtomicBool::new(true);
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) enum SetupRoute { Normal, Tor, Direct }
 

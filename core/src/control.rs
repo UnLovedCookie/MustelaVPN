@@ -45,7 +45,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "masque-prepare", "warp-enroll", crate::warp::RECOVER, "https ", "riseup-prepare", "wireguard-endpoint ",
+        && ["wireguard ", "openvpn ", "masque ", "warp-enroll", crate::warp::RECOVER, "https ", "riseup-prepare", "wireguard-endpoint ",
             "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE, crate::vpngate::ANSWERING, crate::auto::SERVICE_PICK]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
@@ -62,7 +62,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     // A Windscribe account request may try an entry layer after another.
     let seconds = if windscribe_routed_request(message) || message.starts_with(crate::wireguard::WINDSCRIBE_ENROLL) { 240 }
         else if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
-        else if message == "sync" || cancellable || message == "masque-prepare" || message.starts_with("https ")
+        else if message == "sync" || cancellable || message.starts_with("https ")
         || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         || message.starts_with("wireguard-layer ") || message.starts_with("masque-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
         || message == crate::proton::REGIONS || crate::service_api::windscribe_account_request(message)
@@ -105,7 +105,7 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
 /// handled in order with the other tunnel requests.
 fn windscribe_routed_request(message: &str) -> bool {
     use crate::windscribe::*;
-    message == SIGNUP || message.starts_with(LOGIN) || message.starts_with(CAPTCHA)
+    message == SIGNUP || message.starts_with(CAPTCHA)
 }
 
 pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHandle<()>>, String> {
@@ -270,7 +270,6 @@ fn tunnel_request(message: &str) -> Option<Result<(), String>> {
             crate::masque::start(mode, guard == "guard")
         }
         "masque-layer" => crate::masque::start_layer(args),
-        "masque-prepare" if args.is_empty() => crate::masque::endpoint().map(drop),
         "live-masque" if args == crate::masque::DEVICE && crate::masque::active().is_some() =>
             crate::masque::endpoint().and_then(|endpoint| crate::kill_switch::apply(&System,
                 &format!("live {}", crate::kill_switch::masque_rule(args, endpoint)))),

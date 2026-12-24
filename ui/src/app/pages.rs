@@ -18,6 +18,8 @@ const NOTICE_EDGE: f32 = 8.0;
 fn content(window: Rect) -> Rect {
     Rect::from_min_max(window.min + vec2(EDGE, EDGE), window.max - vec2(EDGE, EDGE + ROW + GAP))
 }
+/// Where the tabs go in the window.
+fn tab_bar(window: Rect) -> Rect { Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE)) }
 /// The middle of the ferret on the Home page, which its den in the burrows follows.
 fn ferret_center(page: Rect) -> egui::Pos2 { page.center() - vec2(0.0, ROW + GAP + 46.0) }
 
@@ -30,7 +32,7 @@ impl App {
         let view = self.view();
         // Follow the system when it switches between light and dark.
         let connected = widgets::tween(ui.ctx(), Id::unique("connected"), if view.online { 1.0 } else { 0.0 }, widgets::STATE);
-        let palette = Palette::new(ui.ctx().theme() == egui::Theme::Dark, connected);
+        let palette = theme::palette(ui.ctx().theme() == egui::Theme::Dark, connected);
         if palette != self.palette { self.palette = palette; apply_style(ui.ctx(), &palette); }
         let window = ui.max_rect();
         title_bar::background(ui, palette.ground);
@@ -38,7 +40,7 @@ impl App {
         // The Region screen comes in from the right and pushes the pages and their tabs out to the left.
         let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, 0.5);
         let pushed = vec2((window.width() + map::LEAD) * map, 0.0);
-        let bar = Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE));
+        let bar = tab_bar(window);
         let position = self.page_position(ui, bar);
         // The burrows run on behind every page and Region, where they drift along with the map.
         let camera = self.camera(ui, window);
@@ -71,7 +73,7 @@ impl App {
     }
 
     fn draw_pages(&mut self, ui: &mut Ui, window: Rect, position: f32, view: &View) {
-        let bar = Rect::from_min_max(pos2(window.min.x + EDGE, window.max.y - EDGE - ROW), window.max - vec2(EDGE, EDGE));
+        let bar = tab_bar(window);
         let dim = widgets::tween(ui.ctx(), Id::unique("settings-dim"), if view.changing { 0.55 } else { 1.0 }, 0.155);
         for tab in 0..TABS.len() {
             let offset = (tab as f32 - position) * window.width();
@@ -199,7 +201,7 @@ impl App {
         ui.painter().rect_filled(card, OUTER, palette.surface);
         let row = |at: f32| Rect::from_min_size(card.min + vec2(INSET, INSET + ROW * at), vec2(card.width() - 2.0 * INSET, ROW));
         let current = cards.iter().position(|card| card.id == selected).unwrap_or(0);
-        ui.painter().rect_filled(row(widgets::tween(ui.ctx(), Id::unique((name, "glide")), current as f32, 0.32)), INNER, palette.pick());
+        ui.painter().rect_filled(row(widgets::tween(ui.ctx(), Id::unique((name, "glide")), current as f32, 0.32)), INNER, theme::pick(&palette));
         let chosen = widgets::choices(ui, Id::unique((name, "choices")), cards.len(), current, enabled, row, &palette);
         for (index, card) in cards.iter().enumerate() {
             let rect = self.place(row(index as f32), "card");
@@ -444,7 +446,7 @@ pub(super) fn prepare_context(ctx: &egui::Context) -> (Palette, Images) {
     if let Ok(choice) = std::env::var("MUSTELA_THEME") {
         ctx.set_theme(if choice == "light" { egui::Theme::Light } else { egui::Theme::Dark });
     }
-    let palette = Palette::new(ctx.theme() == egui::Theme::Dark, 0.0);
+    let palette = theme::palette(ctx.theme() == egui::Theme::Dark, 0.0);
     let images = Images::load(ctx);
     apply_style(ctx, &palette);
     (palette, images)

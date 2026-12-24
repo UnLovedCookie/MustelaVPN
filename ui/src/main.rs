@@ -222,7 +222,7 @@ mod dialog {
     impl Dialog {
         /// Draws the dialog and returns the height it needs.
         fn draw(&mut self, ui: &mut egui::Ui) -> f32 {
-            let palette = *self.palette.get_or_insert_with(|| Palette::new(ui.ctx().theme() == egui::Theme::Dark, 0.0));
+            let palette = *self.palette.get_or_insert_with(|| theme::palette(ui.ctx().theme() == egui::Theme::Dark, 0.0));
             let window = ui.max_rect();
             title_bar::background(ui, palette.ground);
             title_bar::move_window(ui, window, "window-drag");
