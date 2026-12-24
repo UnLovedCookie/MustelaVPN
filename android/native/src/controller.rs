@@ -636,12 +636,10 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             }
         }),
         "windscribe_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::control::read_service_data(crate::windscribe::REGIONS) }),
-        "windscribe_account" | "windscribe_signup" | "windscribe_forget" | "windscribe_login" | "windscribe_captcha" => {
+        "windscribe_account" | "windscribe_signup" | "windscribe_captcha" => {
             let message = match action {
                 "windscribe_account" => crate::windscribe::ACCOUNT.to_owned(),
                 "windscribe_signup" => crate::windscribe::SIGNUP.to_owned(),
-                "windscribe_forget" => crate::windscribe::FORGET.to_owned(),
-                "windscribe_login" => format!("{}{}", crate::windscribe::LOGIN, first.trim()),
                 _ => format!("{}{}", crate::windscribe::CAPTCHA, first.trim()),
             };
             crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::control::read_service_data(&message) })

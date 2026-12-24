@@ -265,7 +265,6 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "tor_setup_off" => crate::control::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
-        "providers" => return providers::table(),
         "check_updates" => return check_updates(runner),
         "download_update" => return match update::download(arg1, arg2) {
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
@@ -294,9 +293,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "windscribe_account" => crate::control::read_service_data(windscribe::ACCOUNT).map(|data| with_ok(&data)),
         "windscribe_regions" => crate::control::read_service_data(windscribe::REGIONS),
         "windscribe_signup" => crate::control::read_service_data(windscribe::SIGNUP).map(|data| with_ok(&data)),
-        "windscribe_login" => crate::control::read_service_data(&format!("{}{}", windscribe::LOGIN, arg1.trim())).map(|data| with_ok(&data)),
         "windscribe_captcha" => crate::control::read_service_data(&format!("{}{}", windscribe::CAPTCHA, arg1.trim())).map(|data| with_ok(&data)),
-        "windscribe_forget" => crate::control::read_service_data(windscribe::FORGET).map(|data| with_ok(&data)),
         // The service holds the Tor state, so it fetches the list.
         "proton_regions" => crate::control::read_service_data(proton::REGIONS),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())

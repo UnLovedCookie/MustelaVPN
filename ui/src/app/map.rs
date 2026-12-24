@@ -179,7 +179,7 @@ impl App {
         let enabled = view.protocol_enabled;
         let picked = ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
             ui.shrink_clip_rect(list);
-            ui.painter().rect_filled(row(glide), widgets::INNER, palette.pick());
+            ui.painter().rect_filled(row(glide), widgets::INNER, theme::pick(&palette));
             let picked = widgets::choices(ui, Id::unique("regions"), names.len(), current, enabled, row, &palette);
             for (index, (name, flag)) in names.iter().enumerate() {
                 let rect = row(index as f32);

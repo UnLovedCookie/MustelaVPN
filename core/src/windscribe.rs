@@ -68,9 +68,7 @@ const HASH_REJECTED: &str = "Windscribe did not accept this account hash.";
 const CAPTCHA_EXPIRED: &str = "The captcha expired. Try again.";
 const SIGNED_OUT: &str = "Windscribe signed this account out.";
 pub(crate) const SIGNUP: &str = "windscribe-signup";
-pub(crate) const LOGIN: &str = "windscribe-login ";
 pub(crate) const CAPTCHA: &str = "windscribe-captcha ";
-pub(crate) const FORGET: &str = "windscribe-forget";
 
 fn directory() -> PathBuf { crate::sys::path("/usr/local/mustela/state/windscribe") }
 
@@ -120,11 +118,11 @@ fn content_type(method: &http::Method, endpoint: &str) -> &'static str {
     }
 }
 
-/// One Windscribe API call. GET and DELETE carry the fields in the query,
+/// One Windscribe API call. GET carries the fields in the query,
 /// POST and PUT in the body. Returns the reply's `data`, or the API's error.
 fn call(method: http::Method, endpoint: &str, bearer: &str, fields: &[(&str, &str)], limit: usize) -> Result<Json, String> {
     let fields = form(fields);
-    let in_query = matches!(method, http::Method::GET | http::Method::DELETE);
+    let in_query = method == http::Method::GET;
     let path = if in_query { format!("/{endpoint}?{fields}") } else { format!("/{endpoint}") };
     let body = if in_query { String::new() } else { fields };
     let authorization = if bearer.is_empty() { String::new() } else { format!("Bearer {bearer}") };
@@ -189,7 +187,7 @@ fn api_error(reply: &Json) -> Option<String> {
 // ----- Account -----
 
 /// A hashed-account login: "0x" and 32 lowercase hex digits.
-pub(crate) fn valid_hash(hash: &str) -> bool {
+fn valid_hash(hash: &str) -> bool {
     hash.len() == 34 && hash.starts_with("0x") && hash[2..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
@@ -269,16 +267,6 @@ pub(crate) fn signup() -> Result<String, String> {
 
 /// The reply once an account is signed in; `rotated` when it is a new one.
 fn done(rotated: bool) -> String { object(&[("done", "true".into()), ("rotated", rotated.to_string())]) }
-
-/// `windscribe-login <hash>`: signs in with an existing account hash, or with
-/// the saved one when `hash` is empty.
-pub(crate) fn login(hash: &str) -> Result<String, String> {
-    let _lock = AUTH.lock().map_err(|_| ERR)?;
-    let hash = if hash.is_empty() { load_account().map(|account| account.hash).ok_or("Enter your Windscribe account hash.")? }
-        else { hash.to_ascii_lowercase() };
-    if !valid_hash(&hash) { return Err("A Windscribe account hash is 0x followed by 32 letters and digits (0-9, a-f).".into()); }
-    authenticate(&hash)
-}
 
 fn authenticate(hash: &str) -> Result<String, String> {
     let result = begin(false, hash, false);
@@ -367,25 +355,6 @@ fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<Strin
     }
     if let Ok(mut status) = STATUS.lock() { *status = parse_status(&data).map(|status| (status, Instant::now())); }
     Ok(done(signup))
-}
-
-/// `windscribe-forget`: signs out and removes the saved account and key.
-pub(crate) fn forget() -> Result<String, String> {
-    let _lock = AUTH.lock().map_err(|_| ERR)?;
-    *PENDING.lock().map_err(|_| ERR)? = None;
-    if let Some(account) = load_account().filter(|account| !account.session.is_empty()) {
-        // Best effort: the session ends on Windscribe's side too.
-        let _ = call(http::Method::DELETE, "Session", &account.session, &[], crate::control_http::LIMIT);
-    }
-    for file in ["account", "wireguard-key", "wireguard-config"] {
-        match fs::remove_file(directory().join(file)) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.to_string()),
-            _ => {}
-        }
-    }
-    if let Ok(mut status) = STATUS.lock() { *status = None; }
-    if let Ok(mut list) = LIST.lock() { *list = None; }
-    Ok(object(&[("done", "true".into())]))
 }
 
 /// The account's data use, as Windscribe's session reports it.

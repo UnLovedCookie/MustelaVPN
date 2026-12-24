@@ -59,7 +59,7 @@ mod tests {
 
         let complete = nft(&[], MISSING);
         apply(&complete, &rules).unwrap();
-        assert_eq!(*complete.ran.borrow(), [rules.clone()]);
+        assert_eq!(*complete.ran.borrow(), std::slice::from_ref(&rules));
 
         let lacking = nft(&["ct state", "reject"], MISSING);
         apply(&lacking, &rules).unwrap();
