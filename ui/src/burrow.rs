@@ -13,6 +13,8 @@ const FILE: &[u8] = include_bytes!("../assets/burrow.bin");
 const CELL: f32 = 6.0;
 const OVER: f32 = 48.0;
 const STEP: f32 = 8.0;
+/// The middle of the ferret's den, where the tunnels meet.
+pub const DEN: Vec2 = vec2(200.0, 142.0);
 /// How fast a pulse runs, in points per second, how long it is, and how often one comes while connecting.
 const SPEED: f32 = 800.0;
 const LENGTH: f32 = 700.0;
