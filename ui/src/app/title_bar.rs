@@ -3,7 +3,7 @@
 use super::*;
 
 /// The top right corner that brings out the buttons, a little larger than the close button.
-const CORNER: f32 = 44.0;
+pub const CORNER: f32 = 44.0;
 /// Windows cuts the corners of a see-through window badly, so there the window stays square.
 pub const ROUNDED: f32 = if cfg!(windows) { 0.0 } else { widgets::OUTER };
 
@@ -16,10 +16,10 @@ pub fn viewport(title: &str, size: [f32; 2]) -> egui::ViewportBuilder {
 /// Paints the window's background.
 pub fn background(ui: &Ui, color: Color32) { ui.painter().rect_filled(ui.max_rect(), ROUNDED, color); }
 
-/// Lets the window be moved by dragging it anywhere but on a control. Call it before drawing the controls.
+/// Lets the window be moved by dragging `area` anywhere but on a control. Call it before drawing the controls.
 /// True when a move began, after which the button's release never arrives.
-pub fn move_window(ui: &Ui, window: Rect) -> bool {
-    let empty = ui.interact(window, Id::unique("window-drag"), Sense::click());
+pub fn move_window(ui: &Ui, area: Rect, id: &str) -> bool {
+    let empty = ui.interact(area, Id::unique(id), Sense::click());
     let began = empty.hovered() && ui.input(|i| i.pointer.primary_pressed());
     if began { ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag); }
     began
