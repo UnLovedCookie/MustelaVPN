@@ -64,7 +64,7 @@ How the Android app maps the desktop design:
 | Desktop | Android |
 | --- | --- |
 | Privileged service | The app's `VpnService`; no root needed |
-| Firewall kill switch | While no tunnel is up, the app keeps a VPN interface that takes every route and forwards nothing. Tunnels hand over to it without a gap. For protection while the app is not running, turn on **Always-on VPN** and **Block connections without VPN** in Android's VPN settings |
+| Firewall kill switch | While no tunnel is up, the app keeps a VPN interface that takes every route and forwards nothing. While Android swaps it and a tunnel, there is no VPN route for about 10 ms and a few packets can leave outside the VPN. To close that gap, and for protection while the app is not running, turn on **Always-on VPN** and **Block connections without VPN** in Android's VPN settings |
 | Socket marks for tunnel and setup traffic | `VpnService.protect()` on the tunnel transports and setup sockets |
 | Local DNS forwarder | Android's resolver points at an address inside the tunnel, 198.18.53.53. Its queries are answered in the app, over UDP and TCP, from the same encrypted upstreams, and never leave unencrypted |
 | Riseup IPv6 guard | Riseup sessions get no IPv6 address or route, so Android blocks IPv6 for them |
