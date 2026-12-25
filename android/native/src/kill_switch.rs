@@ -16,12 +16,11 @@ static TOR: AtomicBool = AtomicBool::new(true);
 #[derive(Clone, Copy)]
 pub(crate) enum SetupRoute { Normal, Tor, Direct }
 
-pub(crate) fn set(guard: bool, tor: bool) {
-    GUARD.store(guard, Ordering::Release);
-    TOR.store(tor, Ordering::Release);
-}
+pub(crate) fn arm(guard: bool) { GUARD.store(guard, Ordering::Release); }
+pub(crate) fn set_tor(tor: bool) { TOR.store(tor, Ordering::Release); }
 /// Probe sockets are protected from the VPN, so the kill switch never stops them.
 pub(crate) fn probes_blocked() -> bool { false }
+pub(crate) fn with_probe_window<T>(work: impl FnOnce() -> T) -> Result<T, String> { Ok(work()) }
 pub(crate) fn armed() -> bool { GUARD.load(Ordering::Acquire) }
 /// The kill switch holds traffic and no tunnel is up.
 pub(crate) fn offline_armed() -> bool { armed() && !crate::controller::tunnel_up() }
@@ -42,12 +41,13 @@ mod tests {
     use super::*;
     #[test]
     fn setup_never_uses_the_unprotected_system_route() {
-        set(false, false);
+        arm(false);
+        set_tor(false);
         assert!(matches!(with_control_https("api.black.riseup.net", Ok).unwrap(), SetupRoute::Direct));
-        set(false, true);
+        set_tor(true);
         assert!(matches!(with_control_https("api.black.riseup.net", Ok).unwrap(), SetupRoute::Tor));
         assert!(matches!(with_control_https("github.com", Ok).unwrap(), SetupRoute::Tor));
-        set(true, true);
+        arm(true);
         assert!(matches!(with_control_https("api.cloudflareclient.com", Ok).unwrap(), SetupRoute::Tor));
     }
 }

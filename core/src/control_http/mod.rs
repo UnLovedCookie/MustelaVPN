@@ -283,12 +283,11 @@ pub(crate) fn refuses_tor(host: &str) -> bool { host == crate::windscribe::HOST 
 
 thread_local! {
     /// The in-process tunnel a pinned host is reached through, when the entry layer is one
-    /// (the Android app's), instead of the system's routes.
+    /// (see `setup_tunnel`), instead of the system's routes.
     static TUNNEL: std::cell::RefCell<Option<std::sync::Arc<crate::tunnel_stream::Dialer>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Reaches pinned hosts through `tunnel` from now on (None: through the system's routes).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn set_tunnel(tunnel: Option<std::sync::Arc<crate::tunnel_stream::Dialer>>) { TUNNEL.with(|slot| *slot.borrow_mut() = tunnel); }
 
 async fn connect_tunnel(tunnel: &crate::tunnel_stream::Dialer, host: &str, addresses: &[std::net::Ipv4Addr]) -> Result<tokio::io::DuplexStream, String> {

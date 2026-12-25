@@ -285,6 +285,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         // The hashed account and its session live in the service's state.
         "windscribe_account" => crate::control::read_service_data(windscribe::ACCOUNT).map(|data| with_ok(&data)),
         "windscribe_regions" => crate::control::read_service_data(windscribe::REGIONS),
+        "windscribe_waiting" => crate::control::read_service_data(windscribe::WAITING).map(|data| with_ok(&data)),
         "windscribe_signup" => crate::control::read_service_data(windscribe::SIGNUP).map(|data| with_ok(&data)),
         "windscribe_captcha" => crate::control::read_service_data(&format!("{}{}", windscribe::CAPTCHA, arg1.trim())).map(|data| with_ok(&data)),
         // The service holds the Tor state, so it fetches the list.

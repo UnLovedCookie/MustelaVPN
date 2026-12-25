@@ -23,7 +23,7 @@ pub(super) fn ready(settings: &Settings) -> Option<String> {
 impl App {
 
     pub(super) fn auto_update_tick(&mut self) {
-        if !self.auto_update || !self.updates_enabled || self.install_ready_update(false) { return; }
+        if !self.settings.on(AUTO_UPDATE) || !self.updates_enabled || self.install_ready_update(false) { return; }
         if self.update_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(6 * 60 * 60)) { self.check_updates(false); }
     }
 
@@ -82,7 +82,7 @@ impl App {
     /// Installs an update that waited, if Auto update is on and nothing is in the way.
     /// `connect` connects after the restart.
     pub(super) fn install_ready_update(&mut self, connect: bool) -> bool {
-        if !self.auto_update || !self.updates_enabled || !self.can_update(false) || !mustela_core::online() { return false; }
+        if !self.settings.on(AUTO_UPDATE) || !self.updates_enabled || !self.can_update(false) || !mustela_core::online() { return false; }
         let Some(release) = self.update_ready.clone().filter(|tag| self.settings.string(TRIED) != Some(tag)) else { return false };
         self.install_update(release, false, connect);
         true

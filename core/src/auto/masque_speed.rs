@@ -30,18 +30,19 @@ pub(crate) fn service() -> Result<String, String> {
     })
 }
 
+/// Keeps an in-process tunnel's socket off any VPN's routes with the service's mark. There is no
+/// uplink to bind it to.
+pub(crate) fn exempt(socket: socket2::SockRef<'_>, _: open::Transport) -> Result<(), String> {
+    #[cfg(unix)]
+    crate::sys::mark_socket(socket, crate::gota::MARK.parse().expect("numeric mark")).map_err(|error| error.to_string())?;
+    #[cfg(not(unix))]
+    let _ = socket;
+    Ok(())
+}
+
 async fn run(identity: &Identity) -> Option<(Duration, Option<f64>)> {
     let servers = tokio::task::spawn_blocking(tunnel_speed::servers);
     let started = Instant::now();
-    // No uplink to bind to: nothing is connected while Automatic compares. The
-    // service's mark keeps the sockets off any VPN's routes.
-    let exempt = |socket: socket2::SockRef<'_>, _: open::Transport| -> Result<(), String> {
-        #[cfg(unix)]
-        crate::sys::mark_socket(socket, crate::gota::MARK.parse().expect("numeric mark")).map_err(|error| error.to_string())?;
-        #[cfg(not(unix))]
-        let _ = socket;
-        Ok(())
-    };
     let tunnel = Arc::new(tokio::time::timeout(OPEN, open::open(identity, true, &exempt)).await.ok()?.ok()?);
     let open = started.elapsed();
     let (link, deliver, mut collect) = tunnel_speed::wire();

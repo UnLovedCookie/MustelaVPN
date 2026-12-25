@@ -52,7 +52,7 @@ impl App {
         self.burrow.draw(ui, &cut, [burrows(0.2), burrows(0.1)], glow, &palette);
         if map < 1.0 { self.draw_pages(ui, window.translate(-pushed), position, &view); }
         if map > 0.0 { self.map_screen(ui, window.translate(vec2(window.width() + map::LEAD, 0.0) - pushed), &cut, &camera, &view); }
-        let minimize = !(self.close_to_tray && self.tray.is_some());
+        let minimize = !(self.settings.on(CLOSE_TO_TRAY) && self.tray.is_some());
         let tab = self.dragged_to().map_or(self.tab, |to| to.round() as usize);
         // A notice slides in at the top as the window's buttons slide out above it.
         let notice = widgets::tween(ui.ctx(), Id::unique("notice-shown"), if self.notice.is_some() { 1.0 } else { 0.0 }, 0.28);
@@ -304,7 +304,7 @@ impl App {
             _ => "",
         };
         let has = [!card.region_note.is_empty(), !card.protocols.is_empty(), !benefit.is_empty(), card.policy.is_some()];
-        let mut row = self.options_card(ui, page, providers::VPN.len(), has.iter().filter(|has| **has).count());
+        let mut row = self.options_card(ui, page, providers::VPN.len(), has.iter().filter(|has| **has).count() + card.switches.len());
         if has[0] {
             let rect = self.place(row, "option");
             row = row.translate(vec2(0.0, OPTION));
@@ -328,6 +328,9 @@ impl App {
             if let Some(index) = self.menu_option(ui, &mut row, "Route through", &labels, current, view.protocol_enabled, &tip, &unavailable) {
                 self.set_route(index);
             }
+        }
+        for switch in card.switches {
+            if self.switch(ui, &mut row, switch, true) { self.flip(switch.id); }
         }
         if let Some(url) = card.policy { self.policy_option(ui, row, url); }
     }
@@ -370,61 +373,52 @@ impl App {
         Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, ROW))
     }
 
-    /// A setting that is on or off, with `note` under its name. Moves `row` down. True when clicked.
-    fn switch(&mut self, ui: &Ui, row: &mut Rect, name: &'static str, note: &str, on: bool, enabled: bool, tip: &str) -> bool {
-        let palette = self.palette;
+    /// Whether a switch is on. The service keeps the kill switch and Tor, settings.ini the rest.
+    pub(crate) fn on(&self, id: &str) -> bool {
+        match id { KILL_SWITCH => self.offline_lock, TOR_SETUP => self.tor_setup, _ => self.settings.on(id) }
+    }
+
+    /// Turns a switch on or off, and does what that takes beyond saving it.
+    fn flip(&mut self, id: &str) {
+        let on = !self.on(id);
+        match id {
+            KILL_SWITCH => return self.run(if on { "lock_on" } else { "lock_off" }, "", ""),
+            TOR_SETUP => return self.run(if on { "tor_setup_on" } else { "tor_setup_off" }, "", ""),
+            START_AT_LOGIN if !self.smoke && !platform::set_start_at_login(on) => return self.error("Could not update the Mustela VPN login item."),
+            AUTO_CONNECT if !on => self.cancel_auto_connect(),
+            AUTO_UPDATE if on => { self.update_checked = None; self.update_tick_at = Some(Instant::now()); }
+            _ => {}
+        }
+        self.settings.set_flag(id, on);
+    }
+
+    /// A setting's row, with its summary under its name. Moves `row` down. True when clicked.
+    fn switch(&mut self, ui: &Ui, row: &mut Rect, switch: &'static Switch, enabled: bool) -> bool {
+        let (palette, on) = (self.palette, self.on(switch.id));
         let rect = self.place(*row, "switch");
-        *row = row.translate(vec2(0.0, ROW));
-        let id = Id::unique(("switch", name));
-        let response = widgets::row(ui, rect, id, enabled, &palette).on_hover_text(tip);
+        *row = row.translate(vec2(0.0, row.height()));
+        let id = Id::unique(("switch", switch.id));
+        let response = widgets::row(ui, rect, id, enabled, &palette).on_hover_text(switch.note);
         let text = rect.left_center() + vec2(12.0, 0.0);
-        let up = if note.is_empty() { 0.0 } else { 9.0 };
-        widgets::label(ui, text - vec2(0.0, up), Align2::LEFT_CENTER, name, theme::semibold(15.0), palette.text, 1.0);
-        if !note.is_empty() { widgets::label(ui, text + vec2(0.0, up), Align2::LEFT_CENTER, note, theme::regular(12.0), palette.muted, 1.0); }
-        let switch = Rect::from_center_size(rect.right_center() - vec2(12.0 + 21.0, 0.0), vec2(42.0, 24.0));
-        widgets::paint_switch(ui.painter(), switch, widgets::tween(ui.ctx(), id.with("slide"), if on { 1.0 } else { 0.0 }, 0.2), enabled, &palette);
+        let up = if switch.summary.is_empty() { 0.0 } else { 9.0 };
+        // Among a provider's options it looks like one of them.
+        let (font, color) = if row.height() > OPTION { (theme::semibold(15.0), palette.text) } else { (theme::regular(theme::REGULAR), palette.muted) };
+        widgets::label(ui, text - vec2(0.0, up), Align2::LEFT_CENTER, switch.title, font, color, 1.0);
+        if !switch.summary.is_empty() { widgets::label(ui, text + vec2(0.0, up), Align2::LEFT_CENTER, switch.summary, theme::regular(12.0), palette.muted, 1.0); }
+        let track = Rect::from_center_size(rect.right_center() - vec2(12.0 + 21.0, 0.0), vec2(42.0, 24.0));
+        widgets::paint_switch(ui.painter(), track, widgets::tween(ui.ctx(), id.with("slide"), if on { 1.0 } else { 0.0 }, 0.2), enabled, &palette);
         response.clicked()
     }
 
     fn settings_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let palette = self.palette;
         let mut down = 0.0;
-        let mut row = self.settings_card(ui, page, &mut down, 2);
-        if self.switch(ui, &mut row, "Kill switch", "Blocks internet whenever the VPN is off", self.offline_lock, view.offline_lock_enabled,
-            "Block internet access even after disconnecting and at startup.") {
-            self.run(if self.offline_lock { "lock_off" } else { "lock_on" }, "", "");
-        }
-        if self.switch(ui, &mut row, "Use Tor in app", "Hides setup, lookups and updates", self.tor_setup, view.tor_enabled,
-            "Send everything Mustela VPN fetches itself through Tor: provider setup, server and region lists, and updates. Your VPN traffic does not use Tor.") {
-            self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
-        }
-        let mut row = self.settings_card(ui, page, &mut down, 4);
-        if self.switch(ui, &mut row, "Auto connect", "", self.auto_connect, true,
-            "Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection.") {
-            self.auto_connect = !self.auto_connect;
-            if !self.auto_connect { self.cancel_auto_connect(); }
-            self.settings.set_flag("autoConnect", self.auto_connect);
-        }
-        if self.switch(ui, &mut row, "Start at login", "", self.start_at_login, true,
-            "Start Mustela VPN when you log in. With Auto connect it also connects.") {
-            let enabled = !self.start_at_login;
-            if !self.smoke && !platform::set_start_at_login(enabled) {
-                self.error("Could not update the Mustela VPN login item.");
-            } else {
-                self.start_at_login = enabled;
-                self.settings.set_flag("startAtLogin", enabled);
+        for card in switches::CARDS {
+            let mut row = self.settings_card(ui, page, &mut down, card.len());
+            for switch in card {
+                let enabled = match switch.id { KILL_SWITCH => view.offline_lock_enabled, TOR_SETUP => view.tor_enabled, _ => true };
+                if self.switch(ui, &mut row, switch, enabled) { self.flip(switch.id); }
             }
-        }
-        if self.switch(ui, &mut row, "Auto update", "", self.auto_update, true,
-            "Download and install new versions by itself, then restart into them. While the VPN is connected, an update waits until it is off.") {
-            self.auto_update = !self.auto_update;
-            self.settings.set_flag("autoUpdate", self.auto_update);
-            if self.auto_update { self.update_checked = None; self.update_tick_at = Some(Instant::now()); }
-        }
-        if self.switch(ui, &mut row, "Close to tray", "", self.close_to_tray, true,
-            "Keep Mustela VPN in the system tray when the window is closed.") {
-            self.close_to_tray = !self.close_to_tray;
-            self.settings.set_flag("closeToTray", self.close_to_tray);
         }
         let row = self.settings_card(ui, page, &mut down, 2);
         if widgets::row(ui, row, Id::unique("log"), true, &palette).clicked() { self.open_logs(); }

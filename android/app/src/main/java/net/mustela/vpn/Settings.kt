@@ -3,6 +3,7 @@ package net.mustela.vpn
 import android.content.Context
 import android.content.SharedPreferences
 import org.json.JSONObject
+import kotlin.properties.ReadOnlyProperty
 import kotlin.properties.ReadWriteProperty
 import kotlin.reflect.KProperty
 
@@ -34,19 +35,25 @@ class Settings(context: Context) {
         get() = get("dnsConfiguration.$dnsProvider", dnsProvider)
         set(value) = put("dnsConfiguration.$dnsProvider", value)
 
-    var killSwitch by flag(false)
+    val killSwitch by switch()
     /** Requests the app makes itself (provider setup, server lists, updates) go through Tor. */
-    var torSetup by flag(true)
+    val torSetup by switch()
     /** Connect whenever the app starts and whenever an internet connection comes up. */
-    var autoConnect by flag(false)
+    val autoConnect by switch()
     /** Start Mustela VPN when the phone starts (it then applies the kill switch, and connects with [autoConnect]). */
-    var startAtLogin by flag(false)
+    val startAtLogin by switch()
     /** Install new releases while the phone is not in use (see [Updater]). */
-    var autoUpdate by flag(true)
+    val autoUpdate by switch()
     /** The release that Android refused to install, which the automatic update leaves alone. */
     var failedUpdate by text("")
     /** The user wants the VPN on; an always-on start or a reboot restores it. */
-    var wanted by flag(false)
+    var wanted: Boolean
+        get() = prefs.getBoolean("wanted", false)
+        set(value) = turn("wanted", value)
+
+    /** Whether one of the [switches] is on. */
+    fun on(id: String): Boolean = prefs.getBoolean(id, defaults.getBoolean(id))
+    fun turn(id: String, on: Boolean) = prefs.edit().putBoolean(id, on).apply()
 
     /** The DNS mode the library takes: "default", or "<configuration>-<protocol>"
      *  with a protocol this resolver offers. */
@@ -56,6 +63,9 @@ class Settings(context: Context) {
     /** The options string the library takes (see controller.rs). */
     fun options(): String = "${region()}/${protocol()}/$dnsMode" + if (killSwitch) "/guard" else ""
 
+    /** Tells the library which [switches] are on. */
+    fun sendToLibrary() { Native.request("settings", defaults.keys().asSequence().filter(::on).joinToString(" "), "") }
+
     private fun get(key: String, default: String = "auto"): String = prefs.getString(key, null) ?: default
     private fun put(key: String, value: String) = prefs.edit().putString(key, value).apply()
 
@@ -64,10 +74,18 @@ class Settings(context: Context) {
         override fun getValue(thisRef: Settings, property: KProperty<*>) = get(property.name, default)
         override fun setValue(thisRef: Settings, property: KProperty<*>, value: String) = put(property.name, value)
     }
-    private fun flag(default: Boolean) = object : ReadWriteProperty<Settings, Boolean> {
-        override fun getValue(thisRef: Settings, property: KProperty<*>) = prefs.getBoolean(property.name, default)
-        override fun setValue(thisRef: Settings, property: KProperty<*>, value: Boolean) =
-            prefs.edit().putBoolean(property.name, value).apply()
+    /** One of the [switches], whose id is the property's name. */
+    private fun switch() = ReadOnlyProperty<Settings, Boolean> { _, property -> on(property.name) }
+
+    companion object {
+        private val table by lazy { JSONObject(Native.request("switches", "", "")) }
+        /** Every on/off setting (core/src/switches.rs) and whether it starts out on. */
+        private val defaults by lazy { table.getJSONObject("defaults") }
+        /** The Settings page's switches, one list per card. A provider's own are on its card. */
+        val switches: List<List<JSONObject>> by lazy {
+            val cards = table.getJSONArray("cards")
+            (0 until cards.length()).map { cards.getJSONArray(it).objects() }
+        }
     }
 
     /** Up to 1.13.0 each provider's protocol was saved in its own way: once, bring those choices over. */

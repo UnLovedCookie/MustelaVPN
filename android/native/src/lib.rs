@@ -27,6 +27,7 @@ pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/design.rs"] mod design;
 #[path = "../../../core/src/map.rs"] mod map;
 #[allow(dead_code)] #[path = "../../../core/src/providers.rs"] mod providers;
+#[allow(dead_code)] #[path = "../../../core/src/switches.rs"] mod switches;
 #[path = "../../../core/src/md5.rs"] mod md5;
 #[path = "../../../core/src/release.rs"] mod release;
 #[path = "../../../core/src/riseup_servers/mod.rs"] mod riseup_servers;
@@ -38,6 +39,7 @@ pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/wireguard_watch.rs"] mod wireguard_watch;
 
 #[path = "../../../core/src/setup_hops.rs"] mod setup_hops;
+#[path = "../../../core/src/setup_tunnel.rs"] mod setup_tunnel;
 #[path = "../../../core/src/tunnel_stream.rs"] mod tunnel_stream;
 
 // Android's own layers.
