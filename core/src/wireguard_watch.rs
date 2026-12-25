@@ -22,6 +22,12 @@ use tokio::time::Instant;
 /// How long a packet may go unanswered. WireGuard answers data within 10 s, and
 /// after 15 s asks for a new handshake itself, which gets the rest of the time.
 const SILENCE: Duration = Duration::from_secs(25);
+/// After this long without a packet from the server, a router on the way or the server may have
+/// forgotten the connection, so the next packet gets `WAKE` to be answered: waiting for WireGuard's
+/// own 15 s left the phone without traffic each time. Keepalives would cost battery instead.
+const QUIET: Duration = Duration::from_secs(30);
+/// Long enough for a phone's radio to wake up and a slow server to answer.
+const WAKE: Duration = Duration::from_secs(3);
 /// The longest wait between rounds of handshakes.
 const MAX_DELAY: Duration = Duration::from_secs(30);
 /// A WireGuard packet without data, which nobody answers.
@@ -30,34 +36,48 @@ const KEEPALIVE: usize = 32;
 /// Whether the server answers, seen from the packets on the wire.
 pub(crate) struct Link {
     opened: Instant,
-    /// When the oldest unanswered packet left, in ms after `opened` plus one. 0 when none waits.
-    waiting: AtomicU64,
+    /// When the oldest unanswered packet is overdue, in ms after `opened`. 0 when none waits.
+    due: AtomicU64,
+    /// When the server was last heard, in ms after `opened`.
+    heard: AtomicU64,
     sent: Notify,
-    silence: Duration,
+    limits: Limits,
 }
 
+/// See `SILENCE`, `QUIET` and `WAKE`.
+#[derive(Clone, Copy)]
+struct Limits { silence: Duration, quiet: Duration, wake: Duration }
+
 impl Link {
-    pub(crate) fn new() -> Arc<Self> { Self::with(SILENCE) }
-    fn with(silence: Duration) -> Arc<Self> {
-        Arc::new(Self { opened: Instant::now(), waiting: AtomicU64::new(0), sent: Notify::new(), silence })
+    pub(crate) fn new() -> Arc<Self> { Self::with(Limits { silence: SILENCE, quiet: QUIET, wake: WAKE }) }
+    fn with(limits: Limits) -> Arc<Self> {
+        Arc::new(Self { opened: Instant::now(), due: AtomicU64::new(0), heard: AtomicU64::new(0), sent: Notify::new(), limits })
     }
+
+    fn now(&self) -> u64 { self.opened.elapsed().as_millis() as u64 }
 
     fn sending(&self, mut sizes: impl Iterator<Item = usize>) {
         // Mostly one relaxed load: a packet is usually waiting already while data flows.
-        if self.waiting.load(Relaxed) != 0 || !sizes.any(|size| size > KEEPALIVE) { return; }
-        self.waiting.store(self.opened.elapsed().as_millis() as u64 + 1, Relaxed);
+        if self.due.load(Relaxed) != 0 || !sizes.any(|size| size > KEEPALIVE) { return; }
+        let now = self.now();
+        let quiet = u128::from(now.saturating_sub(self.heard.load(Relaxed))) >= self.limits.quiet.as_millis();
+        let limit = if quiet { self.limits.wake } else { self.limits.silence };
+        self.due.store(now + limit.as_millis() as u64, Relaxed);
         self.sent.notify_one();
     }
 
-    fn answered(&self) { if self.waiting.load(Relaxed) != 0 { self.waiting.store(0, Relaxed); } }
+    fn answered(&self) {
+        self.heard.store(self.now(), Relaxed);
+        if self.due.load(Relaxed) != 0 { self.due.store(0, Relaxed); }
+    }
 
     /// Resolves once a packet has gone unanswered for too long. Sleeps while none waits.
     async fn silent(&self) {
         loop {
-            match self.waiting.load(Relaxed) {
+            match self.due.load(Relaxed) {
                 0 => self.sent.notified().await,
-                since => {
-                    let due = self.opened + Duration::from_millis(since - 1) + self.silence;
+                due => {
+                    let due = self.opened + Duration::from_millis(due);
                     if Instant::now() >= due { return; }
                     tokio::time::sleep_until(due).await;
                 }
@@ -238,6 +258,7 @@ mod tests {
     use tokio::net::UdpSocket;
 
     const PATIENCE: Duration = Duration::from_millis(300);
+    const LIMITS: Limits = Limits { silence: PATIENCE, quiet: Duration::from_secs(60), wake: Duration::from_secs(60) };
 
     fn key(byte: u8) -> (StaticSecret, PublicKey) {
         let private = StaticSecret::from([byte; 32]);
@@ -300,7 +321,7 @@ mod tests {
         let open = [Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true))];
         let endpoints = vec![port(address, open[0].clone()).await, port(address, open[1].clone()).await];
 
-        let link = Link::with(PATIENCE);
+        let link = Link::with(LIMITS);
         let (client_wire, deliver, collect) = wire();
         let peer = peer(server_key).with_endpoint(endpoints[0]);
         let device = gotatun::device::build().with_udp(Watched(udp(), link.clone())).with_ip_pair(deliver, collect)
@@ -338,7 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn only_unanswered_data_counts_as_silence() {
-        let link = Link::with(PATIENCE);
+        let link = Link::with(LIMITS);
         let silent = |limit| { let link = link.clone(); async move { tokio::time::timeout(limit, link.silent()).await.is_ok() } };
         link.sending([KEEPALIVE].into_iter());
         assert!(!silent(PATIENCE * 2).await, "an idle tunnel's keepalives need no answer");
@@ -348,5 +369,18 @@ mod tests {
         assert!(!silent(PATIENCE * 2).await);
         link.sending([80].into_iter());
         assert!(silent(PATIENCE * 2).await);
+    }
+
+    #[tokio::test]
+    async fn the_first_packet_after_a_quiet_spell_has_less_time() {
+        let link = Link::with(Limits { silence: Duration::from_secs(60), quiet: PATIENCE, wake: PATIENCE / 3 });
+        let silent = || { let link = link.clone(); async move { tokio::time::timeout(PATIENCE, link.silent()).await.is_ok() } };
+        link.answered();
+        link.sending([80].into_iter());
+        assert!(!silent().await, "a busy tunnel keeps the full time");
+        link.answered();
+        tokio::time::sleep(PATIENCE).await;
+        link.sending([80].into_iter());
+        assert!(silent().await);
     }
 }
