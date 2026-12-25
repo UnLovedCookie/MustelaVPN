@@ -1,6 +1,6 @@
 //! What both apps show about each provider and how a connection reads: the
 //! provider and DNS cards (name, summary, note, privacy policy), their protocol
-//! choices, and the route summary line ("Warp Masque - Quad9 DoH3"). The
+//! choices, and the Home line ("Warp Masque · Quad9 DoH3"). The
 //! desktop's egui screens and the Android app's Kotlin screens read this one
 //! table (`table` is what the `providers` request returns), so a wording or
 //! link change happens once.
@@ -23,6 +23,8 @@ pub const DNS_PROTOCOLS: Choices = &[
 pub struct Card {
     pub id: &'static str,
     pub title: &'static str,
+    /// The name on the Home line, where `title` is long. Empty: the title.
+    pub short: &'static str,
     /// One line under the title.
     pub summary: &'static str,
     pub note: &'static str,
@@ -37,7 +39,7 @@ pub struct Card {
 }
 
 /// The parts of a card that most do not have.
-const PLAIN: Card = Card { id: "", title: "", summary: "", note: "", policy: None, protocols: &[], protocol_note: "", region_note: "", switches: &[] };
+const PLAIN: Card = Card { id: "", title: "", short: "", summary: "", note: "", policy: None, protocols: &[], protocol_note: "", region_note: "", switches: &[] };
 
 pub const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
     the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
@@ -52,15 +54,15 @@ pub const VPN: [Card; 6] = [
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth / MASQUE"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")],
         protocol_note: "Automatic times every provider's protocols on this network and connects with the fastest, then moves to the next fastest if it fails. Stealth / MASQUE (Proton Stealth or Warp MASQUE) gets through networks that block VPNs. Choosing a protocol compares only the providers that offer it.",
         region_note: "Countries any provider serves. Automatic compares every provider's fastest server anywhere, except VPN Gate's. A country leaves out Cloudflare WARP, which has no regions. One that only VPN Gate serves uses its volunteer servers, through Warp MASQUE.", ..PLAIN },
-    Card { id: "riseup", title: "Riseup VPN", summary: "Open source, no logs", note: "",
+    Card { id: "riseup", title: "Riseup VPN", short: "Riseup", summary: "Open source, no logs", note: "",
         policy: Some("https://riseup.net/en/about-us/policy/privacy-policy"),
         protocols: OPENVPN, protocol_note: "Automatic uses UDP and retries over TCP when this network blocks UDP.",
         region_note: "Regions advertised by Riseup for the selected protocol.", ..PLAIN },
-    Card { id: "warp", title: "Cloudflare WARP", summary: "Closed source, minimal logs", note: "",
+    Card { id: "warp", title: "Cloudflare WARP", short: "Warp", summary: "Closed source, minimal logs", note: "",
         policy: Some("https://developers.cloudflare.com/warp-client/privacy/"),
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("masque", "MASQUE")],
         protocol_note: "Automatic uses WireGuard and retries over MASQUE when this network blocks WireGuard. MASQUE carries WARP over HTTP/3, or HTTP/2 when UDP is blocked.", ..PLAIN },
-    Card { id: "proton", title: "Proton VPN", summary: "Open source, no logs", note: "Mustela signs in to Proton as a guest. No account is needed.",
+    Card { id: "proton", title: "Proton VPN", short: "Proton", summary: "Open source, no logs", note: "Mustela signs in to Proton as a guest. No account is needed.",
         policy: Some("https://protonvpn.com/privacy-policy"),
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth")],
         protocol_note: "Automatic uses WireGuard and retries over Stealth (WireGuard over TLS, which looks like HTTPS) when this network blocks WireGuard.",
@@ -81,11 +83,11 @@ pub const DNS: [Card; 6] = [
         note: "Choose the fastest compatible encrypted DNS configuration when connecting.", policy: None, ..PLAIN },
     Card { id: "quad9", title: "Quad9", summary: "No logs",
         note: "Use Quad9’s encrypted resolver on the Mustela VPN connection.", policy: Some("https://quad9.net/privacy/policy/"), ..PLAIN },
-    Card { id: "adguard", title: "AdGuard DNS", summary: "Minimal logs",
+    Card { id: "adguard", title: "AdGuard DNS", short: "AdGuard", summary: "Minimal logs",
         note: "Use AdGuard’s encrypted resolver on the Mustela VPN connection.", policy: Some("https://adguard-dns.io/en/privacy.html"), ..PLAIN },
     Card { id: "controld", title: "Control D", summary: "No logs",
         note: "Use one of Control D’s free encrypted DNS configurations.", policy: Some("https://docs.controld.com/docs/free-dns"), ..PLAIN },
-    Card { id: "cloudflare", title: "Cloudflare 1.1.1.1", summary: "Minimal logs",
+    Card { id: "cloudflare", title: "Cloudflare 1.1.1.1", short: "1.1.1.1", summary: "Minimal logs",
         note: "Use the standard or Families configuration of Cloudflare’s encrypted resolver.",
         policy: Some("https://developers.cloudflare.com/1.1.1.1/privacy/public-dns-resolver/"), ..PLAIN },
     Card { id: "default", title: "VPN Default", summary: "Uses the VPN’s own DNS", note: "Use DNS from the VPN profile.", policy: None, ..PLAIN },
@@ -115,12 +117,6 @@ pub fn provider_title(id: &str) -> &'static str { card(id).title }
 
 pub fn dns_title(id: &str) -> &'static str { DNS.iter().find(|card| card.id == id).map_or("Encrypted DNS", |card| card.title) }
 
-/// The provider of a resolver such as "quad9_ecs". Empty while Automatic has not picked one.
-pub fn resolver_title(id: &str) -> &'static str {
-    let provider = id.split_once('_').map_or(id, |(provider, _)| provider);
-    if provider == AUTO { "" } else { dns_title(provider) }
-}
-
 /// The table as JSON: `{"ok":true,"vpn":[...],"dns":[...],"dns_protocols":[{id,label}]}`,
 /// each card with the fields of `Card`.
 pub fn table() -> String {
@@ -136,57 +132,66 @@ pub fn table() -> String {
     crate::object(&[("ok", "true".into()), ("vpn", rows(&VPN)), ("dns", rows(&DNS)), ("dns_protocols", menu(DNS_PROTOCOLS))])
 }
 
-/// "Warp Masque - Quad9 DoH3": provider and transport, then resolver and DNS protocol.
-/// A layered connection starts with its entry layer: "Warp → Riseup UDP - VPN Default".
-pub fn route_summary(provider: &str, options: &str) -> String { route_summary_with_dns(provider, options, None) }
+/// What a connect with these options would use, such as "Riseup UDP · Automatic".
+pub fn route_summary(provider: &str, options: &str) -> String {
+    let (entry, options) = options.split_once('>').unwrap_or(("", options));
+    let mut fields = options.split('/').skip(1);
+    let (protocol, mode) = (fields.next().unwrap_or(""), fields.next().unwrap_or(""));
+    let vpn = vpn_summary(entry, provider, first_transport(provider, protocol));
+    let (resolver, dns_protocol) = mode.split_once('-').unwrap_or((mode, ""));
+    let dns = dns_summary(resolver, dns_protocol);
+    if vpn == dns { vpn } else { format!("{vpn} · {dns}") }
+}
 
-/// The same, naming the resolver and protocol the DNS service reports
-/// (`active_dns` is the configuration id, such as "quad9_unfiltered", and the protocol).
-pub fn route_summary_with_dns(provider: &str, options: &str, active_dns: Option<(&str, &str)>) -> String {
-    let name = |key: &str| -> String {
-        match key {
-            "riseup" => "Riseup", "warp" => "Warp", "proton" => "Proton", "windscribe" => "Windscribe", "vpngate" => "VPN Gate", "udp" => "UDP", "tcp" => "TCP",
-            "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth",
-            "auto" => "",
-            _ => DNS_PROTOCOLS.iter().find(|(id, _)| *id == key).map_or("", |(_, label)| label),
-        }.to_owned()
-    };
-    let (entry, options) = options.split_once('>').map_or(("", options), |(entry, rest)| (entry, rest));
-    let field = |index: usize| options.split('/').nth(index).unwrap_or("");
-    let (configuration, protocol) = active_dns.unwrap_or_else(|| {
-        let mode = field(2);
-        mode.split_once('-').unwrap_or((mode, ""))
+/// The Home line while connected: "Warp Masque · Quad9 DoH3". A layered connection starts with
+/// its entry layer: "Warp Masque → Riseup UDP · VPN Default". `resolver` is a configuration id
+/// such as "quad9_unfiltered", "default", "system", or "auto" while the resolver is not known yet.
+pub fn connected_summary(entry: &str, provider: &str, protocol: &str, (resolver, dns_protocol): (&str, &str)) -> String {
+    let vpn = vpn_summary(entry, provider, protocol);
+    if resolver.split('_').next() == Some(AUTO) { vpn } else { format!("{vpn} · {}", dns_summary(resolver, dns_protocol)) }
+}
+
+fn vpn_summary(entry: &str, provider: &str, protocol: &str) -> String {
+    let vpn = with_protocol(short_title(&VPN, provider), match protocol {
+        "udp" => "UDP", "tcp" => "TCP", "masque" => "Masque", "wireguard" => "WireGuard", "stealth" => "Stealth", _ => "",
     });
-    let resolver = if configuration.is_empty() || configuration == "default" {
-        "VPN Default".to_owned()
-    } else if configuration == "system" {
-        "System DNS".to_owned()
-    } else {
-        let id = configuration.split_once('_').map_or(configuration, |(provider, _)| provider);
-        let title = if id == "adguard" { "AdGuard" } else { dns_title(id) };
-        let protocol = name(protocol);
-        if provider == AUTO && entry.is_empty() && field(1) == "auto" && id == DEFAULT_DNS_PROVIDER && protocol.is_empty() {
-            return "Automatic".to_owned();
-        }
-        if protocol.is_empty() { title.to_owned() } else { format!("{title} {protocol}") }
-    };
-    let provider_name = if provider == AUTO { "Automatic".to_owned() } else { let n = name(provider); if n.is_empty() { provider.to_owned() } else { n } };
-    let entry_name = match entry { "masque" => "Warp Masque".to_owned(), "stealth" => "Proton Stealth".to_owned(), other => name(other) };
-    let provider_name = if entry.is_empty() { provider_name } else { format!("{entry_name} → {provider_name}") };
-    let transport = name(first_transport(provider, field(1)));
-    if transport.is_empty() { format!("{provider_name} - {resolver}") } else { format!("{provider_name} {transport} - {resolver}") }
+    match entry { "masque" => format!("Warp Masque → {vpn}"), "stealth" => format!("Proton Stealth → {vpn}"), _ => vpn }
+}
+
+fn dns_summary(resolver: &str, protocol: &str) -> String {
+    let title = match resolver { "" => "VPN Default", "system" => "System DNS", id => short_title(&DNS, id.split('_').next().unwrap_or(id)) };
+    let protocol = DNS_PROTOCOLS.iter().find(|(id, _)| *id == protocol && *id != AUTO).map_or("", |(_, label)| label);
+    with_protocol(title, protocol)
+}
+
+fn with_protocol(title: &str, protocol: &str) -> String { if protocol.is_empty() { title.into() } else { format!("{title} {protocol}") } }
+
+/// A card's name on the Home line.
+fn short_title<'a>(cards: &'static [Card], id: &'a str) -> &'a str {
+    cards.iter().find(|card| card.id == id).map_or(id, |card| if card.short.is_empty() { card.title } else { card.short })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn route_summaries_read_like_the_desktops() {
-        assert_eq!(route_summary("riseup", "masque>auto/udp/default"), "Warp Masque → Riseup UDP - VPN Default");
-        assert_eq!(route_summary("vpngate", "jp/auto/quad9-h3"), "VPN Gate - Quad9 DoH3");
-        assert_eq!(route_summary("riseup", "auto/auto/default"), "Riseup UDP - VPN Default");
+    fn route_summaries_name_what_a_connect_would_use() {
+        assert_eq!(route_summary("riseup", "masque>auto/udp/default"), "Warp Masque → Riseup UDP · VPN Default");
+        assert_eq!(route_summary("vpngate", "jp/auto/quad9-h3"), "VPN Gate · Quad9 DoH3");
+        assert_eq!(route_summary("riseup", "auto/auto/default"), "Riseup UDP · VPN Default");
         assert_eq!(route_summary(AUTO, "auto/auto/auto"), "Automatic");
-        assert_eq!(route_summary_with_dns("warp", "endpoint/masque/auto-auto", Some(("quad9_unfiltered", "h2"))), "Warp Masque - Quad9 DoH2");
+        assert_eq!(route_summary("riseup", "auto/tcp/auto_ads-auto"), "Riseup TCP · Automatic");
+        assert_eq!(route_summary("proton", "endpoint/stealth/default/guard"), "Proton Stealth · VPN Default");
+    }
+    #[test]
+    fn the_home_line_names_the_vpn_and_dns_with_their_protocols() {
+        let line = |provider, protocol, dns| connected_summary("", provider, protocol, dns);
+        assert_eq!(line("warp", "masque", ("adguard", "dot")), "Warp Masque · AdGuard DoT");
+        assert_eq!(line("riseup", "tcp", ("cloudflare_family", "h2")), "Riseup TCP · 1.1.1.1 DoH2");
+        assert_eq!(line("proton", "wireguard", ("quad9", "auto")), "Proton WireGuard · Quad9");
+        assert_eq!(line("windscribe", "wireguard", ("system", "")), "Windscribe WireGuard · System DNS");
+        assert_eq!(line("proton", "stealth", ("auto_ads", "auto")), "Proton Stealth");
+        assert_eq!(connected_summary("masque", "vpngate", "udp", ("default", "")), "Warp Masque → VPN Gate UDP · VPN Default");
     }
     #[test]
     fn protocol_menus_start_with_automatic() {

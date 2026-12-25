@@ -82,6 +82,11 @@ pub(crate) fn connected_gateway(uuid: &str) -> Option<Ipv4Addr> {
     fields.nth(1)?.parse().ok()
 }
 
+/// The running session's transport: a VPN Gate server decides its own, whatever was asked for.
+pub(crate) fn protocol() -> Option<&'static str> {
+    let state = fs::read_to_string(crate::sys::path(STATUS)).ok()?;
+    match state.split_whitespace().nth(3)? { "udp" => Some("udp"), "tcp" => Some("tcp"), _ => None }
+}
 
 #[cfg(windows)]
 fn provider_dns(servers: &str) -> Result<(), String> {
@@ -292,9 +297,8 @@ fn launch(mode: &str, plan: Plan) -> Result<(), String> {
                     let remote = servers.lines().next().and_then(|line| line.strip_prefix("remote "))
                         .and_then(|value| value.parse::<Ipv4Addr>().ok())
                         .filter(|address| endpoints.iter().any(|endpoint| endpoint.ip() == address));
-                    let mut status = format!("{id} {mode}");
-                    if let Some(endpoint) = remote { status.push_str(&format!(" {endpoint}")); }
-                    fs::write(crate::sys::path(STATUS), status).map_err(|e| e.to_string())?;
+                    let remote = remote.map_or_else(|| "-".to_owned(), |address| address.to_string());
+                    fs::write(crate::sys::path(STATUS), format!("{id} {mode} {remote} {protocol}")).map_err(|e| e.to_string())?;
                     return Ok(());
                 }
             }

@@ -150,7 +150,6 @@ impl App {
             "Connecting…" | "Reconnecting…" => format!("Reaching {}", title(self.provider())),
             "Internet blocked" => "The kill switch is on".into(),
             "Not connected" => "Your traffic isn’t protected".into(),
-            _ if online => title(if self.active_provider.is_empty() { self.provider() } else { &self.active_provider }).into(),
             _ => String::new(),
         };
         let phase = if online { Phase::Online } else if connecting { Phase::Connecting } else { Phase::Idle };
@@ -177,26 +176,19 @@ impl App {
         let code = super::text(&exit, "country");
         let country = mustela_core::map::flag(&code).map(|flag| (flag, mustela_core::country_name(&code.to_lowercase())));
         let spot = mustela_core::map::place(&code, &super::text(&exit, "city"));
-        if online && self.dns_setup != DnsSetup::Pending {
-            let dns = if dns_on { providers::resolver_title(id) } else { active_dns.as_str() };
-            if !dns.is_empty() { line = format!("{line} · {dns}"); }
+        if online {
+            let provider = match self.active_provider.as_str() { "" if self.provider().is_empty() => AUTO, "" => self.provider(), active => active };
+            // The service says what runs; until the first status after a connect, the request does.
+            let (entry, options) = self.active_options.split_once('>').unwrap_or(("", &self.active_options));
+            let (running, via) = (super::text(&exit, "protocol"), super::text(&exit, "via"));
+            let (protocol, entry) = if running.is_empty() { (options.split('/').nth(1).unwrap_or(""), entry) } else { (running.as_str(), via.as_str()) };
+            let reported = super::text(&self.dns_state, "protocol");
+            let dns = if self.dns_setup == DnsSetup::Pending { (AUTO, "") }
+                else if dns_on { (id, if reported.is_empty() { configured_protocol } else { reported.as_str() }) }
+                else if self.default_dns() && !system_route { ("default", "") }
+                else { ("system", "") };
+            line = connected_summary(entry, provider, protocol, dns);
         }
-        let endpoint = if online && !self.active_provider.is_empty() {
-            let protocol = super::text(&self.dns_state, "protocol");
-            let reported = if system_route {
-                Some(("system", ""))
-            } else if dns_on && !id.is_empty() {
-                Some((id, if protocol.is_empty() { configured_protocol } else { protocol.as_str() }))
-            } else {
-                None
-            };
-            route_summary_with_dns(&self.active_provider, &self.active_options, reported)
-        } else if self.auto() {
-                // Automatic compares again on every connect, so until then it names no provider.
-                let dns = if self.default_dns() { "default".to_owned() } else { self.dns_selection() };
-                route_summary(AUTO, &format!("auto/auto/{dns}"))
-            }
-            else { route_summary(&self.selected_provider, &self.connection_options()) };
         let editable = self.can_edit_dns();
         let open = !self.operation_busy && !self.active_transition();
         View {
@@ -205,8 +197,7 @@ impl App {
             line, country, spot,
             state_tip: if online && self.dns_setup == DnsSetup::Failed && system_route {
                 "The system resolver owns the default DNS route.".into() } else { String::new() },
-            endpoint,
-            endpoint_tip: if self.default_dns() { "DNS is configured by the VPN provider.".into() }
+            line_tip: if self.default_dns() { "DNS is configured by the VPN provider.".into() }
                 else if self.dns_state.is_empty() { "Checking the active resolver".into() }
                 else { format!("Active resolver: {active_dns}") },
             show_duration: online && self.connected_clock.is_some(),

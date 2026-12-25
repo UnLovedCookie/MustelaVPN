@@ -78,7 +78,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> 
         .map(|(gateway, _)| (ip, gateway.host.clone())));
     let message = gateway.as_ref().map_or_else(|| "VPN activated.".to_owned(),
         |(ip, host)| format!("VPN activated. Connected to {host} ({ip})."));
-    Ok(Connected { session, message })
+    Ok(Connected { session, protocol: if protocol == "tcp" { "tcp" } else { "udp" }, message })
 }
 
 #[cfg(test)]

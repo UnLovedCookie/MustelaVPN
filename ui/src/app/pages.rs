@@ -140,7 +140,7 @@ impl App {
         let opacity = fade(ui.ctx(), "line", &view.line);
         let line = widgets::label(ui, top + vec2(0.0, 222.0), Align2::CENTER_CENTER, &view.line, theme::regular(theme::REGULAR), palette.muted, opacity);
         self.place(line, "line");
-        if view.online { widgets::tip(ui, line, Id::unique("line-tip"), &format!("{}\n{}", view.endpoint, view.endpoint_tip)); }
+        if view.online { widgets::tip(ui, line, Id::unique("line-tip"), &view.line_tip); }
         if view.show_duration {
             let clock = widgets::label(ui, top + vec2(0.0, 242.0), Align2::CENTER_CENTER, &self.duration_text(), theme::regular(theme::REGULAR), palette.muted, 1.0);
             self.place(clock, "duration");
