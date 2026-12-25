@@ -203,8 +203,8 @@ internal fun backButton(context: Context, theme: Theme, back: () -> Unit) = Fram
 /** One line to type in, named [name] for a screen reader. */
 internal fun field(context: Context, theme: Theme, name: String) = EditText(context).apply {
     setSingleLine()
+    isFocusedByDefault = true
     setTextColor(theme.text)
-    setHintTextColor(theme.muted)
     contentDescription = name
     background = Fill(dp(INNER)) { theme.ground }
     setPadding(dpi(INNER), dpi(12f), dpi(INNER), dpi(12f))
