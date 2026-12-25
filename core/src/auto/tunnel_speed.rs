@@ -63,7 +63,28 @@ impl Collect {
 
 /// One download at a time: tunnels share the network's one line, so overlapping downloads
 /// would each measure a share of it. Everything before the download runs in parallel.
-static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+static LINE: Mutex<()> = Mutex::new(());
+/// Held by a tunnel that gets the line before the others waiting for it.
+static NEXT: Mutex<()> = Mutex::new(());
+type Held = MutexGuard<'static, ()>;
+
+fn try_hold(lock: &'static Mutex<()>) -> Option<Held> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The line, if it is free and no other tunnel goes before this one. One that goes `first`
+/// keeps `next` until it has the line.
+fn take_line(first: bool, next: &mut Option<Held>) -> Option<Held> {
+    let mine = next.take().or_else(|| try_hold(&NEXT))?;
+    let line = try_hold(&LINE);
+    if first && line.is_none() { *next = Some(mine); }
+    line
+}
+
 /// How long a tunnel that is ready waits for its turn: longer than every other tunnel's download together.
 const TURN_WAIT: Duration = Duration::from_secs(5);
 
@@ -154,11 +175,12 @@ pub(crate) fn stack_time(start: Instant) -> StackTime { StackTime::from_micros(s
 ///
 /// All servers are connected to at once and the first one ready is asked for its file. Another is
 /// asked as soon as that one refuses or stalls, and the first to deliver is the one measured.
-pub(crate) fn download(tunnel: &str, link: Link, local: Ipv4Addr, servers: &[Target]) -> Option<f64> {
-    race(tunnel, &link, local, servers).inspect_err(|why| eprintln!("Mustela VPN speed test over {tunnel}: no speed, {why}")).ok()
+/// `first` puts this tunnel before the others that wait for the line.
+pub(crate) fn download(tunnel: &str, link: Link, local: Ipv4Addr, servers: &[Target], first: bool) -> Option<f64> {
+    race(tunnel, &link, local, servers, first).inspect_err(|why| eprintln!("Mustela VPN speed test over {tunnel}: no speed, {why}")).ok()
 }
 
-fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target]) -> Result<f64, &'static str> {
+fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target], first: bool) -> Result<f64, &'static str> {
     let start = Instant::now();
     let mut port = Port { incoming: VecDeque::new(), out: link.to_tunnel.clone() };
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
@@ -169,7 +191,9 @@ fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target]) -> Resul
     let mut sockets = SocketSet::new(Vec::new());
     let mut lanes = servers.iter().map(|server| Lane::open(server, &mut iface, &mut sockets)).collect::<Result<Vec<_>, _>>()?;
 
-    let mut turn: Option<MutexGuard<'static, ()>> = None;
+    let (mut turn, mut next) = (None, None);
+    // When the tunnel was ready to download, and when it got the line.
+    let (mut ready, mut began) = (None, None);
     // When a server was last asked, unless it has failed since.
     let mut asked: Option<Instant> = None;
     let mut limit = start + SETUP;
@@ -179,7 +203,12 @@ fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target]) -> Resul
         let mut at = 0;
         while let Some(lane) = lanes.get_mut(at) {
             match lane.advance(sockets.get_mut(lane.socket), start) {
-                Ok(Some(speed)) => return Ok(speed),
+                Ok(Some(speed)) => {
+                    let ms = |at: Option<Instant>| at.map_or(0, |at| (at - start).as_millis());
+                    eprintln!("Mustela VPN speed test over {tunnel}: {speed:.0} Mbit/s from {}; connected after {} ms, had the line from {} to {} ms",
+                        lane.fetch.server.host, ms(ready), ms(began), start.elapsed().as_millis());
+                    return Ok(speed);
+                }
                 Ok(None) => at += 1,
                 Err(why) => {
                     eprintln!("Mustela VPN speed test over {tunnel}: {} {why}", lane.fetch.server.host);
@@ -198,11 +227,9 @@ fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target]) -> Resul
             if let Some(lane) = lanes.iter_mut().find(|lane| lane.fetch.ready()) {
                 // Ready to download: keep the connections open until the line is free.
                 if turn.is_none() {
-                    turn = match ONE_AT_A_TIME.try_lock() {
-                        Ok(guard) => Some(guard),
-                        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
-                        Err(TryLockError::WouldBlock) => None,
-                    };
+                    ready.get_or_insert_with(Instant::now);
+                    turn = take_line(first, &mut next);
+                    if turn.is_some() { began = Some(Instant::now()); }
                     limit = if turn.is_some() { Instant::now() + TRANSFER } else { start + SETUP + TURN_WAIT };
                 }
                 if turn.is_some() {
@@ -481,11 +508,29 @@ pub(super) mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| serve(&servers, deliver, collect));
             let started = Instant::now();
-            let speed = race("a test", &link, LOCAL, &servers);
+            let speed = race("a test", &link, LOCAL, &servers, false);
             let took = started.elapsed();
             drop(link);
             (speed, took)
         })
+    }
+
+    #[test]
+    fn a_tunnel_that_goes_first_gets_the_line_before_the_others() {
+        let hold = |first, next: &mut Option<Held>| loop {
+            // Other tests download too, so the line may be taken for a moment.
+            if let Some(line) = take_line(first, next) { return line; }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let line = hold(false, &mut None);
+        let mut next = None;
+        assert!(take_line(true, &mut next).is_none() && next.is_some());
+        drop(line);
+        assert!(take_line(false, &mut None).is_none());
+        let line = hold(true, &mut next);
+        assert!(next.is_none());
+        drop(line);
+        drop(hold(false, &mut None));
     }
 
     #[test]
@@ -534,7 +579,7 @@ pub(super) mod tests {
         let (link, _deliver, mut collect) = wire();
         let started = Instant::now();
         let target = Target { host: "speed.cloudflare.com", path: "/x", ip: Ipv4Addr::new(104, 18, 0, 1) };
-        assert!(download("a test", link, LOCAL, &[target]).is_none());
+        assert!(download("a test", link, LOCAL, &[target], false).is_none());
         assert!(started.elapsed() < SETUP + Duration::from_secs(1));
         // The stack did send its SYN into the tunnel.
         let syn = collect.packets.try_recv().unwrap();

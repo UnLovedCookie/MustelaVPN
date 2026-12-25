@@ -11,6 +11,7 @@ use crate::wireguard::Provider;
 #[cfg(all(unix, not(target_os = "android")))]
 use crate::gota::MARK;
 use gotatun::{device::{build, Peer}, x25519::{PublicKey, StaticSecret}};
+use tokio_util::sync::CancellationToken;
 use std::{net::SocketAddr, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, time::{Duration, Instant}};
 
 /// How long the endpoints get to answer.
@@ -32,7 +33,7 @@ const STEALTH_BUDGET: Duration = Duration::from_millis(2500);
 pub(crate) fn service_warp() -> Result<String, String> {
     let Ok((profile, endpoint)) = crate::wireguard::pinned_profile(Provider::Warp, true) else { return Ok(none()) };
     let endpoints = crate::wireguard_profile::endpoints(Provider::Warp, endpoint);
-    Ok(match time(&profile, &endpoints, BUDGET, true, false, None) {
+    Ok(match time(&profile, &endpoints, BUDGET, false, None, now()) {
         Some(found) => {
             let mut fields = vec![("ms", format!("{:.1}", found.handshake.as_secs_f64() * 1000.0)), ("port", found.endpoint.port().to_string())];
             if let Some(mbps) = found.mbps { fields.push(("mbps", format!("{mbps:.1}"))); }
@@ -49,27 +50,35 @@ pub(crate) struct Found { pub(crate) endpoint: SocketAddr, pub(crate) handshake:
 
 /// A WireGuard `profile`'s handshake and speed burst, over UDP or, with `stealth`,
 /// inside Proton Stealth's TLS. `agent` signs in to Proton's local agent before the burst.
-/// None when nothing answered.
-pub(crate) fn profile(profile: &str, stealth: bool, agent: Option<Arc<rustls::ClientConfig>>) -> Option<Found> {
+/// Everything up to the WireGuard handshake happens at once; the handshake waits until `turn` is
+/// cancelled. None when nothing answered.
+pub(crate) fn profile(profile: &str, stealth: bool, agent: Option<Arc<rustls::ClientConfig>>, turn: CancellationToken) -> Option<Found> {
     let endpoint = crate::wireguard_profile::field(profile, "Endpoint")?.parse().ok()?;
-    time(profile, &[endpoint], if stealth { STEALTH_BUDGET } else { PROFILE_BUDGET }, true, stealth, agent)
+    time(profile, &[endpoint], if stealth { STEALTH_BUDGET } else { PROFILE_BUDGET }, stealth, agent, turn)
+}
+
+/// A turn that has already come.
+pub(crate) fn now() -> CancellationToken {
+    let turn = CancellationToken::new();
+    turn.cancel();
+    turn
 }
 
 /// The fastest completed handshake of `profile`'s peer over any of `endpoints`
-/// within `budget`, and with `speed`, a short download through that tunnel.
-fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, stealth: bool, agent: Option<Arc<rustls::ClientConfig>>) -> Option<Found> {
+/// within `budget` of `turn`, and the speed of a short download through that tunnel.
+fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, stealth: bool, agent: Option<Arc<rustls::ClientConfig>>, turn: CancellationToken) -> Option<Found> {
     let key = crate::wireguard_profile::parse(profile, *endpoints.first()?).ok()?;
     let local = key.addresses.iter().find_map(|network| match network.ip() { std::net::IpAddr::V4(ip) => Some(ip), _ => None });
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().ok()?;
     // The server's address, looked up beside the handshakes.
-    let server = Arc::new(Mutex::new(speed.then(|| std::thread::spawn(crate::auto::tunnel_speed::servers))));
+    let server = Arc::new(Mutex::new(Some(std::thread::spawn(crate::auto::tunnel_speed::servers))));
     let won = Arc::new(AtomicBool::new(false));
-    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel = CancellationToken::new();
     let found = runtime.block_on(async {
         let mut probes = tokio::task::JoinSet::new();
         for (index, &endpoint) in endpoints.iter().enumerate() {
             let (private, public, preshared) = (key.private_key, key.public_key, key.preshared_key);
-            let (server, won, cancel, agent) = (server.clone(), won.clone(), cancel.clone(), agent.clone());
+            let (server, won, cancel, agent, turn) = (server.clone(), won.clone(), cancel.clone(), agent.clone(), turn.clone());
             probes.spawn(async move {
                 // Each device costs tens of MB of buffers, so the next endpoint starts only when the
                 // ones before it have had a moment: the first usually answers and the rest never start.
@@ -79,6 +88,10 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                 }
                 let (link, deliver, collect) = crate::auto::tunnel_speed::wire();
                 let device = start(private, public, preshared, endpoint, true, stealth, deliver, collect).await?;
+                tokio::select! {
+                    () = turn.cancelled() => {}
+                    () = cancel.cancelled() => {}
+                }
                 let started = Instant::now();
                 let peer = PublicKey::from(public);
                 // Each endpoint gives up after `budget`, and all stop once one has won.
@@ -95,17 +108,19 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
                 let found = if answered && !won.swap(true, Ordering::SeqCst) {
                     cancel.cancel();
                     let tunnel = format!("{} to {endpoint}", if stealth { "Stealth" } else { "WireGuard" });
+                    // Proton's WireGuard goes first: its Stealth test cannot start before this one ends.
+                    let first = agent.is_some() && !stealth;
                     let link = match (agent, local) {
                         (Some(agent), Some(local)) => crate::proton::agent_signin_in_process(&tunnel, agent, link, local).await
                             .inspect_err(|why| eprintln!("Mustela VPN speed test over {tunnel}: no speed, {why}")).ok(),
                         _ => Some(link),
                     };
                     let mbps = match (local, link) {
-                        (Some(local), Some(link)) if speed => {
+                        (Some(local), Some(link)) => {
                             let lookup = server.lock().ok().and_then(|mut lookup| lookup.take());
                             tokio::task::spawn_blocking(move || {
                                 let servers = lookup?.join().ok()?;
-                                crate::auto::tunnel_speed::download(&tunnel, link, local, &servers)
+                                crate::auto::tunnel_speed::download(&tunnel, link, local, &servers, first)
                             }).await.ok().flatten()
                         }
                         _ => None,
@@ -119,7 +134,10 @@ fn time(profile: &str, endpoints: &[SocketAddr], budget: Duration, speed: bool, 
             });
         }
         // Bursts run one at a time, so a burst may wait for the others' before its own.
-        let limit = tokio::time::sleep(budget + if speed { WAIT_FOR_BURSTS } else { Duration::ZERO });
+        let limit = async {
+            turn.cancelled().await;
+            tokio::time::sleep(budget + WAIT_FOR_BURSTS).await;
+        };
         tokio::pin!(limit);
         let mut found = None;
         loop {

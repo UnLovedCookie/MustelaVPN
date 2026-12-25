@@ -140,14 +140,21 @@ pub(super) struct Trial { wireguard: String, stealth: String, agent: std::sync::
 /// one's setup time and speed in ms and Mbit/s, as JSON numbers or "null".
 ///
 /// One after the other on the same server: they use one key, and a server answers only the tunnel
-/// that shook hands last. On two servers at once both get their speed, but then Proton's local
+/// that shook hands last. Only Stealth's TLS connection opens beside WireGuard's test. On two servers at once both get their speed, but then Proton's local
 /// agents ignored the next connect in 6 of 47 tries, for up to 20 s (laptop, 2026-12-25; 0 of 32 before).
 fn tunnels(trial: &Trial, protocols: &str) -> [String; 4] {
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
     let wants = |protocol| protocols.split(',').any(|wanted| wanted == protocol) && crate::wireguard::validate(&trial.wireguard).is_ok();
-    let test = |profile: &str, stealth| crate::auto::handshake_probe::profile(profile, stealth, Some(trial.agent.clone()));
-    let wireguard = wants("wireguard").then(|| test(&trial.wireguard, false)).flatten();
-    let stealth = (wants("stealth") && crate::proton::stealth::AVAILABLE).then(|| test(&trial.stealth, true)).flatten();
+    let test = |profile: &str, stealth, turn| crate::auto::handshake_probe::profile(profile, stealth, Some(trial.agent.clone()), turn);
+    let turn = tokio_util::sync::CancellationToken::new();
+    let (wireguard, stealth) = std::thread::scope(|scope| {
+        // Gives Stealth its turn even if WireGuard's test panics, or the scope would wait forever.
+        let done = turn.clone().drop_guard();
+        let stealth = (wants("stealth") && crate::proton::stealth::AVAILABLE).then(|| scope.spawn(|| test(&trial.stealth, true, turn.clone())));
+        let wireguard = wants("wireguard").then(|| test(&trial.wireguard, false, crate::auto::handshake_probe::now())).flatten();
+        drop(done);
+        (wireguard, stealth.and_then(|test| test.join().ok()).flatten())
+    });
     let ms = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().map(|found| found.handshake.as_secs_f64() * 1000.0));
     let mbps = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().and_then(|found| found.mbps));
     [ms(&wireguard), mbps(&wireguard), ms(&stealth), mbps(&stealth)]
