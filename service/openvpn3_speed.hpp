@@ -75,7 +75,7 @@ class Tun final : public TunClient {
         try {
             address = IPv4::Addr::from_string(options.get("ifconfig").get(1, 256), "ifconfig").to_string();
         } catch (const std::exception &error) {
-            parent.tun_error(Error::TUN_SETUP_FAILED, error.what());
+            parent.tun_error(openvpn::Error::TUN_SETUP_FAILED, error.what());
             return;
         }
         {
