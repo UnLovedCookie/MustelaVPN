@@ -281,6 +281,8 @@ fn forget_session(bearer: &str) {
 /// `shown` once the app has asked for it to show it.
 struct Pending { shown: bool, rejected: bool, previous: Option<Account>, signup: bool, hash: String, token: String, art: String, at: Instant }
 impl Pending {
+    /// Whether it is for another account, or Windscribe no longer takes an answer to it.
+    fn outdated(&self) -> bool { self.previous != load_account() || self.at.elapsed() >= ANSWER_FOR }
     fn reply(&self) -> String { object(&[("captcha", quote(&self.art)), ("signup", self.signup.to_string())]) }
 }
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
@@ -289,8 +291,12 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 /// to solve, or, when Windscribe asks for none, with the finished account.
 /// The app may ask again before it has heard that the account exists (Connect
 /// pressed right after the sign-up): that carries on with the saved account,
-/// unless its data is used up.
-pub(crate) fn signup() -> Result<String, String> { shown(sign_up()) }
+/// unless its data is used up. A captcha that is already waiting is shown at once: opening
+/// the entry layer can take half a minute, and only the answer needs it.
+pub(crate) fn signup() -> Result<String, String> { shown(captcha_ready().map_or_else(|| routed(sign_up), Ok)) }
+
+/// The waiting captcha, while Windscribe still takes an answer to it.
+fn captcha_ready() -> Option<String> { PENDING.lock().ok()?.as_ref().filter(|pending| !pending.outdated()).map(Pending::reply) }
 
 /// `result`, which the app now shows. A captcha in it is not offered to the user again.
 fn shown(result: Result<String, String>) -> Result<String, String> {
@@ -356,11 +362,9 @@ fn begin(signup: bool, hash: &str, rejected: bool) -> Result<String, String> {
 /// The captcha already waiting for this account, so that asking again does not start another sign-up.
 /// One that Windscribe no longer takes an answer to is swapped for a new one.
 fn waiting() -> Option<Result<String, String>> {
-    let pending = PENDING.lock().ok()?.take_if(|pending| pending.previous != load_account() || pending.at.elapsed() >= ANSWER_FOR);
-    match pending {
-        Some(old) if old.previous == load_account() => Some(begin(old.signup, &old.hash, old.rejected)),
-        _ => PENDING.lock().ok()?.as_ref().map(|pending| Ok(pending.reply())),
-    }
+    if let Some(reply) = captcha_ready() { return Some(Ok(reply)); }
+    let old = PENDING.lock().ok()?.take().filter(|old| old.previous == load_account())?;
+    Some(begin(old.signup, &old.hash, old.rejected))
 }
 
 /// Replaces the saved account with a new one. One replacement never makes two accounts: it carries on
@@ -1150,10 +1154,13 @@ mod tests {
         let reply = object(&[("captcha", quote("+-+")), ("signup", "true".into())]);
         assert!(captcha_waiting());
         // A repeat would need the network, which this reply does not.
-        assert_eq!((new_account(false), new_account(true)), (Ok(reply.clone()), Ok(reply)));
+        assert_eq!((new_account(false), new_account(true)), (Ok(reply.clone()), Ok(reply.clone())));
+        assert_eq!(captcha_ready(), Some(reply));
         assert!(captcha_waiting(), "nobody has seen it yet");
         PENDING.lock().unwrap().as_mut().unwrap().shown = true;
         assert!(!captcha_waiting(), "the app does not show it a second time by itself");
+        PENDING.lock().unwrap().as_mut().unwrap().at = Instant::now().checked_sub(ANSWER_FOR).unwrap();
+        assert_eq!(captcha_ready(), None, "Windscribe takes no answer to an old one");
         *PENDING.lock().unwrap() = None;
     }
 
