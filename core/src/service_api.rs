@@ -23,7 +23,7 @@ fn windscribe_account(message: &str) -> Result<String, String> {
     let reply = if message == ACCOUNT { account_summary() }
         else if message == REGIONS { regions() }
         else if message == WAITING { Ok(crate::object(&[("captcha", captcha_waiting().to_string())])) }
-        else if message == SIGNUP { routed(signup) }
+        else if message == SIGNUP { signup() }
         else if let Some(solution) = message.strip_prefix(CAPTCHA) { routed(|| solve(solution)) }
         else { Err("Unknown Windscribe request.".into()) };
     reply.map(|data| format!("data\n{data}"))
