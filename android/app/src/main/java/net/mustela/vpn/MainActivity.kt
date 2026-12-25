@@ -67,7 +67,9 @@ class MainActivity : Activity() {
     private lateinit var theme: Theme
     private lateinit var flags: Flags
     private val main = Handler(Looper.getMainLooper())
+    /** Loads region lists, which can take minutes over Tor, so Windscribe's account work has its own thread. */
     private val background = Executors.newSingleThreadExecutor()
+    private val accounts = Executors.newSingleThreadExecutor()
     private var state = "disconnected"
     /** The app is setting up a provider itself (a Windscribe account or profile). */
     private var busy = false
@@ -201,6 +203,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         background.shutdown()
+        accounts.shutdown()
         super.onDestroy()
     }
 
@@ -648,7 +651,7 @@ class MainActivity : Activity() {
     private fun windscribeEnroll(mode: String, then: () -> Unit) {
         if (busy) return
         setBusy()
-        background.execute {
+        accounts.execute {
             val account = JSONObject(Native.request("windscribe_account", "", ""))
             val reply = if (account.optBoolean("ok") && !account.optBoolean("account"))
                 JSONObject(Native.request("windscribe_signup", "", ""))
@@ -663,7 +666,7 @@ class MainActivity : Activity() {
         if (captcha.isNotEmpty()) {
             askCaptcha(captcha, reply.optBoolean("signup")) { solution ->
                 setBusy()
-                background.execute {
+                accounts.execute {
                     val next = JSONObject(Native.request("windscribe_captcha", solution, ""))
                     main.post { busy = false; windscribeAnswer(next, then); refresh() }
                 }
@@ -686,7 +689,7 @@ class MainActivity : Activity() {
     private fun showWaitingCaptcha() {
         if (!captchaDue || settings.provider != "auto") return
         captchaDue = false
-        background.execute {
+        accounts.execute {
             val reply = JSONObject(Native.request("windscribe_signup", "", ""))
             main.post { if (!isDestroyed) answerWaitingCaptcha(reply) }
         }
@@ -697,7 +700,7 @@ class MainActivity : Activity() {
         val captcha = reply.optString("captcha")
         if (captcha.isEmpty()) { loadRegions(); return }
         askCaptcha(captcha, reply.optBoolean("signup")) { solution ->
-            background.execute {
+            accounts.execute {
                 val next = JSONObject(Native.request("windscribe_captcha", solution, ""))
                 main.post { if (!isDestroyed) answerWaitingCaptcha(next) }
             }
