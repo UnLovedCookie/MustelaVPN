@@ -56,10 +56,6 @@ pub(crate) fn pinned_profile(provider: Provider, _: bool) -> Result<(String, Soc
 /// Recovering a revoked WARP registration is the desktop service's job.
 pub(crate) fn recover_warp() -> Result<bool, String> { Ok(false) }
 
-/// Rounds of handshakes, over about 20 s, before the app connects anew. That may
-/// use another protocol, such as WARP over MASQUE on a network that blocks WireGuard.
-const ROUNDS: u32 = 3;
-
 /// What the app tells a running tunnel, and learns from it.
 #[derive(Default)]
 struct Phone { network: Notify, reconnecting: AtomicBool }
@@ -72,7 +68,7 @@ impl Host for Arc<Phone> {
         crate::bridge::status_changed();
     }
     fn give_up(&self, rounds: u32) -> bool {
-        if rounds < ROUNDS { return false; }
+        if rounds < crate::wireguard_watch::ROUNDS { return false; }
         crate::controller::tunnel_failed("The WireGuard server stopped answering.");
         true
     }
