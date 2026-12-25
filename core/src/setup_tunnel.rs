@@ -1,7 +1,7 @@
 //! A setup exchange carried by a tunnel inside this process: a userspace TCP/IP stack
 //! (`tunnel_stream`) takes the HTTPS connection, so no adapter, route or VPN is touched
-//! and it can run beside a connect. The Android app's entry layers are such tunnels
-//! (`android/native/src/setup_route.rs`); both apps use `alone` in the background.
+//! and it can run beside a connect. Most of `setup_hops` are such tunnels, and both apps
+//! use `alone` in the background.
 use crate::{auto::tunnel_speed::{wire, Link}, connect_ip::Identity, tunnel_stream::{pump_masque, Dialer}};
 use std::{future::Future, net::Ipv4Addr, pin::Pin, sync::Arc, time::Duration};
 
@@ -35,6 +35,15 @@ impl Tunnel {
         }
         Self::carry(runtime, link, identity.ipv4, None)
     }
+
+    /// Runs `exchange` with `host` through this tunnel, then closes it. The host is looked up through
+    /// the tunnel too: that takes one round trip instead of seconds over Tor, and Cloudflare, which
+    /// answers, sees the tunnel's address and not the user's. The outer error is a failed lookup.
+    pub(crate) fn carry_to<T>(self, host: &str, exchange: impl FnOnce() -> Result<T, String>) -> Result<Result<T, String>, String> {
+        let addresses = crate::control_http::pinned("cloudflare-dns.com", &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)],
+            || crate::control_http::resolve_ipv4(host))?;
+        Ok(crate::control_http::pinned(host, &addresses, exchange))
+    }
 }
 
 impl Drop for Tunnel {
@@ -60,11 +69,5 @@ pub(crate) fn alone<T>(host: &str, exchange: impl FnOnce() -> Result<T, String>)
         None => crate::warp::enroll_masque()?,
     };
     let identity = Identity::parse(&identity)?;
-    crate::kill_switch::with_probe_window(|| {
-        let _tunnel = Tunnel::masque(&identity)?;
-        // Looked up through the tunnel too: Cloudflare carries the exchange anyway.
-        let addresses = crate::control_http::pinned("cloudflare-dns.com", &[Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(1, 0, 0, 1)],
-            || crate::control_http::resolve_ipv4(host))?;
-        crate::control_http::pinned(host, &addresses, exchange)
-    })?
+    crate::kill_switch::with_probe_window(|| Tunnel::masque(&identity)?.carry_to(host, exchange)?)?
 }

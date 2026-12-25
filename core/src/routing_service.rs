@@ -214,9 +214,11 @@ fn publish_status(choice: &Selection, upstream: dns::UpstreamStatus) -> Result<(
 
 #[cfg(unix)]
 fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dns::UpstreamStatus, String> {
+    let start = Instant::now();
     catch_all_links(&checked(r, "resolvectl", &["domain"], 5)?, choice.device)?;
     let result=(|| {
         let upstream = resolver.select(choice.device, &choice.mode)?;
+        crate::timing("DNS resolver choice", start);
         let _update = RESOLVER_UPDATE.lock().map_err(|_| "DNS update lock failed")?;
         if selected().as_ref() != Some(choice) {
             return Err("The VPN changed during DNS setup.".into());
@@ -234,7 +236,8 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dn
         // Everything else lives on the tunnel's link: resolved drops it when
         // the link goes away, even if this service has crashed.
         let device = choice.device;
-        for args in [
+        // Each command takes milliseconds of starting up and they do not depend on each other.
+        std::thread::scope(|scope| [
             ["dns", device, dns::ADDRESS],
             ["domain", device, "~."],
             ["default-route", device, "yes"],
@@ -242,14 +245,14 @@ fn activate(r:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dn
             ["mdns", device, "no"],
             // The forwarder is on the loopback; it encrypts upstream itself.
             ["dnsovertls", device, "no"],
-        ] {
-            checked(r, "resolvectl", &args, 5)?;
-        }
+        ].map(|args| scope.spawn(move || checked(r, "resolvectl", &args, 5)))
+            .into_iter().try_for_each(|set| set.join().map_err(|_| "resolvectl failed")?.map(drop)))?;
         for _ in 0..50 {
             let servers=checked(r,"resolvectl",&["dns"],5)?;
             let domains=checked(r,"resolvectl",&["domain"],5)?;
             if link_values(&servers, device) == [dns::ADDRESS] && link_values(&domains, device).contains(&"~.") {
                 publish_status(choice, upstream)?;
+                crate::timing("DNS setup with the resolver choice", start);
                 return Ok(upstream);
             }
             thread::sleep(Duration::from_millis(20));

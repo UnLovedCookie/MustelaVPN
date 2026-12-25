@@ -173,8 +173,7 @@ fn unreachable(error: &str) -> bool { error.starts_with(UNREACHABLE) }
 /// for Tor; it never sends the calls straight from the user's address. An
 /// account is made or signed in only through here.
 pub(crate) fn routed<T>(exchange: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    crate::setup_route::run(&mut crate::setup_route::Service::new(), &crate::setup_route::PLAN, HOST,
-        || crate::control_http::resolve_ipv4(HOST), unreachable, exchange)
+    crate::setup_route::run(&mut crate::setup_route::Service::new(), &crate::setup_route::PLAN, HOST, unreachable, exchange)
 }
 
 fn number(json: &Json, key: &str) -> Option<f64> {
