@@ -28,6 +28,10 @@ mod native {
         pub fn mustela_ovpn_resume();
         pub fn mustela_ovpn_free(value: *mut c_char);
     }
+    /// Gives Automatic's speed test of Riseup (core/src/auto/openvpn_speed.rs) its OpenVPN 3.
+    pub fn install_speed_test() {
+        crate::auto::openvpn_speed::install(crate::linked_engine!(crate::auto::openvpn_speed));
+    }
 }
 /// Builds without Android do not link OpenVPN 3.
 #[cfg(not(target_os = "android"))]
@@ -38,7 +42,9 @@ mod native {
     pub unsafe fn mustela_ovpn_network_changed() {}
     pub unsafe fn mustela_ovpn_resume() {}
     pub unsafe fn mustela_ovpn_free(_: *mut c_char) {}
+    pub fn install_speed_test() {}
 }
+pub(crate) use native::install_speed_test;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Phase { Idle, Connecting, Connected, Failed(String) }
@@ -312,12 +318,13 @@ pub extern "C" fn mustela_ovpn_exit(_error: c_int, message: *const c_char) {
     }
 }
 
-/// The core's read path. True when the packet was for the tunnel's resolver.
+/// The core's read path. True when the packet was for the tunnel's resolver or the tailnet.
 #[no_mangle]
 pub extern "C" fn mustela_tun_intercept(packet: *const u8, length: usize) -> c_int {
     if packet.is_null() || length == 0 { return 0; }
     // SAFETY: the core passes its read buffer for the duration of this call.
     let packet = unsafe { std::slice::from_raw_parts(packet, length) };
+    if crate::tailnet::intercept(packet) { return 1; }
     if !crate::packet::for_resolver(packet) { return 0; }
     let resolver = RESOLVER.read().ok().and_then(|resolver| resolver.clone());
     // Without a resolver the packet is dropped: lookups never leave in clear text.

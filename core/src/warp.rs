@@ -249,26 +249,38 @@ fn spare(path: &Path) -> std::path::PathBuf { path.with_extension("next") }
 /// A new key to save at `path`: the one registered ahead, else one from `register`.
 pub(crate) fn next_key(path: &Path, register: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
     let _turn = REGISTERING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    take_spare(path)?.map_or_else(register, Ok)
+}
+
+/// The key registered ahead to follow the one at `path`, when there is one. It is given out once:
+/// removing the file decides who gets it.
+pub(crate) fn take_spare(path: &Path) -> Result<Option<String>, String> {
     let spare = spare(path);
-    let Ok(key) = std::fs::read_to_string(&spare) else { return register() };
-    std::fs::remove_file(&spare).map_err(|error| format!("Could not take the next WARP key: {error}"))?;
-    Ok(key)
+    let Ok(key) = std::fs::read_to_string(&spare) else { return Ok(None) };
+    match std::fs::remove_file(&spare) {
+        Ok(()) => Ok(Some(key)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Could not take the next WARP key: {error}")),
+    }
 }
 
 /// Registers the key that follows the one at `path` in the background, so the
 /// daily key change does not hold a connect for a registration over Tor (8 s).
 /// Called after a disconnect. `busy` says a tunnel is up: the request would
-/// leave through it and tie the new key to it.
-pub(crate) fn register_ahead(path: std::path::PathBuf, busy: fn() -> bool, register: impl FnOnce() -> Result<String, String> + Send + 'static) {
-    if !path.is_file() || spare(&path).is_file() { return; }
+/// leave through it and tie the new key to it. With `first`, a missing key at `path` is registered too.
+pub(crate) fn register_ahead(path: std::path::PathBuf, first: bool, busy: fn() -> bool, register: impl Fn() -> Result<String, String> + Send + 'static) {
+    if !(path.is_file() || first) || (path.is_file() && spare(&path).is_file()) { return; }
     std::thread::spawn(move || {
         std::thread::sleep(AHEAD_DELAY);
-        let _turn = REGISTERING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if busy() || spare(&path).is_file() { return; }
-        let start = std::time::Instant::now();
-        match register().and_then(|key| user::write_private_file(&spare(&path), key.as_bytes())) {
-            Ok(()) => crate::timing("WARP key registered ahead", start),
-            Err(error) => crate::diagnostic("WARN", &format!("Could not register the next WARP key ahead: {error}")),
+        for file in [path.clone(), spare(&path)] {
+            let _turn = REGISTERING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if file.is_file() { continue; }
+            if busy() { return; }
+            let start = std::time::Instant::now();
+            match register().and_then(|key| user::write_private(&file, key.as_bytes())).and_then(|()| crate::sys::restrict_file(&file)) {
+                Ok(()) => crate::timing("WARP key registered ahead", start),
+                Err(error) => return crate::diagnostic("WARN", &format!("Could not register the next WARP key ahead: {error}")),
+            }
         }
     });
 }

@@ -152,7 +152,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         thread::spawn(move || {
                             let (region, choice) = args.split_once(' ').unwrap_or((&args, "auto"));
                             let reply = crate::attempt::scoped(stream.source(), || {
-                                crate::kill_switch::with_probe_window(|| crate::auto::pick(region, choice, &|_, _| None)).and_then(|picked| picked)
+                                crate::kill_switch::with_probe_window(|| crate::auto::pick(region, choice)).and_then(|picked| picked)
                             }).map(|data| format!("data\n{data}")).unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
@@ -203,7 +203,7 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 return crate::wireguard::service_import(provider,profile).map(|()| String::from("ok"));
                             }
                             if message=="riseup-prepare" {
-                                return crate::riseup::service_credentials().map(|()| String::from("ok"));
+                                return crate::riseup::prepare_credentials().map(|_| String::from("ok"));
                             }
                             if let Some(result) = tunnel_request(&message) {
                                 if message.starts_with("wireguard ") || message.starts_with("masque ") || message.starts_with("masque-layer ") {

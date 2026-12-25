@@ -30,6 +30,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -69,9 +71,10 @@ class MainActivity : Activity() {
     private var state = "disconnected"
     /** The app is setting up a provider itself (a Windscribe account or profile). */
     private var busy = false
-    /** A captcha that Automatic's Windscribe account waits for was shown, and is not shown again until it is solved. */
-    private var captchaShown = false
+    /** The user pressed Connect, so a captcha that Automatic's Windscribe account waits for may be shown. */
+    private var captchaDue = false
     private var tab = 0
+        set(value) { field = value; watchBack() }
 
     private lateinit var root: FrameLayout
     private lateinit var burrow: Burrow
@@ -82,6 +85,9 @@ class MainActivity : Activity() {
     /** How far the Region screen has pushed the app out to the left: 1 when it fills the screen. */
     private val slide = Tween(0f, 500, ::placeScreens)
     private var choosingRegion = false
+        set(value) { field = value; watchBack() }
+    /** Back from Android 13 on; [onBackPressed] is for older versions. */
+    private val back by lazy { OnBackInvokedCallback { goBack() } }
     private val green = Tween(0f, Theme.STATE) { theme.connected = it; root.repaint() }
 
     private lateinit var ferret: Ferret
@@ -106,9 +112,13 @@ class MainActivity : Activity() {
     /** The Region rows of Home and of the VPN page. */
     private lateinit var homeRegion: OptionRow
     private var vpnRegion: OptionRow? = null
+    /** Tailscale's state under its switch; it opens the sign-in page or explains the state. */
+    private lateinit var tailscaleRow: OptionRow
     private var regions = listOf<Region>()
     /** The code of the country the VPN comes out in, while connected and when known. */
     private var country = ""
+    /** The city, where the provider names one. */
+    private var city = ""
 
     /** A menu from the library: the ids it saves and the labels it shows. */
     private class Menu(rows: JSONArray) {
@@ -135,6 +145,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
         Native.ready(this)
+        settings.sendToLibrary()
         val design = JSONObject(Native.request("design", "", ""))
         theme = Theme(this, design)
         flags = Flags(this, design.getString("flags"))
@@ -195,10 +206,17 @@ class MainActivity : Activity() {
 
     @Deprecated("Back handling without AndroidX")
     override fun onBackPressed() {
-        // Back closes the Region screen, then returns to Home before leaving the app.
-        if (choosingRegion) showRegions(false)
-        else if (tab != 0) pager.turn(0)
-        else @Suppress("DEPRECATION") super.onBackPressed()
+        if (choosingRegion || tab != 0) goBack() else @Suppress("DEPRECATION") super.onBackPressed()
+    }
+
+    /** Back closes the Region screen, then returns to Home before leaving the app. */
+    private fun goBack() = if (choosingRegion) showRegions(false) else pager.turn(0)
+
+    /** Takes Back only while it stays in the app, so Android can animate leaving it. */
+    private fun watchBack() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (choosingRegion || tab != 0) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+        else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
     }
 
     // Layout -----------------------------------------------------------------
@@ -419,10 +437,7 @@ class MainActivity : Activity() {
             showProvider()
             changed()
         }
-        val dailyNote = card.optString("daily_accounts_note")
-        if (dailyNote.isNotEmpty()) vpnOptions.addView(SwitchRow(this, theme, getString(R.string.daily_accounts), "", settings.windscribeDaily) {
-            settings.windscribeDaily = it
-        }.apply { explain(getString(R.string.daily_accounts), dailyNote) })
+        card.getJSONArray("switches").objects().forEach { vpnOptions.addView(switch(it)) }
         vpnOptions.policyRow(card.getString("policy"))
         vpnOptions.visibility = shownIf(vpnOptions.childCount > 0)
         homeRegion.isEnabled = hasRegions
@@ -453,41 +468,48 @@ class MainActivity : Activity() {
         dnsOptions.policyRow(card.getString("policy"))
     }
 
+    /** The row of an on/off setting (core/src/switches.rs). */
+    private fun switch(entry: JSONObject): View {
+        val id = entry.getString("id")
+        val title = entry.getString("title")
+        return SwitchRow(this, theme, title, entry.getString("summary"), settings.on(id)) { on ->
+            settings.turn(id, on)
+            switched(id, on)
+        }.apply { explain(title, entry.getString("note")) }
+    }
+
+    /** What turning a setting on or off does beyond saving it. */
+    private fun switched(id: String, on: Boolean) {
+        // The next setup request follows it; no reconnect needed.
+        settings.sendToLibrary()
+        when (id) {
+            "killSwitch" -> if (state == "disconnected" && !settings.wanted) {
+                // Applies at once: blocks now, or stops blocking.
+                if (on) requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS) }
+                else MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS)
+            } else changed()
+            "autoConnect" -> {
+                AutoConnect.apply(this)
+                if (on && !settings.wanted) requestVpn { AutoConnect.connect(this) }
+            }
+            "autoUpdate" -> Updater.schedule(this)
+        }
+    }
+
     private fun settingsPage(): View {
-        fun switch(name: Int, on: Boolean, note: Int, summary: Int = 0, switched: (Boolean) -> Unit) =
-            SwitchRow(this, theme, getString(name), if (summary == 0) "" else getString(summary), on, switched).apply { explain(getString(name), getString(note)) }
         fun opener(name: Int, clicked: () -> Unit) = Row(this, theme, 56f).apply {
             names(theme, getString(name))
             addView(IconView(context, Icon.RIGHT, ARROW) { theme.muted })
             setOnClickListener { clicked() }
         }
-        val protection = card(this, theme).apply {
-            addView(switch(R.string.kill_switch, settings.killSwitch, R.string.kill_switch_note, R.string.kill_switch_summary) { value ->
-                settings.killSwitch = value
-                if (state == "disconnected" && !settings.wanted) {
-                    // Applies at once: blocks now, or stops blocking.
-                    if (value) requestVpn { MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS) }
-                    else MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS)
-                } else changed()
-            })
-            addView(switch(R.string.tor_setup, settings.torSetup, R.string.tor_setup_note, R.string.tor_setup_summary) { value ->
-                settings.torSetup = value
-                // Takes effect for the next setup request; no reconnect needed.
-                // While a tunnel is up the library keeps its kill switch state and takes only the Tor choice.
-                Native.request("settings", if (settings.killSwitch) "on" else "off", if (value) "on" else "off")
-            })
-        }
-        val starting = card(this, theme).apply {
-            addView(switch(R.string.auto_connect, settings.autoConnect, R.string.auto_connect_note) { value ->
-                settings.autoConnect = value
-                AutoConnect.apply(context)
-                if (value && !settings.wanted) requestVpn { AutoConnect.connect(context) }
-            })
-            addView(switch(R.string.start_at_login, settings.startAtLogin, R.string.start_at_login_note) { settings.startAtLogin = it })
-            addView(switch(R.string.auto_update, settings.autoUpdate, R.string.auto_update_note) { value ->
-                settings.autoUpdate = value
-                Updater.schedule(context)
-            })
+        tailscaleRow = OptionRow(this, theme, getString(R.string.status), Icon.RIGHT)
+        val switches = Settings.switches.map { card ->
+            card(this, theme).apply {
+                card.forEach {
+                    addView(switch(it))
+                    if (it.getString("id") == "tailscale") addView(tailscaleRow)
+                }
+            }
         }
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
         val more = card(this, theme).apply {
@@ -506,7 +528,7 @@ class MainActivity : Activity() {
                 addView(check)
             })
         }
-        return page().apply { stack(protection); stack(starting); stack(more) }
+        return page().apply { (switches + more).forEach { stack(it) } }
     }
 
     // Actions ----------------------------------------------------------------
@@ -528,6 +550,7 @@ class MainActivity : Activity() {
         }
         prepare {
             hideNotice()
+            captchaDue = true
             requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_CONNECT) }
         }
     }
@@ -587,7 +610,7 @@ class MainActivity : Activity() {
     /** The chosen entry of the region list, where 0 is Automatic. */
     private fun regionIndex() = regions.indexOfFirst { it.id == settings.region() } + 1
 
-    /** Shows the chosen region on its rows and on the map. */
+    /** Shows the chosen region on its rows and on the map, where Automatic is the place it connected to. */
     private fun showRegion() {
         val saved = settings.region()
         val region = regions.getOrNull(regionIndex() - 1)
@@ -598,7 +621,11 @@ class MainActivity : Activity() {
             else if (regions.isEmpty() && saved.length == 2) flags.named(saved, countryName(saved)) else automatic
         homeRegion.value = if (homeRegion.isEnabled) name else automatic
         vpnRegion?.value = name
-        val spot = region?.let { JSONObject(Native.request("map_spot", it.flag, it.name)) }?.takeIf { it.has("x") }
+        val spot = when {
+            region != null -> JSONObject(Native.request("map_spot", region.flag, region.name))
+            country.isNotEmpty() && settings.region() == "auto" -> JSONObject(Native.request("map_spot", country, city))
+            else -> null
+        }?.takeIf { it.has("x") }
         regionScreen.show(listOf(getString(R.string.region_auto)) + regions.map { it.name }, listOf("") + regions.map { it.flag }, regionIndex(),
             spot?.let { PointF(it.getDouble("x").toFloat(), it.getDouble("y").toFloat()) })
     }
@@ -622,7 +649,6 @@ class MainActivity : Activity() {
         if (busy) return
         setBusy()
         background.execute {
-            Native.request("windscribe_daily", if (settings.windscribeDaily) "on" else "off", "")
             val account = JSONObject(Native.request("windscribe_account", "", ""))
             val reply = if (account.optBoolean("ok") && !account.optBoolean("account"))
                 JSONObject(Native.request("windscribe_signup", "", ""))
@@ -655,11 +681,11 @@ class MainActivity : Activity() {
 
     /**
      * Under Automatic, Windscribe's account is made in the background. When that needs a captcha,
-     * this shows it once no connect is under way. The answer readies Windscribe for the next connect.
+     * this shows it once the user has pressed Connect and is connected. The answer readies Windscribe for the next connect.
      */
     private fun showWaitingCaptcha() {
-        if (captchaShown || settings.provider != "auto") return
-        captchaShown = true
+        if (!captchaDue || settings.provider != "auto") return
+        captchaDue = false
         background.execute {
             val reply = JSONObject(Native.request("windscribe_signup", "", ""))
             main.post { if (!isDestroyed) answerWaitingCaptcha(reply) }
@@ -669,7 +695,7 @@ class MainActivity : Activity() {
     private fun answerWaitingCaptcha(reply: JSONObject) {
         if (!reply.optBoolean("ok")) { showNotice(reply.optString("message")); return }
         val captcha = reply.optString("captcha")
-        if (captcha.isEmpty()) { captchaShown = false; loadRegions(); return }
+        if (captcha.isEmpty()) { loadRegions(); return }
         askCaptcha(captcha, reply.optBoolean("signup")) { solution ->
             background.execute {
                 val next = JSONObject(Native.request("windscribe_captcha", solution, ""))
@@ -771,8 +797,9 @@ class MainActivity : Activity() {
         if (busy) return
         val reply = JSONObject(Native.status())
         state = reply.optString("state", "disconnected")
-        val exit = if (state == "connected") reply.optString("country") else ""
-        if (exit != country) { country = exit; showRegion() }
+        val exit = if (state == "connected") reply else JSONObject()
+        val (exitCountry, exitCity) = exit.optString("country") to exit.optString("city")
+        if (exitCountry != country || exitCity != city) { country = exitCountry; city = exitCity; showRegion() }
         val id = reply.optString("provider").ifEmpty { settings.provider }
         val title = if (id == "auto") getString(R.string.fastest_provider) else provider(id).getString("title")
         when {
@@ -790,6 +817,7 @@ class MainActivity : Activity() {
         }
         // Holding the line under the status shows the whole route, as the desktop does on hover.
         lineText.explain(stateText.text.toString(), if (state in ACTIVE_STATES && state != "connecting") reply.optString("route") else chosenRoute())
+        showTailscale(reply.getJSONObject("tailscale"))
         val seconds = reply.optLong("connected_seconds")
         clock.text = if (state == "connected") String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60) else ""
         if (state in ACTIVE_STATES) { hideNotice(); lastError = "" } else {
@@ -798,7 +826,26 @@ class MainActivity : Activity() {
             if (message.isNotEmpty() && message != lastError) showNotice(message)
             lastError = message
         }
-        if (reply.optBoolean("windscribe_captcha") && (state == "connected" || (state == "disconnected" && !settings.wanted))) showWaitingCaptcha()
+        if (reply.optBoolean("windscribe_captcha") && state == "connected") showWaitingCaptcha()
+    }
+
+    private fun showTailscale(tailscale: JSONObject) {
+        val (value, detail) = when (tailscale.getString("state")) {
+            "waiting" -> R.string.tailscale_waiting to getString(R.string.tailscale_waiting_note)
+            "connecting" -> R.string.state_connecting to getString(R.string.tailscale_connecting_note)
+            "sign_in" -> R.string.tailscale_sign_in to ""
+            "connected" -> R.string.state_connected to getString(R.string.tailscale_connected_note, tailscale.getString("address"))
+            "failed" -> R.string.tailscale_failed to tailscale.getString("message")
+            else -> 0 to ""
+        }
+        tailscaleRow.visibility = shownIf(value != 0)
+        if (value == 0) return
+        if (tailscaleRow.value.toString() != getString(value)) tailscaleRow.value = getString(value)
+        val url = tailscale.optString("url")
+        tailscaleRow.setOnClickListener {
+            if (url.isEmpty()) prompt(this, theme, getString(R.string.tailscale), detail, getString(android.R.string.ok))
+            else try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) { showError(url) }
+        }
     }
 
     private fun show(phase: Phase, text: Int, line: String) {

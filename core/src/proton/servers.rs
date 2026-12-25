@@ -136,26 +136,23 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
 /// What a test of Proton's tunnels needs: a profile per protocol and the local agent's sign-in.
 pub(super) struct Trial { wireguard: String, stealth: String, agent: std::sync::Arc<rustls::ClientConfig> }
 
-/// Below this many Mbit/s over WireGuard the network may be slowing UDP down, so Stealth is tried too.
-const SLOW_UDP: f64 = 10.0;
-
-/// The tunnels to the chosen server, tried in process (see `crate::auto::handshake_probe`): each
+/// Proton's tunnels, tried in process (see `crate::auto::handshake_probe`): each
 /// one's setup time and speed in ms and Mbit/s, as JSON numbers or "null".
 ///
-/// Never both at once: they share one key, and a server answers only the tunnel that shook hands
-/// last. Stealth reaches the same server with more overhead, so it is tried only when WireGuard is
-/// not wanted, gives no speed or is slow.
+/// One after the other on the same server: they use one key, and a server answers only the tunnel
+/// that shook hands last. On two servers at once both get their speed, but then Proton's local
+/// agents ignored the next connect in 6 of 47 tries, for up to 20 s (laptop, 2026-12-25; 0 of 32 before).
 fn tunnels(trial: &Trial, protocols: &str) -> [String; 4] {
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
     let wants = |protocol| protocols.split(',').any(|wanted| wanted == protocol) && crate::wireguard::validate(&trial.wireguard).is_ok();
     let test = |profile: &str, stealth| crate::auto::handshake_probe::profile(profile, stealth, Some(trial.agent.clone()));
     let wireguard = wants("wireguard").then(|| test(&trial.wireguard, false)).flatten();
-    let fast = wireguard.as_ref().and_then(|found| found.mbps).is_some_and(|mbps| mbps >= SLOW_UDP);
-    let stealth = (!fast && wants("stealth") && crate::proton::stealth::AVAILABLE).then(|| test(&trial.stealth, true)).flatten();
+    let stealth = (wants("stealth") && crate::proton::stealth::AVAILABLE).then(|| test(&trial.stealth, true)).flatten();
     let ms = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().map(|found| found.handshake.as_secs_f64() * 1000.0));
     let mbps = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().and_then(|found| found.mbps));
     [ms(&wireguard), mbps(&wireguard), ms(&stealth), mbps(&stealth)]
 }
+
 /// Proton's fastest free server in `region`: its cost (see
 /// `crate::auto::fastest::best`), a description, and the server's country as Proton
 /// names it, the region to enroll in when one was asked for (Proton has used

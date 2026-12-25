@@ -29,6 +29,7 @@
 pub(crate) mod fastest;
 pub(crate) mod handshake_probe;
 pub(crate) mod masque_speed;
+pub mod openvpn_speed;
 pub(crate) mod tunnel_speed;
 pub(crate) mod udp_probe;
 use fastest::{Best, Candidate};
@@ -134,7 +135,7 @@ fn skipped(skip: &[&str], provider: &str, protocol: &str) -> bool {
 /// `auto_pick <region> <protocol>[ skip=<provider>[:<protocol>],...]`: the
 /// provider, region and protocol to connect with, as JSON for the desktop.
 /// `skip` names what just failed on this connect.
-pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str) -> Option<f64>) -> Result<String, String> {
+pub(crate) fn pick(region: &str, request: &str) -> Result<String, String> {
     let mut words = request.split_whitespace();
     let chosen = words.next().unwrap_or("auto");
     let skip: Vec<&str> = words.find_map(|word| word.strip_prefix("skip=")).map(|list| list.split(',').collect()).unwrap_or_default();
@@ -158,23 +159,6 @@ pub(crate) fn pick(region: &str, request: &str, tunnel_speed: &dyn Fn(&str, &str
         collect(&eligible, region, probe)?
     };
     crate::timing("Automatic provider comparison", start);
-    // OpenVPN cannot run in process, so Riseup is speed-tested last through a real
-    // system tunnel, which `tunnel_speed` brings up and takes down again.
-    if probe {
-        // TCP is Riseup's fallback for networks that block UDP: when UDP answered it is
-        // never the better choice, so it is neither offered nor tested.
-        if offers.iter().any(|offer| offer.provider == "riseup" && offer.protocol == "udp" && offer.measured) {
-            offers.retain(|offer| !(offer.provider == "riseup" && offer.protocol == "tcp"));
-        }
-        let riseup_start = Instant::now();
-        let beat = beatable(&offers);
-        if let Some(offer) = offers.iter_mut().filter(|offer| offer.provider == "riseup" && offer.measured && base(offer) < beat)
-            .min_by_key(|offer| offer.protocol != "udp") {
-            offer.mbps = tunnel_speed(&offer.region, offer.protocol);
-            if let Some(mbps) = offer.mbps { offer.detail.push_str(&format!(", {mbps:.0} Mbit/s")); }
-        }
-        crate::timing("Automatic Riseup tunnel speed", riseup_start);
-    }
     crate::attempt::check()?;
     settle(&mut offers);
     let choice = match choose(&offers) {
@@ -235,19 +219,6 @@ fn without_offers(region: &str, chosen: &str, eligible: &[(&'static str, &'stati
     Ok(Offer::untimed("vpngate", protocol, region, "the only provider in this region"))
 }
 
-/// An offer's cost before its speed counts: the least it can end up costing.
-fn base(offer: &Offer) -> f64 { offer.cost.unwrap_or(f64::INFINITY) }
-
-/// What Riseup has to beat: the best other tunnel's final cost. A Riseup server whose base cost is
-/// above it is not tested (seconds, in a real tunnel), because it would have to be faster than
-/// every tunnel tested before it, and those already show the line's speed.
-fn beatable(offers: &[Offer]) -> f64 {
-    let mut settled = offers.to_vec();
-    settle(&mut settled);
-    settled.retain(|offer| offer.provider != "riseup" && offer.measured);
-    choose(&settled).and_then(|offer| offer.cost).unwrap_or(f64::INFINITY)
-}
-
 /// Applies what is known once every offer is in: WireGuard counts as measured
 /// only if some UDP probe answered (and not at all if UDP probes were sent and
 /// none answered), and every cost takes how far its burst fell short of the
@@ -268,7 +239,7 @@ fn settle(offers: &mut [Offer]) {
             offer.measured = false;
             if udp_silent { offer.detail.push_str(", UDP did not answer"); }
         }
-        offer.cost = offer.cost.map(|_| base(offer) * slow);
+        offer.cost = offer.cost.map(|cost| cost * slow);
     }
 }
 
@@ -361,8 +332,6 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
                 let (shown, mbps) = match protocol { "wireguard" => (tunnels.wireguard, tunnels.wireguard.flatten()), _ => (tunnels.stealth, tunnels.stealth.flatten()) };
                 // A tunnel that came up shows UDP (or TLS) passes; WireGuard silent while
                 // Stealth answered shows UDP does not reach Proton here.
-                // A good speed over WireGuard made a test of Stealth pointless, and so an offer of it.
-                if protocol == "stealth" && tunnels.stealth.is_none() && tunnels.wireguard.flatten().is_some() { continue; }
                 let udp_answer = match protocol { "wireguard" => if shown.is_some() { Some(true) } else { tunnels.stealth.map(|_| false) }, _ => None };
                 let detail = match (shown, mbps) { (Some(_), Some(mbps)) => format!("{}, {mbps:.0} Mbit/s", base.detail), _ => base.detail.clone() };
                 out.push(Offer { protocol, needs_udp: protocol == "wireguard" && shown.is_none(), udp_answer, mbps, detail, ..base.clone() });
@@ -372,7 +341,16 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
         "riseup" => for &protocol in protocols {
             if let Some((best, location, detail, endpoint)) = crate::riseup::fastest(region, protocol, probe)? {
                 let region = if region == "auto" { "auto".into() } else { location };
-                out.push(openvpn_offer(provider, protocol, best, region, detail, endpoint, probe));
+                let mut offer = openvpn_offer(provider, protocol, best, region, detail, endpoint, probe);
+                if probe && offer.measured {
+                    offer.mbps = service_speed(&format!("{}{protocol} {endpoint}", openvpn_speed::REQUEST)).and_then(|(_, mbps)| mbps);
+                    if let Some(mbps) = offer.mbps { offer.detail.push_str(&format!(", {mbps:.0} Mbit/s")); }
+                }
+                let shown = offer.mbps.is_some();
+                out.push(offer);
+                // TCP is for networks that block or throttle UDP, so a speed over UDP makes
+                // a test of it pointless, and so an offer of it.
+                if shown { break; }
             }
         },
         _ => out.extend(warp(protocols, probe)),
@@ -380,13 +358,13 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
     Ok(out)
 }
 
-/// Proton's offer, from the service, which holds the guest session. Both
-/// protocols run on the same server, timed on its Stealth port.
 /// What the in-process tunnels to Proton's chosen server showed: whether each protocol's
 /// handshake completed, and its burst speed.
 #[derive(Default)]
 struct Tunnels { wireguard: Option<Option<f64>>, stealth: Option<Option<f64>> }
 
+/// Proton's offer, from the service, which holds the guest session. Both protocols count the
+/// round trip of its best server, timed on that server's Stealth port.
 fn proton(region: &str, protocols: &[&str], probe: bool) -> Result<Option<(Offer, Tunnels)>, String> {
     let reply = crate::control::read_service_data(&format!("{}{region} {} {}", crate::proton::FASTEST, u8::from(probe), protocols.join(",")))?;
     let reply = crate::json::parse(&reply)?;
@@ -408,8 +386,8 @@ fn proton(region: &str, protocols: &[&str], probe: bool) -> Result<Option<(Offer
 }
 
 /// Windscribe's WireGuard offer, from the service, which holds the account.
-/// None without a signed-in account with data left; a missing account is made in
-/// the background (see `windscribe::service_fastest`).
+/// A missing account is made first; None when that takes too long or needs a captcha
+/// (see `windscribe::service_fastest`).
 fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::windscribe::FASTEST, u8::from(probe)))?;
     let reply = crate::json::parse(&reply)?;
@@ -633,20 +611,6 @@ mod tests {
     }
 
     #[test]
-    fn riseup_is_tested_only_when_as_fast_as_the_others_it_would_win() {
-        let warp = |mbps| Offer { mbps, ..offer("warp", "wireguard", Some(15.0), true) };
-        let proton = |mbps| Offer { mbps, ..offer("proton", "wireguard", Some(20.0), true) };
-        let riseup = offer("riseup", "udp", Some(25.0), true);
-        // The best other one costs 15 at full speed, 30 without any speed, and 20 when WARP is slow.
-        for (others, beat) in [([warp(Some(50.0)), proton(Some(50.0))], 15.0), ([warp(None), proton(None)], 30.0), ([warp(Some(10.0)), proton(Some(50.0))], 20.0)] {
-            let [warp, proton] = others;
-            assert!((beatable(&[warp, proton, riseup.clone()]) - beat).abs() < 1e-9);
-        }
-        // Nothing else timed: always tested.
-        assert!(beatable(&[offer("warp", "wireguard", Some(15.0), false), riseup]).is_infinite());
-    }
-
-    #[test]
     fn vpn_gate_serves_only_countries_nobody_else_lists() {
         let listed = |proton: Result<&[&str], &str>| -> Vec<Listed> {
             let own = |codes: &[&str]| codes.iter().map(|code| (*code).to_owned()).collect::<Vec<_>>();
@@ -671,7 +635,6 @@ mod tests {
 
     #[test]
     fn rejects_bad_requests() {
-        let pick = |region, request| pick(region, request, &|_, _| None);
         assert!(pick("USA", "auto").is_err());
         assert!(pick("auto", "ipsec").is_err());
         // Stealth is Proton's and WARP's alone; in a country WARP is out too.

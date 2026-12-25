@@ -38,6 +38,8 @@ impl Active {
     /// Stops the engine, then closes the interface: until then the
     /// interface still captures traffic, so nothing leaves outside the VPN.
     fn stop(self) {
+        // The tailnet first: its sockets must not outlive the tunnel that carries them.
+        crate::tailnet::stop();
         match self.engine {
             Engine::WireGuard(session) => session.stop(),
             Engine::Masque(session) => session.stop(),
@@ -137,7 +139,7 @@ fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<
 
 /// The Windscribe region the app last enrolled for, for a retry on another server.
 static WINDSCRIBE_REGION: Mutex<String> = Mutex::new(String::new());
-/// The Daily Accounts setting, which the app sends before it connects and when it changes.
+/// The Daily Accounts setting, from the `settings` request.
 static WINDSCRIBE_DAILY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 fn daily_accounts() -> bool { WINDSCRIBE_DAILY.load(std::sync::atomic::Ordering::Acquire) }
 
@@ -154,7 +156,7 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
     let region = if parsed.region == "endpoint" { "auto" } else { parsed.region };
     let pinned_options = connect_value("endpoint", parsed.protocol, parsed.mode, parsed.guard);
     crate::attempt::check()?;
-    crate::kill_switch::set(parsed.guard, crate::kill_switch::tor_setup_enabled());
+    crate::kill_switch::arm(parsed.guard);
     save_profile("proton", &crate::proton::enroll(region, parsed.protocol == "stealth", another)?.0)?;
     start_once("proton", &pinned_options).map(|mut active| { active.options = value.to_owned(); active })
 }
@@ -192,8 +194,10 @@ fn register_warp() -> Result<(), String> {
 /// Registers the next WARP keys, for WireGuard and MASQUE, once the VPN is off.
 fn register_warp_ahead() {
     let directory = crate::sys::path("/usr/local/mustela/state/warp");
-    crate::warp::register_ahead(directory.join("profile.conf"), tunnel_up, move || crate::warp::enroll(&directory));
-    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), tunnel_up, crate::warp::enroll_masque);
+    let used = directory.join("profile.conf").is_file();
+    crate::warp::register_ahead(directory.join("profile.conf"), false, tunnel_up, move || crate::warp::enroll(&directory));
+    // Whoever uses WARP gets a MASQUE key too: without one Automatic cannot test its speed.
+    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), used, tunnel_up, crate::warp::enroll_masque);
 }
 fn windscribe_profile(region: &str) -> Result<(), String> { windscribe_enroll(region, false) }
 fn windscribe_another_server() -> Result<(), String> { windscribe_enroll(&lock(&WINDSCRIBE_REGION).clone(), true) }
@@ -250,7 +254,7 @@ fn start_auto(value: &str) -> Result<Active, String> {
     for _ in 0..4 {
         crate::attempt::check()?;
         let request = if skip.is_empty() { protocol.to_owned() } else { format!("{protocol} skip={}", skip.join(",")) };
-        let pick = match crate::auto::pick(region, &request, &|_, _| None) {
+        let pick = match crate::auto::pick(region, &request) {
             Ok(pick) => crate::json::parse(&pick)?,
             Err(error) => return Err(if last.is_empty() { error } else { last }),
         };
@@ -333,7 +337,7 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
     let parsed = options(layered.unwrap_or(value))?;
     let encrypted = parsed.custom_dns();
     let Options { region, protocol, mode, guard } = parsed;
-    crate::kill_switch::set(guard, crate::kill_switch::tor_setup_enabled());
+    crate::kill_switch::arm(guard);
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let active = |engine, interface, exit: Option<(String, String)>, city, message: String| Active {
         id, provider: provider.to_owned(), options: value.to_owned(), engine, entry: None, interface,
@@ -416,6 +420,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
             let message = active.message.clone();
             crate::log::info(&message);
             *lock(&ACTIVE) = Some(active);
+            crate::tailnet::start();
             if crate::kill_switch::armed() {
                 crate::log::info("VPN connected with kill switch enabled.");
             }
@@ -523,6 +528,14 @@ fn route(active: &Active) -> (String, &'static str) {
     (crate::providers::route_summary_with_dns(&active.provider, &active.options, reported), crate::providers::resolver_title(id))
 }
 
+/// Starts or stops Tailscale after its switch changed. Waits for a connect in progress,
+/// so call it on a thread of its own; the last choice wins.
+fn switch_tailscale() {
+    let _busy = lock(&BUSY);
+    if !crate::tailnet::enabled() { crate::tailnet::stop(); }
+    else if tunnel_up() { crate::tailnet::start(); }
+}
+
 pub(crate) fn status() -> String {
     // The app polls status, which is a cheap moment to free an idle Tor client.
     crate::control_http::tor::release_idle();
@@ -571,6 +584,7 @@ pub(crate) fn status() -> String {
         if let Some(error) = lock(&LAST_ERROR).as_ref() { fields.push(("message", quote(error))); }
     }
     drop(active);
+    fields.push(("tailscale", crate::tailnet::status()));
     fields.push(("kill_switch", crate::kill_switch::armed().to_string()));
     fields.push(("windscribe_captcha", crate::windscribe::captcha_waiting().to_string()));
     fields.push(("tor_setup", crate::kill_switch::tor_setup_enabled().to_string()));
@@ -580,8 +594,9 @@ pub(crate) fn status() -> String {
 pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
     let flag = |value: &str| match value { "on" => Ok(true), "off" => Ok(false), _ => Err("Expected on or off.".to_owned()) };
     let result = match action {
-        // What both apps show: provider and DNS cards, and a route's summary line.
+        // What both apps show: provider and DNS cards, on/off settings, and a route's summary line.
         "providers" => return crate::providers::table(),
+        "switches" => return crate::switches::table(),
         // The colors and the map, and where a region (its country code and name) is on the map.
         "design" => return crate::design::json(),
         "map_spot" => {
@@ -592,16 +607,19 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
         "route_summary" => return object(&[("ok", "true".into()), ("route", quote(&crate::providers::route_summary(first, second)))]),
         // Automatic's region menu.
         "auto_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::auto::regions() }),
-        // The app's settings, sent at start and whenever they change, so
-        // setup requests made while disconnected take the right route.
-        "settings" => flag(first).and_then(|guard| flag(second).map(|tor| {
-            if lock(&ACTIVE).is_none() { crate::kill_switch::set(guard, tor); }
-            else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }
-            success("Settings applied.")
-        })),
-        "windscribe_daily" => flag(first).map(|daily| {
-            WINDSCRIBE_DAILY.store(daily, std::sync::atomic::Ordering::Release);
-            success("Settings applied.")
+        // The ids of the switches (switches.rs) that are on, sent at start and whenever one changes,
+        // so setup requests made while disconnected take the right route.
+        "settings" => {
+            let on = |id: &str| first.split(' ').any(|on| on == id);
+            crate::kill_switch::set_tor(on(crate::switches::TOR_SETUP));
+            WINDSCRIBE_DAILY.store(on(crate::switches::DAILY_ACCOUNTS), std::sync::atomic::Ordering::Release);
+            if crate::tailnet::enable(on(crate::switches::TAILSCALE)) { std::thread::spawn(switch_tailscale); }
+            Ok(success("Settings applied."))
+        }
+        // The service holds the kill switch, or lets go of it. A tunnel that is up keeps its own.
+        "arm" => flag(first).map(|guard| {
+            if lock(&ACTIVE).is_none() { crate::kill_switch::arm(guard); }
+            success("Kill switch applied.")
         }),
         // Android lost its last network; network_changed clears this.
         "network_lost" => {
@@ -677,6 +695,6 @@ mod tests {
     fn status_without_a_tunnel_reports_settings() {
         let text = status();
         assert!(text.contains(r#""state":"disconnected""#));
-        assert!(request("settings", "on", "maybe").contains(r#""ok":false"#));
+        assert!(request("arm", "maybe", "").contains(r#""ok":false"#));
     }
 }

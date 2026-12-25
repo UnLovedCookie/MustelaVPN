@@ -3,7 +3,7 @@
 # library embeds (openvpn/client.cpp). Gradle runs this once per ABI with the NDK's
 # toolchain file (see app/build.gradle.kts).
 #
-# Every download is pinned: OpenVPN 3 Core and Asio by commit. Cargo resolves crates as the desktop build does.
+# Every download is pinned: OpenVPN 3 Core and Asio by commit. Cargo.lock pins the crates.
 cmake_minimum_required(VERSION 3.22.1)
 project(MustelaAndroid LANGUAGES C CXX)
 
@@ -101,6 +101,7 @@ file(CONFIGURE OUTPUT "${OPENVPN3_OVERLAY_DIR}/${builder_header}" CONTENT "${con
 # library linked in. It exports JNI_OnLoad only.
 add_library(mustela SHARED openvpn/client.cpp "${openvpn3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp")
 set(OPENVPN3_TARGET mustela)
+include("${MUSTELA_ROOT}packaging/cmake/OpenVPN3SpeedTun.cmake")
 include("${MUSTELA_ROOT}packaging/cmake/OpenVPN3AwsLc.cmake")
 
 # The Rust library, as a static archive for this ABI.
@@ -129,7 +130,7 @@ add_custom_command(OUTPUT "${RUST_LIBRARY}" "${AWSLC_FLAGS_FILE}"
         --unset=AWS_LC_SYS_SYSTEM_DIR AWS_LC_SYS_USE_SYSTEM=0 AWS_LC_SYS_STATIC=1 AWS_LC_SYS_NO_PREFIX=0
         "${CARGO_EXECUTABLE}" build --lib --release --target ${RUST_TARGET}
         --manifest-path "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml" --target-dir "${RUST_TARGET_DIR}"
-    DEPENDS ${RUST_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml"
+    DEPENDS ${RUST_SOURCES} "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml" "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.lock"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     USES_TERMINAL VERBATIM)
 add_custom_target(mustela_rust DEPENDS "${RUST_LIBRARY}")

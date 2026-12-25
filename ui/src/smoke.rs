@@ -3,6 +3,8 @@
 use crate::app::{App, DnsSetup, Intent, Phase, HEIGHT, WIDTH};
 use crate::settings::Settings;
 use crate::widgets::{ANIMATE, INSET, ITEM};
+use mustela_core::map::place;
+use mustela_core::switches::{CARDS, CLOSE_TO_TRAY, KILL_SWITCH};
 use eframe::egui::{self, pos2, Event, Pos2, Rect};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -135,6 +137,16 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.operation_busy = false;
     h.app.intent = Intent::None;
     check(!h.app.view().changing, "settings pages return to full opacity")?;
+
+    // A server that went silent is left for another one.
+    let silent = serde_json::json!({"ok": true, "windscribe": {"ok": true, "state": "connected", "silent": true}});
+    h.app.snapshot(h.app.generation, silent.as_object().cloned().unwrap_or_default());
+    check(h.app.server_silent && h.app.intent == Intent::Disconnect && h.app.view().text == "Reconnecting…", "a silent server is left")?;
+    (h.app.server_silent, h.app.restart_after_disconnect, h.app.operation_busy, h.app.auto_connecting) = (false, false, false, false);
+    h.app.intent = Intent::None;
+    h.app.vpn_state = "disconnected".into();
+    h.app.active_provider.clear();
+    h.app.latest.clear();
 
     // Every fixed-size page fits with each provider's options and an error, which floats over
     // them and moves nothing.
@@ -327,8 +339,16 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     let switch = *h.placed("switch").first().ok_or("switch missing")?;
     h.move_to(switch.center());
     h.frame();
-    let hovered = h.ctx.read_response(egui::Id::unique(("switch", "Kill switch"))).is_some_and(|r| r.hovered());
+    let hovered = h.ctx.read_response(egui::Id::unique(("switch", KILL_SWITCH))).is_some_and(|r| r.hovered());
     check(hovered && !h.ctx.input(|i| i.pointer.any_down()), "the switch did not highlight on hover after a window move")?;
+
+    // Every shared setting has a row, and clicking one saves it.
+    let rows = h.placed("switch");
+    check(rows.len() == CARDS.iter().map(|card| card.len()).sum::<usize>(), "a setting has no row")?;
+    for on in [false, true] {
+        h.click(rows[rows.len() - 1].center());
+        check(h.app.on(CLOSE_TO_TRAY) == on, "clicking a setting did not switch it")?;
+    }
     navigation(h)
 }
 
@@ -379,9 +399,18 @@ fn navigation(h: &mut Harness) -> Result<(), String> {
     let row = h.placed("region-row")[0].center();
     h.click(row);
     check(h.app.map_open && h.placed("region").len() == 3, "Region did not open its screen")?;
+    // On Automatic the dot is where the VPN comes out, and goes away with the connection.
+    h.app.latest.insert("proton".into(), serde_json::json!({"state": "connected", "country": "NL"}));
+    (h.app.vpn_state, h.app.active_provider) = ("connected".into(), "proton".into());
+    check(h.app.spot(&h.app.view()) == place("nl", ""), "no dot where Automatic connected")?;
+    h.app.latest.insert("proton".into(), serde_json::json!({"state": "connected", "country": "US", "city": "Seattle"}));
+    check(h.app.spot(&h.app.view()) == place("us", "Seattle"), "the dot is not at the city Automatic connected to")?;
+    (h.app.vpn_state, h.app.active_provider) = ("disconnected".into(), String::new());
+    check(h.app.spot(&h.app.view()).is_none(), "the dot stayed after disconnecting")?;
     let japan = h.placed("region")[1].center();
     h.click(japan);
     check(h.app.map_open && h.app.region("proton") == "jp", "clicking Japan did not choose it")?;
+    check(h.app.spot(&h.app.view()) == place("jp", ""), "the dot is not at the chosen region")?;
     let back = h.placed("back")[0].center();
     h.click(back);
     check(!h.app.map_open && h.app.tab == 0, "Back did not return to Home")?;

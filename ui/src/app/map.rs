@@ -4,7 +4,7 @@ use mustela_core::map;
 use egui::Vec2;
 use theme::FLAG;
 
-/// The list's width, and how far across the window the chosen region sits.
+/// The list's width, and how far across the window the dot sits.
 const LIST: f32 = 204.0;
 const SPOT: f32 = 0.27;
 /// How much wider than the window the screen is, on its left. That part is only seen while it slides in.
@@ -15,7 +15,7 @@ pub(super) struct Camera {
     zoom: f32,
     offset: Vec2,
     spot: Option<(f32, f32)>,
-    /// How far it moved from where it is with no region chosen, on the map's own scale.
+    /// How far it moved from where it is with no dot, on the map's own scale.
     pub drift: Vec2,
 }
 
@@ -132,18 +132,23 @@ impl App {
         providers::VPN.iter().any(|card| card.id == self.selected_provider && !card.region_note.is_empty())
     }
 
-    /// The map's camera, which flies to the chosen region.
-    pub(super) fn camera(&self, ui: &Ui, window: Rect) -> Camera {
-        let spot = self.menus(&self.selected_provider).chosen().and_then(|region| region.spot);
+    /// Where the map's dot is: the chosen region, or the place Automatic connected to.
+    pub(crate) fn spot(&self, view: &View) -> Option<(f32, f32)> {
+        if self.region_automatic() { view.spot } else { self.menus(&self.selected_provider).chosen()?.spot }
+    }
+
+    /// The map's camera, which flies to the dot.
+    pub(super) fn camera(&self, ui: &Ui, window: Rect, view: &View) -> Camera {
+        let spot = self.spot(view);
         let fit = window.height() / map::SIZE.1;
-        let view = |(x, y): (f32, f32), zoom: f32| vec2(window.width() * SPOT - x * zoom,
+        let look = |(x, y): (f32, f32), zoom: f32| vec2(window.width() * SPOT - x * zoom,
             (window.height() / 2.0 - y * zoom).clamp(window.height() - map::SIZE.1 * zoom, 0.0));
         let (middle, start) = ((map::SIZE.0 / 2.0, 150.0), fit * 1.03);
         let zoom = if spot.is_some() { fit * 1.4 } else { start };
-        let target = view(spot.unwrap_or(middle), zoom);
+        let target = look(spot.unwrap_or(middle), zoom);
         let fly = |name: &str, target: f32| widgets::tween(ui.ctx(), Id::unique(("map", name)), target, 0.9);
         let offset = vec2(fly("left", target.x), fly("top", target.y));
-        Camera { zoom: fly("zoom", zoom), offset, spot, drift: (offset - view(middle, start)) / fit }
+        Camera { zoom: fly("zoom", zoom), offset, spot, drift: (offset - look(middle, start)) / fit }
     }
 
     pub(super) fn map_screen(&mut self, ui: &mut Ui, screen: Rect, cut: &Cut, camera: &Camera, view: &View) {

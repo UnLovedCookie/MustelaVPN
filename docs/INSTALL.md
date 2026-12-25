@@ -71,13 +71,13 @@ How the Android app maps the desktop design:
 | OpenVPN 3 subprocess with `ovpn` offload | OpenVPN 3 Core in the app, on the VPN interface through its TunBuilder |
 | MASQUE over HTTP/3, or HTTP/2 when UDP is blocked | The same Rust CONNECT-IP code, on a protected socket; it reconnects at once on a new network, and the VPN interface stays |
 
-To build it yourself, install JDK 17, the Android SDK with platform 35, Build Tools 36.0.0, NDK 27.3.13750724 and CMake 3.31.5, Rust 1.100+ with the `aarch64-linux-android` target, Perl, and (for the x86 ABIs, where AWS-LC ships no prebuilt bindings) `cargo install --locked bindgen-cli` with libclang, then run `gradle assembleRelease` in `android/` with Gradle 9.3.1. For an x86_64 emulator, add the `x86_64-linux-android` Rust target and run `gradle -Pmustela.abis=x86_64 assembleRelease`; other ABIs work the same way. The Rust library's tests run on Linux with `cargo test --manifest-path android/native/Cargo.toml`.
+To build it yourself, install JDK 17, the Android SDK with platform 37.0, Build Tools 36.0.0, NDK 30.0.16248370 and CMake 4.1.2, Rust 1.101+ with the `aarch64-linux-android` target, Perl, and (for the x86 ABIs, where AWS-LC ships no prebuilt bindings) `cargo install --locked bindgen-cli` with libclang, then run `gradle assembleRelease` in `android/` with Gradle 9.9.4. For an x86_64 emulator, add the `x86_64-linux-android` Rust target and run `gradle -Pmustela.abis=x86_64 assembleRelease`; other ABIs work the same way. The Rust library's tests run on Linux with `cargo test --manifest-path android/native/Cargo.toml`.
 
 ## Update or uninstall
 
 On Linux, **Check for updates** verifies the new AppImage and replaces the running AppImage at its existing path. When running a source build, choose where to save the AppImage. Automatic checks are on by default. You can also update through your package manager. The updated app then updates its system service.
 
-Update checks and downloads use the VPN when connected, and never Tor, because GitHub blocks it. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception.
+Update checks and downloads use Tor while **Use Tor in app** is on, and otherwise the VPN when connected or a direct connection. While disconnected with the kill switch enabled, the service opens the firewall only for them.
 
 On Windows, updates install without a question once 1.17.0 or later is installed.
 

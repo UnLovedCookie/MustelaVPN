@@ -31,7 +31,13 @@ pub(crate) fn asset_name(tag: &str, kind: &str) -> Result<String, String> {
     }
 }
 
-fn repository() -> &'static str { option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN") }
+const REPOSITORY: &str = match option_env!("MUSTELA_RELEASE_REPOSITORY") { Some(name) => name, None => "UnLovedCookie/MustelaVPN" };
+
+/// Where `name`, a file of the release `tag`, is downloaded from.
+pub(crate) fn url(tag: &str, name: &str) -> String { format!("https://github.com/{REPOSITORY}/releases/download/{tag}/{name}") }
+
+/// Where the signatures of the latest release are.
+pub(crate) fn latest_url() -> String { format!("https://github.com/{REPOSITORY}/releases/latest/download/{}", signing::ASSET) }
 
 #[cfg(unix)]
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -68,10 +74,8 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let _download = DOWNLOAD.try_lock().map_err(|_| "An update download is already running.")?;
     let (kind, tag) = request.split_once(' ').ok_or("Missing release package.")?;
     let name = asset_name(tag, kind)?;
-    let repo = repository();
-    let release = format!("https://github.com/{repo}/releases/download/{tag}");
     let mut signatures = Vec::new();
-    crate::control_http::download(&format!("{release}/{}", signing::ASSET), &mut signatures, 64 * 1024)
+    crate::control_http::download(&url(tag, signing::ASSET), &mut signatures, 64 * 1024)
         .map_err(|error| format!("The release's signature could not be downloaded: {error}"))?;
     let signatures = String::from_utf8(signatures).map_err(|error| error.to_string())?;
     let signed = |path: &std::path::Path| signing::verify(&signatures, &name, &sha256_file(path)?);
@@ -83,7 +87,7 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
 
     let partial = Partial(cache.join(format!(".{}", sys::random_uuid()?)));
     let mut file = sys::create_private_file(&partial.0).map_err(|error| error.to_string())?;
-    crate::control_http::download(&format!("{release}/{name}"), &mut file, 150_000_000)?;
+    crate::control_http::download(&url(tag, &name), &mut file, 150_000_000)?;
     drop(file);
     signed(&partial.0)?;
     sys::set_mode(&partial.0, 0o644).map_err(|error| error.to_string())?;
