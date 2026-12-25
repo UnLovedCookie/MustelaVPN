@@ -21,7 +21,7 @@ android {
     defaultConfig {
         applicationId = "net.mustela.vpn"
         minSdk = 29
-        targetSdk = 35
+        targetSdk = 37
         versionName = mustelaVersion
         versionCode = mustelaVersion.split('.').fold(0) { code, part -> code * 100 + part.toInt() }
         ndk { abiFilters += abis }
