@@ -116,8 +116,8 @@ class MainActivity : Activity() {
     /** The Region rows of Home and of the VPN page. */
     private lateinit var homeRegion: OptionRow
     private var vpnRegion: OptionRow? = null
-    /** Tailscale's state on the Settings page. */
-    private lateinit var tailscaleState: TextView
+    /** Opens the Tailscale screen, and shows its state. */
+    private lateinit var tailscaleRow: OptionRow
     /** Android's "Block connections without VPN", which only Android's settings can change. */
     private lateinit var killSwitchRow: OptionRow
     private var regions = listOf<Region>()
@@ -516,13 +516,12 @@ class MainActivity : Activity() {
     }
 
     private fun settingsPage(): View {
-        fun opener(name: Int, value: View? = null, clicked: () -> Unit) = Row(this, theme, 56f).apply {
+        fun opener(name: Int, clicked: () -> Unit) = Row(this, theme, 56f).apply {
             names(theme, getString(name))
-            value?.let(::addView)
             addView(IconView(context, Icon.RIGHT, ARROW) { theme.muted })
             setOnClickListener { clicked() }
         }
-        tailscaleState = label(this, "", 15f, theme.muted).apply { setPadding(0, 0, px(8f), 0) }
+        tailscaleRow = OptionRow(this, theme, getString(R.string.tailscale), Icon.RIGHT, 56f, main = true).apply { setOnClickListener { open(tailscaleScreen) } }
         val switches = Settings.switches.map { card -> card(this, theme).apply { card.forEach { addView(switch(it)) } } }
         killSwitchRow = OptionRow(this, theme, getString(R.string.kill_switch), Icon.RIGHT, 56f, main = true).apply {
             setOnClickListener {
@@ -533,7 +532,7 @@ class MainActivity : Activity() {
         switches.first().addView(killSwitchRow, 0)
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
         val more = card(this, theme).apply {
-            addView(opener(R.string.tailscale, tailscaleState) { open(tailscaleScreen) })
+            addView(tailscaleRow)
             addView(opener(R.string.diagnostic_log) { showLogs() })
             addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -834,7 +833,7 @@ class MainActivity : Activity() {
         // Holding the line under the status shows the whole route, as the desktop does on hover.
         lineText.explain(stateText.text.toString(), if (state in ACTIVE_STATES && state != "connecting") reply.optString("route") else chosenRoute())
         tailscaleScreen.show(reply.getJSONObject("tailscale"))
-        if (tailscaleState.text != tailscaleScreen.state) tailscaleState.text = tailscaleScreen.state
+        if (tailscaleRow.value != tailscaleScreen.state) tailscaleRow.value = tailscaleScreen.state
         showKillSwitch(reply.optBoolean("kill_switch"))
         val seconds = reply.optLong("connected_seconds")
         clock.text = if (state == "connected") String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60) else ""
