@@ -568,8 +568,9 @@ pub(crate) fn status() -> String {
 pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
     let flag = |value: &str| match value { "on" => Ok(true), "off" => Ok(false), _ => Err("Expected on or off.".to_owned()) };
     let result = match action {
-        // What both apps show: provider and DNS cards, and a route's summary line.
+        // What both apps show: provider and DNS cards, on/off settings, and a route's summary line.
         "providers" => return crate::providers::table(),
+        "switches" => return crate::switches::table(),
         // The colors and the map, and where a region (its country code and name) is on the map.
         "design" => return crate::design::json(),
         "map_spot" => {

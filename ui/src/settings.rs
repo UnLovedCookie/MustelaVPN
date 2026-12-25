@@ -19,6 +19,8 @@ impl Settings {
     pub fn flag(&self, key: &str, default: bool) -> bool {
         match self.string(key) { Some("true") => true, Some("false") => false, _ => default }
     }
+    /// Whether one of the `switches` is on.
+    pub fn on(&self, id: &str) -> bool { self.flag(id, mustela_core::switches::default(id)) }
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
         let value = value.into();
         if self.values.get(key) == Some(&value) { return; }

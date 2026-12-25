@@ -67,7 +67,7 @@ impl App {
         } else if self.dns_setup == DnsSetup::Confirmed || first_online { self.dns_setup = DnsSetup::Failed; }
         // An internet connection came up: connect again, as a typical VPN does.
         let online = mustela_core::online();
-        if online && !self.was_online && self.auto_connect { self.auto_connect_pending = true; }
+        if online && !self.was_online && self.settings.on(AUTO_CONNECT) { self.auto_connect_pending = true; }
         self.was_online = online;
         if self.auto_connect_pending && !self.operation_busy && self.intent == Intent::None && next != "unknown" {
             self.auto_connect_pending = false;

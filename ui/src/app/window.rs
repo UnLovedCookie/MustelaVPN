@@ -128,7 +128,7 @@ impl App {
             // KWin closes every window at logout and reboot, then lists the ones that stayed open), an installer, or
             // taskkill. Quit instead of blocking it. The service keeps the tunnel and kill switch as they are.
             let from_user = self.window_visible && self.ctx.input(|i| i.viewport().focused) != Some(false);
-            if self.close_to_tray && self.tray.is_some() && from_user {
+            if self.settings.on(CLOSE_TO_TRAY) && self.tray.is_some() && from_user {
                 self.ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.hide_window();
             } else {

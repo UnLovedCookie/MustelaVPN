@@ -447,41 +447,42 @@ class MainActivity : Activity() {
         dnsOptions.policyRow(card.getString("policy"))
     }
 
+    /** What turning a setting on or off does beyond saving it. */
+    private fun switched(id: String, on: Boolean) {
+        when (id) {
+            "killSwitch" -> if (state == "disconnected" && !settings.wanted) {
+                // Applies at once: blocks now, or stops blocking.
+                if (on) requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS) }
+                else MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS)
+            } else changed()
+            // Takes effect for the next setup request; no reconnect needed.
+            // While a tunnel is up the library keeps its kill switch state and takes only the Tor choice.
+            "torSetup" -> settings.sendToLibrary()
+            "autoConnect" -> {
+                AutoConnect.apply(this)
+                if (on && !settings.wanted) requestVpn { AutoConnect.connect(this) }
+            }
+            "autoUpdate" -> Updater.schedule(this)
+        }
+    }
+
     private fun settingsPage(): View {
-        fun switch(name: Int, on: Boolean, note: Int, summary: Int = 0, switched: (Boolean) -> Unit) =
-            SwitchRow(this, theme, getString(name), if (summary == 0) "" else getString(summary), on, switched).apply { explain(getString(name), getString(note)) }
         fun opener(name: Int, clicked: () -> Unit) = Row(this, theme, 56f).apply {
             names(theme, getString(name))
             addView(IconView(context, Icon.RIGHT, ARROW) { theme.muted })
             setOnClickListener { clicked() }
         }
-        val protection = card(this, theme).apply {
-            addView(switch(R.string.kill_switch, settings.killSwitch, R.string.kill_switch_note, R.string.kill_switch_summary) { value ->
-                settings.killSwitch = value
-                if (state == "disconnected" && !settings.wanted) {
-                    // Applies at once: blocks now, or stops blocking.
-                    if (value) requestVpn { MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS) }
-                    else MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS)
-                } else changed()
-            })
-            addView(switch(R.string.tor_setup, settings.torSetup, R.string.tor_setup_note, R.string.tor_setup_summary) { value ->
-                settings.torSetup = value
-                // Takes effect for the next setup request; no reconnect needed.
-                // While a tunnel is up the library keeps its kill switch state and takes only the Tor choice.
-                Native.request("settings", if (settings.killSwitch) "on" else "off", if (value) "on" else "off")
-            })
-        }
-        val starting = card(this, theme).apply {
-            addView(switch(R.string.auto_connect, settings.autoConnect, R.string.auto_connect_note) { value ->
-                settings.autoConnect = value
-                AutoConnect.apply(context)
-                if (value && !settings.wanted) requestVpn { AutoConnect.connect(context) }
-            })
-            addView(switch(R.string.start_at_login, settings.startAtLogin, R.string.start_at_login_note) { settings.startAtLogin = it })
-            addView(switch(R.string.auto_update, settings.autoUpdate, R.string.auto_update_note) { value ->
-                settings.autoUpdate = value
-                Updater.schedule(context)
-            })
+        val switches = Settings.switches.map { card ->
+            card(this, theme).apply {
+                for (entry in card) {
+                    val id = entry.getString("id")
+                    val title = entry.getString("title")
+                    addView(SwitchRow(context, theme, title, entry.getString("summary"), settings.on(id)) { on ->
+                        settings.turn(id, on)
+                        switched(id, on)
+                    }.apply { explain(title, entry.getString("note")) })
+                }
+            }
         }
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
         val more = card(this, theme).apply {
@@ -500,7 +501,7 @@ class MainActivity : Activity() {
                 addView(check)
             })
         }
-        return page().apply { stack(protection); stack(starting); stack(more) }
+        return page().apply { (switches + more).forEach { stack(it) } }
     }
 
     // Actions ----------------------------------------------------------------

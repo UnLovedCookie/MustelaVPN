@@ -31,6 +31,7 @@ mod connect_options;
 mod md5;
 pub mod fallback;
 pub mod providers;
+pub mod switches;
 pub mod design;
 pub mod map;
 mod control;
