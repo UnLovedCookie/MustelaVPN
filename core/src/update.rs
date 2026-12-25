@@ -59,11 +59,10 @@ pub(crate) fn update_service_to_desktop() -> Result<String, String> {
     Err("The Mustela VPN service did not come back after its update.".into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn applies_only_packages_from_the_update_cache() {
         for package in ["/tmp/MustelaService-v1.2.0-x86_64.tar.gz", "/run/mustela-updates/MustelaVPN-v1.2.0-x86_64.AppImage",
