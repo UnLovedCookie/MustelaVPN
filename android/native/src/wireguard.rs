@@ -185,10 +185,11 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
             crate::timing("Proton local-agent sign-in", started);
             crate::proton::start_refresh(crate::sys::TUNNEL_DEVICE);
         }
-        let trace = crate::egress::trace_with_retry()?;
-        if !crate::wireguard_profile::confirms_egress(provider, &trace) {
-            return Err("Could not verify egress through the WireGuard tunnel.".into());
-        }
+        let trace = crate::controller::verify(session.resolver.as_ref(), || {
+            let trace = crate::egress::trace_with_retry()?;
+            if crate::wireguard_profile::confirms_egress(provider, &trace) { Ok(trace) }
+            else { Err("Could not verify egress through the WireGuard tunnel.".into()) }
+        })?;
         if provider == Provider::Proton && !encrypted { crate::proton::check_dns(crate::sys::TUNNEL_DEVICE)?; }
         Ok(trace)
     }) {

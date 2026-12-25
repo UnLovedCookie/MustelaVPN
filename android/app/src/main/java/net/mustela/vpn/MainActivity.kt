@@ -177,6 +177,7 @@ class MainActivity : Activity() {
         super.onResume()
         visible = true
         resumeWanted()
+        MustelaVpnService.onChange = ::refresh
         main.post(poll)
     }
 
@@ -197,6 +198,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         visible = false
+        MustelaVpnService.onChange = null
         main.removeCallbacks(poll)
         super.onPause()
     }

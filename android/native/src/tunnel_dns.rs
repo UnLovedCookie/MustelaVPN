@@ -147,7 +147,7 @@ impl Resolver {
         }
     }
 
-    fn stopped(&self) -> bool { self.stopped.load(Ordering::Acquire) }
+    pub(crate) fn stopped(&self) -> bool { self.stopped.load(Ordering::Acquire) }
 
     /// Queues a query for the workers, or answers SERVFAIL when they are behind
     /// or the phone has no network: waiting queries would delay the first ones after it returns.

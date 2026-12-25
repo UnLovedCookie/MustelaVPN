@@ -59,6 +59,8 @@ class MustelaVpnService : VpnService() {
         /** The service, while it exists in this process. */
         @Volatile private var instance: MustelaVpnService? = null
         val running get() = instance != null
+        /** The open screen's refresh, called on the main thread when the connection's state changes. */
+        var onChange: (() -> Unit)? = null
         /** Whether only this app holds traffic back, so it would get out if the app stopped. */
         val guarding get() = instance?.let { it.settings.killSwitch && !it.isLockdownEnabled } ?: false
 
@@ -266,7 +268,7 @@ class MustelaVpnService : VpnService() {
                 return found
             }
             if (SystemClock.elapsedRealtime() >= deadline) return null
-            SystemClock.sleep(50)
+            SystemClock.sleep(10)
         }
     }
 
@@ -393,6 +395,7 @@ class MustelaVpnService : VpnService() {
         main.post {
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
+            onChange?.invoke()
         }
     }
 
@@ -524,6 +527,7 @@ class MustelaVpnService : VpnService() {
         } catch (error: Exception) {
             Log.e(TAG, "Could not show the VPN notification", error)
         }
+        main.post { onChange?.invoke() }
     }
 
     /** A dismissible notice that connecting failed. */
