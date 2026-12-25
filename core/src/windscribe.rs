@@ -173,8 +173,7 @@ fn unreachable(error: &str) -> bool { error.starts_with(UNREACHABLE) }
 /// for Tor; it never sends the calls straight from the user's address. An
 /// account is made or signed in only through here.
 pub(crate) fn routed<T>(exchange: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    crate::setup_route::run(&mut crate::setup_route::Service::new(), &crate::setup_route::PLAN, HOST,
-        || crate::control_http::resolve_ipv4(HOST), unreachable, exchange)
+    crate::setup_route::run(&mut crate::setup_route::Service::new(), &crate::setup_route::PLAN, HOST, unreachable, exchange)
 }
 
 fn number(json: &Json, key: &str) -> Option<f64> {
@@ -812,7 +811,7 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     // The chosen server's tunnel is tried in process, with the profile a connect would make.
     let tunnel = if probe {
         let found = AUTH.lock().ok().and_then(|_lock| registered_profile(&account, server, false, false).ok())
-            .and_then(|config| crate::auto::handshake_probe::profile(&config, false, None));
+            .and_then(|config| crate::auto::handshake_probe::profile(&config, false, None, crate::auto::handshake_probe::now()));
         found.map(|found| (found.handshake.as_secs_f64() * 1000.0, found.mbps))
     } else { None };
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));

@@ -159,7 +159,7 @@ fn download(tunnel: &str, profile: &str, servers: impl FnOnce() -> Vec<tunnel_sp
         let connect = started.elapsed();
         scope.spawn(|| while let Some(packet) = collect.blocking_next() { test.send(&packet); });
         // `link` goes with the download, which ends the thread above.
-        Some((connect, tunnel_speed::download(tunnel, link, local, &servers.join().ok()?)))
+        Some((connect, tunnel_speed::download(tunnel, link, local, &servers.join().ok()?, false)))
     })
 }
 

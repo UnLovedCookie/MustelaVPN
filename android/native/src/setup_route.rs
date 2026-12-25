@@ -7,33 +7,29 @@
 use crate::auto::{handshake_probe::{handshake_with_resends, start}, tunnel_speed::wire};
 use crate::setup_hops::{Entry, Hop};
 use crate::setup_tunnel::{runtime, Stop, Tunnel, OPEN};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use gotatun::x25519::PublicKey;
 
 pub(crate) use crate::setup_hops::{run, PLAN};
 
-/// The hop in use, until `close`.
-pub(crate) struct Service { open: Option<Tunnel> }
+pub(crate) struct Service;
 
-impl Service { pub(crate) fn new() -> Self { Self { open: None } } }
+impl Service { pub(crate) fn new() -> Self { Self } }
 
 impl Entry for Service {
     // The app's setup sockets are protected from any VPN, so a VPN already up carries nothing of it.
     fn busy(&self) -> bool { false }
 
-    fn open(&mut self, hop: Hop, _: &[Ipv4Addr]) -> Result<(), String> {
-        crate::attempt::check()?;
-        self.open = Some(match hop {
+    fn carry<T>(&mut self, hop: Hop, host: &str, exchange: &mut impl FnMut() -> Result<T, String>) -> Result<Result<T, String>, String> {
+        let tunnel = match hop {
             Hop::Masque => {
                 crate::masque::prepare()?;
                 Tunnel::masque(&crate::connect_ip::Identity::load()?)?
             }
             Hop::Stealth { another } => stealth(another)?,
-        });
-        Ok(())
+        };
+        tunnel.carry_to(host, exchange)
     }
-
-    fn close(&mut self) { self.open = None; }
 }
 
 /// A Proton Stealth guest server.

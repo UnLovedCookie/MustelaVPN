@@ -60,7 +60,7 @@ async fn run(identity: &Identity) -> Option<(Duration, Option<f64>)> {
     });
     let local = identity.ipv4;
     let mbps = match servers.await.ok().filter(|servers| !servers.is_empty()) {
-        Some(servers) => tokio::task::spawn_blocking(move || tunnel_speed::download("WARP MASQUE", link, local, &servers)).await.ok().flatten(),
+        Some(servers) => tokio::task::spawn_blocking(move || tunnel_speed::download("WARP MASQUE", link, local, &servers, false)).await.ok().flatten(),
         None => None,
     };
     uplink.abort();
