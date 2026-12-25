@@ -89,6 +89,11 @@ impl Resolver {
     /// this exit).
     pub(crate) fn select(self: &Arc<Self>) -> Result<UpstreamStatus, String> {
         let status = self.forwarder.select(DEVICE, &self.mode)?;
+        if self.stopped() {
+            // `stop` ran meanwhile and cleared the resolver before this one was chosen.
+            self.forwarder.clear();
+            return Err("The tunnel closed.".into());
+        }
         let resolver = Arc::downgrade(self);
         let stopped = Arc::clone(&self.stopped);
         let _ = std::thread::Builder::new().name("mustela-dns-health".into()).spawn(move || {

@@ -73,8 +73,13 @@ pub(crate) fn protect(fd: std::os::fd::RawFd) -> io::Result<()> {
 /// Other devices are uplinks, used by sockets already protect()ed.
 pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _: bool) -> io::Result<()> {
     if device != TUNNEL_DEVICE { return Ok(()); }
-    if crate::bridge::bind_to_tunnel(socket.as_raw_fd()) { Ok(()) }
-    else { Err(io::Error::other("The tunnel's network is not ready")) }
+    if !crate::bridge::bind_to_tunnel(socket.as_raw_fd()) { return Err(io::Error::other("The tunnel's network is not ready")); }
+    // While Android removes the tunnel's network, its sockets fall through to the phone's own for
+    // some ms. Bound to the interface too, they fail. Kernels before 5.7 refuse that to an app.
+    match socket.bind_device(Some(crate::tun::current_name()?.as_bytes())) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        result => result,
+    }
 }
 
 /// Stealth's watch for a changed network (core/src/proton/stealth.rs) has no path to read here; Android

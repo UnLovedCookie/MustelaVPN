@@ -64,6 +64,17 @@ pub(crate) fn current() -> Option<(Arc<OwnedFd>, Ipv4Addr)> {
     Some((fd.upgrade()?, *address))
 }
 
+/// The newest interface's device name, such as "tun0".
+pub(crate) fn current_name() -> io::Result<String> {
+    let (fd, _) = current().ok_or_else(|| io::Error::other("The tunnel closed"))?;
+    // SAFETY: TUNGETIFF fills the request it is given, which is zeroed and lives through the call.
+    unsafe {
+        let mut request: libc::ifreq = std::mem::zeroed();
+        if libc::ioctl(fd.as_raw_fd(), libc::TUNGETIFF as _, &mut request) < 0 { return Err(io::Error::last_os_error()); }
+        Ok(std::ffi::CStr::from_ptr(request.ifr_name.as_ptr()).to_string_lossy().into_owned())
+    }
+}
+
 /// The VPN interface's original descriptor. Engines work on duplicates, so
 /// the interface lasts exactly as long as this value: Android removes the
 /// VPN when the last descriptor closes.
