@@ -68,9 +68,9 @@ curl -fsSL https://mustelavpn.pages.dev/install.sh | sh
 irm https://mustelavpn.pages.dev/install.ps1 | iex
 ```
 
-Both commands download the latest release from [GitHub Releases](../../releases), verify its SHA-256 checksums, and install nothing if they don't match. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
+Both commands download the latest release from [GitHub Releases](../../releases), check that a Mustela VPN release key signed it, and install nothing otherwise. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
 
-To pick a version, use `... | sh -s -- --version v1.17.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.17.1'` first on Windows.
+To pick a version, use `... | sh -s -- --version v1.17.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.17.1'` first on Windows. Releases from v1.15.0 on are signed.
 
 **Android** (10 or later, arm64): download `MustelaVPN-v1.17.1-android-arm64.apk` from [Releases](../../releases), or add it to Obtainium. The app then updates itself:
 
