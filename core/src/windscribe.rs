@@ -424,7 +424,7 @@ fn prepare_later() -> bool {
     std::thread::spawn(|| {
         let start = Instant::now();
         let mut answered = false;
-        let result = crate::setup_tunnel::alone(HOST, unreachable, || {
+        let result = crate::setup_tunnel::alone(HOST, || {
             let result = sign_up();
             answered = !result.as_ref().is_err_and(|error| unreachable(error));
             result?;

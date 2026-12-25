@@ -249,10 +249,19 @@ fn spare(path: &Path) -> std::path::PathBuf { path.with_extension("next") }
 /// A new key to save at `path`: the one registered ahead, else one from `register`.
 pub(crate) fn next_key(path: &Path, register: impl FnOnce() -> Result<String, String>) -> Result<String, String> {
     let _turn = REGISTERING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    take_spare(path)?.map_or_else(register, Ok)
+}
+
+/// The key registered ahead to follow the one at `path`, when there is one. It is given out once:
+/// removing the file decides who gets it.
+pub(crate) fn take_spare(path: &Path) -> Result<Option<String>, String> {
     let spare = spare(path);
-    let Ok(key) = std::fs::read_to_string(&spare) else { return register() };
-    std::fs::remove_file(&spare).map_err(|error| format!("Could not take the next WARP key: {error}"))?;
-    Ok(key)
+    let Ok(key) = std::fs::read_to_string(&spare) else { return Ok(None) };
+    match std::fs::remove_file(&spare) {
+        Ok(()) => Ok(Some(key)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("Could not take the next WARP key: {error}")),
+    }
 }
 
 /// Registers the key that follows the one at `path` in the background, so the
