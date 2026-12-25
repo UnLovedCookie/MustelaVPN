@@ -125,12 +125,13 @@ pub(crate) fn parse(profile: &str, endpoint: SocketAddr) -> Result<Profile, Stri
 
 impl Profile {
     /// The interface this profile needs. `encrypted` points Android at the
-    /// tunnel's own resolver instead of the profile's.
+    /// tunnel's own resolver instead of the profile's. Without `NO_IPV6`, Android refuses IPv6.
     pub(crate) fn interface(&self, session: &str, encrypted: bool) -> Result<Config, String> {
         if !encrypted && self.dns.is_empty() {
             return Err("This WireGuard profile names no DNS server. Choose encrypted DNS instead.".into());
         }
-        Ok(Config::full(session, self.mtu, self.addresses.clone(), crate::tun::resolvers(encrypted, &self.dns)))
+        let carried = |network: &&IpNetwork| network.ip() != IpAddr::from(crate::wireguard_profile::NO_IPV6);
+        Ok(Config::full(session, self.mtu, self.addresses.iter().filter(carried).copied().collect(), crate::tun::resolvers(encrypted, &self.dns)))
     }
 }
 
@@ -214,6 +215,10 @@ mod tests {
         assert_eq!(parsed.addresses.len(), 2);
         assert_eq!(parsed.dns.len(), 2);
         assert_eq!(parsed.mtu, 1280);
+        assert_eq!(parsed.interface("", true).unwrap().routes.len(), 2);
+        let ipv4_only = profile.replace("2606:4700:110:8a36::2", &crate::wireguard_profile::NO_IPV6.to_string());
+        let ipv4_only = parse(&ipv4_only, "162.159.192.1:2408".parse().unwrap()).unwrap().interface("", true).unwrap();
+        assert_eq!(ipv4_only.routes, ["0.0.0.0/0".parse().unwrap()]);
         assert!(parse(&profile, "0.0.0.0:2408".parse().unwrap()).is_err());
         assert!(parse(&profile.replace("MTU = 1280", "MTU = 9000"), "162.159.192.1:2408".parse().unwrap())
             .is_ok_and(|profile| profile.mtu == 1500));

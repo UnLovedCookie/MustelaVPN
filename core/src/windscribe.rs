@@ -968,15 +968,10 @@ fn client_ipv6(cidr: &str, public: &[u8]) -> Option<Ipv6Addr> {
     Some(Ipv6Addr::from(bytes))
 }
 
-/// Without an IPv6 range, the tunnel still takes all IPv6 (so none leaks
-/// outside it) on this unique local address, and the service refuses IPv6 in
-/// the tunnel once nothing answers (see `gota::refuse_dead_ipv6`).
-const NO_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd6d, 0x7573, 0x7465, 0x6c61, 0, 0, 0, 2);
-
 fn profile(secret: &str, public: &str, registration: &Registration, server: &Server) -> Result<String, String> {
     let public_bytes = STANDARD.decode(public).map_err(|_| ERR)?;
     let ipv4 = client_ipv4(&registration.cidr4, &public_bytes).ok_or(ERR)?;
-    let ipv6 = client_ipv6(&registration.cidr6, &public_bytes).unwrap_or(NO_IPV6);
+    let ipv6 = client_ipv6(&registration.cidr6, &public_bytes).unwrap_or(crate::wireguard_profile::NO_IPV6);
     Ok(format!("[Interface]\nPrivateKey = {secret}\nAddress = {ipv4}/32, {ipv6}/128\nDNS = {TUNNEL_DNS}\n\
         [Peer]\nPublicKey = {}\nPresharedKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {}\n",
         server.public, registration.preshared, server.endpoint))
@@ -1259,7 +1254,7 @@ mod tests {
         assert!(crate::wireguard::validate(&profile(&secret, &public, &registration, &server).unwrap()).is_ok());
         registration.cidr6.clear();
         let config = profile(&secret, &public, &registration, &server).unwrap();
-        assert!(config.contains(&NO_IPV6.to_string()) && crate::wireguard::validate(&config).is_ok());
+        assert!(config.contains(&crate::wireguard_profile::NO_IPV6.to_string()) && crate::wireguard::validate(&config).is_ok());
     }
 
     #[test]
