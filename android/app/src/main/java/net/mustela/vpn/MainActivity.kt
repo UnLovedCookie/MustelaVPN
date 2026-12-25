@@ -135,6 +135,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
         Native.ready(this)
+        settings.sendToLibrary()
         val design = JSONObject(Native.request("design", "", ""))
         theme = Theme(this, design)
         flags = Flags(this, design.getString("flags"))
@@ -419,10 +420,7 @@ class MainActivity : Activity() {
             showProvider()
             changed()
         }
-        val dailyNote = card.optString("daily_accounts_note")
-        if (dailyNote.isNotEmpty()) vpnOptions.addView(SwitchRow(this, theme, getString(R.string.daily_accounts), "", settings.windscribeDaily) {
-            settings.windscribeDaily = it
-        }.apply { explain(getString(R.string.daily_accounts), dailyNote) })
+        card.getJSONArray("switches").objects().forEach { vpnOptions.addView(switch(it)) }
         vpnOptions.policyRow(card.getString("policy"))
         vpnOptions.visibility = shownIf(vpnOptions.childCount > 0)
         homeRegion.isEnabled = hasRegions
@@ -453,42 +451,41 @@ class MainActivity : Activity() {
         dnsOptions.policyRow(card.getString("policy"))
     }
 
+    /** The row of an on/off setting (core/src/switches.rs). */
+    private fun switch(entry: JSONObject): View {
+        val id = entry.getString("id")
+        val title = entry.getString("title")
+        return SwitchRow(this, theme, title, entry.getString("summary"), settings.on(id)) { on ->
+            settings.turn(id, on)
+            switched(id, on)
+        }.apply { explain(title, entry.getString("note")) }
+    }
+
+    /** What turning a setting on or off does beyond saving it. */
+    private fun switched(id: String, on: Boolean) {
+        // The next setup request follows it; no reconnect needed.
+        settings.sendToLibrary()
+        when (id) {
+            "killSwitch" -> if (state == "disconnected" && !settings.wanted) {
+                // Applies at once: blocks now, or stops blocking.
+                if (on) requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS) }
+                else MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS)
+            } else changed()
+            "autoConnect" -> {
+                AutoConnect.apply(this)
+                if (on && !settings.wanted) requestVpn { AutoConnect.connect(this) }
+            }
+            "autoUpdate" -> Updater.schedule(this)
+        }
+    }
+
     private fun settingsPage(): View {
-        fun switch(name: Int, on: Boolean, note: Int, summary: Int = 0, switched: (Boolean) -> Unit) =
-            SwitchRow(this, theme, getString(name), if (summary == 0) "" else getString(summary), on, switched).apply { explain(getString(name), getString(note)) }
         fun opener(name: Int, clicked: () -> Unit) = Row(this, theme, 56f).apply {
             names(theme, getString(name))
             addView(IconView(context, Icon.RIGHT, ARROW) { theme.muted })
             setOnClickListener { clicked() }
         }
-        val protection = card(this, theme).apply {
-            addView(switch(R.string.kill_switch, settings.killSwitch, R.string.kill_switch_note, R.string.kill_switch_summary) { value ->
-                settings.killSwitch = value
-                if (state == "disconnected" && !settings.wanted) {
-                    // Applies at once: blocks now, or stops blocking.
-                    if (value) requestVpn { MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS) }
-                    else MustelaVpnService.start(context, MustelaVpnService.ACTION_SETTINGS)
-                } else changed()
-            })
-            addView(switch(R.string.tor_setup, settings.torSetup, R.string.tor_setup_note, R.string.tor_setup_summary) { value ->
-                settings.torSetup = value
-                // Takes effect for the next setup request; no reconnect needed.
-                // While a tunnel is up the library keeps its kill switch state and takes only the Tor choice.
-                Native.request("settings", if (settings.killSwitch) "on" else "off", if (value) "on" else "off")
-            })
-        }
-        val starting = card(this, theme).apply {
-            addView(switch(R.string.auto_connect, settings.autoConnect, R.string.auto_connect_note) { value ->
-                settings.autoConnect = value
-                AutoConnect.apply(context)
-                if (value && !settings.wanted) requestVpn { AutoConnect.connect(context) }
-            })
-            addView(switch(R.string.start_at_login, settings.startAtLogin, R.string.start_at_login_note) { settings.startAtLogin = it })
-            addView(switch(R.string.auto_update, settings.autoUpdate, R.string.auto_update_note) { value ->
-                settings.autoUpdate = value
-                Updater.schedule(context)
-            })
-        }
+        val switches = Settings.switches.map { card -> card(this, theme).apply { card.forEach { addView(switch(it)) } } }
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
         val more = card(this, theme).apply {
             addView(opener(R.string.always_on) {
@@ -506,7 +503,7 @@ class MainActivity : Activity() {
                 addView(check)
             })
         }
-        return page().apply { stack(protection); stack(starting); stack(more) }
+        return page().apply { (switches + more).forEach { stack(it) } }
     }
 
     // Actions ----------------------------------------------------------------
@@ -622,7 +619,6 @@ class MainActivity : Activity() {
         if (busy) return
         setBusy()
         background.execute {
-            Native.request("windscribe_daily", if (settings.windscribeDaily) "on" else "off", "")
             val account = JSONObject(Native.request("windscribe_account", "", ""))
             val reply = if (account.optBoolean("ok") && !account.optBoolean("account"))
                 JSONObject(Native.request("windscribe_signup", "", ""))

@@ -5,8 +5,6 @@ use super::*;
 
 /// How often the account's data use is checked while it is shown or connected.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
-/// The Daily Accounts setting, off by default.
-pub(super) const DAILY_ACCOUNTS: &str = "windscribeDaily";
 /// How often Automatic looks for a waiting captcha while its window is open.
 const CAPTCHA_EVERY: Duration = Duration::from_secs(10);
 
@@ -140,7 +138,7 @@ impl App {
 
     /// Asks for a profile, with the Daily Accounts setting.
     pub(super) fn windscribe_enroll(&mut self, region: &str, ask: &str) {
-        let daily = if self.settings.flag(DAILY_ACCOUNTS, false) { "daily" } else { "" };
+        let daily = if self.on(DAILY_ACCOUNTS) { "daily" } else { "" };
         self.run("windscribe_enroll", region, format!("{ask} {daily}").trim());
     }
 

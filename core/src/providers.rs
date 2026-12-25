@@ -4,6 +4,7 @@
 //! desktop's egui screens and the Android app's Kotlin screens read this one
 //! table (`table` is what the `providers` request returns), so a wording or
 //! link change happens once.
+use crate::switches::{self, Switch};
 
 pub const AUTO: &str = "auto";
 pub const DEFAULT_DNS_PROVIDER: &str = "auto";
@@ -31,18 +32,16 @@ pub struct Card {
     pub protocol_note: &'static str,
     /// The "VPN region" menu's tooltip. Empty for a provider without regions.
     pub region_note: &'static str,
-    /// What Daily Accounts does, for a provider with that setting.
-    pub daily_accounts_note: &'static str,
+    /// The provider's own on/off settings.
+    pub switches: &'static [Switch],
 }
 
 /// The parts of a card that most do not have.
-const PLAIN: Card = Card { id: "", title: "", summary: "", note: "", policy: None, protocols: &[], protocol_note: "", region_note: "", daily_accounts_note: "" };
+const PLAIN: Card = Card { id: "", title: "", summary: "", note: "", policy: None, protocols: &[], protocol_note: "", region_note: "", switches: &[] };
 
 pub const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
     the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
 
-const DAILY_ACCOUNTS_NOTE: &str = "Connecting to Windscribe replaces a free account over 24 hours old, so days cannot be linked. \
-    Windscribe may ask for a captcha more often. When off, an account is kept until its data runs out or it stops working.";
 const WINDSCRIBE_NOTE: &str = "Mustela manages a free hashed account and replaces it when the data allowance \
     runs out or Windscribe rejects it, and with Daily Accounts after 24 hours. Windscribe may request a captcha.";
 
@@ -69,7 +68,7 @@ pub const VPN: [Card; 6] = [
     Card { id: "windscribe", title: "Windscribe", summary: "Open source, no logs", note: WINDSCRIBE_NOTE,
         policy: Some("https://windscribe.com/privacy"),
         region_note: "Countries your Windscribe account's servers are in. Automatic picks the fastest server anywhere.",
-        daily_accounts_note: DAILY_ACCOUNTS_NOTE, ..PLAIN },
+        switches: switches::WINDSCRIBE, ..PLAIN },
     Card { id: "vpngate", title: "VPN Gate", summary: "Volunteer servers, keeps logs for 3 months", note: VPNGATE_WARNING,
         policy: Some("https://www.vpngate.net/en/about_abuse.aspx"),
         protocols: OPENVPN, protocol_note: "Each VPN Gate server offers one protocol. Automatic tries either.",
@@ -132,7 +131,7 @@ pub fn table() -> String {
         ("id", crate::quote(card.id)), ("title", crate::quote(card.title)),
         ("summary", crate::quote(card.summary)), ("note", crate::quote(card.note)), ("policy", crate::quote(card.policy.unwrap_or(""))),
         ("protocols", menu(card.protocols)), ("protocol_note", crate::quote(card.protocol_note)),
-        ("region_note", crate::quote(card.region_note)), ("daily_accounts_note", crate::quote(card.daily_accounts_note)),
+        ("region_note", crate::quote(card.region_note)), ("switches", switches::rows(card.switches)),
     ])).collect());
     crate::object(&[("ok", "true".into()), ("vpn", rows(&VPN)), ("dns", rows(&DNS)), ("dns_protocols", menu(DNS_PROTOCOLS))])
 }

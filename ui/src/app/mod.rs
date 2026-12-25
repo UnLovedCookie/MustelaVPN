@@ -238,14 +238,8 @@ pub struct App {
     pub(crate) dns_mode_index: usize,
     pub(crate) offline_lock: bool,
     tor_setup: bool,
-    /// Connect when the app starts and whenever an internet connection comes up.
-    auto_connect: bool,
-    /// Start the app when the user logs in (the login item).
-    start_at_login: bool,
     /// Whether the network was up at the last poll, to see a connection come up.
     was_online: bool,
-    auto_update: bool,
-    close_to_tray: bool,
     choosing_profile: bool,
     enrolling_warp: bool,
     tcp_fallback: bool,
@@ -257,6 +251,7 @@ pub struct App {
 
 use mustela_core::providers::{self, dns_title, privacy_policy, provider_title, route_summary_with_dns, AUTO, DEFAULT_DNS_PROVIDER, DNS_PROTOCOLS};
 pub use mustela_core::providers::route_summary;
+use mustela_core::switches::{self, Switch, AUTO_CONNECT, AUTO_UPDATE, CLOSE_TO_TRAY, DAILY_ACCOUNTS, KILL_SWITCH, START_AT_LOGIN, TOR_SETUP};
 
 
 /// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
@@ -357,7 +352,7 @@ impl App {
             polling: false,
             initialized: false,
             cancelling: false,
-            auto_connect_pending: !smoke && settings.flag("autoConnect", false),
+            auto_connect_pending: !smoke && settings.on(AUTO_CONNECT),
             auto_connecting: false,
             auto_connect_retries: 0,
             server_silent: false,
@@ -400,12 +395,7 @@ impl App {
             dns_provider,
             offline_lock: false,
             tor_setup: true,
-            auto_connect: settings.flag("autoConnect", false),
-            // Before the two settings were split, Auto-connect owned the login item.
-            start_at_login: settings.flag("startAtLogin", settings.flag("autoConnect", false)),
             was_online: mustela_core::online(),
-            auto_update: settings.flag("autoUpdate", true),
-            close_to_tray: settings.flag("closeToTray", true),
             choosing_profile: false,
             enrolling_warp: false,
             tcp_fallback: false,
@@ -418,13 +408,12 @@ impl App {
         let provider = app.selected_provider.clone();
         app.select_provider(&provider);
         if !smoke {
-            // The login item can be removed outside the app: then the setting is off.
-            if app.start_at_login && !platform::starts_at_login() {
-                app.start_at_login = false;
-            }
+            // Before the two settings were split, Auto connect owned the login item.
+            // The item can be removed outside the app: then the setting is off.
+            let start = app.settings.flag(START_AT_LOGIN, app.settings.on(AUTO_CONNECT)) && platform::starts_at_login();
             // Keep the login item pointing at this copy, for example after the AppImage moved.
-            platform::set_start_at_login(app.start_at_login);
-            app.settings.set_flag("startAtLogin", app.start_at_login);
+            platform::set_start_at_login(start);
+            app.settings.set_flag(START_AT_LOGIN, start);
             let now = Instant::now();
             app.poll_at = Some(now + app.poll_interval);
             app.startup_at = Some(now);

@@ -49,7 +49,7 @@ Each provider has three settings, all **Automatic** by default: **VPN region**, 
 ## Privacy and protection
 
 - **Kill switch** blocks normal traffic while disconnected, connecting, or after a tunnel failure, including LAN and Tailscale. Loopback, DHCP and the tunnel endpoints are allowed. Offline lookups (registrations, server lists) go through embedded Tor, or direct HTTPS if **Use Tor in app** is off.
-- **Use Tor in app** sends everything Mustela fetches itself through Tor. Where a network blocks Tor, it switches to a WebTunnel bridge by itself, which looks like an ordinary HTTPS website. Updates never use Tor, because GitHub blocks it: they use the VPN when it is connected. Windscribe's API also refuses Tor, so those requests go direct too.
+- **Use Tor in app** sends everything Mustela fetches itself, updates included, through Tor. Where a network blocks Tor, it switches to a WebTunnel bridge by itself, which looks like an ordinary HTTPS website. Windscribe's API refuses Tor, so those requests go direct.
 - **Automatic DNS** (default) tests resolvers through the VPN and uses the first that works. Choose **Ad Blocking**, **Malware Filtering** or **Unfiltered**, or pick a provider yourself: Quad9, AdGuard, Control D, Cloudflare 1.1.1.1, or the VPN's own resolver. If a resolver stops answering or starts refusing queries, Mustela switches without a reconnect.
 - **Automatic DNS protocol** uses DoH3 and falls back to DoH2 within 0.9 s, so a UDP-blocking network adds almost no delay. DoQ is available where supported. DNS sockets are bound to the tunnel.
 - **IPv6** works on the dual-stack transports. Riseup sessions block non-loopback IPv6 while connected.

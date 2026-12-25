@@ -242,16 +242,9 @@ pub(crate) fn enable_lock<R:Runner>(r:&R)->Result<String,String>{
     }
     Ok(success("Kill switch enabled."))
 }
-pub(crate) fn check_updates<R: Runner>(r: &R) -> String {
-    let resource = "release-mustela";
-    let url = control_http::control_url(resource).expect("known update resource");
-    let response = if crate::control::available() {
-        crate::control::fetch_https(resource)
-    } else {
-        checked(r, "curl", &["--disable", "--location", "--fail", "--silent", "--show-error", "--proto", "=https",
-            "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
-    };
-    let text = match response {
+/// Only the service asks, as it knows the Tor setting.
+fn check_updates() -> String {
+    let text = match crate::control::fetch_https("release-mustela") {
         Ok(text) => text,
         Err(error) => return failure(&format!("Could not check for updates: {error}")),
     };
@@ -266,7 +259,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "tor_setup_off" => crate::control::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
-        "check_updates" => return check_updates(runner),
+        "check_updates" => return check_updates(),
         "download_update" => return match update::download(arg1, arg2) {
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
             Err(error) => failure(&error),
