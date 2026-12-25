@@ -174,7 +174,9 @@ class MustelaVpnService : VpnService() {
             for (index in 0 until dns.length()) builder.addDnsServer(dns.getString(index))
             synchronized(lock) {
                 // Replaces any earlier interface of this app, including the
-                // kill switch's, without a gap.
+                // kill switch's. Android drops the old routes about 10 ms
+                // before it adds the new ones; only its own "Block
+                // connections without VPN" holds traffic back meanwhile.
                 tunnelNetwork = null
                 tunnelAddress = null
                 val interfaceFd = builder.establish() ?: return -1
