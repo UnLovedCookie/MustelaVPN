@@ -1,5 +1,5 @@
 # Include overlays for OpenVPN 3 Core on Windows. The Linux ovpn kernel patch
-# and OpenSSL 4 overlay (OpenVPN3Linux.cmake) do not apply: Windows uses Wintun.
+# (OpenVPN3Linux.cmake) does not apply: Windows uses Wintun.
 # The service applies the tunnel's DNS itself (core/src/sys/windows/dns.rs).
 # With no pushed DNS server, OpenVPN 3 would still write NRPT and DNS client
 # settings and run ipconfig /flushdns. Each change makes Windows reread the
