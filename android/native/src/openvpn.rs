@@ -54,7 +54,6 @@ struct Shared {
     /// Counts sessions, so a late callback from an old one is ignored.
     generation: u64,
     mode: String,
-    guard: bool,
     stopping: bool,
     /// Set while a connected session is reconnecting or paused, so the app
     /// stops calling it connected; cleared when the core connects again.
@@ -67,7 +66,7 @@ struct Shared {
 }
 
 static STATE: Mutex<Shared> = Mutex::new(Shared {
-    phase: Phase::Idle, generation: 0, mode: String::new(), guard: false, stopping: false, reconnecting: false,
+    phase: Phase::Idle, generation: 0, mode: String::new(), stopping: false, reconnecting: false,
     interface: None, sink: None, resolver: None, server: None, error: None,
 });
 static CHANGED: Condvar = Condvar::new();
@@ -100,14 +99,13 @@ pub(crate) struct Connected {
 /// Starts OpenVPN 3 with `profile` and waits up to `wait` until it is connected.
 /// A session that loses its server pauses after trying as long to reconnect.
 /// `mode` is "default" for Riseup's resolver, or an encrypted DNS mode.
-pub(crate) fn start(profile: &str, mode: &str, guard: bool, wait: Duration) -> Result<Session, String> {
+pub(crate) fn start(profile: &str, mode: &str, wait: Duration) -> Result<Session, String> {
     let profile = CString::new(profile).map_err(|_| "Invalid OpenVPN profile.")?;
     let generation = {
         let mut shared = state();
         shared.generation += 1;
         shared.phase = Phase::Connecting;
         shared.mode = mode.to_owned();
-        shared.guard = guard;
         shared.stopping = false;
         shared.reconnecting = false;
         shared.server = None;
@@ -141,8 +139,7 @@ pub(crate) fn start(profile: &str, mode: &str, guard: bool, wait: Duration) -> R
     result
 }
 
-/// Ends the session and closes the interface. With the kill switch on, the
-/// blocking interface takes its place first (see tun::Interface).
+/// Ends the session and closes the interface (see tun::Interface).
 pub(crate) fn stop() {
     state().stopping = true;
     // The resolver first, while the tunnel still carries its connections'
@@ -225,7 +222,7 @@ pub extern "C" fn mustela_ovpn_establish(settings: *const c_char) -> c_int {
         if shared.stopping { return -1; }
         let encrypted = shared.mode != "default";
         let result = interface_config(&settings, encrypted).and_then(|config| {
-            let interface = config.establish(shared.guard)?;
+            let interface = config.establish()?;
             let core = interface.duplicate().map_err(|error| error.to_string())?;
             if encrypted {
                 let reply = interface.duplicate().map_err(|error| error.to_string())?;

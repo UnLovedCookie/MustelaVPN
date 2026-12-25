@@ -22,7 +22,7 @@ fn profile(body: &str, tcp: bool, endpoint: SocketAddr, layered: bool) -> String
 }
 
 /// Connects to a server in `region`, through `entry` when there is one.
-pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool, entry: Option<&Entry>) -> Result<Connected, String> {
+pub(crate) fn connect(region: &str, protocol: &str, mode: &str, entry: Option<&Entry>) -> Result<Connected, String> {
     if !valid_region(region) || !matches!(protocol, "auto" | "udp" | "tcp") {
         return Err("Choose a VPN Gate region and protocol.".into());
     }
@@ -49,7 +49,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool, ent
                 }
                 None => endpoint.into(),
             };
-            let mut session = crate::openvpn::start(&profile(&body, tcp, address, entry.is_some()), mode, guard, SERVER_WAIT)?;
+            let mut session = crate::openvpn::start(&profile(&body, tcp, address, entry.is_some()), mode, SERVER_WAIT)?;
             if let Some(entry) = entry {
                 crate::openvpn::connected_through(server.ip);
                 crate::log::info(&format!("OpenVPN {} setup: {}.", server.protocol(), entry.carried()));
