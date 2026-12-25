@@ -172,6 +172,8 @@ impl Root {
 
     fn restore<R: Runner>(&self, runner: &R, stage: &Path, unit_file: Option<&[u8]>, had_unit: bool) -> Result<(), String> {
         let _ = runner.run("systemctl", &["disable", "--now", NAME], SYSTEMD);
+        // systemd refuses to start a service that has just failed too often.
+        let _ = runner.run("systemctl", &["reset-failed", NAME], crate::SHORT);
         let (directory, unit, previous) = (self.at(DIRECTORY), self.at(UNIT), stage.join("previous"));
         if !exists(&stage.join("new")) { fs::remove_dir_all(&directory).map_err(|error| failed("remove", &directory, error))?; }
         if exists(&previous) { rename(&previous, &directory)?; }

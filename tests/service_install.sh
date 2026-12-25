@@ -60,9 +60,9 @@ sudo test ! -e $installed/install-service -a ! -e $installed/state/update
 
 step 'Rolling back when the new version does not start'
 sudo mkdir /etc/systemd/system/mustela.service.d
-printf '[Service]\nExecStartPre=/bin/sh -c "test ! -e /run/fail-once || { rm /run/fail-once; exit 1; }"\nReadWritePaths=/run\n' |
+# The installer keeps the previous version in this folder until the new one runs.
+printf '[Service]\nExecStartPre=/bin/sh -c "! ls -d /usr/local/.mustela-install.*/previous"\n' |
     sudo tee /etc/systemd/system/mustela.service.d/test.conf >/dev/null
-sudo touch /run/fail-once
 if sudo "$work/new/mustela-service" --install-service "$(id -u)" disconnect 2>"$work/log"; then exit 1; fi
 cat "$work/log"
 grep -q 'The previous installation was restored' "$work/log"
