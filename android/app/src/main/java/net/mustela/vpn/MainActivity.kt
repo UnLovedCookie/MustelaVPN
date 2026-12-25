@@ -69,6 +69,8 @@ class MainActivity : Activity() {
     private var state = "disconnected"
     /** The app is setting up a provider itself (a Windscribe account or profile). */
     private var busy = false
+    /** A captcha that Automatic's Windscribe account waits for was shown, and is not shown again until it is solved. */
+    private var captchaShown = false
     private var tab = 0
 
     private lateinit var root: FrameLayout
@@ -417,6 +419,10 @@ class MainActivity : Activity() {
             showProvider()
             changed()
         }
+        val dailyNote = card.optString("daily_accounts_note")
+        if (dailyNote.isNotEmpty()) vpnOptions.addView(SwitchRow(this, theme, getString(R.string.daily_accounts), "", settings.windscribeDaily) {
+            settings.windscribeDaily = it
+        }.apply { explain(getString(R.string.daily_accounts), dailyNote) })
         vpnOptions.policyRow(card.getString("policy"))
         vpnOptions.visibility = shownIf(vpnOptions.childCount > 0)
         homeRegion.isEnabled = hasRegions
@@ -616,6 +622,7 @@ class MainActivity : Activity() {
         if (busy) return
         setBusy()
         background.execute {
+            Native.request("windscribe_daily", if (settings.windscribeDaily) "on" else "off", "")
             val account = JSONObject(Native.request("windscribe_account", "", ""))
             val reply = if (account.optBoolean("ok") && !account.optBoolean("account"))
                 JSONObject(Native.request("windscribe_signup", "", ""))
@@ -644,6 +651,31 @@ class MainActivity : Activity() {
         }
         loadRegions()
         then()
+    }
+
+    /**
+     * Under Automatic, Windscribe's account is made in the background. When that needs a captcha,
+     * this shows it once no connect is under way. The answer readies Windscribe for the next connect.
+     */
+    private fun showWaitingCaptcha() {
+        if (captchaShown || settings.provider != "auto") return
+        captchaShown = true
+        background.execute {
+            val reply = JSONObject(Native.request("windscribe_signup", "", ""))
+            main.post { if (!isDestroyed) answerWaitingCaptcha(reply) }
+        }
+    }
+
+    private fun answerWaitingCaptcha(reply: JSONObject) {
+        if (!reply.optBoolean("ok")) { showNotice(reply.optString("message")); return }
+        val captcha = reply.optString("captcha")
+        if (captcha.isEmpty()) { captchaShown = false; loadRegions(); return }
+        askCaptcha(captcha, reply.optBoolean("signup")) { solution ->
+            background.execute {
+                val next = JSONObject(Native.request("windscribe_captcha", solution, ""))
+                main.post { if (!isDestroyed) answerWaitingCaptcha(next) }
+            }
+        }
     }
 
     private fun askCaptcha(art: String, signup: Boolean, solved: (String) -> Unit) {
@@ -766,6 +798,7 @@ class MainActivity : Activity() {
             if (message.isNotEmpty() && message != lastError) showNotice(message)
             lastError = message
         }
+        if (reply.optBoolean("windscribe_captcha") && (state == "connected" || (state == "disconnected" && !settings.wanted))) showWaitingCaptcha()
     }
 
     private fun show(phase: Phase, text: Int, line: String) {

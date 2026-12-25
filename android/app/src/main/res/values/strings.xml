@@ -20,6 +20,7 @@
     <string name="copy">Copy</string>
 
     <string name="windscribe_setting_up">Setting up Windscribe</string>
+    <string name="daily_accounts">Daily Accounts</string>
     <string name="windscribe_captcha_title">Windscribe captcha</string>
     <string name="windscribe_captcha_signup">Mustela VPN is creating an anonymous Windscribe account for you. Type the characters you see to continue.</string>
     <string name="windscribe_captcha_signin">Windscribe asks you to type the characters you see to sign in.</string>

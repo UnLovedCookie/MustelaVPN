@@ -175,40 +175,30 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
 }
 
 /// Connect-time setup for Windscribe: a fresh WireGuard profile for the
-/// saved hashed account in `region` ("auto" or a country code). `another`
-/// asks for a server other than the one that just failed.
-pub(crate) fn enroll_windscribe<R: Runner>(r: &R, region: &str, another: &str) -> Result<String, String> {
+/// saved hashed account in `region` ("auto" or a country code). `ask` is
+/// `windscribe::Ask`'s words.
+pub(crate) fn enroll_windscribe<R: Runner>(r: &R, region: &str, ask: &str) -> Result<String, String> {
     let region = if region.is_empty() { "auto" } else { region };
     if !crate::auto::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
-    let suffix = match another {
-        "" => "", "another" => " another", "resume" => " resume", "reauth" => " reauth", "replace-oldest" => " replace-oldest",
-        _ => return Err("Invalid Windscribe request.".into()),
-    };
+    crate::windscribe::Ask::parse(ask)?;
     let _lock=user::lock()?;
     crate::ensure_other_vpn_idle()?;
     crate::ensure_nm_clear(r)?;
-    crate::control::read_service_data(&format!("{}{region}{}", WINDSCRIBE_ENROLL, suffix))
+    crate::control::read_service_data(format!("{WINDSCRIBE_ENROLL}{region} {ask}").trim_end())
 }
 
-/// The service request behind `enroll_windscribe`: "windscribe-enroll <region> [another|resume|reauth|replace-oldest]".
+/// The service request behind `enroll_windscribe`: "windscribe-enroll <region> <ask>".
 pub(crate) const WINDSCRIBE_ENROLL: &str = "windscribe-enroll ";
 
 /// Service side of `enroll_windscribe`.
 pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String> {
-    let mut fields = request.split_ascii_whitespace();
-    let region = fields.next().unwrap_or("auto");
-    let mode = fields.next();
-    let (another, replace, resume) = match mode {
-        None | Some("reauth") => (false, false, false), Some("another") => (true, false, false),
-        Some("resume") => (false, false, true), Some("replace-oldest") => (false, true, true),
-        Some(_) => return Err("Invalid Windscribe request.".into()),
-    };
-    if fields.next().is_some() { return Err("Invalid Windscribe request.".into()); }
+    let (region, ask) = request.split_once(' ').unwrap_or((request, ""));
+    let ask = crate::windscribe::Ask::parse(ask)?;
     crate::ensure_other_vpn_idle()?;
     if crate::sys::interface_exists(crate::TUNNEL) || crate::sys::interface_exists(crate::LAYER_TUNNEL) {
         return Err("Disconnect the current VPN before connecting to Windscribe.".into());
     }
-    match crate::windscribe::routed(|| crate::windscribe::enroll(region, another, replace, resume, mode == Some("reauth")))? {
+    match crate::windscribe::routed(|| crate::windscribe::enroll(region, ask))? {
         crate::windscribe::Enrollment::Profile(config, country) => {
             service_import(Provider::Windscribe, &config)?;
             save_country(Provider::Windscribe, &country)?;
