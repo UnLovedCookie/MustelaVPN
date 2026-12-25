@@ -28,6 +28,7 @@
 //! provider takes over.
 pub(crate) mod fastest;
 pub(crate) mod handshake_probe;
+mod held_window;
 pub(crate) mod masque_speed;
 pub mod openvpn_speed;
 pub(crate) mod tunnel_speed;

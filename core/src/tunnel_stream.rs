@@ -105,7 +105,7 @@ struct Connection {
 
 fn stack(link: &Link, local: Ipv4Addr, requests: &mpsc::Receiver<Request>) {
     let start = Instant::now();
-    let mut port = Port { incoming: VecDeque::new(), out: link.to_tunnel.clone() };
+    let mut port = Port::new(link.to_tunnel.clone());
     let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
     let [a, b, c, d] = local.octets();
     iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::new(IpAddress::v4(a, b, c, d), 32)); });
@@ -200,7 +200,7 @@ mod tests {
             let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
             let (out, mut replies) = async_mpsc::unbounded_channel::<Vec<u8>>();
             let start = Instant::now();
-            let mut port = Port { incoming: VecDeque::new(), out };
+            let mut port = Port::new(out);
             let mut iface = Interface::new(Config::new(HardwareAddress::Ip), &mut port, stack_time(start));
             iface.update_ip_addrs(|addrs| { let _ = addrs.push(IpCidr::new(IpAddress::v4(10, 0, 0, 2), 32)); });
             let mut sockets = SocketSet::new(Vec::new());
