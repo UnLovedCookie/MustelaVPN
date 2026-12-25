@@ -4,7 +4,6 @@ pub(crate) use posix::*;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -142,25 +141,20 @@ pub(crate) fn bind_device(socket: socket2::SockRef<'_>, device: &str, _ipv6: boo
     socket.bind_device(Some(device.as_bytes()))
 }
 
-/// The installer that the administrator approved at setup. The service hands
-/// it a verified service package to apply.
-const INSTALLER: &str = "/usr/local/mustela/install-service";
-const UNIT: &str = "/usr/local/mustela/mustela.service";
-
-/// Starts the approved installer as a transient systemd unit. It runs outside
-/// this service's sandbox, which cannot write /usr/local/mustela, and outlives
-/// the service when the installer stops it to replace its files.
+/// Unpacks a verified service package and starts its installer (`service.rs`) as a
+/// transient systemd unit. That runs outside this service's sandbox, which cannot write
+/// /usr/local/mustela, and outlives the service when it stops it to replace its files.
 pub(crate) fn start_service_update(package: &Path, owner: &str) -> Result<(), String> {
-    let installer = fs::symlink_metadata(INSTALLER)
-        .map_err(|_| "This service was installed without its updater. Update it once from the desktop.")?;
-    if !installer.is_file() || installer.uid() != 0 || installer.mode() & 0o022 != 0 {
-        return Err("The Mustela VPN service updater is not owned by root.".into());
-    }
-    if owner.parse::<u32>().map_or(true, |uid| uid == 0) { return Err("Invalid Mustela VPN service owner.".into()); }
-    let package = package.to_str().ok_or("Invalid service package path.")?;
+    let folder = path("/usr/local/mustela/state").join(super::service::UPDATE);
+    if folder.exists() { fs::remove_dir_all(&folder).map_err(|error| error.to_string())?; }
+    create_private_dir(&folder).map_err(|error| format!("Could not create {}: {error}", folder.display()))?;
+    let (package, program) = (package.to_string_lossy(), folder.join("mustela-service"));
+    crate::checked(&crate::System, "tar", &["--extract", "--gzip", "--file", &package, "--directory", &folder.to_string_lossy(),
+        "--no-same-owner", "--no-same-permissions"], 60)?;
+    eprintln!("Mustela VPN: starting the installer of {package}");
     crate::checked(&crate::System, "systemd-run", &["--quiet", "--no-block", "--collect",
         "--unit=mustela-service-update", "--description=Mustela VPN service update", "--",
-        INSTALLER, package, UNIT, owner, "disconnect"], 10).map(drop)
+        &program.to_string_lossy(), "--install-service", owner, "disconnect"], 10).map(drop)
 }
 
 /// Calls `on_stop` once, on a thread of its own, when SIGTERM arrives.
