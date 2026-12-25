@@ -181,15 +181,17 @@ pub struct App {
     pub(crate) cancelling: bool,
     auto_connect_pending: bool,
     /// The running connect came from auto-connect, so a failure is retried.
-    auto_connecting: bool,
+    pub(crate) auto_connecting: bool,
     auto_connect_retries: u32,
+    /// The connected server went silent, so the reconnect takes another one.
+    pub(crate) server_silent: bool,
     proton_retries: u32,
     /// A Proton connect already moved to another server after encrypted DNS failed.
     proton_dns_retried: bool,
     auto_connect_retry_at: Option<Instant>,
     firewall_armed: bool,
     pub(crate) dns_setup: DnsSetup,
-    generation: u64,
+    pub(crate) generation: u64,
     pub(crate) intent: Intent,
     poll_at: Option<Instant>,
     poll_interval: Duration,
@@ -200,7 +202,7 @@ pub struct App {
     pub(crate) connected_base: i64,
     pub(crate) active_provider: String,
     active_options: String,
-    restart_after_disconnect: bool,
+    pub(crate) restart_after_disconnect: bool,
     update_checked: Option<Instant>,
     updates_label: String,
     updates_enabled: bool,
@@ -220,6 +222,10 @@ pub struct App {
     /// The automatic sign-up already started once this session, so a declined
     /// captcha is not asked again until the user asks.
     windscribe_offered: bool,
+    /// Under Automatic: when a waiting captcha was last looked for, and whether one may be shown:
+    /// only once the user has pressed Connect.
+    windscribe_asked: Option<Instant>,
+    windscribe_captcha_due: bool,
     windscribe_retries: u32,
     /// The text of the modal input that was just answered.
     modal_text: Option<String>,
@@ -233,14 +239,8 @@ pub struct App {
     pub(crate) dns_mode_index: usize,
     pub(crate) offline_lock: bool,
     tor_setup: bool,
-    /// Connect when the app starts and whenever an internet connection comes up.
-    auto_connect: bool,
-    /// Start the app when the user logs in (the login item).
-    start_at_login: bool,
     /// Whether the network was up at the last poll, to see a connection come up.
     was_online: bool,
-    auto_update: bool,
-    close_to_tray: bool,
     choosing_profile: bool,
     enrolling_warp: bool,
     tcp_fallback: bool,
@@ -252,6 +252,7 @@ pub struct App {
 
 use mustela_core::providers::{self, dns_title, privacy_policy, provider_title, route_summary_with_dns, AUTO, DEFAULT_DNS_PROVIDER, DNS_PROTOCOLS};
 pub use mustela_core::providers::route_summary;
+use mustela_core::switches::{self, Switch, AUTO_CONNECT, AUTO_UPDATE, CLOSE_TO_TRAY, DAILY_ACCOUNTS, KILL_SWITCH, START_AT_LOGIN, TOR_SETUP};
 
 
 /// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
@@ -352,9 +353,10 @@ impl App {
             polling: false,
             initialized: false,
             cancelling: false,
-            auto_connect_pending: !smoke && settings.flag("autoConnect", false),
+            auto_connect_pending: !smoke && settings.on(AUTO_CONNECT),
             auto_connecting: false,
             auto_connect_retries: 0,
+            server_silent: false,
             proton_retries: 0,
             proton_dns_retried: false,
             auto_connect_retry_at: None,
@@ -383,6 +385,8 @@ impl App {
             windscribe_busy: false,
             windscribe_connect_after: false,
             windscribe_offered: false,
+            windscribe_asked: None,
+            windscribe_captcha_due: false,
             windscribe_retries: 0,
             modal_text: None,
             auto_pick: None,
@@ -392,12 +396,7 @@ impl App {
             dns_provider,
             offline_lock: false,
             tor_setup: true,
-            auto_connect: settings.flag("autoConnect", false),
-            // Before the two settings were split, Auto-connect owned the login item.
-            start_at_login: settings.flag("startAtLogin", settings.flag("autoConnect", false)),
             was_online: mustela_core::online(),
-            auto_update: settings.flag("autoUpdate", true),
-            close_to_tray: settings.flag("closeToTray", true),
             choosing_profile: false,
             enrolling_warp: false,
             tcp_fallback: false,
@@ -410,13 +409,12 @@ impl App {
         let provider = app.selected_provider.clone();
         app.select_provider(&provider);
         if !smoke {
-            // The login item can be removed outside the app: then the setting is off.
-            if app.start_at_login && !platform::starts_at_login() {
-                app.start_at_login = false;
-            }
+            // Before the two settings were split, Auto connect owned the login item.
+            // The item can be removed outside the app: then the setting is off.
+            let start = app.settings.flag(START_AT_LOGIN, app.settings.on(AUTO_CONNECT)) && platform::starts_at_login();
             // Keep the login item pointing at this copy, for example after the AppImage moved.
-            platform::set_start_at_login(app.start_at_login);
-            app.settings.set_flag("startAtLogin", app.start_at_login);
+            platform::set_start_at_login(start);
+            app.settings.set_flag(START_AT_LOGIN, start);
             let now = Instant::now();
             app.poll_at = Some(now + app.poll_interval);
             app.startup_at = Some(now);

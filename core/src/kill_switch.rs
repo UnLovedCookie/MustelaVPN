@@ -192,8 +192,7 @@ pub(crate) use windows::refresh_tunnel;
 pub(crate) fn with_control_https<T>(host: &str, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     if !offline_armed() { return request(SetupRoute::Normal); }
     // With the Tor setting on, every request uses Tor except to hosts that
-    // refuse Tor (GitHub's update checks, Windscribe's API), which use the
-    // scoped direct HTTPS exception.
+    // refuse Tor, which use the scoped direct HTTPS exception.
     let route = if tor_setup_enabled() && !crate::control_http::refuses_tor(host) { SetupRoute::Tor } else { SetupRoute::Direct };
     {
         let mut open = firewall_update();

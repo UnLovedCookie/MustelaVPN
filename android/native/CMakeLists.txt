@@ -101,6 +101,7 @@ file(CONFIGURE OUTPUT "${OPENVPN3_OVERLAY_DIR}/${builder_header}" CONTENT "${con
 # library linked in. It exports JNI_OnLoad only.
 add_library(mustela SHARED openvpn/client.cpp "${openvpn3_SOURCE_DIR}/openvpn/crypto/data_epoch.cpp")
 set(OPENVPN3_TARGET mustela)
+include("${MUSTELA_ROOT}packaging/cmake/OpenVPN3SpeedTun.cmake")
 include("${MUSTELA_ROOT}packaging/cmake/OpenVPN3AwsLc.cmake")
 
 # The Rust library, as a static archive for this ABI.

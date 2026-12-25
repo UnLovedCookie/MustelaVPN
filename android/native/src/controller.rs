@@ -139,6 +139,9 @@ fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<
 
 /// The Windscribe region the app last enrolled for, for a retry on another server.
 static WINDSCRIBE_REGION: Mutex<String> = Mutex::new(String::new());
+/// The Daily Accounts setting, from the `settings` request.
+static WINDSCRIBE_DAILY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn daily_accounts() -> bool { WINDSCRIBE_DAILY.load(std::sync::atomic::Ordering::Acquire) }
 
 /// The connect options (connect_options.rs) for these choices.
 fn connect_value(region: &str, protocol: &str, mode: &str, guard: bool) -> String {
@@ -153,16 +156,24 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
     let region = if parsed.region == "endpoint" { "auto" } else { parsed.region };
     let pinned_options = connect_value("endpoint", parsed.protocol, parsed.mode, parsed.guard);
     crate::attempt::check()?;
-    crate::kill_switch::set(parsed.guard, crate::kill_switch::tor_setup_enabled());
+    crate::kill_switch::arm(parsed.guard);
     save_profile("proton", &crate::proton::enroll(region, parsed.protocol == "stealth", another)?.0)?;
     start_once("proton", &pinned_options).map(|mut active| { active.options = value.to_owned(); active })
 }
 
 /// A new Windscribe profile for `region`, on another server when `another`.
 fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
-    match crate::windscribe::enroll(if region.is_empty() { "auto" } else { region }, another, false, false, false)? {
-        crate::windscribe::Enrollment::Profile(config, _) => save_profile("windscribe", &config),
-        crate::windscribe::Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
+    use crate::windscribe::{enroll, routed, signed_in_again, Ask, Enrollment};
+    let region = if region.is_empty() { "auto" } else { region };
+    let mut enrollment = routed(|| enroll(region, Ask { another, daily: daily_accounts(), ..Ask::default() }))?;
+    if let Enrollment::Rotation(reply) = &enrollment {
+        // A new account resumes, an old one re-authenticated. A captcha needs the Windscribe page.
+        let rotated = signed_in_again(reply)?;
+        enrollment = routed(|| enroll(region, Ask { resume: rotated, reauthenticated: !rotated, ..Ask::default() }))?;
+    }
+    match enrollment {
+        Enrollment::Profile(config, _) => save_profile("windscribe", &config),
+        Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
     }
 }
 /// Registers a free WARP device when none is saved or its key is over a day old, as the
@@ -241,7 +252,7 @@ fn start_auto(value: &str) -> Result<Active, String> {
     for _ in 0..4 {
         crate::attempt::check()?;
         let request = if skip.is_empty() { protocol.to_owned() } else { format!("{protocol} skip={}", skip.join(",")) };
-        let pick = match crate::auto::pick(region, &request, &|_, _| None) {
+        let pick = match crate::auto::pick(region, &request) {
             Ok(pick) => crate::json::parse(&pick)?,
             Err(error) => return Err(if last.is_empty() { error } else { last }),
         };
@@ -324,7 +335,7 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
     let parsed = options(layered.unwrap_or(value))?;
     let encrypted = parsed.custom_dns();
     let Options { region, protocol, mode, guard } = parsed;
-    crate::kill_switch::set(guard, crate::kill_switch::tor_setup_enabled());
+    crate::kill_switch::arm(guard);
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let active = |engine, interface, exit: Option<(String, String)>, city, message: String| Active {
         id, provider: provider.to_owned(), options: value.to_owned(), engine, entry: None, interface,
@@ -515,6 +526,14 @@ fn route(active: &Active) -> (String, &'static str) {
     (crate::providers::route_summary_with_dns(&active.provider, &active.options, reported), crate::providers::resolver_title(id))
 }
 
+/// Starts or stops Tailscale after its switch changed. Waits for a connect in progress,
+/// so call it on a thread of its own; the last choice wins.
+fn switch_tailscale() {
+    let _busy = lock(&BUSY);
+    if !crate::tailnet::enabled() { crate::tailnet::stop(); }
+    else if tunnel_up() { crate::tailnet::start(); }
+}
+
 pub(crate) fn status() -> String {
     // The app polls status, which is a cheap moment to free an idle Tor client.
     crate::control_http::tor::release_idle();
@@ -565,6 +584,7 @@ pub(crate) fn status() -> String {
     drop(active);
     fields.push(("tailscale", crate::tailnet::status()));
     fields.push(("kill_switch", crate::kill_switch::armed().to_string()));
+    fields.push(("windscribe_captcha", crate::windscribe::captcha_waiting().to_string()));
     fields.push(("tor_setup", crate::kill_switch::tor_setup_enabled().to_string()));
     object(&fields)
 }
@@ -572,8 +592,9 @@ pub(crate) fn status() -> String {
 pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
     let flag = |value: &str| match value { "on" => Ok(true), "off" => Ok(false), _ => Err("Expected on or off.".to_owned()) };
     let result = match action {
-        // What both apps show: provider and DNS cards, and a route's summary line.
+        // What both apps show: provider and DNS cards, on/off settings, and a route's summary line.
         "providers" => return crate::providers::table(),
+        "switches" => return crate::switches::table(),
         // The colors and the map, and where a region (its country code and name) is on the map.
         "design" => return crate::design::json(),
         "map_spot" => {
@@ -584,19 +605,19 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
         "route_summary" => return object(&[("ok", "true".into()), ("route", quote(&crate::providers::route_summary(first, second)))]),
         // Automatic's region menu.
         "auto_regions" => crate::attempt::scoped(crate::attempt::DESKTOP, || { crate::attempt::reset(); crate::auto::regions() }),
-        // The app's settings, sent at start and whenever they change, so
-        // setup requests made while disconnected take the right route.
-        "settings" => flag(first).and_then(|guard| flag(second).map(|tor| {
-            if lock(&ACTIVE).is_none() { crate::kill_switch::set(guard, tor); }
-            else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }
-            success("Settings applied.")
-        })),
-        // Tailscale's switch. It runs only while a tunnel is up.
-        "tailscale" => flag(first).map(|on| {
-            let _busy = lock(&BUSY);
-            crate::tailnet::enable(on);
-            if on && tunnel_up() { crate::tailnet::start(); }
-            success("Settings applied.")
+        // The ids of the switches (switches.rs) that are on, sent at start and whenever one changes,
+        // so setup requests made while disconnected take the right route.
+        "settings" => {
+            let on = |id: &str| first.split(' ').any(|on| on == id);
+            crate::kill_switch::set_tor(on(crate::switches::TOR_SETUP));
+            WINDSCRIBE_DAILY.store(on(crate::switches::DAILY_ACCOUNTS), std::sync::atomic::Ordering::Release);
+            if crate::tailnet::enable(on(crate::switches::TAILSCALE)) { std::thread::spawn(switch_tailscale); }
+            Ok(success("Settings applied."))
+        }
+        // The service holds the kill switch, or lets go of it. A tunnel that is up keeps its own.
+        "arm" => flag(first).map(|guard| {
+            if lock(&ACTIVE).is_none() { crate::kill_switch::arm(guard); }
+            success("Kill switch applied.")
         }),
         // Android lost its last network; network_changed clears this.
         "network_lost" => {
@@ -634,13 +655,8 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             let _busy = lock(&BUSY);
             let region = if first.is_empty() { "auto" } else { first };
             *lock(&WINDSCRIBE_REGION) = region.to_owned();
-            let (another, replace, resume, reauth) = match second {
-                "" => (false, false, false, false), "another" => (true, false, false, false),
-                "resume" => (false, false, true, false), "reauth" => (false, false, false, true),
-                "replace-oldest" => (false, true, true, false),
-                _ => return Err("Invalid Windscribe request.".to_owned()),
-            };
-            match crate::windscribe::enroll(region, another, replace, resume, reauth)? {
+            let ask = crate::windscribe::Ask { daily: daily_accounts(), ..crate::windscribe::Ask::parse(second)? };
+            match crate::windscribe::routed(|| crate::windscribe::enroll(region, ask))? {
                 crate::windscribe::Enrollment::Profile(config, _) => {
                     save_profile("windscribe", &config)?;
                     Ok(crate::object(&[("ok", "true".into()), ("message", quote("Windscribe profile ready."))]))
@@ -677,6 +693,6 @@ mod tests {
     fn status_without_a_tunnel_reports_settings() {
         let text = status();
         assert!(text.contains(r#""state":"disconnected""#));
-        assert!(request("settings", "on", "maybe").contains(r#""ok":false"#));
+        assert!(request("arm", "maybe", "").contains(r#""ok":false"#));
     }
 }

@@ -12,12 +12,13 @@ impl App {
         if (self.window_visible && self.tab == 1 && self.selected_provider == "windscribe") || self.active_provider == "windscribe" {
             self.refresh_windscribe(false);
         }
+        self.windscribe_captcha_check();
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));
     }
 
-    pub(super) fn snapshot(&mut self, epoch: u64, reply: Object) {
+    pub(crate) fn snapshot(&mut self, epoch: u64, reply: Object) {
         self.polling = false;
         if epoch != self.generation { self.poll_at = Some(Instant::now()); return; }
         if !flag(&reply, "ok") { self.error(&text(&reply, "message")); return; }
@@ -65,18 +66,35 @@ impl App {
             }
             self.dns_setup = DnsSetup::Confirmed;
         } else if self.dns_setup == DnsSetup::Confirmed || first_online { self.dns_setup = DnsSetup::Failed; }
+        if next == "connected" && flag(&snapshot, "silent") && !self.operation_busy && self.intent == Intent::None {
+            self.leave_silent_server();
+            return;
+        }
         // An internet connection came up: connect again, as a typical VPN does.
         let online = mustela_core::online();
-        if online && !self.was_online && self.auto_connect { self.auto_connect_pending = true; }
+        if online && !self.was_online && self.settings.on(AUTO_CONNECT) { self.auto_connect_pending = true; }
         self.was_online = online;
         if self.auto_connect_pending && !self.operation_busy && self.intent == Intent::None && next != "unknown" {
             self.auto_connect_pending = false;
             // An update that waited for the VPN to be off goes first; the restarted app then connects.
             if next == "disconnected" && !self.install_ready_update(true) {
                 self.toggle_vpn(false);
+                self.windscribe_captcha_due = false;
                 self.auto_connecting = self.operation_busy && self.intent == Intent::Connect;
             }
         }
+    }
+
+    /// The service retries a server that went silent, with all traffic waiting in its tunnel.
+    /// Connects anew, to another server, and keeps trying like an auto-connect.
+    fn leave_silent_server(&mut self) {
+        warn(&format!("The {} server stopped answering; connecting to another", self.active_provider));
+        if self.auto() { self.auto_pick = None; }
+        self.server_silent = true;
+        self.restart_after_disconnect = true;
+        self.request_vpn(true);
+        self.auto_connecting = true;
+        self.auto_connect_retries = 0;
     }
 
     pub(super) fn run(&mut self, action: &str, a: &str, b: &str) {
@@ -86,6 +104,8 @@ impl App {
         self.generation += 1;
         self.notice = None;
         info(&format!("Request: {action} {a} {}", if action == "wireguard_import" { "" } else { b }));
+        // The smoke test shows states and must not touch the real connection.
+        if self.smoke { return; }
         let started = Instant::now();
         let (action, a, b) = (action.to_owned(), a.to_owned(), b.to_owned());
         let (work_action, work_a, work_b) = (action.clone(), a.clone(), b.clone());
@@ -114,7 +134,7 @@ impl App {
             // A full key ring can include other devices. Automatic can
             // choose another provider without removing any of their keys.
             if action == "windscribe_enroll" && message == "Windscribe has no available WireGuard key slots."
-                && !self.auto() && b != "replace-oldest" && self.provider() == "windscribe" {
+                && !self.auto() && !b.starts_with("replace-oldest") && self.provider() == "windscribe" {
                 let region = a.to_owned();
                 self.choosing_profile = true;
                 self.prompt("Windscribe key limit",
@@ -123,7 +143,7 @@ impl App {
                         app.choosing_profile = false;
                         if replace && app.provider() == "windscribe" && !app.operation_busy {
                             app.enrolling_warp = true;
-                            app.run("windscribe_enroll", &region, "replace-oldest");
+                            app.windscribe_enroll(&region, "replace-oldest");
                         } else { app.poll(); }
                     });
                 return;
@@ -133,7 +153,7 @@ impl App {
             if action == "connect" && self.fall_back(a, b, &message) { return; }
             if self.auto_retry(action, a) { return; }
             // At login the network can come up after the app. Retry a few times before reporting it.
-            if action == "connect" && std::mem::take(&mut self.auto_connecting) && self.auto_connect_retries < 4 {
+            if (matches!(action, "connect" | "auto_pick") || action.ends_with("_enroll")) && std::mem::take(&mut self.auto_connecting) && self.auto_connect_retries < 4 {
                 self.auto_connect_retries += 1;
                 let delay = 15 * u64::from(self.auto_connect_retries);
                 info(&format!("Auto-connect failed; retrying in {delay} s: {message}"));
@@ -143,6 +163,14 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
+            // Automatic never holds a connect for a captcha: the next fastest provider takes over,
+            // and `windscribe_captcha_check` shows it afterwards.
+            if self.auto() && reply.contains_key("captcha") {
+                info("Windscribe asks for a captcha; Automatic goes on without it");
+                self.intent = Intent::None;
+                if !self.auto_retry(action, a) { self.error("Windscribe asks for a captcha first."); }
+                return;
+            }
             if action == "windscribe_enroll" && (reply.contains_key("captcha") || flag(&reply, "done")) {
                 self.intent = Intent::None;
                 self.windscribe_busy = true;
@@ -174,6 +202,8 @@ impl App {
                 self.firewall_armed = self.offline_lock;
                 self.intent = Intent::None;
                 self.vpn_state = "connected".into();
+                self.auto_connecting = false;
+                self.auto_connect_retries = 0;
                 self.proton_retries = 0;
                 self.proton_dns_retried = false;
                 self.windscribe_retries = 0;
@@ -190,6 +220,7 @@ impl App {
                 self.active_provider.clear();
                 self.connected_clock = None;
                 self.firewall_armed = self.offline_lock;
+                let another = std::mem::take(&mut self.server_silent);
                 if std::mem::take(&mut self.restart_after_disconnect) {
                     if self.auto() && self.auto_pick.is_none() {
                         self.auto_failed.clear();
@@ -199,9 +230,9 @@ impl App {
                         self.enrolling_warp = true;
                         self.run("warp_enroll", "", "");
                     } else if self.provider() == "proton" {
-                        self.start_proton_guest();
+                        if another { self.start_proton_on_another_server(); } else { self.start_proton_guest(); }
                     } else if self.provider() == "windscribe" {
-                        self.start_windscribe(false);
+                        self.start_windscribe(another);
                     } else { self.request_vpn(false); }
                     return;
                 }
@@ -355,11 +386,13 @@ impl App {
         }
         if self.operation_busy || self.choosing_profile || (!profile_saved && !self.view().power_enabled) { return; }
         self.auto_connect_pending = false;
-        self.auto_connecting = false;
+        // After a setup step this is still the same connect.
+        if !profile_saved { self.auto_connecting = false; }
         self.auto_connect_retry_at = None;
         let down = active(&self.vpn_state) || self.intent == Intent::Connect;
         // Automatic compares the providers again on every connect.
         if !down && self.auto() && !profile_saved {
+            self.windscribe_captcha_due = true;
             self.auto_failed.clear();
             self.intent = Intent::Connect;
             self.pick_automatic();

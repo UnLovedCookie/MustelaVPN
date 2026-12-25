@@ -10,7 +10,7 @@
 use gotatun::{packet::{Ip, Packet, PacketBufPool}, tun::{IpRecv, IpSend, MtuWatcher}};
 use smoltcp::{iface::{Config, Interface, SocketHandle, SocketSet}, phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     socket::tcp, time::Instant as StackTime, wire::{HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address}};
-use std::{collections::VecDeque, io::{Read, Write}, net::{Ipv4Addr, SocketAddr, TcpStream}, sync::{mpsc, Arc, Mutex, MutexGuard, TryLockError}, time::{Duration, Instant}};
+use std::{collections::VecDeque, io::{Read, Write}, net::Ipv4Addr, sync::{mpsc, Arc, Mutex, MutexGuard, TryLockError}, time::{Duration, Instant}};
 use tokio::sync::mpsc as async_mpsc;
 
 /// The tunnel's packet size, and what the stack's segments are cut to.
@@ -57,6 +57,8 @@ impl Deliver {
 impl Collect {
     /// The next packet the stack sends into the tunnel.
     pub(crate) async fn next(&mut self) -> Option<Vec<u8>> { self.packets.recv().await }
+    /// `next` for a thread of its own.
+    pub(crate) fn blocking_next(&mut self) -> Option<Vec<u8>> { self.packets.blocking_recv() }
 }
 
 /// One download at a time: tunnels share the network's one line, so overlapping downloads
@@ -252,36 +254,6 @@ impl Lane {
     }
 }
 
-/// The service request for the speed of the system's own route, for a tunnel that needs an
-/// adapter (Riseup): `{"mbps":..}` or `{"none":true}`.
-pub(crate) const SYSTEM_REQUEST: &str = "system-speed";
-pub(crate) fn service_system() -> Result<String, String> {
-    Ok(crate::object(&[match servers().iter().find_map(|server| run_system(server)
-        .inspect_err(|why| eprintln!("Mustela VPN speed test over the system's route: {} {why}", server.host)).ok()) {
-        Some(mbps) => ("mbps", format!("{mbps:.1}")),
-        None => ("none", "true".into()),
-    }]))
-}
-
-fn run_system(server: &Target) -> Result<f64, &'static str> {
-    let mut stream = TcpStream::connect_timeout(&SocketAddr::from((server.ip, 443)), SETUP).map_err(|_| "TCP connection failed")?;
-    stream.set_read_timeout(Some(Duration::from_millis(50))).map_err(|_| "no read timeout")?;
-    let mut fetch = Fetch::new(server)?;
-    let limit = Instant::now() + SETUP + TRANSFER;
-    let mut buffer = vec![0u8; 64 * 1024];
-    while Instant::now() < limit && !fetch.measured() {
-        if fetch.ready() { fetch.request()?; }
-        stream.write_all(&fetch.output()?).map_err(|_| "TCP write")?;
-        match stream.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => if fetch.feed(&buffer[..read])? { break; },
-            Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(_) => return Err("TCP read failed"),
-        }
-    }
-    fetch.speed()
-}
-
 /// One HTTPS download, apart from the TCP connection that carries it: what arrives goes
 /// into `feed`, what `output` returns is sent.
 struct Fetch {
@@ -425,12 +397,20 @@ fn tls_config() -> Arc<rustls::ClientConfig> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// The test server's certificate, which `tls_config` trusts in tests.
     pub(super) static CERTIFICATE: std::sync::LazyLock<rcgen::CertifiedKey<rcgen::KeyPair>> =
         std::sync::LazyLock::new(|| rcgen::generate_simple_self_signed(["speed.test".to_owned()]).unwrap());
+
+    /// TLS for a test server named "speed.test".
+    pub(in crate::auto) fn server_config() -> Arc<rustls::ServerConfig> {
+        let key = rustls::pki_types::PrivateKeyDer::try_from(CERTIFICATE.signing_key.serialize_der()).unwrap();
+        Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+            .with_single_cert(vec![CERTIFICATE.cert.der().clone()], key).unwrap())
+    }
 
     const LOCAL: Ipv4Addr = Ipv4Addr::new(10, 2, 0, 2);
 
@@ -438,10 +418,7 @@ mod tests {
     /// does when asked: "/file" sends a 1 MB file per request, "/refuse" answers 429, "/stall" nothing.
     fn serve(servers: &[Target], deliver: Deliver, mut collect: Collect) {
         struct Client { socket: SocketHandle, tls: rustls::ServerConnection, path: &'static str, asked: usize, left: usize }
-        let key = rustls::pki_types::PrivateKeyDer::try_from(CERTIFICATE.signing_key.serialize_der()).unwrap();
-        let config = Arc::new(rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
-            .with_single_cert(vec![CERTIFICATE.cert.der().clone()], key).unwrap());
+        let config = server_config();
         let start = Instant::now();
         let (out, mut sent) = async_mpsc::unbounded_channel();
         let mut port = Port { incoming: VecDeque::new(), out };

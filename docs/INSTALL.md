@@ -77,7 +77,7 @@ To build it yourself, install JDK 17, the Android SDK with platform 35, Build To
 
 On Linux, **Check for updates** verifies the new AppImage and replaces the running AppImage at its existing path. When running a source build, choose where to save the AppImage. Automatic checks are on by default. You can also update through your package manager. The updated app then updates its system service.
 
-Update checks and downloads use the VPN when connected, and never Tor, because GitHub blocks it. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception.
+Update checks and downloads use Tor while **Use Tor in app** is on, and otherwise the VPN when connected or a direct connection. While disconnected with the kill switch enabled, the service opens the firewall only for them.
 
 On Windows, updates install without a question once 1.17.0 or later is installed.
 

@@ -320,9 +320,10 @@ class MustelaVpnService : VpnService() {
         try { worker.execute(task) } catch (_: java.util.concurrent.RejectedExecutionException) {}
     }
 
+    /** Gives the library the settings, and arms or disarms its kill switch. */
     private fun applySettings() {
-        Native.request("settings", if (settings.killSwitch) "on" else "off", if (settings.torSetup) "on" else "off")
-        Native.request("tailscale", if (settings.tailscale) "on" else "off", "")
+        settings.sendToLibrary()
+        Native.request("arm", if (settings.killSwitch) "on" else "off", "")
     }
 
     /** Runs on [worker]. */

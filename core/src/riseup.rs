@@ -109,8 +109,11 @@ pub(crate) fn credential_directory() -> std::path::PathBuf {
     crate::sys::path("/usr/local/mustela/state/riseup")
 }
 
-pub(crate) fn service_credentials() -> Result<(), String> {
-    crate::riseup_servers::state::prepare_credentials(&credential_directory(), crate::control_http::control_get)
+/// Fetches or renews the certificates when needed, in the service. Returns their directory.
+pub(crate) fn prepare_credentials() -> Result<std::path::PathBuf, String> {
+    let dir = credential_directory();
+    crate::riseup_servers::state::prepare_credentials(&dir, crate::control_http::control_get)?;
+    Ok(dir)
 }
 
 /// Riseup's gateway directory (riseup_servers/state.rs), downloaded with `r`.

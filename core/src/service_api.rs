@@ -14,7 +14,7 @@ pub(crate) fn is_download(message: &str) -> bool {
 /// change no tunnel state, so they run beside other requests like downloads.
 pub(crate) fn windscribe_account_request(message: &str) -> bool {
     use crate::windscribe::*;
-    [ACCOUNT, REGIONS, SIGNUP].contains(&message) || message.starts_with(CAPTCHA)
+    [ACCOUNT, REGIONS, SIGNUP, WAITING].contains(&message) || message.starts_with(CAPTCHA)
 }
 
 /// The reply to a Windscribe account request (see `windscribe_account_request`).
@@ -22,6 +22,7 @@ fn windscribe_account(message: &str) -> Result<String, String> {
     use crate::windscribe::*;
     let reply = if message == ACCOUNT { account_summary() }
         else if message == REGIONS { regions() }
+        else if message == WAITING { Ok(crate::object(&[("captcha", captcha_waiting().to_string())])) }
         else if message == SIGNUP { routed(signup) }
         else if let Some(solution) = message.strip_prefix(CAPTCHA) { routed(|| solve(solution)) }
         else { Err("Unknown Windscribe request.".into()) };
@@ -48,15 +49,15 @@ fn timing(message: &str) -> Option<Result<String, String>> {
         else if let Some(args) = message.strip_prefix(crate::vpngate::ANSWERING) { crate::vpngate::service_answering(args) }
         else if message == crate::auto::HANDSHAKE_REQUEST { crate::auto::handshake_probe::service_warp() }
         else if message == crate::auto::MASQUE_REQUEST { crate::auto::masque_speed::service() }
-        else if message == crate::auto::tunnel_speed::SYSTEM_REQUEST { crate::auto::tunnel_speed::service_system() }
+        else if let Some(args) = message.strip_prefix(crate::auto::openvpn_speed::REQUEST) { crate::auto::openvpn_speed::service(args) }
         else { return None })
 }
 
 /// Whether `handle` knows this request.
 #[allow(dead_code)] // Android has no socket to sort requests from.
 pub(crate) fn answers(message: &str) -> bool {
-    [crate::proton::FASTEST, crate::windscribe::FASTEST, crate::vpngate::ANSWERING].iter().any(|prefix| message.starts_with(prefix))
-        || [crate::auto::HANDSHAKE_REQUEST, crate::auto::MASQUE_REQUEST, crate::auto::tunnel_speed::SYSTEM_REQUEST].contains(&message)
+    [crate::proton::FASTEST, crate::windscribe::FASTEST, crate::vpngate::ANSWERING, crate::auto::openvpn_speed::REQUEST].iter().any(|prefix| message.starts_with(prefix))
+        || [crate::auto::HANDSHAKE_REQUEST, crate::auto::MASQUE_REQUEST].contains(&message)
         || is_download(message)
 }
 

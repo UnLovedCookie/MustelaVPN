@@ -49,15 +49,14 @@ static CLIENT: Mutex<Option<(tokio::runtime::Handle, ActorRef<Runtime>)>> = Mute
 
 fn lock<T>(mutex: &'static Mutex<T>) -> MutexGuard<'static, T> { mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner) }
 
-pub(crate) fn enable(on: bool) {
-    ENABLED.store(on, Ordering::Release);
-    if !on { stop(); }
-}
+/// Sets the switch, and says whether that changed it. The caller then starts or stops the client.
+pub(crate) fn enable(on: bool) -> bool { ENABLED.swap(on, Ordering::AcqRel) != on }
+pub(crate) fn enabled() -> bool { ENABLED.load(Ordering::Acquire) }
 
 /// Starts the client when it is switched on. Call with a tunnel up.
 pub(crate) fn start() {
     let mut running = lock(&RUNNING);
-    if !ENABLED.load(Ordering::Acquire) || running.is_some() { return; }
+    if !enabled() || running.is_some() { return; }
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("mustela-tailnet").enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => return *lock(&STATE) = State::Failed(error.to_string()),
@@ -88,7 +87,7 @@ pub(crate) fn stop() {
 
 /// What the app shows: "state", with the sign-in "url", the "address" or the "message".
 pub(crate) fn status() -> String {
-    if !ENABLED.load(Ordering::Acquire) { return crate::object(&[("state", crate::quote("off"))]); }
+    if !enabled() { return crate::object(&[("state", crate::quote("off"))]); }
     let (state, key, value) = match &*lock(&STATE) {
         State::Waiting => ("waiting", "message", String::new()),
         State::Connecting => ("connecting", "message", String::new()),
@@ -107,7 +106,7 @@ fn in_tailnet(address: &[u8]) -> bool { address[0] == 100 && address[1] & 0xc0 =
 /// provider never sees them.
 #[inline]
 pub(crate) fn intercept(packet: &[u8]) -> bool {
-    if packet.len() < 20 || packet[0] >> 4 != 4 || !in_tailnet(&packet[DESTINATION..]) || !ENABLED.load(Ordering::Acquire) { return false; }
+    if packet.len() < 20 || packet[0] >> 4 != 4 || !in_tailnet(&packet[DESTINATION..]) || !enabled() { return false; }
     if let Ok(sender) = PACKETS.read() {
         if let Some(sender) = sender.as_ref() { let _ = sender.try_send(packet.to_vec()); }
     }
@@ -250,7 +249,7 @@ fn clamp(segment: &mut [u8]) {
 /// Answers a lookup of a tailnet device's full name, such as "laptop.tail1234.ts.net",
 /// so names work and stay inside. None: the query is for the ordinary resolver.
 pub(crate) fn answer(query: &[u8]) -> Option<Vec<u8>> {
-    if !ENABLED.load(Ordering::Acquire) { return None; }
+    if !enabled() { return None; }
     let end = crate::dns::question_end(query)?;
     let name = name(&query[12..end - 4])?;
     if !name.ends_with(".ts.net") { return None; }

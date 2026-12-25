@@ -30,15 +30,7 @@
     <string name="dns_filtering">Filtering</string>
     <string name="dns_note">Lookups are answered inside the tunnel and sent encrypted through it. Automatic uses DoH3 and switches to encrypted DoH2 when UDP is blocked or slow. If encrypted DNS does not work, Mustela VPN disconnects instead of using unencrypted DNS.</string>
 
-    <string name="kill_switch">Kill switch</string>
-    <string name="kill_switch_summary">Blocks internet whenever the VPN is off</string>
-    <string name="kill_switch_note">Blocks all traffic whenever the VPN is not connected, including while it connects or reconnects. Turn it off to use the network without the VPN.</string>
-    <string name="auto_connect">Auto connect</string>
-    <string name="auto_connect_note">Connects when the app starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection.</string>
-    <string name="start_at_login">Start with phone</string>
-    <string name="start_at_login_note">Starts Mustela VPN when the phone starts, so the kill switch applies before you open the app. With Auto connect it also connects.</string>
     <string name="tailscale">Tailscale</string>
-    <string name="tailscale_summary">Reach your devices through the VPN</string>
     <string name="status">Status</string>
     <string name="tailscale_waiting">VPN is off</string>
     <string name="tailscale_waiting_note">Tailscale connects when the VPN is on.</string>
@@ -46,13 +38,7 @@
     <string name="tailscale_sign_in">Sign in</string>
     <string name="tailscale_connected_note">This phone is %1$s in your Tailscale network. Use your devices\' 100.x.y.z addresses, or full names ending in .ts.net with an encrypted DNS provider.</string>
     <string name="tailscale_failed">Not connected</string>
-    <string name="tailscale_note">Reach your Tailscale devices while the VPN is on. Tailscale runs inside the VPN, so it sees the VPN\'s address and not yours. Turn off the Tailscale app: Android allows one VPN at a time.</string>
-    <string name="tor_setup">Use Tor in app</string>
-    <string name="tor_setup_summary">Hides setup and server lookups</string>
-    <string name="tor_setup_note">Sends everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Your VPN traffic does not use Tor, and neither do app updates: they use the VPN when it is connected.</string>
     <string name="always_on_note">To stay protected when this app is not running, open Android\'s VPN settings, tap the gear next to Mustela VPN, and turn on Always-on VPN and Block connections without VPN.</string>
-    <string name="auto_update">Auto update</string>
-    <string name="auto_update_note">Installs new versions while you are not using the phone. The VPN stops for a few seconds and connects again. With the kill switch on, you are asked first, unless Android blocks connections without VPN.</string>
     <string name="updates">Updates</string>
     <string name="check_updates">Check for updates</string>
     <string name="checking">Checking…</string>

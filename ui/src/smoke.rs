@@ -3,6 +3,7 @@
 use crate::app::{App, DnsSetup, Intent, Phase, HEIGHT, WIDTH};
 use crate::settings::Settings;
 use crate::widgets::{ANIMATE, INSET, ITEM};
+use mustela_core::switches::{CARDS, CLOSE_TO_TRAY, KILL_SWITCH};
 use eframe::egui::{self, pos2, Event, Pos2, Rect};
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -136,6 +137,16 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.intent = Intent::None;
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
+    // A server that went silent is left for another one.
+    let silent = serde_json::json!({"ok": true, "windscribe": {"ok": true, "state": "connected", "silent": true}});
+    h.app.snapshot(h.app.generation, silent.as_object().cloned().unwrap_or_default());
+    check(h.app.server_silent && h.app.intent == Intent::Disconnect && h.app.view().text == "Reconnecting…", "a silent server is left")?;
+    (h.app.server_silent, h.app.restart_after_disconnect, h.app.operation_busy, h.app.auto_connecting) = (false, false, false, false);
+    h.app.intent = Intent::None;
+    h.app.vpn_state = "disconnected".into();
+    h.app.active_provider.clear();
+    h.app.latest.clear();
+
     // Every fixed-size page fits with each provider's options and an error, which floats over
     // them and moves nothing.
     let mut spare = f32::INFINITY;
@@ -184,6 +195,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
         h.app.windscribe = summary.as_object().cloned().unwrap_or_default();
         h.frames(2);
         check(h.placed("option").len() == 2, "Windscribe only shows region and routing")?;
+        check(h.placed("switch").len() == 1, "Windscribe shows Daily Accounts")?;
     }
     h.app.windscribe.clear();
     // Automatic and Direct are the defaults, except that VPN Gate routes through Warp MASQUE over UDP.
@@ -326,8 +338,16 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     let switch = *h.placed("switch").first().ok_or("switch missing")?;
     h.move_to(switch.center());
     h.frame();
-    let hovered = h.ctx.read_response(egui::Id::unique(("switch", "Kill switch"))).is_some_and(|r| r.hovered());
+    let hovered = h.ctx.read_response(egui::Id::unique(("switch", KILL_SWITCH))).is_some_and(|r| r.hovered());
     check(hovered && !h.ctx.input(|i| i.pointer.any_down()), "the switch did not highlight on hover after a window move")?;
+
+    // Every shared setting has a row, and clicking one saves it.
+    let rows = h.placed("switch");
+    check(rows.len() == CARDS.iter().map(|card| card.len()).sum::<usize>(), "a setting has no row")?;
+    for on in [false, true] {
+        h.click(rows[rows.len() - 1].center());
+        check(h.app.on(CLOSE_TO_TRAY) == on, "clicking a setting did not switch it")?;
+    }
     navigation(h)
 }
 

@@ -30,14 +30,14 @@ Five providers, no account needed, encrypted DNS and a system-wide kill switch.<
 | **Riseup VPN** | OpenVPN UDP or TCP | Certificates are renewed automatically. |
 | **Cloudflare WARP** | WireGuard or MASQUE | Each transport has its own registration. Mustela rotates them after 24 hours, or sooner if rejected. |
 | **Proton VPN** | WireGuard or Stealth | Free guest servers, no account. Connections share one guest identity for up to 24 hours, so Proton can link them. You can also import a WireGuard profile from your own account. |
-| **Windscribe** | WireGuard | Mustela manages a free hashed account and rotates it after 24 hours or when the allowance runs out. Windscribe may ask for a CAPTCHA. Paid or imported accounts are left alone. |
+| **Windscribe** | WireGuard | Mustela manages a free hashed account and replaces it when the allowance runs out or Windscribe no longer accepts it. **Daily Accounts** (off by default) also replaces one over 24 hours old when you connect to Windscribe. Automatic makes the account in the background and keeps it for its speed tests. Windscribe may ask for a CAPTCHA; Automatic connects through another provider first, shows it once you are connected, and leaves it for a day if you skip it. Paid or imported accounts are left alone. |
 | **VPN Gate** | OpenVPN UDP or TCP | Run by volunteers, so **not private**: operators can see unencrypted traffic and the project keeps logs for 3 months. Mustela routes it through Warp MASQUE by default. |
 
 Each provider has three settings, all **Automatic** by default: **VPN region**, **VPN protocol** and **Route through**.
 
 - **Automatic region** times a handshake to servers in several countries, weighs it by load or speed, and picks the best. If it can't measure, it falls back to distance from your time zone.
 - **Automatic protocol** starts with the fastest transport and falls back when a network blocks it (Riseup UDP → TCP, WARP WireGuard → MASQUE, Proton WireGuard → Stealth).
-- **Automatic provider** tests every provider afresh on every connect and keeps no history. On Linux and Windows, Proton, WARP and Windscribe each run a real tunnel inside the app and time a short download (about 0.4 s), all set up in parallel. Riseup is tested through a system tunnel. The fastest wins, a failed one is skipped, and the whole comparison takes about 4–5 s. On Android the same tests run inside the app, except Riseup, which is compared by round-trip time. VPN Gate is not tested. Its countries are in the region list, and one that only VPN Gate serves connects through Warp MASQUE.
+- **Automatic provider** tests every provider afresh on every connect and keeps no history. Proton, WARP, Windscribe and Riseup each run a real tunnel inside the app and time a short download (about 0.4 s), all set up in parallel, on every platform. Only measured round trip and speed count, and no provider or protocol is favored. The fastest wins, a failed one is skipped, and the whole comparison takes about 4–5 s. VPN Gate is not tested. Its countries are in the region list, and one that only VPN Gate serves connects through Warp MASQUE.
 - **Tailscale on Android** (Settings) reaches your Tailscale devices while the VPN is on. Tailscale's traffic itself goes through the VPN, so it does not see your address. Exit nodes and subnet routes are not supported.
 
 ### Layered VPN
@@ -50,7 +50,7 @@ Each provider has three settings, all **Automatic** by default: **VPN region**, 
 ## Privacy and protection
 
 - **Kill switch** blocks normal traffic while disconnected, connecting, or after a tunnel failure, including LAN and Tailscale. Loopback, DHCP and the tunnel endpoints are allowed. Offline lookups (registrations, server lists) go through embedded Tor, or direct HTTPS if **Use Tor in app** is off.
-- **Use Tor in app** sends everything Mustela fetches itself through Tor. Where a network blocks Tor, it switches to a WebTunnel bridge by itself, which looks like an ordinary HTTPS website. Updates never use Tor, because GitHub blocks it: they use the VPN when it is connected. Windscribe's API also refuses Tor, so those requests go direct too.
+- **Use Tor in app** sends everything Mustela fetches itself, updates included, through Tor. Where a network blocks Tor, it switches to a WebTunnel bridge by itself, which looks like an ordinary HTTPS website. Windscribe's API refuses Tor, so those requests go direct.
 - **Automatic DNS** (default) tests resolvers through the VPN and uses the first that works. Choose **Ad Blocking**, **Malware Filtering** or **Unfiltered**, or pick a provider yourself: Quad9, AdGuard, Control D, Cloudflare 1.1.1.1, or the VPN's own resolver. If a resolver stops answering or starts refusing queries, Mustela switches without a reconnect.
 - **Automatic DNS protocol** uses DoH3 and falls back to DoH2 within 0.9 s, so a UDP-blocking network adds almost no delay. DoQ is available where supported. DNS sockets are bound to the tunnel.
 - **IPv6** works on the dual-stack transports. Riseup sessions block non-loopback IPv6 while connected.
@@ -69,9 +69,9 @@ curl -fsSL https://mustelavpn.pages.dev/install.sh | sh
 irm https://mustelavpn.pages.dev/install.ps1 | iex
 ```
 
-Both commands download the latest release from [GitHub Releases](../../releases), verify its SHA-256 checksums, and install nothing if they don't match. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
+Both commands download the latest release from [GitHub Releases](../../releases), check that a Mustela VPN release key signed it, and install nothing otherwise. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
 
-To pick a version, use `... | sh -s -- --version v1.17.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.17.1'` first on Windows.
+To pick a version, use `... | sh -s -- --version v1.17.1` on Linux, or set `$env:MUSTELA_VERSION = 'v1.17.1'` first on Windows. Releases from v1.15.0 on are signed.
 
 **Android** (10 or later, arm64): download `MustelaVPN-v1.17.1-android-arm64.apk` from [Releases](../../releases), or add it to Obtainium. The app then updates itself:
 

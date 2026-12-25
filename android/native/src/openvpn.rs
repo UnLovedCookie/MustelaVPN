@@ -28,6 +28,10 @@ mod native {
         pub fn mustela_ovpn_resume();
         pub fn mustela_ovpn_free(value: *mut c_char);
     }
+    /// Gives Automatic's speed test of Riseup (core/src/auto/openvpn_speed.rs) its OpenVPN 3.
+    pub fn install_speed_test() {
+        crate::auto::openvpn_speed::install(crate::linked_engine!(crate::auto::openvpn_speed));
+    }
 }
 /// Builds without Android do not link OpenVPN 3.
 #[cfg(not(target_os = "android"))]
@@ -38,7 +42,9 @@ mod native {
     pub unsafe fn mustela_ovpn_network_changed() {}
     pub unsafe fn mustela_ovpn_resume() {}
     pub unsafe fn mustela_ovpn_free(_: *mut c_char) {}
+    pub fn install_speed_test() {}
 }
+pub(crate) use native::install_speed_test;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Phase { Idle, Connecting, Connected, Failed(String) }
