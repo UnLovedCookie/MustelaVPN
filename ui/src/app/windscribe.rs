@@ -49,16 +49,16 @@ impl App {
         });
     }
 
-    /// Under Automatic, shows the captcha of an account made in the background once no connect is
-    /// under way. One the user closes is not shown again until the app restarts.
+    /// Under Automatic, shows the captcha of an account made in the background once the user has
+    /// pressed Connect and is connected. The service names each captcha as waiting only until it is shown.
     pub(super) fn windscribe_captcha_check(&mut self) {
         let idle = |app: &Self| app.auto() && app.window_visible && !app.windscribe_busy && !app.operation_busy
-            && app.intent == Intent::None && !app.auto_connect_pending;
-        if !idle(self) || self.windscribe_captcha_shown || self.windscribe_asked.is_some_and(|at| at.elapsed() < CAPTCHA_EVERY) { return; }
+            && app.intent == Intent::None && app.vpn_state == "connected";
+        if !idle(self) || !self.windscribe_captcha_due || self.windscribe_asked.is_some_and(|at| at.elapsed() < CAPTCHA_EVERY) { return; }
         self.windscribe_asked = Some(Instant::now());
         self.background(|| invoke("windscribe_waiting", "", ""), move |app, reply| {
             if !flag(&reply, "captcha") || !idle(app) { return; }
-            app.windscribe_captcha_shown = true;
+            app.windscribe_captcha_due = false;
             app.create_windscribe_account(false);
         });
     }
@@ -125,7 +125,6 @@ impl App {
         let connect = std::mem::take(&mut self.windscribe_connect_after);
         self.windscribe_checked = None;
         self.menus_mut("windscribe").expire();
-        self.windscribe_captcha_shown = false;
         // Automatic's region menu gains the account's countries, which also readies the next comparison.
         if self.auto() { self.menus_mut(AUTO).expire(); self.refresh_regions(); }
         self.refresh_windscribe(true);
