@@ -14,7 +14,6 @@ android/app/build/
 android/app/.cxx/
 android/local.properties
 android/native/target/
-android/native/Cargo.lock
 *.apk
 *.keystore
 *.jks

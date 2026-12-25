@@ -30,6 +30,8 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -72,6 +74,7 @@ class MainActivity : Activity() {
     /** The user pressed Connect, so a captcha that Automatic's Windscribe account waits for may be shown. */
     private var captchaDue = false
     private var tab = 0
+        set(value) { field = value; watchBack() }
 
     private lateinit var root: FrameLayout
     private lateinit var burrow: Burrow
@@ -82,6 +85,9 @@ class MainActivity : Activity() {
     /** How far the Region screen has pushed the app out to the left: 1 when it fills the screen. */
     private val slide = Tween(0f, 500, ::placeScreens)
     private var choosingRegion = false
+        set(value) { field = value; watchBack() }
+    /** Back from Android 13 on; [onBackPressed] is for older versions. */
+    private val back by lazy { OnBackInvokedCallback { goBack() } }
     private val green = Tween(0f, Theme.STATE) { theme.connected = it; root.repaint() }
 
     private lateinit var ferret: Ferret
@@ -200,10 +206,17 @@ class MainActivity : Activity() {
 
     @Deprecated("Back handling without AndroidX")
     override fun onBackPressed() {
-        // Back closes the Region screen, then returns to Home before leaving the app.
-        if (choosingRegion) showRegions(false)
-        else if (tab != 0) pager.turn(0)
-        else @Suppress("DEPRECATION") super.onBackPressed()
+        if (choosingRegion || tab != 0) goBack() else @Suppress("DEPRECATION") super.onBackPressed()
+    }
+
+    /** Back closes the Region screen, then returns to Home before leaving the app. */
+    private fun goBack() = if (choosingRegion) showRegions(false) else pager.turn(0)
+
+    /** Takes Back only while it stays in the app, so Android can animate leaving it. */
+    private fun watchBack() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (choosingRegion || tab != 0) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+        else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
     }
 
     // Layout -----------------------------------------------------------------
