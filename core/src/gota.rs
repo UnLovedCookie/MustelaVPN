@@ -2,7 +2,7 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
-use crate::wireguard_watch::{Host, Kept, Link, Tunnel, Watched};
+use crate::wireguard_watch::{Host, Kept, Link, Tunnel, Watched, ROUNDS};
 use gotatun::{device::Peer, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
@@ -11,6 +11,8 @@ use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
 pub(crate) const STATUS: &str = "/run/mustela-wireguard-status";
 /// Present while the WireGuard tunnel is the entry layer of another VPN.
 const LAYER: &str = "/run/mustela-wireguard-layer";
+/// Present while the server does not answer although the internet works: the app then connects anew.
+const SILENT: &str = "/run/mustela-wireguard-silent";
 /// An entry layer's MTU, the same as the MASQUE layer's, so an exit VPN fits inside it.
 const LAYER_MTU: u16 = 1280;
 /// Cloudflare addresses the egress probe uses. An entry layer routes them
@@ -27,10 +29,45 @@ static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 /// The outer transport is plain UDP, or Proton Stealth (WireGuard over TLS).
 type Transports = (Watched<crate::proton::stealth::Factory>, TunDevice, TunDevice);
 
-/// The desktop learns of a dead path from the server's silence, and keeps trying:
-/// the device and routes stay, so nothing leaves outside the VPN.
-struct Service;
-impl Host for Service {}
+/// The desktop learns of a dead path from the server's silence. It keeps trying, and the device and
+/// routes stay, so nothing leaves outside the VPN until the app, told by `SILENT`, connects anew.
+struct Service { server: IpAddr }
+impl Host for Service {
+    fn reconnecting(&self, now: bool) { if !now { let _ = fs::remove_file(crate::sys::path(SILENT)); } }
+    fn give_up(&self, rounds: u32) -> bool {
+        if rounds < ROUNDS || silent() { return false; }
+        // With the internet itself down no server answers, and this tunnel resumes once it returns.
+        if !tokio::task::block_in_place(|| internet_works(self.server)) {
+            eprintln!("Mustela VPN WireGuard: nothing else answers either; waiting for the internet to return");
+            return false;
+        }
+        match fs::write(crate::sys::path(SILENT), "") {
+            Ok(()) => eprintln!("Mustela VPN WireGuard: the server is silent but the internet works; the app should connect anew"),
+            Err(error) => eprintln!("Mustela VPN WireGuard: could not report the silent server: {error}"),
+        }
+        false
+    }
+}
+
+/// True while the running tunnel's server is silent and another one may answer.
+pub(crate) fn silent() -> bool { crate::sys::path(SILENT).exists() }
+
+/// Whether a public address answers outside the tunnel to `server`. The kill switch blocks this
+/// check, and also keeps traffic from leaving during a new connect, so then the answer is yes.
+fn internet_works(server: IpAddr) -> bool {
+    if crate::kill_switch::armed() { return true; }
+    let IpAddr::V4(server) = server else { return true };
+    let Ok(uplink) = crate::sys::transport::uplink(server) else { return false };
+    let answers = |target: [u8; 4]| -> std::io::Result<()> {
+        let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+        #[cfg(unix)]
+        crate::sys::mark_socket(socket2::SockRef::from(&socket), MARK.parse().expect("numeric mark"))?;
+        crate::sys::bind_device(socket2::SockRef::from(&socket), &uplink, false)?;
+        socket.connect_timeout(&SocketAddr::from((target, 443)).into(), Duration::from_secs(2))
+    };
+    [[1, 1, 1, 1], [9, 9, 9, 9]].into_iter().any(|target| answers(target)
+        .inspect_err(|error| eprintln!("Mustela VPN WireGuard: {} outside the tunnel: {error}", std::net::Ipv4Addr::from(target))).is_ok())
+}
 
 struct Session {
     runtime: tokio::runtime::Runtime,
@@ -184,8 +221,7 @@ pub fn recover() {
     // unreachable route that `refuse_dead_ipv6` may add has none.
     #[cfg(unix)]
     let _ = checked(&System, "ip", &["-6", "route", "flush", "table", TABLE], 4);
-    let _ = fs::remove_file(crate::sys::path(STATUS));
-    let _ = fs::remove_file(crate::sys::path(LAYER));
+    for file in [STATUS, LAYER, SILENT] { let _ = fs::remove_file(crate::sys::path(file)); }
 }
 
 /// `wireguard <provider> <mode>`: a WireGuard tunnel for all traffic.
@@ -410,7 +446,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         runtime.block_on(tunnel.device.stop());
         return Err(error);
     }
-    let tunnel = Kept::start(&runtime, tunnel, Service);
+    let tunnel = Kept::start(&runtime, tunnel, Service { server: endpoint.ip() });
     *active = Some(Session {runtime, tunnel, routes, #[cfg(windows)] adapter});
     #[cfg(unix)]
     if matches!(provider, Provider::Proton | Provider::Windscribe) && layer.is_none() {
@@ -436,6 +472,7 @@ pub fn stop() -> Result<(), String> {
             let _ = tokio::time::timeout(Duration::from_secs(5), session.tunnel.stop()).await;
         });
         session.runtime.shutdown_timeout(Duration::from_secs(1));
+        let _ = fs::remove_file(crate::sys::path(SILENT));
         #[cfg(windows)]
         drop(session.adapter);
         // Wait for Windows to delete the adapter, so a service that stops

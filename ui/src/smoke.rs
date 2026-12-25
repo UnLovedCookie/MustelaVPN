@@ -137,6 +137,16 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.intent = Intent::None;
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
+    // A server that went silent is left for another one.
+    let silent = serde_json::json!({"ok": true, "windscribe": {"ok": true, "state": "connected", "silent": true}});
+    h.app.snapshot(h.app.generation, silent.as_object().cloned().unwrap_or_default());
+    check(h.app.server_silent && h.app.intent == Intent::Disconnect && h.app.view().text == "Reconnecting…", "a silent server is left")?;
+    (h.app.server_silent, h.app.restart_after_disconnect, h.app.operation_busy, h.app.auto_connecting) = (false, false, false, false);
+    h.app.intent = Intent::None;
+    h.app.vpn_state = "disconnected".into();
+    h.app.active_provider.clear();
+    h.app.latest.clear();
+
     // Every fixed-size page fits with each provider's options and an error, which floats over
     // them and moves nothing.
     let mut spare = f32::INFINITY;

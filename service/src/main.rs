@@ -15,6 +15,13 @@ fn openvpn3_client() -> i32 {
     mustela_core::openvpn3_client::run(Engine { run: mustela_openvpn3_run, stop: mustela_openvpn3_stop, reconnect: mustela_openvpn3_reconnect })
 }
 
+/// Gives Automatic's speed test of Riseup (core/src/auto/openvpn_speed.rs) its OpenVPN 3.
+#[cfg(openvpn3)]
+fn install_speed_test() { mustela_core::openvpn_speed::install(mustela_core::linked_engine!(mustela_core::openvpn_speed)); }
+
+#[cfg(not(openvpn3))]
+fn install_speed_test() {}
+
 #[cfg(not(openvpn3))]
 fn openvpn3_client() -> i32 {
     eprintln!("This build of the Mustela VPN service has no OpenVPN 3 client.");
@@ -26,7 +33,7 @@ fn main() -> ExitCode {
     let code = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["--version"] => { println!("{}", mustela_core::VERSION); 0 }
         ["--openvpn3-client"] => openvpn3_client(),
-        _ => mustela_core::run_service(),
+        _ => { install_speed_test(); mustela_core::run_service() }
     };
     ExitCode::from(u8::try_from(code).unwrap_or(1))
 }

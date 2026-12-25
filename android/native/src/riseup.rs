@@ -13,7 +13,7 @@ pub(crate) fn network_changed() { crate::auto::fastest::forget(); }
 
 /// Fetches Riseup's CA and client certificate as the desktop service does
 /// (riseup_servers/state.rs).
-fn prepare_credentials() -> Result<std::path::PathBuf, String> {
+pub(crate) fn prepare_credentials() -> Result<std::path::PathBuf, String> {
     let dir = crate::sys::path(CREDENTIALS);
     crate::user::private_dir(&dir)?;
     state::prepare_credentials(&dir, crate::control_http::control_get)?;

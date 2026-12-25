@@ -28,6 +28,9 @@ const SILENCE: Duration = Duration::from_secs(25);
 const QUIET: Duration = Duration::from_secs(30);
 /// Long enough for a phone's radio to wake up and a slow server to answer.
 const WAKE: Duration = Duration::from_secs(3);
+/// Failed rounds of handshakes, over about 20 s, after which the app connects anew: another server
+/// or protocol may work where this one does not.
+pub(crate) const ROUNDS: u32 = 3;
 /// The longest wait between rounds of handshakes.
 const MAX_DELAY: Duration = Duration::from_secs(30);
 /// A WireGuard packet without data, which nobody answers.

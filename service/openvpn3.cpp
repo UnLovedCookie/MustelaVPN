@@ -9,6 +9,7 @@
 #include <client/ovpncli.cpp>
 #include <openvpn/common/stop.hpp>
 #include <openvpn/tun/builder/capture.hpp>
+#include "openvpn3_speed.hpp"
 
 #include <iostream>
 #include <mutex>
