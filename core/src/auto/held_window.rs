@@ -1,13 +1,15 @@
 //! Keeps a waiting download from taking the line. A speed test asks for its file as soon as its
 //! tunnel is ready, but until its turn the server is told of a small receive window, so it sends
-//! `ROOM` bytes and stops. When the turn comes, one packet opens the window and the file flows at
-//! once, without waiting for the server to answer and with TCP's slow start partly done.
+//! its answer's first bytes and stops. When the turn comes, one packet opens the window and the file
+//! flows at once, without waiting for the server to answer.
 //!
 //! smoltcp cannot limit a socket's window below its buffer, so the outgoing packets are changed.
 use smoltcp::wire::{Ipv4Packet, TcpPacket, TcpSeqNumber};
 
-/// What a server may send before the turn, TLS's handshake included: more than `tunnel_speed::MIN_BYTES`.
-pub(super) const ROOM: usize = 96 << 10;
+/// What a server may send before the turn: TLS's handshake, the answer's header and little more.
+/// With 96 KB, TCP's slow start ran while another test filled the line and ended early, and the
+/// download then read far too low in one test of six (laptop, 2026-12-25).
+pub(super) const ROOM: usize = 16 << 10;
 
 /// One held connection: how far its server may send, and its last packet as smoltcp made it.
 struct Stream { port: u16, limit: TcpSeqNumber, last: Vec<u8> }

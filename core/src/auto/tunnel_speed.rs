@@ -198,7 +198,7 @@ fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target], first_in
     let mut lanes = servers.iter().map(|server| Lane::open(server, &mut iface, &mut sockets)).collect::<Result<Vec<_>, _>>()?;
 
     let (mut turn, mut next) = (None, None);
-    // When the first file began to arrive.
+    // When a server first answered.
     let mut ready: Option<Instant> = None;
     // When a server was last asked, unless it has failed since.
     let mut asked: Option<Instant> = None;
@@ -212,7 +212,7 @@ fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target], first_in
                 Ok(Some(speed)) => {
                     let ms = |at: Option<Instant>| at.map_or(0, |at| (at - start).as_millis());
                     eprintln!("Mustela VPN speed test over {tunnel}: {speed:.0} Mbit/s from {}; round trip {} ms, ready after {} ms, had the line from {} to {} ms, KB per {} ms: {:?}",
-                        lane.fetch.server.host, lane.round_trip.unwrap_or_default().as_millis(), ms(ready), ms(lane.fetch.began), start.elapsed().as_millis(),
+                        lane.fetch.server.host, lane.fetch.round_trip.as_millis(), ms(ready), ms(lane.fetch.began), start.elapsed().as_millis(),
                         Meter::SLOT.as_millis(), lane.fetch.meter.as_ref().map(|meter| meter.slots.map(|bytes| bytes / 1000)).unwrap_or_default());
                     return Ok(speed);
                 }
@@ -230,22 +230,20 @@ fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target], first_in
             let first = lanes.swap_remove(first);
             for lane in lanes.drain(..) { sockets.remove(lane.socket); }
             lanes.push(first);
-            if turn.is_none() {
-                // The file waits at the server until the line is free.
-                if ready.is_none() { (ready, limit) = (Some(Instant::now()), start + SETUP + TURN_WAIT); }
-                turn = take_line(first_in_line, &mut next);
-                if turn.is_some() {
-                    let lane = &mut lanes[0];
-                    lane.begin();
-                    let opening = port.hold.take().and_then(|hold| hold.release(lane.port));
-                    if let Some(packet) = opening { let _ = port.out.send(packet); }
-                    limit = Instant::now() + TRANSFER;
-                }
+        } else if let Some(lane) = lanes.iter_mut().find(|lane| turn.is_none() && lane.fetch.meter.is_some()) {
+            // The file waits at the server until the line is free.
+            if ready.is_none() { (ready, limit) = (Some(Instant::now()), start + SETUP + TURN_WAIT); }
+            turn = take_line(first_in_line, &mut next);
+            if turn.is_some() {
+                lane.fetch.begin();
+                let opening = port.hold.take().and_then(|hold| hold.release(lane.port));
+                if let Some(packet) = opening { let _ = port.out.send(packet); }
+                (asked, limit) = (Some(Instant::now()), Instant::now() + TRANSFER);
             }
         } else if asked.is_none_or(|at| at.elapsed() > PATIENCE) {
             if let Some(lane) = lanes.iter_mut().find(|lane| lane.fetch.ready()) {
                 if !answering { (answering, limit) = (true, Instant::now() + TRANSFER); }
-                lane.fetch.request()?;
+                lane.fetch.request(turn.is_some())?;
                 asked = Some(Instant::now());
                 continue;
             }
@@ -264,7 +262,7 @@ fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target], first_in
 }
 
 /// One server's download in the race, on its own TCP connection.
-struct Lane { fetch: Fetch, socket: SocketHandle, port: u16, round_trip: Option<Duration> }
+struct Lane { fetch: Fetch, socket: SocketHandle, port: u16 }
 
 impl Lane {
     fn open(server: &Target, iface: &mut Interface, sockets: &mut SocketSet) -> Result<Self, &'static str> {
@@ -274,17 +272,12 @@ impl Lane {
         let local_port = 49152 + u16::from_le_bytes(port_number) % 16000;
         let [a, b, c, d] = server.ip.octets();
         socket.connect(iface.context(), IpEndpoint::new(IpAddress::v4(a, b, c, d), 443), local_port).map_err(|_| "connect refused by the stack")?;
-        Ok(Self { fetch: Fetch::new(server)?, socket: sockets.add(socket), port: local_port, round_trip: None })
-    }
-    /// The tunnel has the line: what arrives from now on counts.
-    fn begin(&mut self) {
-        self.fetch.began = Some(Instant::now());
-        self.fetch.meter = Some(Meter::new(self.round_trip.unwrap_or_default()));
+        Ok(Self { fetch: Fetch::new(server)?, socket: sockets.add(socket), port: local_port })
     }
     /// Moves bytes between the connection and the download, and gives the speed once it is known.
     fn advance(&mut self, socket: &mut tcp::Socket, start: Instant) -> Result<Option<f64>, &'static str> {
         if !socket.is_active() && start.elapsed() > Duration::from_millis(50) { return Err("TCP connection failed"); }
-        if self.round_trip.is_none() && socket.may_send() { self.round_trip = Some(start.elapsed()); }
+        if self.fetch.round_trip.is_zero() && socket.may_send() { self.fetch.round_trip = start.elapsed(); }
         while socket.can_recv() {
             let ended = socket.recv(|bytes| (bytes.len(), self.fetch.feed(bytes))).map_err(|_| "TCP read failed")??;
             if ended {
@@ -306,6 +299,8 @@ impl Lane {
 struct Fetch {
     tls: rustls::ClientConnection,
     server: Target,
+    /// How long TCP took to connect.
+    round_trip: Duration,
     requested: Option<Instant>,
     /// When the tunnel got the line.
     began: Option<Instant>,
@@ -321,13 +316,20 @@ impl Fetch {
     fn new(server: &Target) -> Result<Self, &'static str> {
         let name = rustls::pki_types::ServerName::try_from(server.host).map_err(|_| "bad host")?;
         let tls = rustls::ClientConnection::new(tls_config(), name).map_err(|_| "TLS setup")?;
-        Ok(Self { tls, server: server.clone(), requested: None, began: None, awaited: 0, header: Vec::new(), left: 0, meter: None })
+        Ok(Self { tls, server: server.clone(), round_trip: Duration::ZERO, requested: None, began: None, awaited: 0, header: Vec::new(), left: 0, meter: None })
     }
     /// TLS is up and the download not asked for yet.
     fn ready(&self) -> bool { !self.tls.is_handshaking() && self.requested.is_none() }
-    fn request(&mut self) -> Result<(), &'static str> {
+    /// Asks for the file. With the line taken (`now`) it counts at once, otherwise from `begin`.
+    fn request(&mut self, now: bool) -> Result<(), &'static str> {
         self.requested = Some(Instant::now());
+        if now { self.began = self.requested; }
         self.ask()
+    }
+    /// The tunnel has the line: what arrives from now on counts.
+    fn begin(&mut self) {
+        self.began = Some(Instant::now());
+        self.meter = Some(Meter::new(self.round_trip));
     }
     /// CacheFly answers a request without a browser's or curl's User-Agent with a 7-byte page.
     fn ask(&mut self) -> Result<(), &'static str> {
@@ -374,7 +376,7 @@ impl Fetch {
                 }
                 self.left = header.lines().find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
                     .filter(|size| *size as u64 >= MIN_BYTES).ok_or("answered with something other than its test file")?;
-                self.meter.get_or_insert_with(|| Meter::new(Duration::ZERO));
+                self.meter.get_or_insert_with(|| Meter::new(self.round_trip));
             }
             let piece = plain.len().min(self.left);
             if let Some(meter) = &mut self.meter { meter.add(piece); }
@@ -385,7 +387,7 @@ impl Fetch {
         Ok(false)
     }
     /// Enough has come to show a speed, so this server has not stalled.
-    fn delivers(&self) -> bool { self.meter.as_ref().is_some_and(|meter| meter.total() >= MIN_BYTES) }
+    fn delivers(&self) -> bool { self.began.is_some() && self.meter.as_ref().is_some_and(|meter| meter.total() >= MIN_BYTES) }
     fn measured(&self) -> bool { self.began.is_some() && self.meter.as_ref().is_some_and(|meter| meter.settled(meter.slot())) }
     fn speed(&self) -> Result<f64, &'static str> {
         let meter = self.meter.as_ref().ok_or(if self.requested.is_some() { "timed out before the download began" } else { "timed out before TLS was up" })?;
@@ -585,7 +587,7 @@ pub(super) mod tests {
             std::thread::sleep(Duration::from_millis(900));
             let waiting = arrived.load(SeqCst);
             // Packet headers and acknowledgements come on top of the window.
-            assert!(waiting as u64 > MIN_BYTES && waiting < super::super::held_window::ROOM * 11 / 10, "{waiting} bytes");
+            assert!(waiting > 1000 && waiting < super::super::held_window::ROOM * 11 / 10, "{waiting} bytes");
             assert!(!speed.is_finished());
             drop(line);
             let released = Instant::now();
