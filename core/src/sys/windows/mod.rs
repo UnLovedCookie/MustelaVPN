@@ -8,7 +8,7 @@ pub(crate) mod dns;
 pub(crate) mod ipc;
 pub(crate) mod net;
 pub(crate) mod service;
-#[cfg(not(test))]
+#[cfg_attr(test, allow(dead_code))]
 pub(crate) mod transport;
 pub(crate) mod udp;
 pub(crate) mod update;
