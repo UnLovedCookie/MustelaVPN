@@ -34,9 +34,8 @@ pub const CARDS: [&[Switch]; 2] = [
         Switch { id: KILL_SWITCH, title: "Kill switch", summary: "Blocks internet whenever the VPN is off", default: false,
             note: either("Block internet access even after disconnecting and at startup.",
                 "Blocks all traffic whenever the VPN is not connected, including while it connects or reconnects. Turn it off to use the network without the VPN.") },
-        Switch { id: TOR_SETUP, title: "Use Tor in app", summary: "Hides setup and server lookups", default: true,
-            note: either("Send everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Update checks and downloads go directly to GitHub, which blocks Tor. Your VPN traffic does not use Tor.",
-                "Sends everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Your VPN traffic does not use Tor, and neither do app updates: they use the VPN when it is connected.") },
+        Switch { id: TOR_SETUP, title: "Use Tor in app", summary: "Hides setup, lookups and updates", default: true,
+            note: "Sends everything Mustela VPN fetches itself through Tor: provider setup, server and region lists, and updates. Your VPN traffic does not use Tor." },
     ],
     &[
         Switch { id: AUTO_CONNECT, title: "Auto connect", summary: "", default: false,

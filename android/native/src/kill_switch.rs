@@ -27,13 +27,13 @@ pub(crate) fn offline_armed() -> bool { armed() && !crate::controller::tunnel_up
 pub(crate) fn tor_setup_enabled() -> bool { TOR.load(Ordering::Acquire) }
 
 /// How a setup request leaves: through Tor whenever the Tor setting is on,
-/// as on the desktop, except GitHub's, which blocks Tor; otherwise straight
-/// out over a protected socket.
+/// as on the desktop; otherwise straight out over a protected socket, or
+/// through the VPN for updates while it is connected.
 pub(crate) fn with_control_https<T>(host: &str, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     crate::attempt::check()?;
-    // GitHub refuses Tor, but not the VPN.
-    if crate::control_http::github_host(host) && crate::controller::tunnel_up() { return request(SetupRoute::Normal); }
-    request(if tor_setup_enabled() && !crate::control_http::github_host(host) { SetupRoute::Tor } else { SetupRoute::Direct })
+    request(if tor_setup_enabled() { SetupRoute::Tor }
+        else if crate::control_http::github_host(host) && crate::controller::tunnel_up() { SetupRoute::Normal }
+        else { SetupRoute::Direct })
 }
 
 #[cfg(test)]
@@ -46,7 +46,7 @@ mod tests {
         assert!(matches!(with_control_https("api.black.riseup.net", Ok).unwrap(), SetupRoute::Direct));
         set_tor(true);
         assert!(matches!(with_control_https("api.black.riseup.net", Ok).unwrap(), SetupRoute::Tor));
-        assert!(matches!(with_control_https("api.github.com", Ok).unwrap(), SetupRoute::Direct));
+        assert!(matches!(with_control_https("github.com", Ok).unwrap(), SetupRoute::Tor));
         arm(true);
         assert!(matches!(with_control_https("api.cloudflareclient.com", Ok).unwrap(), SetupRoute::Tor));
     }

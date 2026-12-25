@@ -36,8 +36,7 @@ class Settings(context: Context) {
         set(value) = put("dnsConfiguration.$dnsProvider", value)
 
     val killSwitch by switch()
-    /** Requests the app makes itself (provider setup, server lists) go
-     *  through Tor, except GitHub's, which blocks Tor. */
+    /** Requests the app makes itself (provider setup, server lists, updates) go through Tor. */
     val torSetup by switch()
     /** Connect whenever the app starts and whenever an internet connection comes up. */
     val autoConnect by switch()
