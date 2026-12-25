@@ -234,6 +234,15 @@ impl Routes {
         }
         Ok(())
     }
+
+    /// Stops routing `addresses` into the entry layer.
+    pub(crate) fn remove_layer(&mut self, addresses: &[Ipv4Addr]) -> Result<(), String> {
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.rows).into_iter().partition(|row|
+            matches!(ip_of(&row.DestinationPrefix.Prefix), Some(IpAddr::V4(ip)) if addresses.contains(&ip)));
+        self.rows = kept;
+        drop(Routes { rows: removed });
+        Ok(())
+    }
 }
 
 impl Drop for Routes {
@@ -297,4 +306,26 @@ pub(crate) fn set_dns(alias: &str, servers: &[IpAddr]) -> Result<(), String> {
         check(code, "Setting tunnel DNS servers")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Changes the route table for a moment, so run it as administrator.
+    #[test]
+    #[ignore]
+    fn an_entry_layer_stops_carrying_removed_addresses() {
+        const LOOPBACK: &str = "Loopback Pseudo-Interface 1";
+        let [kept, removed] = [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2)];
+        let layer = luid(LOOPBACK).unwrap();
+        let layered = |ip: Ipv4Addr| best_route(ip.into()).is_some_and(|route| unsafe { route.InterfaceLuid.Value == layer.Value });
+        let mut routes = Routes::default();
+        routes.tunnel_only(LOOPBACK, &[kept, removed]).unwrap();
+        assert!(layered(kept) && layered(removed));
+        routes.remove_layer(&[removed]).unwrap();
+        assert!(layered(kept) && !layered(removed));
+        drop(routes);
+        assert!(!layered(kept));
+    }
 }

@@ -76,19 +76,22 @@ mod tests {
     }
 
     /// Run as root in its own namespaces, with an empty /run:
-    /// `unshare -nm sh -c 'mount -t tmpfs tmpfs /run; <test binary> --ignored returns_after_a_flush'`.
+    /// `unshare -nm sh -c 'mount -t tmpfs tmpfs /run; <test binary> --ignored return_after_a_flush'`.
     #[test]
     #[ignore]
-    fn kill_switch_returns_after_a_flush() {
+    fn both_blocks_return_after_a_flush() {
         let nft = |args: &[&str]| crate::checked(&crate::System, "nft", args, 5).unwrap();
+        crate::nft::load_modules(&crate::System);
         start();
         thread::sleep(Duration::from_millis(100));
         crate::kill_switch::apply(&crate::System, &format!("arm {} udp 192.0.2.1:443", crate::TUNNEL)).unwrap();
+        crate::ipv6::sync(&crate::System, &["test".into()]).unwrap();
         let armed = nft(&["list", "ruleset"]);
-        assert!(armed.contains("192.0.2.1"));
+        assert!(armed.contains("192.0.2.1") && armed.contains("table ip6 mustela_ipv6"));
         nft(&["flush", "ruleset"]);
         thread::sleep(Duration::from_millis(500));
         assert_eq!(nft(&["list", "ruleset"]), armed);
+        crate::ipv6::sync(&crate::System, &[]).unwrap();
         crate::kill_switch::apply(&crate::System, "release").unwrap();
         thread::sleep(Duration::from_millis(500));
         assert_eq!(nft(&["list", "ruleset"]), "");

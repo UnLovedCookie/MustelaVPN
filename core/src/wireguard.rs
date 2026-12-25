@@ -167,8 +167,9 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
         return Err("Disconnect the current VPN before connecting to Proton.".into());
     }
     // A guest profile is short-lived, so each enrollment fetches a fresh one.
-    let config=crate::proton::enroll(region,stealth,another)?;
+    let (config, country) = crate::proton::enroll(region,stealth,another)?;
     service_import(Provider::Proton,&config)?;
+    save_country(Provider::Proton, &country)?;
     set_stealth(Provider::Proton, stealth)?;
     refresh_profile_status()
 }
@@ -208,14 +209,20 @@ pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String>
         return Err("Disconnect the current VPN before connecting to Windscribe.".into());
     }
     match crate::windscribe::routed(|| crate::windscribe::enroll(region, another, replace, resume, mode == Some("reauth")))? {
-        crate::windscribe::Enrollment::Profile(config) => {
+        crate::windscribe::Enrollment::Profile(config, country) => {
             service_import(Provider::Windscribe, &config)?;
+            save_country(Provider::Windscribe, &country)?;
             Ok("ok".into())
         }
         // No tunnel can start until the desktop processes this response
         // and requests a profile under the new identity.
         crate::windscribe::Enrollment::Rotation(reply) => Ok(format!("data\n{reply}")),
     }
+}
+
+/// Keeps, beside the profile, the country of the server it connects to.
+fn save_country(provider: Provider, country: &str) -> Result<(), String> {
+    user::write_private(&service_directory(provider).join("country"), country.as_bytes())
 }
 
 /// Marks, beside the profile, that `provider` connects through Proton Stealth.
@@ -312,9 +319,15 @@ pub(crate) fn probe<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
             // sign-in renewed for the life of the tunnel.
             crate::proton::start_refresh(device);
             // Proton is verified by reaching any non-Cloudflare site through the tunnel.
-            probe_reachable(device, "Proton")
+            probe_reachable(device, "Proton")?;
+            record_server(provider, device);
+            Ok(())
         }
-        Provider::Windscribe => probe_reachable(device, "Windscribe"),
+        Provider::Windscribe => {
+            probe_reachable(device, "Windscribe")?;
+            record_server(provider, device);
+            Ok(())
+        }
     }
 }
 
@@ -332,7 +345,7 @@ fn probe_cloudflare<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
         "--connect-timeout", "3", "--max-time", "4", "https://www.cloudflare.com/cdn-cgi/trace"]);
     let _ = fs::remove_file(crate::sys::path(EXIT));
     let trace = checked(r, "curl", &args, 5)?;
-    if confirms_egress(provider, &trace) { record_exit(device, &trace); Ok(()) }
+    if confirms_egress(provider, &trace) { let (country, center) = crate::wireguard_profile::trace_location(&trace); save_exit(device, country, center); Ok(()) }
     else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
 }
 
@@ -385,11 +398,14 @@ fn curl_interface(device: &str) -> Result<String, String> { Ok(format!("if!{devi
 fn curl_interface(device: &str) -> Result<String, String> {
     crate::sys::net::interface_ipv4(device).map(|ip| ip.to_string()).ok_or_else(|| "The WireGuard tunnel has no IPv4 address.".into())
 }
-/// Where traffic leaves the tunnel, from the egress probe: the country of the
-/// exit address and the Cloudflare data center that answered.
+/// Where traffic leaves the tunnel: the country of the exit address and the Cloudflare data center
+/// that answered the egress probe, or the country of the Proton or Windscribe server.
 const EXIT: &str = "/run/mustela-exit";
-fn record_exit(device: &str, trace: &str) {
-    let (country, center) = crate::wireguard_profile::trace_location(trace);
+fn record_server(provider: Provider, device: &str) {
+    let country = fs::read_to_string(service_directory(provider).join("country")).unwrap_or_default();
+    save_exit(device, country, String::new());
+}
+fn save_exit(device: &str, country: String, center: String) {
     let saved = |value: String| if value.is_empty() { "-".to_owned() } else { value };
     let _ = fs::write(crate::sys::path(EXIT), format!("{device} {} {}", saved(country), saved(center)));
 }
@@ -459,7 +475,7 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
     let _lock = user::lock()?;
     crate::ensure_nm_clear(r)?;
     if !crate::control::available() {
-        return Err("WireGuard requires the Mustela VPN system service. Run install.sh.".into());
+        return Err("WireGuard requires the Mustela VPN system service. Reinstall Mustela VPN.".into());
     }
     match entry {
         None => prepare_endpoint(provider,guard)?,

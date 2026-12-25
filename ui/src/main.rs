@@ -1,6 +1,7 @@
 //! Mustela VPN desktop app, built with egui.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 mod app;
+mod burrow;
 mod diagnostics;
 mod platform;
 mod settings;
@@ -39,6 +40,10 @@ fn main() -> std::process::ExitCode {
     }
     if args.iter().any(|a| a == "--version") { println!("{}", app::VERSION); return std::process::ExitCode::SUCCESS; }
     if args.iter().any(|a| a == "--smoke-test") { return smoke::run(); }
+    #[cfg(windows)]
+    if args.len() > 2 && args[0] == platform::FINISH_UPDATE {
+        return if platform::finish_update(&args[1], &args[2], &args[3..]) { 0.into() } else { 1.into() };
+    }
     #[cfg(unix)]
     if mustela_core::is_admin() {
         eprintln!("Run Mustela VPN as your regular user.");
@@ -49,7 +54,7 @@ fn main() -> std::process::ExitCode {
         return run_message("Couldn’t open Mustela VPN", "The Mustela VPN data directory could not be opened safely.");
     };
     // A restart after an update waits for the previous copy to quit.
-    let restarted = args.iter().any(|a| a == "--update-service");
+    let restarted = args.iter().any(|a| a == platform::UPDATED);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(if restarted { 15 } else { 0 });
     let instance = loop {
         match lock(&data.join("instance.lock")) {
@@ -68,20 +73,25 @@ fn main() -> std::process::ExitCode {
     diagnostics::info(&format!("Mustela VPN {} started; PID {} log: {}", app::VERSION, std::process::id(),
         log_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default()));
 
+    let in_tray = args.iter().any(|a| a == "--tray");
+    #[cfg(windows)]
+    platform::clean_up_update();
     #[cfg(not(windows))]
-    if !platform::app_image().is_empty() && platform::service_version().as_deref() != Some(app::VERSION) {
-        if let Some(code) = setup_service(restarted) { return code; }
+    if !platform::app_image().is_empty() && mustela_core::service_version().as_deref() != Some(app::VERSION) {
+        if let Some(code) = setup_service(restarted, in_tray) { return code; }
     }
 
     let logo = theme::decode(theme::LOGO);
-    let in_tray = args.iter().any(|a| a == "--tray");
     let tray = start_tray(&logo, in_tray);
+    #[cfg(not(windows))]
+    if args.iter().any(|a| a == RESTARTED) { tray::Placeholder::release(); }
     let visible = !(in_tray && tray.is_some());
     let icon = std::sync::Arc::new(egui::IconData { width: logo.width(), height: logo.height(), rgba: logo.into_raw() });
     // The app outlives its window: on Wayland, where a window cannot be hidden, going to the tray closes the
     // window and the app keeps running in `run_windowless` until the tray asks for a new one.
     let app = Rc::new(RefCell::new(app::App::new(&egui::Context::default(), settings, log_path, tray, visible, false)));
     if args.iter().any(|a| a == RESTARTED) { app.borrow_mut().resume(); }
+    if restarted { app.borrow_mut().resume_updated(args.iter().any(|a| a == "--connect")); }
     let mut result = Ok(());
     let mut graphics_loaded = false;
     loop {
@@ -96,12 +106,7 @@ fn main() -> std::process::ExitCode {
             }
         }
         if app.borrow().quitting() { break; }
-        let viewport = egui::ViewportBuilder::default()
-            .with_title("Mustela VPN")
-            .with_app_id("mustela")
-            .with_inner_size([app::WIDTH, app::HEIGHT])
-            .with_resizable(false)
-            .with_maximize_button(false)
+        let viewport = app::title_bar::viewport("Mustela VPN", [app::WIDTH, app::HEIGHT])
             .with_visible(app.borrow().window_wanted())
             .with_icon(icon.clone());
         let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
@@ -126,9 +131,12 @@ fn restart_in_tray() {
     {
         use std::os::unix::process::CommandExt;
         diagnostics::info("Restarting in the tray to unload the graphics driver");
+        let placeholder = tray::Placeholder::new()
+            .inspect_err(|error| diagnostics::warn(&format!("The tray icon will flicker during the restart: {error}")));
+        let stdin = placeholder.as_ref().ok().and_then(|p| p.stdin().ok()).unwrap_or_else(std::process::Stdio::null);
         // Files open with close-on-exec, so the new copy can take the instance lock.
         let error = match std::env::current_exe() {
-            Ok(exe) => std::process::Command::new(exe).args(["--tray", RESTARTED]).exec(),
+            Ok(exe) => std::process::Command::new(exe).args(["--tray", RESTARTED]).stdin(stdin).exec(),
             Err(error) => error,
         };
         diagnostics::warn(&format!("Could not restart in the tray: {error}"));
@@ -157,22 +165,22 @@ fn run_message(title: &str, body: &str) -> std::process::ExitCode {
 
 /// The AppImage installs or updates the system service before the window opens.
 #[cfg(not(windows))]
-fn setup_service(restarted: bool) -> Option<std::process::ExitCode> {
+fn setup_service(restarted: bool, in_tray: bool) -> Option<std::process::ExitCode> {
     let upgrade = std::path::Path::new(platform::INSTALLED_SERVICE).exists();
     let (title, body, action) = if upgrade {
         ("Update VPN service", "Update the separate VPN service. Any active Mustela VPN connection will disconnect.", "Update")
     } else {
         ("Set up Mustela VPN", "Install the separate system service for connections, DNS, and the kill switch.", "Set up")
     };
-    // A restart from the update prompt was already approved.
+    // An app update brings its service along without asking.
     if !(upgrade && restarted) && dialog::show(title, body, Some(action)) != Some(true) {
         return Some(std::process::ExitCode::SUCCESS);
     }
     // A running service of an older release updates itself without an
     // administrator prompt. Otherwise the installer asks for approval.
     let mut reason = None;
-    if upgrade && platform::service_version().is_some() {
-        match dialog::update_service() {
+    if upgrade && mustela_core::service_version().is_some() {
+        match if restarted && in_tray { update_service() } else { dialog::update_service() } {
             Ok(()) => return None,
             Err(message) => {
                 diagnostics::warn(&format!("Service self-update failed: {message}"));
@@ -189,10 +197,20 @@ fn setup_service(restarted: bool) -> Option<std::process::ExitCode> {
     }
 }
 
+/// Asks the running service to update itself to this release.
+#[cfg(not(windows))]
+fn update_service() -> Result<(), String> {
+    let reply = app::invoke("service_update", "", "");
+    if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) { return Ok(()); }
+    Err(reply.get("message").and_then(|v| v.as_str()).unwrap_or("The service did not update.").to_owned())
+}
+
 /// Stand-alone dialogs, shown in their own small window.
 mod dialog {
+    use crate::app::title_bar;
     use crate::theme::{self, Palette};
-    use eframe::egui::{self, vec2, Color32, Stroke, StrokeKind};
+    use crate::widgets;
+    use eframe::egui::{self, vec2};
     use std::sync::{Arc, Mutex};
 
     struct Dialog {
@@ -204,68 +222,61 @@ mod dialog {
         palette: Option<Palette>,
     }
 
-    impl eframe::App for Dialog {
-        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-            let palette = *self.palette.get_or_insert_with(|| {
-                theme::install_fonts(ui.ctx());
-                Palette::new(ui.ctx().theme() == egui::Theme::Dark)
-            });
-            if let Some(result) = self.work.as_ref().and_then(|w| w.try_recv().ok()) {
-                *self.answer.lock().unwrap() = Some(result.is_ok());
-                if let Err(message) = result { self.body = message; }
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-            }
-            egui::Frame::NONE.fill(palette.window).inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
-                ui.set_min_size(ui.available_size());
+    const WIDTH: f32 = 384.0;
+
+    impl Dialog {
+        /// Draws the dialog and returns the height it needs.
+        fn draw(&mut self, ui: &mut egui::Ui) -> f32 {
+            let palette = *self.palette.get_or_insert_with(|| theme::palette(ui.ctx().theme() == egui::Theme::Dark, 0.0));
+            let window = ui.max_rect();
+            title_bar::background(ui, palette.ground);
+            title_bar::move_window(ui, window, "window-drag");
+            let height = egui::Frame::NONE.inner_margin(16.0).show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 ui.label(egui::RichText::new(&self.title).font(theme::semibold(17.0)).color(palette.text));
                 ui.add(egui::Label::new(egui::RichText::new(&self.body).font(theme::regular(theme::REGULAR)).color(palette.text)).wrap());
-                if self.work.is_some() {
-                    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 6.0), egui::Sense::hover());
-                    ui.painter().rect_filled(rect, 4.0, palette.alternate);
-                    let t = (ui.input(|i| i.time) * 0.8).fract() as f32;
-                    let chunk = rect.width() * 0.3;
-                    let x = rect.min.x - chunk + (rect.width() + chunk) * t;
-                    let bar = egui::Rect::from_min_max(egui::pos2(x.max(rect.min.x), rect.min.y), egui::pos2((x + chunk).min(rect.max.x), rect.max.y));
-                    ui.painter().rect_filled(bar, 4.0, theme::ACCENT);
-                    ui.ctx().request_repaint();
-                    return;
+                if self.work.is_some() { return widgets::busy_bar(ui, &palette); }
+                let decline = self.action.is_some().then_some("Cancel");
+                if let Some(answer) = widgets::dialog_buttons(ui, self.action.as_deref().unwrap_or("Done"), decline, &palette) {
+                    *self.answer.lock().unwrap() = Some(answer);
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let button = |ui: &mut egui::Ui, text: &str, primary: bool| {
-                        let font = theme::regular(theme::REGULAR);
-                        let width = ui.fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), Color32::WHITE).size().x) + 28.0;
-                        let (rect, response) = ui.allocate_exact_size(vec2(width, 30.0), egui::Sense::click());
-                        let (fill, ink, border) = if primary { (theme::ACCENT, theme::ACCENT_INK, theme::ACCENT) }
-                            else { (palette.alternate, palette.text, if response.hovered() { theme::ACCENT } else { palette.mid }) };
-                        ui.painter().rect(rect.shrink(0.5), 10.0, fill, Stroke::new(1.0, border), StrokeKind::Middle);
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, text, font, ink);
-                        response.clicked()
-                    };
-                    let primary = self.action.clone().unwrap_or_else(|| "Done".into());
-                    if button(ui, &primary, true) {
-                        *self.answer.lock().unwrap() = Some(true);
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    if self.action.is_some() && button(ui, "Cancel", false) {
-                        *self.answer.lock().unwrap() = Some(false);
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                });
-            });
+            }).response.rect.height().ceil();
+            title_bar::buttons(ui, window, true, false, &palette);
+            height
+        }
+
+        /// The height the dialog needs, measured without a window so that it opens at the right size.
+        fn height(&mut self) -> f32 {
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx);
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(WIDTH, 1000.0)));
+            let mut height = 0.0;
+            ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| height = self.draw(ui)).textures_delta.clear();
+            self.palette = None;
+            height
         }
     }
 
-    fn run(dialog: Dialog, title: &str) -> Option<bool> {
+    impl eframe::App for Dialog {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            if let Some(result) = self.work.as_ref().and_then(|w| w.try_recv().ok()) {
+                *self.answer.lock().unwrap() = Some(result.is_ok());
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            self.draw(ui);
+        }
+        fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] { [0.0; 4] }
+    }
+
+    fn run(mut dialog: Dialog, title: &str) -> Option<bool> {
         let answer = dialog.answer.clone();
-        // About 50 characters fit on a line; grow for longer messages, such as errors.
-        let lines = dialog.body.split('\n').map(|line| line.chars().count().div_ceil(50).max(1)).sum::<usize>();
-        let height = (170.0 + lines.saturating_sub(3) as f32 * 20.0).min(360.0);
-        let viewport = egui::ViewportBuilder::default().with_title(title).with_app_id("mustela")
-            .with_inner_size([384.0, height]).with_resizable(false).with_maximize_button(false);
+        let viewport = title_bar::viewport(title, [WIDTH, dialog.height()]);
         let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-        eframe::run_native(title, options, Box::new(move |_| Ok(Box::new(dialog)))).ok()?;
+        eframe::run_native(title, options, Box::new(move |cc| {
+            theme::install_fonts(&cc.egui_ctx);
+            Ok(Box::new(dialog))
+        })).ok()?;
         let result = *answer.lock().unwrap();
         result
     }
@@ -310,13 +321,10 @@ mod dialog {
             .unwrap_or_else(|| Err("Installation was cancelled or administrator authorization was unavailable.".into()))
     }
 
-    /// Asks the running service to update itself to this release.
+    /// `update_service` behind a progress window.
     #[cfg(not(windows))]
     pub fn update_service() -> Result<(), String> {
-        progress("Updating Mustela VPN", "Updating the VPN service…", || {
-            let reply = crate::app::invoke("service_update", "", "");
-            if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) { return Ok(()); }
-            Err(reply.get("message").and_then(|v| v.as_str()).unwrap_or("The service did not update.").to_owned())
-        }).unwrap_or_else(|| Err("The service update was interrupted.".into()))
+        progress("Updating Mustela VPN", "Updating the VPN service…", super::update_service)
+            .unwrap_or_else(|| Err("The service update was interrupted.".into()))
     }
 }

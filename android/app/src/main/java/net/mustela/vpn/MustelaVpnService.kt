@@ -29,7 +29,7 @@ import java.util.concurrent.Executors
  * kill switch's blocking interface (blockTraffic), protecting sockets (the
  * inherited protect), the foreground notification and network changes.
  *
- * The library calls establishTunnel, blockTraffic, protect and onTunnelDown
+ * The library calls establishTunnel, blockTraffic, protect, onStatusChanged and onTunnelDown
  * from its own threads. They must not block on the main thread.
  */
 class MustelaVpnService : VpnService() {
@@ -56,9 +56,11 @@ class MustelaVpnService : VpnService() {
         /** How long a socket waits for Android to list a new tunnel's network. */
         private const val TUNNEL_NETWORK_WAIT_MS = 5000L
 
-        /** True while the service exists in this process. */
-        @Volatile var running = false
-            private set
+        /** The service, while it exists in this process. */
+        @Volatile private var instance: MustelaVpnService? = null
+        val running get() = instance != null
+        /** Whether only this app holds traffic back, so it would get out if the app stopped. */
+        val guarding get() = instance?.let { it.settings.killSwitch && !it.isLockdownEnabled } ?: false
 
         fun start(context: Context, action: String) {
             val intent = Intent(context, MustelaVpnService::class.java).setAction(action)
@@ -86,8 +88,8 @@ class MustelaVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
-        running = true
         settings = Settings(this)
+        instance = this
         Native.ready(this)
         Native.attach(this)
         createChannel()
@@ -136,7 +138,7 @@ class MustelaVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        running = false
+        instance = null
         callback?.let { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         networkSettled?.let { main.removeCallbacks(it) }
         cancelRetry()
@@ -307,6 +309,10 @@ class MustelaVpnService : VpnService() {
         }
     }
 
+    /** A connected tunnel started reconnecting, or is connected again. */
+    @Suppress("unused")
+    fun onStatusChanged() = background { showStatus() }
+
     // Connecting -------------------------------------------------------------
 
     /** Queues [task] for the control thread, unless the service is ending. */
@@ -464,11 +470,15 @@ class MustelaVpnService : VpnService() {
             offline = false
             // A paused OpenVPN session resumes, MASQUE restarts, gateway
             // rankings are measured again; a pending retry runs now.
-            Thread({ Native.networkChanged() }, "mustela-network").start()
+            val kept = returning && retryPending == null
+            Thread({
+                Native.networkChanged()
+                if (kept) background { showStatus() }
+            }, "mustela-network").start()
             if (retryPending != null) {
                 cancelRetry()
                 background { connect() }
-            } else if (returning) background { showReturned() }
+            }
             }
         }
         networkSettled = settled
@@ -528,12 +538,12 @@ class MustelaVpnService : VpnService() {
         getSystemService(NotificationManager::class.java).notify(FAILURE, notification)
     }
 
-    /** Runs on [worker]. The tunnel was kept, so its notification comes back once it is connected again. */
-    private fun showReturned() {
+    /** Runs on [worker]. Shows whether a tunnel that is up carries traffic or is reconnecting. */
+    private fun showStatus() {
         if (!settings.wanted || offline) return
         when (JSONObject(Native.status()).optString("state")) {
             "connected" -> showConnected()
-            "reconnecting" -> main.postDelayed({ background { showReturned() } }, 1_000)
+            "reconnecting" -> foreground(getString(R.string.state_reconnecting))
         }
     }
 

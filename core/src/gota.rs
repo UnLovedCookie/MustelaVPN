@@ -2,7 +2,8 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
-use gotatun::{device::{Device, Peer}, tun::tun_async_device::TunDevice,
+use crate::wireguard_watch::{Host, Kept, Link, Tunnel, Watched};
+use gotatun::{device::Peer, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
 use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
@@ -24,11 +25,16 @@ const PROBE: [std::net::Ipv4Addr; 2] = crate::wireguard_profile::TRACE_ADDRESSES
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
 /// The outer transport is plain UDP, or Proton Stealth (WireGuard over TLS).
-type Transports = (crate::proton::stealth::Factory, TunDevice, TunDevice);
+type Transports = (Watched<crate::proton::stealth::Factory>, TunDevice, TunDevice);
+
+/// The desktop learns of a dead path from the server's silence, and keeps trying:
+/// the device and routes stay, so nothing leaves outside the VPN.
+struct Service;
+impl Host for Service {}
 
 struct Session {
     runtime: tokio::runtime::Runtime,
-    device: Device<Transports>,
+    tunnel: Kept<Transports>,
     routes: Routes,
     /// The service creates and owns the Windows adapter, so dropping this
     /// removes it even if GotaTun keeps its own handle open a while longer.
@@ -145,7 +151,6 @@ impl Routes {
 /// egress probe's and Proton's connectivity check's. Left in place they would
 /// send the exit VPN's encrypted DNS (Quad9, Google) into the entry, where
 /// Proton refuses it (rcode 5) and which would see the lookups.
-#[cfg(unix)]
 pub(crate) fn probe_only() -> Vec<std::net::Ipv4Addr> {
     PROBE.into_iter().chain(crate::wireguard::PROTON_LAYER_ROUTES)
         .filter(|address| *address != std::net::Ipv4Addr::new(10, 2, 0, 1)).collect()
@@ -287,6 +292,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     // one, and an opened adapter outlives the tunnel. Create it here first.
     #[cfg(windows)]
     let adapter = crate::sys::adapter::create_wintun(iface)?;
+    let link = Link::new();
     let device = runtime.block_on(async {
         #[cfg(unix)]
         let tun = TunDevice::from_name(iface);
@@ -300,13 +306,14 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         }
         let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint) }
             else { crate::proton::stealth::Factory::Udp(crate::proton::stealth::Udp::default()) };
-        let builder = gotatun::device::build().with_udp(outer);
+        let builder = gotatun::device::build().with_udp(Watched(outer, link.clone()));
         let builder = builder.with_ip(tun).with_private_key(private_key)
             .with_peer(peer.clone());
         #[cfg(unix)]
         let builder = builder.with_fwmark(MARK.parse().unwrap());
         builder.build().await.map_err(|error| format!("Could not start GotaTun: {error}"))
     })?;
+    let tunnel = Tunnel { device, link, peer, endpoints: crate::wireguard::endpoints(provider, endpoint) };
     let mut routes = Routes::default();
     let setup = (|| {
         #[cfg(windows)]
@@ -365,46 +372,8 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         }
         }
         crate::timing("WireGuard device and routes", started);
-        let endpoints = crate::wireguard::endpoints(provider, endpoint);
-        let count = endpoints.len();
-        let attempts = crate::wireguard_profile::handshake_attempts(&endpoints);
-        let tries = attempts.len();
-        let mut connected = false;
-        for (index, (candidate, timeout)) in attempts.into_iter().enumerate() {
-            let result = runtime.block_on(async {
-                if index != 0 {
-                    // Reset the peer so force_handshake sends a new initiation at once, to the next port or again.
-                    device.remove_peer(&public_key).await.map_err(|error| error.to_string())?;
-                    device.add_peer(peer.clone().with_endpoint(candidate)).await.map_err(|error| error.to_string())?;
-                }
-                tokio::select! {
-                    handshake = tokio::time::timeout(timeout, device.force_handshake(&public_key)) => {
-                        handshake.map_err(|_| format!("WireGuard handshake with {candidate} timed out."))?
-                            .map_err(|error| format!("WireGuard handshake with {candidate} failed: {error}"))
-                    }
-                    cancelled = async {
-                        loop {
-                            if crate::attempt::cancelled() { break Err(crate::attempt::CANCELLED.into()); }
-                            tokio::time::sleep(Duration::from_millis(80)).await;
-                        }
-                    } => cancelled,
-                }
-            });
-            match result {
-                Ok(()) => {
-                    eprintln!("Mustela VPN WireGuard: handshake complete with {candidate}");
-                    crate::timing("WireGuard handshake (from start)", started);
-                    connected = true;
-                    break;
-                }
-                Err(error) if crate::attempt::cancelled() || index + 1 == tries => {
-                    if count == 1 { return Err(error); }
-                    eprintln!("Mustela VPN WireGuard: {error} (attempt {}/{tries})", index + 1);
-                }
-                Err(error) => eprintln!("Mustela VPN WireGuard: {error} (attempt {}/{tries})", index + 1),
-            }
-        }
-        if !connected { return Err(format!("WARP WireGuard could not handshake with {} on any of {count} UDP ports. See the Mustela VPN service journal.", endpoint.ip())); }
+        runtime.block_on(tunnel.connect())?;
+        crate::timing("WireGuard handshake (from start)", started);
         let verifying = std::time::Instant::now();
         let verify = || if layer.is_some() { crate::wireguard::probe(&System, provider, iface) }
             else { crate::wireguard::verify(&System, provider) };
@@ -417,7 +386,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             #[cfg(windows)]
             {
                 eprintln!("Mustela VPN WireGuard {}", crate::sys::net::diagnose(iface, "104.16.123.96".parse().unwrap()));
-                for peer in runtime.block_on(device.peers()) {
+                for peer in runtime.block_on(tunnel.device.peers()) {
                     eprintln!("Mustela VPN WireGuard peer: sent {} B, received {} B", peer.stats.tx_bytes, peer.stats.rx_bytes);
                 }
             }
@@ -425,7 +394,6 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         crate::timing("WireGuard egress verification", verifying);
         if provider == Provider::Proton && mode == "default" && layer.is_none() { crate::proton::check_dns(iface)?; }
         crate::attempt::check()?;
-        #[cfg(unix)]
         if layer.is_some() { routes.remove_layer(&probe_only())?; }
         let uuid = crate::sys::random_uuid()?;
         // A Stealth layer says so, for the status line.
@@ -439,10 +407,11 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         #[cfg(windows)]
         let _ = crate::sys::dns::clear();
         drop(routes);
-        runtime.block_on(device.stop());
+        runtime.block_on(tunnel.device.stop());
         return Err(error);
     }
-    *active = Some(Session {runtime, device, routes, #[cfg(windows)] adapter});
+    let tunnel = Kept::start(&runtime, tunnel, Service);
+    *active = Some(Session {runtime, tunnel, routes, #[cfg(windows)] adapter});
     #[cfg(unix)]
     if matches!(provider, Provider::Proton | Provider::Windscribe) && layer.is_none() {
         if let Some((_, uuid, _)) = active_status() { refuse_dead_ipv6(uuid, iface); }
@@ -464,7 +433,7 @@ pub fn stop() -> Result<(), String> {
         #[cfg(windows)]
         if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
         session.runtime.block_on(async {
-            let _ = tokio::time::timeout(Duration::from_secs(5), session.device.stop()).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), session.tunnel.stop()).await;
         });
         session.runtime.shutdown_timeout(Duration::from_secs(1));
         #[cfg(windows)]

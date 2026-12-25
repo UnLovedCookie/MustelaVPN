@@ -13,7 +13,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 static GUARD: AtomicBool = AtomicBool::new(false);
 static TOR: AtomicBool = AtomicBool::new(true);
 
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 pub(crate) enum SetupRoute { Normal, Tor, Direct }
 
@@ -33,6 +32,8 @@ pub(crate) fn tor_setup_enabled() -> bool { TOR.load(Ordering::Acquire) }
 /// out over a protected socket.
 pub(crate) fn with_control_https<T>(host: &str, request: impl FnOnce(SetupRoute) -> Result<T, String>) -> Result<T, String> {
     crate::attempt::check()?;
+    // GitHub refuses Tor, but not the VPN.
+    if crate::control_http::github_host(host) && crate::controller::tunnel_up() { return request(SetupRoute::Normal); }
     request(if tor_setup_enabled() && !crate::control_http::github_host(host) { SetupRoute::Tor } else { SetupRoute::Direct })
 }
 

@@ -31,6 +31,8 @@ mod connect_options;
 mod md5;
 pub mod fallback;
 pub mod providers;
+pub mod design;
+pub mod map;
 mod control;
 mod service_api;
 use service_api::with_ok;
@@ -42,6 +44,8 @@ mod mtu;
 mod route_guard;
 #[cfg(unix)]
 mod firewall_watch;
+#[cfg_attr(windows, allow(dead_code))]
+mod nft;
 mod connect_ip;
 mod openvpn;
 mod openvpn_profile;
@@ -49,7 +53,11 @@ pub mod openvpn3_client;
 mod user;
 mod wireguard;
 mod wireguard_profile;
+mod wireguard_watch;
+pub mod signing;
+mod release;
 mod update;
+pub use update::service_version;
 mod warp;
 mod proton;
 mod windscribe;
@@ -218,9 +226,8 @@ pub fn run_service() -> i32 {
             Some("--restore-firewall") if args.len()==1 && admin => kill_switch::restore().map(|_|String::new()),
             #[cfg(unix)]
             Some("--dns-router") if args.len()==1 && admin => routing_service::serve().map(|_|String::new()),
-            // CI runs this inside the service's sandbox to test the self-update
+            // CI runs this as the service would to test the self-update
             // path with a package it placed in the update cache.
-            #[cfg(unix)]
             Some("--apply-service-update") if args.len()==2 && admin =>
                 update::apply_service_update(std::path::Path::new(&args[1])).map(|_|String::new()),
             #[cfg(windows)]

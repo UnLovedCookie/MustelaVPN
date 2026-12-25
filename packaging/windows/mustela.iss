@@ -38,13 +38,14 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs crea
 Name: "{autoprograms}\Mustela VPN"; Filename: "{app}\mustela.exe"
 
 [Run]
-; Register the service and authorize the user running Setup, as install.sh
+; Register the service and authorize the user running Setup, as dns-routing-install.sh
 ; does on Linux. To authorize another account later, run as administrator:
 ;   "C:\Program Files\Mustela VPN\mustela-service.exe" --install-service <DOMAIN\user>
 ; The service is registered from [Code] (CurStepChanged) so a failure is shown.
 Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; A silent run is an update started by the app: start it again afterwards.
-Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait postinstall runasoriginaluser; Check: WizardSilent
+; The app restarts itself after an update by the service (/OWNER), where this would run as SYSTEM.
+Filename: "{app}\mustela.exe"; Description: "Start Mustela VPN"; Flags: nowait postinstall runasoriginaluser; Check: WizardSilent and not RunByService
 
 [InstallDelete]
 ; The Go MASQUE transport of releases before the Rust one.
@@ -63,6 +64,21 @@ Filename: "{app}\mustela-service.exe"; Parameters: "--uninstall-service"; Flags:
 Type: filesandordirs; Name: "{commonappdata}\MustelaVPN"
 
 [Code]
+var
+  Stopped, Installed: Boolean;
+
+// The service updates itself with /OWNER=<SID>, as Setup's own user is SYSTEM then.
+function RunByService: Boolean;
+begin
+  Result := ExpandConstant('{param:OWNER|}') <> '';
+end;
+
+function Owner: String;
+begin
+  Result := ExpandConstant('{param:OWNER|}');
+  if Result = '' then Result := GetUserNameString;
+end;
+
 // Register and start the service for the user running Setup, and show the
 // reason when that fails instead of leaving the app without its service.
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -72,17 +88,27 @@ var
   Service: String;
 begin
   if CurStep <> ssPostInstall then Exit;
+  Installed := True;
   Service := ExpandConstant('{app}\mustela-service.exe');
   WizardForm.StatusLabel.Caption := 'Installing the Mustela VPN service...';
-  if not Exec(Service, '--install-service "' + GetUserNameString + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  if not Exec(Service, '--install-service "' + Owner + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     ResultCode := -1;
   if ResultCode <> 0 then begin
     Details := '';
     LoadStringFromFile(ExpandConstant('{commonappdata}\MustelaVPN\service.log'), Details);
     SuppressibleMsgBox('The Mustela VPN service could not be installed (code ' + IntToStr(ResultCode) + ').' + #13#10#13#10 +
       String(Details) + #13#10 + 'To retry, run this as administrator:' + #13#10 +
-      '"' + Service + '" --install-service "' + GetUserNameString + '"', mbError, MB_OK, IDOK);
+      '"' + Service + '" --install-service "' + Owner + '"', mbError, MB_OK, IDOK);
   end;
+end;
+
+// Setup that stops early leaves the previous version, whose service was stopped.
+procedure DeinitializeSetup;
+var
+  ResultCode: Integer;
+begin
+  if Stopped and not Installed then
+    Exec(ExpandConstant('{sys}\sc.exe'), 'start MustelaVPN', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 // Stop the running service so its executable can be replaced on upgrade.
@@ -95,6 +121,7 @@ begin
   // removes its filters and routes, and deleting it frees the tunnel.
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop RustVPN', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Exec(ExpandConstant('{sys}\sc.exe'), 'delete RustVPN', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Stopped := True;
   Sleep(3000);
   Result := '';
 end;

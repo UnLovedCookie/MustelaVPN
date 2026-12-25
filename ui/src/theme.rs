@@ -1,73 +1,25 @@
-//! Colors, fonts, brand images and drawn icons. The palette follows the
-//! system's light or dark theme, with the app's mint accent on top.
-use eframe::egui::{self, epaint::CubicBezierShape, pos2, Color32, FontFamily, FontId, Pos2, Rect, Shape, Stroke, Vec2};
+//! Colors, fonts, brand images and drawn icons. The colors come from the core's `design`, which Android shares.
+use eframe::egui::{self, Color32, FontFamily, FontId, Pos2, Rect, Shape, Stroke, Vec2};
+use mustela_core::design;
 
-pub const ACCENT: Color32 = Color32::from_rgb(0x9e, 0xcf, 0xb0);
-pub const ACCENT_INK: Color32 = Color32::from_rgb(0x15, 0x27, 0x1e);
-pub const NOTICE_BORDER: Color32 = Color32::from_rgb(0xa3, 0x66, 0x79);
-pub const PROFILE_NOTICE: Color32 = Color32::from_rgb(0xdf, 0x75, 0x88);
-pub const MISSING: Color32 = Color32::from_rgb(0x9b, 0x3e, 0x51);
-pub const MISSING_HOVER: Color32 = Color32::from_rgb(0xb1, 0x48, 0x5d);
-pub const MISSING_BORDER: Color32 = Color32::from_rgb(0xe4, 0x91, 0xa0);
-pub const CONNECTING: Color32 = Color32::from_rgb(0xf3, 0xdd, 0xa3);
-pub const CONNECTING_HOVER: Color32 = Color32::from_rgb(0xf9, 0xe8, 0xbc);
-pub const CONNECTING_INK: Color32 = Color32::from_rgb(0x51, 0x43, 0x29);
-pub const MISSING_INK: Color32 = Color32::from_rgb(0xff, 0xe7, 0xeb);
-pub const KNOB_ON: Color32 = Color32::from_rgb(0x14, 0x28, 0x22);
+/// The colors of the system's light or dark theme.
+pub type Palette = design::Palette<Color32>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Palette {
-    pub window: Color32,
-    pub text: Color32,
-    pub base: Color32,
-    pub alternate: Color32,
-    pub button: Color32,
-    pub button_text: Color32,
-    pub mid: Color32,
-    pub card_border: Color32,
-    pub muted: Color32,
-    pub link: Color32,
+/// The palette, greener the more `connected` (0 to 1) the VPN is.
+pub fn palette(dark: bool, connected: f32) -> Palette {
+    design::palette(dark, false).with(&design::palette(dark, true), |off, on| mix(rgb(off), rgb(on), connected))
 }
+/// Behind the chosen row of a list.
+pub fn pick(palette: &Palette) -> Color32 { palette.accent_text.gamma_multiply(0.11) }
+/// Behind the row under the pointer.
+pub fn hover(palette: &Palette) -> Color32 { palette.muted.gamma_multiply(0.13) }
 
-fn blend(foreground: Color32, background: Color32, weight: u32) -> Color32 {
-    let mix = |a: u8, b: u8| ((a as u32 * weight + b as u32 * (100 - weight)) / 100) as u8;
-    Color32::from_rgb(mix(foreground.r(), background.r()), mix(foreground.g(), background.g()), mix(foreground.b(), background.b()))
-}
+fn rgb(color: u32) -> Color32 { let [_, r, g, b] = color.to_be_bytes(); Color32::from_rgb(r, g, b) }
 
-/// Qt's QColor::lighter: scales the HSV value by factor/100.
-pub fn lighter(color: Color32, factor: u32) -> Color32 {
-    let [r, g, b, a] = color.to_array();
-    let max = r.max(g).max(b) as f32;
-    if max == 0.0 { let v = (255 * (factor - 100) / 100).min(255) as u8; return Color32::from_rgba_unmultiplied(v, v, v, a); }
-    let scale = factor as f32 / 100.0;
-    let target = (max * scale).min(255.0);
-    let ratio = target / max;
-    // Past full value Qt lowers saturation instead; mixing toward white approximates that.
-    let over = (max * scale - 255.0).max(0.0) / 255.0;
-    let channel = |c: u8| {
-        let v = c as f32 * ratio;
-        (v + (255.0 - v) * over.min(1.0)).round().clamp(0.0, 255.0) as u8
-    };
-    Color32::from_rgba_unmultiplied(channel(r), channel(g), channel(b), a)
-}
+/// From `a` to `b` as `t` goes from 0 to 1.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 { a.lerp_to_gamma(b, t.clamp(0.0, 1.0)) }
 
-impl Palette {
-    pub fn new(dark: bool) -> Self {
-        let (window, text, base, alternate, button, mid, link) = if dark {
-            (Color32::from_rgb(0x20, 0x23, 0x26), Color32::from_rgb(0xfc, 0xfc, 0xfc), Color32::from_rgb(0x14, 0x16, 0x18),
-             Color32::from_rgb(0x29, 0x2c, 0x30), Color32::from_rgb(0x29, 0x2c, 0x30), Color32::from_rgb(0x5f, 0x63, 0x68),
-             Color32::from_rgb(0x1d, 0x99, 0xf3))
-        } else {
-            (Color32::from_rgb(0xef, 0xf0, 0xf1), Color32::from_rgb(0x23, 0x26, 0x29), Color32::from_rgb(0xff, 0xff, 0xff),
-             Color32::from_rgb(0xf7, 0xf7, 0xf7), Color32::from_rgb(0xfc, 0xfc, 0xfc), Color32::from_rgb(0xa8, 0xab, 0xb0),
-             Color32::from_rgb(0x29, 0x80, 0xb9))
-        };
-        Self { window, text, base, alternate, button, button_text: text, mid,
-            card_border: blend(text, window, 27), muted: blend(text, window, 65), link }
-    }
-}
-
-pub const REGULAR: f32 = 13.0;
+pub const REGULAR: f32 = 14.0;
 
 pub fn regular(size: f32) -> FontId { FontId::new(size, FontFamily::Proportional) }
 pub fn bold(size: f32) -> FontId { FontId::new(size, FontFamily::Name("bold".into())) }
@@ -125,7 +77,8 @@ pub fn install_fonts(ctx: &egui::Context) {
 }
 
 pub struct Images {
-    pub mustela: egui::TextureHandle,
+    /// The ferret's outline, white so that it can be tinted.
+    pub ferret: egui::TextureHandle,
     pub riseup: egui::TextureHandle,
     pub warp: egui::TextureHandle,
     pub proton: egui::TextureHandle,
@@ -135,7 +88,11 @@ pub struct Images {
     pub adguard: egui::TextureHandle,
     pub controld: egui::TextureHandle,
     pub cloudflare: egui::TextureHandle,
+    flags: egui::TextureHandle,
 }
+
+/// A flag's size.
+pub const FLAG: Vec2 = Vec2::new(20.0, 14.0);
 
 pub const LOGO: &[u8] = include_bytes!("../assets/mustela.png");
 
@@ -145,15 +102,33 @@ pub fn decode(bytes: &[u8]) -> image::RgbaImage {
 }
 
 impl Images {
+    /// A provider's logo. Automatic and VPN Default have none.
+    pub fn logo(&self, id: &str) -> Option<&egui::TextureHandle> {
+        Some(match id {
+            "riseup" => &self.riseup, "warp" => &self.warp, "proton" => &self.proton, "windscribe" => &self.windscribe,
+            "vpngate" => &self.vpngate, "quad9" => &self.quad9, "adguard" => &self.adguard, "controld" => &self.controld,
+            "cloudflare" => &self.cloudflare, _ => return None,
+        })
+    }
+    /// Draws a country's flag (`mustela_core::map::flag`) with the middle of its left edge at `left`.
+    pub fn paint_flag(&self, painter: &egui::Painter, flag: usize, left: Pos2, opacity: f32) {
+        let cell = Pos2::new((flag % 16) as f32 * 64.0 + 2.0, (flag / 16) as f32 * 46.0 + 2.0);
+        let part = Rect::from_min_size(cell, Vec2::new(60.0, 42.0));
+        let sheet = self.flags.resolution_vec2();
+        let uv = Rect::from_min_max((part.min.to_vec2() / sheet).to_pos2(), (part.max.to_vec2() / sheet).to_pos2());
+        painter.image(self.flags.id(), Rect::from_min_size(left - Vec2::new(0.0, FLAG.y / 2.0), FLAG), uv, Color32::WHITE.gamma_multiply(opacity));
+    }
     pub fn load(ctx: &egui::Context) -> Self {
         let options = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-        let texture = |name: &str, bytes: &[u8]| {
-            let image = decode(bytes);
+        let load = |name: &str, image: image::RgbaImage| {
             let size = [image.width() as usize, image.height() as usize];
             ctx.load_texture(name, egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()), options)
         };
+        let texture = |name: &str, bytes: &[u8]| load(name, decode(bytes));
+        let mut ferret = decode(LOGO);
+        for pixel in ferret.pixels_mut() { pixel.0[..3].fill(255); }
         Self {
-            mustela: texture("mustela", LOGO),
+            ferret: load("ferret", ferret),
             riseup: texture("riseup", include_bytes!("../assets/riseup.png")),
             warp: texture("warp", include_bytes!("../assets/warp.png")),
             proton: texture("proton", include_bytes!("../assets/proton.png")),
@@ -163,41 +138,43 @@ impl Images {
             adguard: texture("adguard", include_bytes!("../assets/adguard.png")),
             controld: texture("controld", include_bytes!("../assets/controld.png")),
             cloudflare: texture("cloudflare", include_bytes!("../assets/cloudflare.png")),
+            flags: texture("flags", include_bytes!("../assets/flags.png")),
         }
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Glyph { Shield, Power }
+pub enum Icon { Bolt, Shield, Pin, Globe, Check, Right, Down, Back, Minimize, Close }
 
-/// Draws a 24-unit line icon into `rect`.
-pub fn paint_glyph(painter: &egui::Painter, glyph: Glyph, rect: Rect, color: Color32) {
-    let scale = rect.width() / 24.0;
-    let at = |x: f32, y: f32| rect.min + Vec2::new(x, y) * scale;
-    let stroke = Stroke::new(1.7 * scale, color);
-    match glyph {
-        Glyph::Shield => {
-            let mut points = vec![at(12.0, 3.5), at(19.5, 6.0), at(19.5, 10.75)];
-            let curve = |from: Pos2, c1: Pos2, c2: Pos2, to: Pos2| CubicBezierShape::from_points_stroke(
-                [from, c1, c2, to], false, Color32::TRANSPARENT, stroke).flatten(Some(0.1));
-            points.extend(curve(at(19.5, 10.75), at(19.5, 15.5), at(16.0, 18.75), at(12.0, 20.5)).into_iter().skip(1));
-            points.extend(curve(at(12.0, 20.5), at(8.0, 18.75), at(4.5, 15.5), at(4.5, 10.75)).into_iter().skip(1));
-            points.push(at(4.5, 6.0));
-            painter.add(Shape::closed_line(points, stroke));
-            painter.line_segment([at(8.5, 12.0), at(11.0, 14.5)], stroke);
-            painter.line_segment([at(11.0, 14.5), at(16.0, 9.5)], stroke);
-        }
-        Glyph::Power => {
-            // A 270° arc open at the top, from 135° to 45° counterclockwise, and a stem.
-            let center = at(12.0, 12.0);
-            let radius = 8.0 * scale;
-            let points: Vec<Pos2> = (0..=54).map(|i| {
-                let degrees = 135.0 + 270.0 * i as f32 / 54.0;
-                let angle = degrees.to_radians();
-                pos2(center.x + radius * angle.cos(), center.y - radius * angle.sin())
-            }).collect();
-            painter.add(Shape::line(points, stroke));
-            painter.line_segment([at(12.0, 2.0), at(12.0, 11.0)], stroke);
-        }
+/// Draws a line icon, designed on a 24 by 24 grid, in a square of `size` around `center`.
+pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, color: Color32) {
+    let lines: &[&[(f32, f32)]] = match icon {
+        Icon::Bolt => &[&[(13.0, 3.0), (5.0, 13.5), (11.0, 13.5), (10.0, 21.0), (18.0, 10.5), (12.0, 10.5), (13.0, 3.0)]],
+        Icon::Shield => &[&[(12.0, 3.0), (19.5, 6.0), (19.5, 11.5), (18.9, 14.7), (17.4, 17.4), (15.0, 19.5), (12.0, 21.0),
+            (9.0, 19.5), (6.6, 17.4), (5.1, 14.7), (4.5, 11.5), (4.5, 6.0), (12.0, 3.0)]],
+        Icon::Pin => &[&[(12.0, 21.0), (9.2, 18.1), (7.0, 15.3), (5.5, 12.6), (5.0, 10.0), (5.3, 7.8), (6.3, 5.9), (7.9, 4.3),
+            (9.8, 3.3), (12.0, 3.0), (14.2, 3.3), (16.1, 4.3), (17.7, 5.9), (18.7, 7.8), (19.0, 10.0), (18.5, 12.6),
+            (17.0, 15.3), (14.8, 18.1), (12.0, 21.0)],
+            &[(14.5, 10.0), (14.0, 11.5), (12.8, 12.4), (11.2, 12.4), (10.0, 11.5), (9.5, 10.0), (10.0, 8.5), (11.2, 7.6),
+            (12.8, 7.6), (14.0, 8.5), (14.5, 10.0)]],
+        Icon::Globe => &[&[(21.0, 12.0), (20.6, 14.8), (19.3, 17.3), (17.3, 19.3), (14.8, 20.6), (12.0, 21.0), (9.2, 20.6), (6.7, 19.3),
+            (4.7, 17.3), (3.4, 14.8), (3.0, 12.0), (3.4, 9.2), (4.7, 6.7), (6.7, 4.7), (9.2, 3.4), (12.0, 3.0),
+            (14.8, 3.4), (17.3, 4.7), (19.3, 6.7), (20.6, 9.2), (21.0, 12.0)],
+            &[(3.0, 12.0), (21.0, 12.0)],
+            &[(12.0, 3.0), (13.7, 5.6), (14.7, 8.7), (15.0, 12.0), (14.7, 15.3), (13.7, 18.4), (12.0, 21.0)],
+            &[(12.0, 3.0), (10.3, 5.6), (9.3, 8.7), (9.0, 12.0), (9.3, 15.3), (10.3, 18.4), (12.0, 21.0)]],
+        Icon::Check => &[&[(5.0, 12.5), (9.5, 17.0), (19.0, 7.5)]],
+        Icon::Right => &[&[(9.0, 6.0), (15.0, 12.0), (9.0, 18.0)]],
+        Icon::Down => &[&[(6.0, 9.0), (12.0, 15.0), (18.0, 9.0)]],
+        Icon::Back => &[&[(15.0, 5.0), (8.0, 12.0), (15.0, 19.0)]],
+        Icon::Minimize => &[&[(6.0, 12.0), (18.0, 12.0)]],
+        Icon::Close => &[&[(6.0, 6.0), (18.0, 18.0)], &[(18.0, 6.0), (6.0, 18.0)]],
+    };
+    let scale = size / 24.0;
+    let stroke = Stroke::new(1.8 * scale, color);
+    let area = Rect::from_center_size(center, Vec2::splat(size));
+    for line in lines {
+        let points: Vec<Pos2> = line.iter().map(|(x, y)| area.min + Vec2::new(*x, *y) * scale).collect();
+        painter.add(if line.first() == line.last() { Shape::closed_line(points[1..].to_vec(), stroke) } else { Shape::line(points, stroke) });
     }
 }

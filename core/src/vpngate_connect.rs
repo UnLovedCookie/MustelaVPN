@@ -66,10 +66,10 @@ pub(crate) fn status() -> (State, String) {
 }
 
 /// The connected server's country, from the list the service last read.
-pub(crate) fn location() -> Option<String> {
+pub(crate) fn location() -> Option<(String, String)> {
     let (uuid, _) = crate::openvpn::active()?;
     let ip = crate::openvpn::connected_gateway(&uuid)?;
     let text = crate::control::read_service_data(RESOURCE).ok()?;
-    parse_summary(&text).into_iter().find(|server| server.ip == ip).map(|server| server.country_name)
+    parse_summary(&text).into_iter().find(|server| server.ip == ip).map(|server| (server.country_name, server.country))
 }
 

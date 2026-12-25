@@ -95,29 +95,15 @@ jobs:
             dist/MustelaService-*.tar.gz*
           if-no-files-found: error
   android:
-    # The Android app (android/), one APK per ABI, built side by side: a
-    # release APK for arm64 phones and one for x86_64 emulators, signed with
-    # the debug key unless a release key is configured.
-    # The arm64 APK is published with each release.
-    name: android (${{ matrix.name }}${{ matrix.lto == 'fat' && ', optimized' || '' }})
+    # The Android app (android/) for arm64 phones, signed with the debug key
+    # unless a release key is configured. Built both ways on main, like linux.
+    name: android${{ matrix.lto == 'fat' && ' (optimized)' || '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        name: [arm64, x86_64]
         lto: ${{ fromJSON(github.event_name == 'pull_request' && '["false"]' || '["false", "fat"]') }}
-        # Only the arm64 APK is released, so only it is built optimized, like linux.
-        exclude:
-          - name: x86_64
-            lto: fat
-        include:
-          - name: arm64
-            abi: arm64-v8a
-            rust: aarch64-linux-android
-          - name: x86_64
-            abi: x86_64
-            rust: x86_64-linux-android
     env:
       CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.lto == 'fat' && 1 || 16 }}
@@ -132,33 +118,21 @@ jobs:
           problem-matcher: true
       - name: Install Rust
         run: |
-          rustup toolchain install 1.100.1 --profile minimal --target ${{ matrix.rust }}
+          rustup toolchain install 1.100.1 --profile minimal --target aarch64-linux-android
           rustup override set 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
           prefix-key: v1-rust
-          key: ${{ matrix.name }}
+          key: arm64
           workspaces: android/native -> target
-      # aws-lc-sys (Stealth's TLS) ships bindings for arm64 only; the x86_64
-      # emulator build generates them with the bindgen command line tool.
-      - name: Cache bindgen
-        if: matrix.name == 'x86_64'
-        id: bindgen
-        uses: actions/cache@v6
-        with:
-          path: ~/.cargo/bin/bindgen
-          key: bindgen-cli-v1
-      - name: Install bindgen
-        if: matrix.name == 'x86_64' && steps.bindgen.outputs.cache-hit != 'true'
-        run: cargo install --locked bindgen-cli
       - name: Cache C++ objects
         uses: actions/cache@v6
         with:
           path: .ccache
-          key: android-native-${{ matrix.name }}-${{ hashFiles('android/native/CMakeLists.txt', 'android/native/openvpn/**') }}
-          restore-keys: android-native-${{ matrix.name }}-
+          key: android-native-arm64-${{ hashFiles('android/native/CMakeLists.txt', 'android/native/openvpn/**') }}
+          restore-keys: android-native-arm64-
       - name: Install ccache
         run: |
           curl -fsSL --retry 3 -o ccache.tar.xz "https://github.com/ccache/ccache/releases/download/v$CCACHE_VERSION/ccache-$CCACHE_VERSION-linux-x86_64.tar.xz"
@@ -199,8 +173,7 @@ jobs:
           MUSTELA_KEYSTORE_PASSWORD: ${{ secrets.MUSTELA_KEYSTORE_PASSWORD }}
           MUSTELA_KEY_ALIAS: ${{ secrets.MUSTELA_KEY_ALIAS }}
           MUSTELA_KEY_PASSWORD: ${{ secrets.MUSTELA_KEY_PASSWORD }}
-          ABI: ${{ matrix.abi }}
-          NAME: MustelaVPN-android-${{ matrix.name }}.apk
+          NAME: MustelaVPN-android-arm64.apk
         run: |
           if [ -n "$KEYSTORE_BASE64" ]; then
             export MUSTELA_KEYSTORE="$RUNNER_TEMP/release.keystore"
@@ -215,16 +188,16 @@ jobs:
           fi
           set -euo pipefail
           apk=android/app/build/outputs/apk/release/app-release.apk
-          (cd android && gradle --no-daemon --stacktrace "-Pmustela.abis=$ABI" --build-cache assembleRelease)
+          (cd android && gradle --no-daemon --stacktrace --build-cache assembleRelease)
           ccache --show-stats || true
           cp "$apk" "$NAME"
           sha256sum "$NAME" > "$NAME.sha256"
       - uses: actions/upload-artifact@v7
-        # On main the arm64 APK is built twice; the optimized one is released.
-        if: matrix.lto == 'fat' || matrix.name == 'x86_64' || github.event_name == 'pull_request'
+        # On main the APK is built twice; the optimized one is released.
+        if: matrix.lto == 'fat' || github.event_name == 'pull_request'
         with:
           compression-level: 0
-          name: android-apk-${{ matrix.name }}
+          name: android-apk-arm64
           path: |
             MustelaVPN-android-*.apk
             MustelaVPN-android-*.apk.sha256
@@ -326,6 +299,47 @@ jobs:
           $version = [regex]::Match((Get-Content CMakeLists.txt -Raw), 'project\(MustelaVPN VERSION ([\d.]+)').Groups[1].Value
           if (-not $version) { throw 'Could not read the version from CMakeLists.txt' }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\iscc.exe" "/DStage=$PWD\stage" "/DVersion=$version" packaging\windows\mustela.iss
+      - name: Update without a prompt
+        # As the service does it: the installer runs as SYSTEM, keeps the user, and a copy of the app restarts it.
+        if: github.event_name == 'pull_request'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $setup = Get-Item packaging\windows\Output\*.exe
+          $app = "$env:ProgramFiles\Mustela VPN"; $state = "$env:ProgramData\MustelaVPN"
+          $version = [regex]::Match($setup.Name, '\d+\.\d+\.\d+').Value
+          Start-Process $setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          Get-Process mustela -ErrorAction SilentlyContinue | Stop-Process -Force
+          $owner = Get-Content "$state\mustela-firewall-owner"
+          $before = (Get-CimInstance Win32_Service -Filter "Name='MustelaVPN'").ProcessId
+          # The installer must put this file back.
+          Remove-Item "$app\wintun.dll"
+          New-Item -ItemType Directory -Force "$state\run\mustela-updates" | Out-Null
+          $package = Copy-Item $setup "$state\run\mustela-updates" -PassThru
+          $action = New-ScheduledTaskAction -Execute "$app\mustela-service.exe" -Argument "--apply-service-update `"$package`""
+          Register-ScheduledTask update -Action $action -User SYSTEM -RunLevel Highest | Out-Null
+          Start-ScheduledTask update
+          for ($i = 0; $i -lt 120; $i++) {
+            Start-Sleep 1
+            $after = (Get-CimInstance Win32_Service -Filter "Name='MustelaVPN'").ProcessId
+            if ($after -and $after -ne $before -and (Test-Path "$app\wintun.dll") -and (Test-Path "$state\run\mustela-dns-version")) { break }
+          }
+          Unregister-ScheduledTask update -Confirm:$false
+          $updated = $i -lt 120
+          $asSystem = Test-Path "$env:windir\System32\config\systemprofile\AppData\Local\MustelaVPN\app.log"
+          # The runner may have no OpenGL for the window, so the app's own log shows that it started.
+          $log = "$env:LOCALAPPDATA\MustelaVPN\app.log"
+          Remove-Item $log -ErrorAction SilentlyContinue
+          Start-Process stage\mustela.exe "--finish-update $version `"$app\mustela.exe`" --update-service --tray"
+          for ($i = 0; $i -lt 20 -and -not $restarted; $i++) {
+            Start-Sleep 1
+            $restarted = [bool](Select-String "Mustela VPN $version started" $log -ErrorAction SilentlyContinue)
+          }
+          $kept = (Get-Content "$state\mustela-firewall-owner") -eq $owner
+          "updated: $updated, same user: $kept, app started as SYSTEM: $asSystem, app restarted: $restarted"
+          Get-Process mustela -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not ($updated -and $kept -and $restarted) -or $asSystem) { Get-Content "$state\service.log", $log -Tail 30; exit 1 }
+          exit 0
       - name: Uninstall with the kill switch on
         # The kill switch outlives the service and a reboot, so check that uninstalling takes it off.
         if: github.event_name == 'pull_request'

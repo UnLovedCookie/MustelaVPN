@@ -9,7 +9,7 @@
 use std::os::fd::RawFd;
 
 #[cfg(target_os = "android")]
-pub(crate) use android::{bind_to_tunnel, block, establish, protect, tunnel_down};
+pub(crate) use android::{bind_to_tunnel, block, establish, protect, status_changed, tunnel_down};
 
 /// Builds without Android (unit tests and the Linux CI check) have no
 /// service to call: sockets stay as they are and no interface is created.
@@ -19,6 +19,8 @@ pub(crate) fn protect(_: RawFd) -> bool { true }
 pub(crate) fn establish(_: &str) -> Result<RawFd, String> { Err("No Android VPN service in this build.".into()) }
 #[cfg(not(target_os = "android"))]
 pub(crate) fn tunnel_down(_: &str) {}
+#[cfg(not(target_os = "android"))]
+pub(crate) fn status_changed() {}
 #[cfg(not(target_os = "android"))]
 pub(crate) fn block() -> bool { true }
 #[cfg(not(target_os = "android"))]
@@ -90,6 +92,11 @@ mod android {
     /// tunnel's, which stops all traffic until the next tunnel is up.
     pub(crate) fn block() -> bool {
         with_service(|env, service| env.call_method(service, jni_str!("blockTraffic"), jni_sig!("()Z"), &[])?.z()).unwrap_or(false)
+    }
+
+    /// Tells the service that the tunnel started reconnecting or is connected again.
+    pub(crate) fn status_changed() {
+        let _ = with_service(|env, service| env.call_method(service, jni_str!("onStatusChanged"), jni_sig!("()V"), &[]).map(drop));
     }
 
     pub(crate) fn tunnel_down(reason: &str) {

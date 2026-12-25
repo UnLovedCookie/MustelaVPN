@@ -33,7 +33,7 @@ pub(crate) fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, St
         }
         if openvpn {
             let place = if provider == "riseup" { riseup::location() } else { vpngate_connect::location() };
-            if let Some(city) = place { fields.push(("city", quote(&city))); }
+            if let Some((city, country)) = place { fields.extend([("city", quote(&city)), ("country", quote(&country))]); }
             if let Some(entry) = layer::active_entry() { fields.push(("via", quote(entry.id()))); }
         } else {
             let device = if masque::active().is_some() { masque::DEVICE }
@@ -70,7 +70,7 @@ pub(crate) fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str
         }
         if openvpn { ipv6::nft_available(runner)?; }
         if custom && !service_ready {
-            return Err("Encrypted DNS requires the Mustela VPN service. Run install.sh.".into());
+            return Err("Encrypted DNS requires the Mustela VPN service. Reinstall Mustela VPN.".into());
         }
         if guard && !crate::control::available() { return Err("Set up the Mustela VPN kill switch before connecting.".into()); }
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
@@ -79,7 +79,7 @@ pub(crate) fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str
         let (message, uuid) = match provider {
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
-                if !crate::control::available(){return Err("MASQUE requires the Mustela VPN system service. Run install.sh.".into());}
+                if !crate::control::available(){return Err("MASQUE requires the Mustela VPN system service. Reinstall Mustela VPN.".into());}
                 // Through Proton Stealth, the layer first carries the WARP
                 // server's address; MASQUE then connects through it.
                 if entry.is_some() {
@@ -247,17 +247,14 @@ pub(crate) fn check_updates<R: Runner>(r: &R) -> String {
     let response = if crate::control::available() {
         crate::control::fetch_https(resource)
     } else {
-        checked(r, "curl", &["--disable", "--fail", "--silent", "--show-error", "--proto", "=https",
+        checked(r, "curl", &["--disable", "--location", "--fail", "--silent", "--show-error", "--proto", "=https",
             "--user-agent", "Mustela VPN", "--max-time", "8", "--max-filesize", "65536", url], 9)
     };
     let text = match response {
         Ok(text) => text,
         Err(error) => return failure(&format!("Could not check for updates: {error}")),
     };
-    let release = (|| {
-        let result = json::parse(&text).ok()?;
-        result.get("tag_name")?.text().filter(|tag| tag.len() <= 30).map(quote)
-    })().unwrap_or_else(|| quote(""));
+    let release = quote(release::latest_tag(&text).unwrap_or_default());
     object(&[("ok", "true".into()), ("mustela", release)])
 }
 
@@ -268,12 +265,12 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "tor_setup_off" => crate::control::request("tor-setup-off").map(|_| success("Tor setup disabled.")),
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
-        "providers" => return providers::table(),
         "check_updates" => return check_updates(runner),
         "download_update" => return match update::download(arg1, arg2) {
             Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
             Err(error) => failure(&error),
         },
+        "start_update" => crate::control::request(&format!("service-update {arg1}")).map(|_| success("")),
         "service_update" => update::update_service_to_desktop().map(|message| success(&message)),
         "riseup_regions" => riseup::regions(runner, arg1),
         "vpngate_regions" => vpngate::regions(),
@@ -296,9 +293,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "windscribe_account" => crate::control::read_service_data(windscribe::ACCOUNT).map(|data| with_ok(&data)),
         "windscribe_regions" => crate::control::read_service_data(windscribe::REGIONS),
         "windscribe_signup" => crate::control::read_service_data(windscribe::SIGNUP).map(|data| with_ok(&data)),
-        "windscribe_login" => crate::control::read_service_data(&format!("{}{}", windscribe::LOGIN, arg1.trim())).map(|data| with_ok(&data)),
         "windscribe_captcha" => crate::control::read_service_data(&format!("{}{}", windscribe::CAPTCHA, arg1.trim())).map(|data| with_ok(&data)),
-        "windscribe_forget" => crate::control::read_service_data(windscribe::FORGET).map(|data| with_ok(&data)),
         // The service holds the Tor state, so it fetches the list.
         "proton_regions" => crate::control::read_service_data(proton::REGIONS),
         "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())

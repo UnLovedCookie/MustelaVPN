@@ -333,7 +333,7 @@ impl Recovery {
     // Called by the service with the actual tunnel result, never a status
     // supplied by the desktop. HTTP/3 and HTTP/2 can fail in either order.
     pub(crate) fn from_failure(command: &str, error: &str) -> Option<Self> {
-        if command.starts_with("wireguard warp ") && (error.starts_with("WARP WireGuard could not handshake")
+        if command.starts_with("wireguard warp ") && (error.starts_with("WireGuard could not handshake")
             || error.starts_with("WireGuard handshake with ")) {
             return Some(Self::CheckWireGuard);
         }
@@ -388,7 +388,7 @@ mod tests {
     #[test]
     fn recover_only_on_the_expected_transport_failure() {
         use Recovery::*;
-        let handshake = "WARP WireGuard could not handshake with 192.0.2.1 on any of 3 UDP ports.";
+        let handshake = "WireGuard could not handshake with 192.0.2.1 on any of 3 UDP ports.";
         assert_eq!(Recovery::from_failure("wireguard warp default", handshake), Some(CheckWireGuard));
         assert_eq!(Recovery::from_failure("wireguard proton default", handshake), None);
         assert_eq!(Recovery::from_failure("masque default guard", "WARP rejected CONNECT-IP (403) (over HTTP/2: timeout)"), Some(ReplaceMasque));

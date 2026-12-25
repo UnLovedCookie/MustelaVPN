@@ -51,7 +51,7 @@ impl Entry for Service {
                 (identity.ipv4, None)
             }
             Hop::Stealth { another } => {
-                let profile = crate::proton::enroll("auto", true, another)?;
+                let (profile, _) = crate::proton::enroll("auto", true, another)?;
                 let endpoint: SocketAddr = crate::wireguard_profile::field(&profile, "Endpoint").and_then(|value| value.parse().ok())
                     .ok_or("Proton named no Stealth endpoint.")?;
                 let key = crate::wireguard_profile::parse(&profile, endpoint)?;

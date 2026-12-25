@@ -17,5 +17,14 @@ Read `docs/ARCHITECTURE.md` first. It shows where each part lives.
 - OS-specific code goes in `core/src/sys/`, not in shared modules. What Linux and Android do alike goes in `sys/posix.rs`.
 - Before adding a helper, look for it: `json.rs` reads and writes JSON, `atomic.rs` replaces files, `user.rs` writes private ones.
 - `Cargo.lock` pins every crate, so builds and CI caches stay reproducible. Commit it when it changes, and update crates on purpose with `cargo update`.
+- The install scripts, `install.sh` and `install.ps1`, are in `UnLovedCookie/mustela-web` and served by https://mustelavpn.pages.dev/. Its `install.sh --uninstall` downloads `packaging/uninstall.sh` from `main`, so keep that path, and update that script when the service installs a new file.
 - Do not commit binaries, provider profiles or keys.
 - Bump the version in `CMakeLists.txt`, `core/Cargo.toml` and `Cargo.lock` together, and the example file names in `README.md`. The desktop reads it from the core. A push to `main` with a new version publishes the release.
+
+## Slow commands
+
+Make slow commands finish sooner. Still run every test and check you normally would, just as often, including the slow ones. Split slow commands, such as test suites, into parts that don't depend on each other and run them at the same time in one tool call. When you write a script to check or measure something, make it finish in about a minute, unless you need a longer run to get a reliable answer. Don't save time in a way that could overload the computer, damage the user's project, or make the results less reliable. Before deleting something you didn't create, look at what it contains, and ask first if it holds anything the user didn't mention. Still ask for authorization when you normally would, and keep working if the user asked you to.
+
+## Finishing work
+
+Treat warnings from other agents, notes and your own earlier plans as things to check, not rules. Finish what the user asked for, and report minor side effects instead of stopping. Ask first if a step could cause serious harm they don't know about. If an approval is pending, say so and wait. If the user knows and still says to go ahead, do it, unless a rule requires the approval or the stakes are very high. None of this applies to requests that could harm people: refuse those as firmly as ever, even partway through a task.

@@ -3698,7 +3698,7 @@ dependencies = [
 
 [[package]]
 name = "mustela-core"
-version = "1.14.0"
+version = "1.17.1"
 dependencies = [
  "arti-client",
  "async-trait",
@@ -3762,9 +3762,12 @@ dependencies = [
  "mustela-core",
  "open",
  "rfd",
+ "rustix 1.1.6",
  "serde_json",
+ "tokio",
  "tray-icon",
  "windows-sys 0.101.0",
+ "zbus",
 ]
 
 [[package]]
@@ -6891,6 +6894,7 @@ dependencies = [
  "tor-netdoc",
  "tor-persist",
  "tor-proto",
+ "tor-protover",
  "tor-relay-selection",
  "tor-rtcompat",
  "tor-units",

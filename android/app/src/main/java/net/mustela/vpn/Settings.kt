@@ -44,6 +44,10 @@ class Settings(context: Context) {
     var autoConnect by flag(false)
     /** Start Mustela VPN when the phone starts (it then applies the kill switch, and connects with [autoConnect]). */
     var startAtLogin by flag(false)
+    /** Install new releases while the phone is not in use (see [Updater]). */
+    var autoUpdate by flag(true)
+    /** The release that Android refused to install, which the automatic update leaves alone. */
+    var failedUpdate by text("")
     /** The user wants the VPN on; an always-on start or a reboot restores it. */
     var wanted by flag(false)
 

@@ -1,4 +1,5 @@
 //! Fixed HTTPS endpoints used by the privileged service for setup and metadata.
+mod bridges;
 pub(crate) mod chrome_tls;
 pub(crate) mod tor;
 use crate::kill_switch::SetupRoute;
@@ -185,9 +186,9 @@ pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, St
     })
 }
 
-async fn connect_ipv4(address: std::net::Ipv4Addr, port: u16, guarded: bool) -> std::io::Result<TcpStream> {
+async fn connect_ipv4(address: std::net::Ipv4Addr, port: u16, mark: Option<u32>) -> std::io::Result<TcpStream> {
     let socket = tokio::net::TcpSocket::new_v4()?;
-    if guarded { crate::sys::mark_socket(socket2::SockRef::from(&socket), SETUP_MARK)?; }
+    if let Some(mark) = mark { crate::sys::mark_socket(socket2::SockRef::from(&socket), mark)?; }
     crate::sys::use_bbr(socket2::SockRef::from(&socket));
     socket.connect((address, port).into()).await
 }
@@ -195,7 +196,7 @@ async fn connect_ipv4(address: std::net::Ipv4Addr, port: u16, guarded: bool) -> 
 async fn connect_pinned(host: &str, addresses: &[std::net::Ipv4Addr]) -> Result<TcpStream, String> {
     let mut last = format!("No address to reach {host}.");
     for address in addresses {
-        match tokio::time::timeout(Duration::from_secs(4), connect_ipv4(*address, 443, false)).await {
+        match tokio::time::timeout(Duration::from_secs(4), connect_ipv4(*address, 443, None)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(error)) => last = format!("Could not reach {host}: {error}"),
             Err(_) => last = format!("Could not reach {host}: timed out"),
@@ -204,12 +205,16 @@ async fn connect_pinned(host: &str, addresses: &[std::net::Ipv4Addr]) -> Result<
     Err(last)
 }
 
-async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> {
-    let mut last = match lookup(host, guarded).await {
+/// The firewall mark of a direct setup request, which only one the kill switch would block needs.
+fn setup_mark(route: SetupRoute) -> Option<u32> { matches!(route, SetupRoute::Direct).then_some(SETUP_MARK) }
+
+/// Connects to `host` on port 443. Sockets with a `mark` never use system DNS.
+async fn direct_connect(host: &str, mark: Option<u32>) -> Result<TcpStream, String> {
+    let mut last = match lookup(host, mark).await {
         Ok(addresses) => {
             let mut last = String::from("it has no public address");
             for address in addresses {
-                match tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, 443, guarded)).await {
+                match tokio::time::timeout(Duration::from_secs(3), connect_ipv4(address, 443, mark)).await {
                     Ok(Ok(stream)) => return Ok(stream),
                     Ok(Err(error)) => last = error.to_string(),
                     Err(_) => last = "timed out".into(),
@@ -220,7 +225,7 @@ async fn direct_connect(host: &str, guarded: bool) -> Result<TcpStream, String> 
         Err(error) => error,
     };
     // A network can block both resolvers. The kill switch blocks system DNS.
-    if !guarded {
+    if mark.is_none() {
         match TcpStream::connect((host, 443)).await {
             Ok(stream) => {
                 // Linux switches an open connection's congestion control too.
@@ -243,7 +248,7 @@ const RESOLVER_WAIT: Duration = Duration::from_millis(1500);
 
 /// The public IPv4 addresses of `host`, asked directly over HTTPS: censoring
 /// networks forge answers to plain DNS, and the kill switch blocks it.
-async fn lookup(host: &str, guarded: bool) -> Result<Vec<std::net::Ipv4Addr>, String> {
+async fn lookup(host: &str, mark: Option<u32>) -> Result<Vec<std::net::Ipv4Addr>, String> {
     let mut last = String::new();
     for (address, resolver, path) in RESOLVERS {
         let answer = tokio::time::timeout(RESOLVER_WAIT, async {
@@ -251,7 +256,7 @@ async fn lookup(host: &str, guarded: bool) -> Result<Vec<std::net::Ipv4Addr>, St
                 .header(header::HOST, resolver).header(header::CONNECTION, "close")
                 .header(header::ACCEPT, "application/dns-json")
                 .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-            let stream = connect_ipv4(address, 443, guarded).await.map_err(|error| error.to_string())?;
+            let stream = connect_ipv4(address, 443, mark).await.map_err(|error| error.to_string())?;
             let reply = send(stream, resolver, query, LIMIT).await?;
             if reply.status != 200 { return Err(format!("HTTP {}", reply.status)); }
             answers(&reply.body)
@@ -435,7 +440,7 @@ where
         let use_tor = pinned.is_none() && uses_tor(route, host);
         let deadline = if use_tor {
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
-            40
+            60
         } else { 10 };
         wait(Duration::from_secs(deadline + extra), async {
             let tunnel = TUNNEL.with(|slot| slot.borrow().clone());
@@ -446,7 +451,7 @@ where
             } else if use_tor {
                 Box::new(crate::control_http::tor::connect(host).await?)
             } else {
-                Box::new(direct_connect(host, matches!(route, SetupRoute::Direct)).await
+                Box::new(direct_connect(host, setup_mark(route)).await
                     .map_err(|error| format!("Could not reach {host}: {error}"))?)
             };
             send(stream).await
@@ -461,11 +466,10 @@ where
 
 /// Release links can redirect to GitHub's asset servers. Restrict redirects
 /// before opening a socket and stream the body without buffering the installer.
-pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Result<(), String> {
+pub(crate) fn download(url: &str, file: &mut impl std::io::Write, limit: usize) -> Result<(), String> {
     // Releases come from GitHub, which blocks Tor, so downloads never use it.
     crate::kill_switch::with_control_https("github.com", |route| {
         wait(Duration::from_secs(300), async {
-            use std::io::Write;
             let mut url = url.to_owned();
             for _ in 0..4 {
                 let (host, path) = url.strip_prefix("https://").and_then(|value| value.split_once('/'))
@@ -478,7 +482,7 @@ pub(crate) fn download(url: &str, file: &mut std::fs::File, limit: usize) -> Res
                     .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
                     .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
                 let (response, _driver) =
-                    exchange(direct_connect(host, matches!(route, SetupRoute::Direct)).await?, host, request).await?;
+                    exchange(direct_connect(host, setup_mark(route)).await?, host, request).await?;
                 if response.status().is_redirection() {
                     url = response.headers().get(header::LOCATION)
                         .and_then(|value| value.to_str().ok()).ok_or("Missing release redirect.")?.to_owned();
@@ -511,24 +515,26 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "vpngate-servers" => "https://www.vpngate.net/api/iphone/",
         "release-mustela" => {
             static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            RELEASE_URL.get_or_init(|| format!("https://api.github.com/repos/{}/releases/latest",
-                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"))).as_str()
+            RELEASE_URL.get_or_init(|| format!("https://github.com/{}/releases/latest/download/{}",
+                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"), crate::signing::ASSET)).as_str()
         }
         _ => return None,
     })
 }
 
 pub(crate) fn control_get(resource: &str) -> Result<String, String> {
-    let (host, path) = control_url(resource).and_then(|url| url.strip_prefix("https://"))
-        .and_then(|url| url.split_once('/')).ok_or("Unknown VPN control request.")?;
+    let url = control_url(resource).ok_or("Unknown VPN control request.")?;
+    let (host, path) = url.strip_prefix("https://").and_then(|url| url.split_once('/')).ok_or("Invalid VPN control address.")?;
     let limit = if resource == crate::vpngate::RESOURCE { crate::vpngate::LIST_LIMIT } else { crate::control_http::LIMIT };
+    if github_host(host) {
+        let mut body = Vec::new();
+        download(url, &mut body, limit)?;
+        return String::from_utf8(body).map_err(|error| error.to_string());
+    }
     let reply = if resource == crate::vpngate::RESOURCE {
         // VPN Gate's server offers only older ciphers, which curl's TLS profile accepts.
         request_like_curl(host, &format!("/{path}"), http::Method::GET, &[("accept", "*/*"),
             ("accept-encoding", "deflate, gzip"), ("user-agent", "curl/8.17.0")], "", limit)?
-    } else if github_host(host) {
-        // GitHub's API refuses a request without a User-Agent.
-        request_limited(host, &format!("/{path}"), http::Method::GET, &[("user-agent", "Mustela VPN")], "", limit)?
     } else {
         request_like_app(host, &format!("/{path}"), http::Method::GET, &[("user-agent", APP_AGENT)], "", limit)?
     };
@@ -546,7 +552,7 @@ mod tests {
         let status = |host: &str, path: &str, profile| {
             let call = super::app_call(host, path, http::Method::GET, &[("user-agent", super::APP_AGENT)], "").unwrap();
             let reply = super::wait(std::time::Duration::from_secs(10), async {
-                super::app_send(Box::new(super::direct_connect(host, false).await?), profile, call, 4 << 20).await
+                super::app_send(Box::new(super::direct_connect(host, None).await?), profile, call, 4 << 20).await
             }).map(|reply| reply.status);
             println!("{host} as {profile:?}: {reply:?}");
             reply.is_ok_and(|status| status == 200)

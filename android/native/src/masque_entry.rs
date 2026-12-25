@@ -7,7 +7,7 @@
 //! (`packet`); TCP goes over the userspace stack (`tunnel_stream`).
 use crate::auto::tunnel_speed::Link;
 use crate::connect_ip::{session, Identity, Tunnel};
-use crate::masque::{follow_network, open};
+use crate::masque::{changed, open};
 use crate::packet::{udp_packets, udp_payload};
 use crate::tunnel_stream::Dialer;
 use std::{io, net::{Ipv4Addr, SocketAddr, SocketAddrV4}, sync::{atomic::{AtomicUsize, Ordering::Relaxed}, mpsc, Arc, Mutex, PoisonError}};
@@ -65,7 +65,7 @@ impl session::Host for Device {
         Ok(())
     }
     async fn network_returned(&self) { self.network.notified().await; }
-    async fn roam(&self, tunnel: &Tunnel) -> String { follow_network(tunnel, &self.network).await }
+    async fn roam(&self) -> String { changed(&self.network).await }
 }
 
 impl Entry {
@@ -96,7 +96,7 @@ impl Entry {
     /// What the tunnel sent and received since this was last asked.
     pub(crate) fn carried(&self) -> String { format!("MASQUE sent {}, received {}", self.traffic[0].take(), self.traffic[1].take()) }
 
-    /// The device moved to another network: the entry tunnel follows it.
+    /// The device moved to another network: the entry tunnel reconnects there.
     pub(crate) fn network_changed(&self) { self.network.notify_one(); }
 }
 
