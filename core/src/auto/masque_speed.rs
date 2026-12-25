@@ -31,10 +31,10 @@ pub(crate) fn service() -> Result<String, String> {
 }
 
 /// Keeps an in-process tunnel's socket off any VPN's routes with the service's mark. There is no
-/// uplink to bind it to.
+/// uplink to bind it to. Unit tests run unprivileged, so they set no mark.
 pub(crate) fn exempt(socket: socket2::SockRef<'_>, _: open::Transport) -> Result<(), String> {
     #[cfg(unix)]
-    crate::sys::mark_socket(socket, crate::gota::MARK.parse().expect("numeric mark")).map_err(|error| error.to_string())?;
+    if !cfg!(test) { crate::sys::mark_socket(socket, crate::gota::MARK.parse().expect("numeric mark")).map_err(|error| error.to_string())?; }
     #[cfg(not(unix))]
     let _ = socket;
     Ok(())

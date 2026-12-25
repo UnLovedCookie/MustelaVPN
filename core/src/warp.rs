@@ -305,9 +305,7 @@ pub(crate) fn enroll_masque() -> Result<String, String> {
     crate::sys::random(&mut serial)
         .map_err(|error| format!("Could not generate a WARP device identifier: {error}"))?;
     let serial = format!("{:016x}", u64::from_be_bytes(serial));
-    let payload = registration(&public, &tos_timestamp()?, &serial, "");
-    let account = request(REGISTER, http::Method::POST, "", &payload, true)?;
-    let (id, token) = credentials(&account)?;
+    let device = registration(&public, &tos_timestamp()?, &serial, "");
     let mut key_bytes = [0u8; 32];
     crate::sys::random(&mut key_bytes)
         .map_err(|error| format!("Could not generate a MASQUE key: {error}"))?;
@@ -317,7 +315,11 @@ pub(crate) fn enroll_masque() -> Result<String, String> {
     // No device name: Cloudflare would store "Mustela VPN" on every account.
     let payload = format!(r#"{{"key":{},"key_type":"secp256r1","tunnel_type":"masque"}}"#,
         quote(&STANDARD.encode(public.as_bytes())));
-    let record = request(&format!("{REGISTER}/{id}"), http::Method::PATCH, token, &payload, true)?;
+    let record = crate::control_http::session(|| {
+        let account = request(REGISTER, http::Method::POST, "", &device, true)?;
+        let (id, token) = credentials(&account)?;
+        request(&format!("{REGISTER}/{id}"), http::Method::PATCH, token, &payload, true)
+    })?;
     let config = record.get("config").ok_or(ERR)?;
     let addresses = config.get("interface").and_then(|v| v.get("addresses")).ok_or(ERR)?;
     let ipv4: Ipv4Addr = text(addresses, "v4")?.parse().map_err(|_| ERR)?;

@@ -170,12 +170,14 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
 fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
     use crate::windscribe::{enroll, routed, signed_in_again, Ask, Enrollment};
     let region = if region.is_empty() { "auto" } else { region };
-    let mut enrollment = routed(|| enroll(region, Ask { another, daily: daily_accounts(), ..Ask::default() }))?;
-    if let Enrollment::Rotation(reply) = &enrollment {
-        // A new account resumes, an old one re-authenticated. A captcha needs the Windscribe page.
-        let rotated = signed_in_again(reply)?;
-        enrollment = routed(|| enroll(region, Ask { resume: rotated, reauthenticated: !rotated, ..Ask::default() }))?;
-    }
+    let enrollment = routed(|| match enroll(region, Ask { another, daily: daily_accounts(), ..Ask::default() })? {
+        Enrollment::Rotation(reply) => {
+            // A new account resumes, an old one re-authenticated. A captcha needs the Windscribe page.
+            let rotated = signed_in_again(&reply)?;
+            enroll(region, Ask { resume: rotated, reauthenticated: !rotated, ..Ask::default() })
+        }
+        profile => Ok(profile),
+    })?;
     match enrollment {
         Enrollment::Profile(config, _) => save_profile("windscribe", &config),
         Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),

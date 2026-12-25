@@ -6,9 +6,9 @@ use crate::kill_switch::SetupRoute;
 use bytes::Bytes;
 use http::{Request, Method, header};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::client::conn::http1;
+use hyper::client::conn::{http1, http2};
 use hyper_util::rt::TokioIo;
-use std::{future::Future, sync::{Arc, OnceLock}, time::Duration};
+use std::{cell::RefCell, future::Future, net::Ipv4Addr, sync::{atomic::{AtomicBool, Ordering}, Arc, OnceLock}, thread::LocalKey, time::Duration};
 use tokio::{io::{AsyncRead, AsyncWrite}, net::TcpStream, runtime::Runtime};
 use tokio_rustls::TlsConnector;
 
@@ -115,32 +115,129 @@ fn app_request(call: &AppCall, http2: bool) -> Result<Request<Full<Bytes>>, Stri
         .map_err(|_| "Invalid HTTPS setup request headers.".to_owned())
 }
 
-/// Sends `call` after a TLS handshake shaped like the `client` app's (see
-/// `chrome_tls`) instead of rustls'.
-async fn app_send(stream: Box<dyn Io>, client: crate::control_http::chrome_tls::Profile, call: AppCall, limit: usize) -> Result<Reply, String> {
-    let stream = crate::control_http::chrome_tls::connect_as(client, stream, &call.host).await
-        .map_err(|error| format!("TLS handshake failed: {error}"))?;
-    let http2 = stream.alpn().as_deref() == Some(&b"h2"[..]);
-    app_exchange(stream, http2, call, limit).await
+/// Sends requests on an open connection: one, or with HTTP/2 many, also at once.
+enum Sender { One(http1::SendRequest<Full<Bytes>>), Many(http2::SendRequest<Full<Bytes>>) }
+
+/// An open connection to a provider's API.
+struct AppConnection {
+    sender: Sender,
+    /// Set once a request on it failed or was cut off.
+    broken: Arc<AtomicBool>,
+    driver: Arc<Driver>,
 }
 
-/// Sends `call` on an open TLS stream and reads the (possibly compressed) reply.
-async fn app_exchange(stream: impl Io, http2: bool, call: AppCall, limit: usize) -> Result<Reply, String> {
-    let request = app_request(&call, http2)?;
-    let (response, _driver) = if http2 {
-        let (mut sender, connection) = hyper::client::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            // OkHttp's window sizes.
-            .initial_stream_window_size(1 << 24).initial_connection_window_size(1 << 24)
-            .handshake(TokioIo::new(stream)).await
-            .map_err(|error| format!("HTTPS setup failed: {error}"))?;
-        let driver = Driver(tokio::spawn(connection).abort_handle());
-        (sender.send_request(request).await.map_err(|_| "HTTPS request failed")?, driver)
-    } else {
-        let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await
-            .map_err(|error| format!("HTTPS setup failed: {error}"))?;
-        let driver = Driver(tokio::spawn(connection).abort_handle());
-        (sender.send_request(request).await.map_err(|_| "HTTPS request failed")?, driver)
+impl AppConnection {
+    /// Opens it with a TLS handshake shaped like the `client` app's (see `chrome_tls`) instead of rustls'.
+    async fn open(stream: impl Io, client: chrome_tls::Profile, host: &str) -> Result<Self, String> {
+        let stream = chrome_tls::connect_as(client, stream, host).await
+            .map_err(|error| format!("TLS handshake failed: {error}"))?;
+        let http2 = stream.alpn().as_deref() == Some(&b"h2"[..]);
+        Self::start(stream, http2).await.map_err(|error| format!("HTTPS setup failed: {error}"))
+    }
+
+    async fn start(stream: impl Io, http2: bool) -> hyper::Result<Self> {
+        let (sender, driver) = if http2 {
+            let (sender, connection) = http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                // OkHttp's window sizes.
+                .initial_stream_window_size(1 << 24).initial_connection_window_size(1 << 24)
+                .handshake(TokioIo::new(stream)).await?;
+            (Sender::Many(sender), tokio::spawn(connection))
+        } else {
+            let (sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+            (Sender::One(sender), tokio::spawn(connection))
+        };
+        Ok(Self { sender, broken: Arc::default(), driver: Arc::new(Driver(driver.abort_handle())) })
+    }
+
+    /// The same connection for another request, when it can carry one.
+    fn share(&self) -> Option<Self> {
+        let Sender::Many(sender) = &self.sender else { return None };
+        if sender.is_closed() || self.broken.load(Ordering::Relaxed) { return None; }
+        Some(Self { sender: Sender::Many(sender.clone()), broken: self.broken.clone(), driver: self.driver.clone() })
+    }
+
+    /// Sends `call` and reads the (possibly compressed) reply.
+    async fn exchange(mut self, call: AppCall, limit: usize) -> Result<Reply, String> {
+        /// A timeout or a cancel drops the exchange midway, so only a finished one clears this.
+        struct Unfinished(Option<Arc<AtomicBool>>);
+        impl Drop for Unfinished {
+            fn drop(&mut self) { if let Some(broken) = &self.0 { broken.store(true, Ordering::Relaxed); } }
+        }
+        let mut unfinished = Unfinished(Some(self.broken.clone()));
+        let request = app_request(&call, matches!(self.sender, Sender::Many(_)))?;
+        let response = match &mut self.sender {
+            Sender::One(sender) => sender.send_request(request).await,
+            Sender::Many(sender) => sender.send_request(request).await,
+        }.map_err(|_| "HTTPS request failed")?;
+        let reply = app_reply(response, limit).await?;
+        unfinished.0 = None;
+        Ok(reply)
+    }
+}
+
+/// The connection that the requests of one `session` share.
+type Session = Arc<tokio::sync::Mutex<Option<(Route, AppConnection)>>>;
+
+thread_local! { static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) }; }
+
+/// Runs `work` with its app requests to one host (`request_like_app`, `request_like_curl`) on one
+/// connection, as the providers' own apps do. Each connection of its own costs a Tor circuit and a
+/// TLS handshake, seconds each. Use it only for requests that name the same account or device
+/// anyway: a new identity needs a session, and so a circuit, of its own.
+pub(crate) fn session<T>(work: impl FnOnce() -> T) -> T { with_local(&SESSION, Some(Session::default()), work) }
+
+/// Makes the current `session` open a new connection for its next request, before it sends another identity's.
+pub(crate) fn new_connection() { SESSION.with_borrow_mut(|slot| if slot.is_some() { *slot = Some(Session::default()); }); }
+
+/// Runs `work` with the thread's `slot` set to `value`, and restores it afterwards.
+fn with_local<V: 'static, T>(slot: &'static LocalKey<RefCell<V>>, value: V, work: impl FnOnce() -> T) -> T {
+    struct Restore<V: 'static>(&'static LocalKey<RefCell<V>>, Option<V>);
+    impl<V> Drop for Restore<V> {
+        fn drop(&mut self) { if let Some(value) = self.1.take() { self.0.replace(value); } }
+    }
+    let _restore = Restore(slot, Some(slot.replace(value)));
+    work()
+}
+
+/// Runs `first`, and `second` beside it on another thread, with the same session, route and
+/// cancellation.
+pub(crate) fn both<A, B: Send>(first: impl FnOnce() -> A, second: impl FnOnce() -> B + Send) -> (A, B) {
+    let source = crate::attempt::source();
+    let (session, pin, tunnel) = (SESSION.with_borrow(Clone::clone), PIN.with_borrow(Clone::clone), TUNNEL.with_borrow(Clone::clone));
+    std::thread::scope(|scope| {
+        let second = scope.spawn(move || {
+            SESSION.set(session);
+            PIN.set(pin);
+            TUNNEL.set(tunnel);
+            crate::attempt::scoped(source, second)
+        });
+        let first = first();
+        (first, second.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
+}
+
+/// Sends `call` on the `session`'s connection when it has one for this `route`, else on a new one,
+/// which the session keeps.
+async fn app_send(session: Option<Session>, route: Route, client: chrome_tls::Profile, call: AppCall, limit: usize) -> Result<Reply, String> {
+    let Some(session) = session else {
+        return AppConnection::open(route.connect().await?, client, &call.host).await?.exchange(call, limit).await;
     };
+    // Held while connecting, so that requests made at once share the connection.
+    let mut kept = session.lock().await;
+    let shared = kept.as_ref().filter(|(on, _)| *on == route).and_then(|(_, connection)| connection.share());
+    let connection = match shared {
+        Some(connection) => connection,
+        None => {
+            let connection = AppConnection::open(route.connect().await?, client, &call.host).await?;
+            *kept = connection.share().map(|shared| (route, shared));
+            connection
+        }
+    };
+    drop(kept);
+    connection.exchange(call, limit).await
+}
+
+async fn app_reply(response: http::Response<hyper::body::Incoming>, limit: usize) -> Result<Reply, String> {
     let status = response.status().as_u16();
     let encoding = response.headers().get(header::CONTENT_ENCODING).map(|value| value.as_bytes().to_ascii_lowercase());
     let bytes = Limited::new(response.into_body(), limit).collect().await
@@ -186,14 +283,14 @@ pub(crate) fn wait<T>(limit: Duration, future: impl Future<Output = Result<T, St
     })
 }
 
-async fn connect_ipv4(address: std::net::Ipv4Addr, port: u16, mark: Option<u32>) -> std::io::Result<TcpStream> {
+async fn connect_ipv4(address: Ipv4Addr, port: u16, mark: Option<u32>) -> std::io::Result<TcpStream> {
     let socket = tokio::net::TcpSocket::new_v4()?;
     if let Some(mark) = mark { crate::sys::mark_socket(socket2::SockRef::from(&socket), mark)?; }
     crate::sys::use_bbr(socket2::SockRef::from(&socket));
     socket.connect((address, port).into()).await
 }
 
-async fn connect_pinned(host: &str, addresses: &[std::net::Ipv4Addr]) -> Result<TcpStream, String> {
+async fn connect_pinned(host: &str, addresses: &[Ipv4Addr]) -> Result<TcpStream, String> {
     let mut last = format!("No address to reach {host}.");
     for address in addresses {
         match tokio::time::timeout(Duration::from_secs(4), connect_ipv4(*address, 443, None)).await {
@@ -239,16 +336,16 @@ async fn direct_connect(host: &str, mark: Option<u32>) -> Result<TcpStream, Stri
 }
 
 /// DNS over HTTPS resolvers with a JSON API, asked in this order.
-const RESOLVERS: [(std::net::Ipv4Addr, &str, &str); 2] = [
-    (std::net::Ipv4Addr::new(1, 1, 1, 1), "cloudflare-dns.com", "/dns-query"),
-    (std::net::Ipv4Addr::new(8, 8, 8, 8), "dns.google", "/resolve"),
+const RESOLVERS: [(Ipv4Addr, &str, &str); 2] = [
+    (Ipv4Addr::new(1, 1, 1, 1), "cloudflare-dns.com", "/dns-query"),
+    (Ipv4Addr::new(8, 8, 8, 8), "dns.google", "/resolve"),
 ];
 /// How long a resolver gets before the next one is asked.
 const RESOLVER_WAIT: Duration = Duration::from_millis(1500);
 
 /// The public IPv4 addresses of `host`, asked directly over HTTPS: censoring
 /// networks forge answers to plain DNS, and the kill switch blocks it.
-async fn lookup(host: &str, mark: Option<u32>) -> Result<Vec<std::net::Ipv4Addr>, String> {
+async fn lookup(host: &str, mark: Option<u32>) -> Result<Vec<Ipv4Addr>, String> {
     let mut last = String::new();
     for (address, resolver, path) in RESOLVERS {
         let answer = tokio::time::timeout(RESOLVER_WAIT, async {
@@ -284,13 +381,13 @@ pub(crate) fn refuses_tor(host: &str) -> bool { host == crate::windscribe::HOST 
 thread_local! {
     /// The in-process tunnel a pinned host is reached through, when the entry layer is one
     /// (see `setup_tunnel`), instead of the system's routes.
-    static TUNNEL: std::cell::RefCell<Option<std::sync::Arc<crate::tunnel_stream::Dialer>>> = const { std::cell::RefCell::new(None) };
+    static TUNNEL: RefCell<Option<std::sync::Arc<crate::tunnel_stream::Dialer>>> = const { RefCell::new(None) };
 }
 
 /// Reaches pinned hosts through `tunnel` from now on (None: through the system's routes).
 pub(crate) fn set_tunnel(tunnel: Option<std::sync::Arc<crate::tunnel_stream::Dialer>>) { TUNNEL.with(|slot| *slot.borrow_mut() = tunnel); }
 
-async fn connect_tunnel(tunnel: &crate::tunnel_stream::Dialer, host: &str, addresses: &[std::net::Ipv4Addr]) -> Result<tokio::io::DuplexStream, String> {
+async fn connect_tunnel(tunnel: &crate::tunnel_stream::Dialer, host: &str, addresses: &[Ipv4Addr]) -> Result<tokio::io::DuplexStream, String> {
     let mut last = format!("No address to reach {host}.");
     for address in addresses {
         match tunnel.dial(*address, 443).await {
@@ -304,28 +401,25 @@ async fn connect_tunnel(tunnel: &crate::tunnel_stream::Dialer, host: &str, addre
 thread_local! {
     /// Addresses the current thread's setup requests must connect to instead of
     /// looking their host up (see `pinned`).
-    static PIN: std::cell::RefCell<Option<(String, Vec<std::net::Ipv4Addr>)>> = const { std::cell::RefCell::new(None) };
+    static PIN: RefCell<Option<(String, Vec<Ipv4Addr>)>> = const { RefCell::new(None) };
 }
 
 /// Runs `work` with every setup request to `host` made on this thread
 /// connecting only to `addresses`. A route into an entry layer is by address,
 /// so a request that looked its host up again could be given another address
 /// and go around the layer.
-pub(crate) fn pinned<T>(host: &str, addresses: &[std::net::Ipv4Addr], work: impl FnOnce() -> T) -> T {
-    struct Restore(Option<(String, Vec<std::net::Ipv4Addr>)>);
-    impl Drop for Restore { fn drop(&mut self) { PIN.with(|pin| *pin.borrow_mut() = self.0.take()); } }
-    let _restore = Restore(PIN.with(|pin| pin.borrow_mut().replace((host.to_owned(), addresses.to_vec()))));
-    work()
+pub(crate) fn pinned<T>(host: &str, addresses: &[Ipv4Addr], work: impl FnOnce() -> T) -> T {
+    with_local(&PIN, Some((host.to_owned(), addresses.to_vec())), work)
 }
 
-fn pin_for(host: &str) -> Option<Vec<std::net::Ipv4Addr>> {
+fn pin_for(host: &str) -> Option<Vec<Ipv4Addr>> {
     PIN.with(|pin| pin.borrow().as_ref().filter(|(pinned, _)| pinned == host).map(|(_, addresses)| addresses.clone()))
 }
 
 /// The IPv4 addresses of `host`, asked of Cloudflare's DNS over HTTPS through
 /// the usual setup route (Tor when the setting is on), so the lookup does not
 /// go to the network's own resolver.
-pub(crate) fn resolve_ipv4(host: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
+pub(crate) fn resolve_ipv4(host: &str) -> Result<Vec<Ipv4Addr>, String> {
     if host.is_empty() || !host.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-') {
         return Err("Invalid host name.".into());
     }
@@ -337,7 +431,7 @@ pub(crate) fn resolve_ipv4(host: &str) -> Result<Vec<std::net::Ipv4Addr>, String
     Ok(addresses)
 }
 
-fn answers(body: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
+fn answers(body: &str) -> Result<Vec<Ipv4Addr>, String> {
     let data = crate::json::parse(body)?;
     if !matches!(data.get("Status"), Some(crate::json::Json::Number(code)) if *code == 0.0) {
         return Err("The setup resolver could not resolve the host.".into());
@@ -346,7 +440,7 @@ fn answers(body: &str) -> Result<Vec<std::net::Ipv4Addr>, String> {
     for answer in data.get("Answer").and_then(crate::json::Json::array).unwrap_or_default() {
         if !matches!(answer.get("type"), Some(crate::json::Json::Number(kind)) if *kind == 1.0) { continue; }
         let Some(address) = answer.get("data").and_then(crate::json::Json::text)
-            .and_then(|value| value.parse::<std::net::Ipv4Addr>().ok()) else { continue; };
+            .and_then(|value| value.parse::<Ipv4Addr>().ok()) else { continue; };
         if crate::riseup_servers::directory::public_ipv4(address) && !found.contains(&address) { found.push(address); }
     }
     Ok(found)
@@ -384,7 +478,7 @@ pub(crate) fn request_limited(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
-    routed(host, extra(limit), |stream| send(stream, host, request, limit))
+    routed(host, extra(limit), |route| async move { send(route.connect().await?, host, request, limit).await })
 }
 
 /// As `request_limited`, shaped the way a phone app's HTTP client (OkHttp)
@@ -397,8 +491,7 @@ pub(crate) fn request_limited(
 pub(crate) fn request_like_app(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
-    let call = app_call(host, path, method, headers, body)?;
-    routed(host, extra(limit), |stream| app_send(stream, crate::control_http::chrome_tls::Profile::Android, call, limit))
+    app_exchange(chrome_tls::Profile::Android, app_call(host, path, method, headers, body)?, limit)
 }
 
 /// `request_like_app` for an app whose client is curl on OpenSSL
@@ -407,8 +500,12 @@ pub(crate) fn request_like_app(
 pub(crate) fn request_like_curl(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
-    let call = app_call(host, path, method, headers, body)?;
-    routed(host, extra(limit), |stream| app_send(stream, crate::control_http::chrome_tls::Profile::Curl, call, limit))
+    app_exchange(chrome_tls::Profile::Curl, app_call(host, path, method, headers, body)?, limit)
+}
+
+fn app_exchange(client: chrome_tls::Profile, call: AppCall, limit: usize) -> Result<Reply, String> {
+    let session = SESSION.with_borrow(Clone::clone);
+    routed(&call.host.clone(), extra(limit), |route| app_send(session, route, client, call, limit))
 }
 
 fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str) -> Result<AppCall, String> {
@@ -423,37 +520,47 @@ fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], bo
 /// A long list needs more time than an API reply.
 fn extra(limit: usize) -> Duration { Duration::from_secs(if limit > LIMIT { 20 } else { 0 }) }
 
-/// Runs one setup exchange on a connection to `host`, over Tor or direct as
+/// The way a setup request reaches its host.
+#[derive(Clone, PartialEq)]
+struct Route {
+    host: String,
+    /// An entry layer's addresses for the host (see `pinned`). They are never reached over Tor.
+    pinned: Option<Vec<Ipv4Addr>>,
+    tunnel: Option<Arc<crate::tunnel_stream::Dialer>>,
+    tor: bool,
+    mark: Option<u32>,
+}
+
+impl Route {
+    async fn connect(&self) -> Result<Box<dyn Io>, String> {
+        let host = &self.host;
+        Ok(match (&self.pinned, &self.tunnel) {
+            (Some(addresses), Some(tunnel)) => Box::new(connect_tunnel(tunnel, host, addresses).await?),
+            (Some(addresses), None) => Box::new(connect_pinned(host, addresses).await?),
+            _ if self.tor => Box::new(tor::connect(host).await?),
+            _ => Box::new(direct_connect(host, self.mark).await.map_err(|error| format!("Could not reach {host}: {error}"))?),
+        })
+    }
+}
+
+/// Runs one setup exchange, `send`, with `host`, over Tor or direct as
 /// the kill switch and the Tor setting decide.
 /// `extra` is the time it gets beyond that of an API reply.
 fn routed<T, S, F>(host: &str, extra: Duration, send: S) -> Result<T, String>
 where
-    S: FnOnce(Box<dyn Io>) -> F,
+    S: FnOnce(Route) -> F,
     F: Future<Output = Result<T, String>>,
 {
-    let pinned = pin_for(host);
-    crate::kill_switch::with_control_https(host, |route| {
-        // A pinned address is never reached over Tor: it is an entry layer's.
-        let use_tor = pinned.is_none() && uses_tor(route, host);
-        let deadline = if use_tor {
+    crate::kill_switch::with_control_https(host, |setup| {
+        let pinned = pin_for(host);
+        let tor = pinned.is_none() && uses_tor(setup, host);
+        let deadline = if tor {
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             60
         } else { 10 };
-        wait(Duration::from_secs(deadline) + extra, async {
-            let tunnel = TUNNEL.with(|slot| slot.borrow().clone());
-            let stream: Box<dyn Io> = if let (Some(addresses), Some(tunnel)) = (&pinned, &tunnel) {
-                Box::new(connect_tunnel(tunnel, host, addresses).await?)
-            } else if let Some(addresses) = &pinned {
-                Box::new(connect_pinned(host, addresses).await?)
-            } else if use_tor {
-                Box::new(crate::control_http::tor::connect(host).await?)
-            } else {
-                Box::new(direct_connect(host, setup_mark(route)).await
-                    .map_err(|error| format!("Could not reach {host}: {error}"))?)
-            };
-            send(stream).await
-        }).map_err(|error| {
-            if use_tor && error != crate::attempt::CANCELLED {
+        let route = Route { host: host.to_owned(), pinned, tunnel: TUNNEL.with_borrow(Clone::clone), tor, mark: setup_mark(setup) };
+        wait(Duration::from_secs(deadline) + extra, send(route)).map_err(|error| {
+            if tor && error != crate::attempt::CANCELLED {
                 format!("Tor setup for {host}: {error}. This network may block Tor; \
                     the Tor setting can be turned off, and {host} then sees your address.")
             } else { error }
@@ -490,8 +597,8 @@ fn download_step(url: &str, file: &mut impl std::io::Write, limit: usize, starte
         .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
     // Tor can take minutes for an installer.
     let extra = Duration::from_secs(if limit > LIMIT { 540 } else { 0 });
-    routed(host, extra, |stream| async move {
-        let (response, _driver) = exchange(stream, host, request).await?;
+    routed(host, extra, |route| async move {
+        let (response, _driver) = exchange(route.connect().await?, host, request).await?;
         if response.status().is_redirection() {
             return response.headers().get(header::LOCATION).and_then(|value| value.to_str().ok())
                 .map(|url| Some(url.to_owned())).ok_or_else(|| "Missing release redirect.".into());
@@ -549,6 +656,8 @@ pub(crate) fn control_get(resource: &str) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     /// The providers' real servers answer the Android and curl requests. Direct, without Tor.
     #[test]
     #[ignore = "needs the Internet"]
@@ -557,7 +666,7 @@ mod tests {
         let status = |host: &str, path: &str, profile| {
             let call = super::app_call(host, path, http::Method::GET, &[("user-agent", super::APP_AGENT)], "").unwrap();
             let reply = super::wait(std::time::Duration::from_secs(10), async {
-                super::app_send(Box::new(super::direct_connect(host, None).await?), profile, call, 4 << 20).await
+                super::AppConnection::open(super::direct_connect(host, None).await?, profile, host).await?.exchange(call, 4 << 20).await
             }).map(|reply| reply.status);
             println!("{host} as {profile:?}: {reply:?}");
             reply.is_ok_and(|status| status == 200)
@@ -570,15 +679,83 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_carries_requests_at_once_until_one_is_cut_off() {
+        let call = |path: &str| super::app_call("example.com", path, http::Method::GET, &[], "").unwrap();
+        super::runtime().unwrap().block_on(async {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            // Answers "/a" only once "/b" has come too, and "/lost" never.
+            tokio::spawn(async move {
+                let mut server = h2::server::handshake(server).await.unwrap();
+                let mut waiting = Vec::new();
+                while let Some(Ok((request, mut respond))) = server.accept().await {
+                    let path = request.uri().path().to_owned();
+                    waiting.push((path.clone(), respond.send_response(http::Response::new(()), false)));
+                    if path != "/b" { continue; }
+                    for (path, stream) in waiting.drain(..) { stream.unwrap().send_data(path.into(), true).unwrap(); }
+                }
+            });
+            let connection = super::AppConnection::start(client, true).await.unwrap();
+            let (a, b) = tokio::join!(connection.share().unwrap().exchange(call("/a"), 99), async {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                connection.share().unwrap().exchange(call("/b"), 99).await
+            });
+            assert_eq!((a.unwrap().body.as_str(), b.unwrap().body.as_str()), ("/a", "/b"));
+            let lost = connection.share().unwrap().exchange(call("/lost"), 99);
+            assert!(tokio::time::timeout(std::time::Duration::from_millis(50), lost).await.is_err());
+            assert!(connection.share().is_none());
+        });
+    }
+
+    #[test]
+    fn requests_beside_each_other_share_the_session_and_route() {
+        let address: Ipv4Addr = "104.18.1.1".parse().unwrap();
+        let session = || super::SESSION.with_borrow(Clone::clone);
+        super::session(|| super::pinned("example.com", &[address], || {
+            let ours = session().unwrap();
+            let ((), (theirs, pin)) = super::both(|| (), || (session(), super::pin_for("example.com")));
+            assert!(std::sync::Arc::ptr_eq(&ours, &theirs.unwrap()));
+            assert_eq!(pin, Some(vec![address]));
+            super::new_connection();
+            assert!(!std::sync::Arc::ptr_eq(&ours, &session().unwrap()));
+        }));
+        assert!(session().is_none());
+    }
+
+    /// Registers with every provider as a first connect does. The service's state folder must be writable:
+    /// `unshare -rm sh -c 'mount -t tmpfs none /usr/local/mustela; <test binary> live_registrations --ignored --nocapture'`.
+    #[test]
+    #[ignore = "needs the Internet"]
+    fn live_registrations() {
+        let state = crate::sys::path("/usr/local/mustela/state/test");
+        std::fs::create_dir_all(&state).unwrap();
+        super::wait(std::time::Duration::from_secs(60), async { super::tor::connect("www.torproject.org").await.map(drop) }).unwrap();
+        let only = std::env::var("MUSTELA_PROVIDERS").unwrap_or_default();
+        let time = |name: &str, register: &dyn Fn() -> Result<String, String>| {
+            if !only.is_empty() && !only.split(',').any(|chosen| chosen == name) { return; }
+            let start = std::time::Instant::now();
+            let result = register();
+            println!("RESULT {name} {:.2} {}", start.elapsed().as_secs_f64(), result.map_or_else(|error| error, |_| "ok".into()));
+        };
+        time("warp", &|| crate::warp::enroll(&state));
+        time("masque", &crate::warp::enroll_masque);
+        time("proton", &crate::proton::regions);
+        time("riseup", &|| crate::riseup_servers::state::prepare_credentials(&state, super::control_get).map(|()| String::new()));
+        time("windscribe", &|| crate::setup_tunnel::alone(crate::windscribe::HOST, || super::session(|| {
+            crate::windscribe::signed_in_again(&crate::windscribe::sign_up()?)?;
+            crate::windscribe::regions()
+        })));
+    }
+
+    #[test]
     fn resolver_answers_keep_public_ipv4_addresses_once() {
         let body = r#"{"Status":0,"Answer":[{"type":5,"data":"alias."},{"type":1,"data":"104.18.1.1"},{"type":1,"data":"104.18.1.1"},{"type":1,"data":"10.0.0.1"},{"type":1,"data":"104.18.1.2"}]}"#;
-        assert_eq!(super::answers(body).unwrap(), vec!["104.18.1.1".parse::<std::net::Ipv4Addr>().unwrap(), "104.18.1.2".parse().unwrap()]);
+        assert_eq!(super::answers(body).unwrap(), vec!["104.18.1.1".parse::<Ipv4Addr>().unwrap(), "104.18.1.2".parse().unwrap()]);
         assert!(super::answers(r#"{"Status":3}"#).is_err());
     }
 
     #[test]
     fn a_pin_applies_to_its_host_on_its_thread_only_and_is_restored() {
-        let address: std::net::Ipv4Addr = "104.18.1.1".parse().unwrap();
+        let address: Ipv4Addr = "104.18.1.1".parse().unwrap();
         assert!(super::pin_for("api.windscribe.com").is_none());
         super::pinned("api.windscribe.com", &[address], || {
             assert_eq!(super::pin_for("api.windscribe.com"), Some(vec![address]));

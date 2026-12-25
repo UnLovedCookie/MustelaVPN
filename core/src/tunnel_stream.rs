@@ -27,6 +27,11 @@ struct Request {
 /// connections have closed.
 pub(crate) struct Dialer(mpsc::Sender<Request>);
 
+/// The same tunnel, not just the same settings.
+impl PartialEq for Dialer {
+    fn eq(&self, other: &Self) -> bool { std::ptr::eq(self, other) }
+}
+
 impl Dialer {
     /// Starts the stack for a tunnel whose own address is `local`.
     pub(crate) fn spawn(link: Link, local: Ipv4Addr) -> Result<Self, String> { Ok(Self::borrow(link, local)?.0) }

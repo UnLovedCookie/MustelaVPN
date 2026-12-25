@@ -23,7 +23,7 @@
 //! (github.com/Windscribe/Desktop-App, github.com/Windscribe/wsnet): the same
 //! endpoints, form fields, `platform` / `app_version` parameters and captcha
 //! signature, and the same WireGuard address derivation.
-use crate::{json::{self, Json}, object, quote};
+use crate::{control_http::both, json::{self, Json}, object, quote};
 use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use sha2::{Digest, Sha256};
@@ -172,8 +172,9 @@ fn unreachable(error: &str) -> bool { error.starts_with(UNREACHABLE) }
 /// servers (see `setup_route`). The API refuses Tor exits, so this stands in
 /// for Tor; it never sends the calls straight from the user's address. An
 /// account is made or signed in only through here.
-pub(crate) fn routed<T>(exchange: impl FnMut() -> Result<T, String>) -> Result<T, String> {
-    crate::setup_route::run(&mut crate::setup_route::Service::new(), &crate::setup_route::PLAN, HOST, unreachable, exchange)
+pub(crate) fn routed<T>(mut exchange: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    crate::setup_route::run(&mut crate::setup_route::Service::new(), &crate::setup_route::PLAN, HOST, unreachable,
+        || crate::control_http::session(&mut exchange))
 }
 
 fn number(json: &Json, key: &str) -> Option<f64> {
@@ -308,7 +309,7 @@ fn shown(result: Result<String, String>) -> Result<String, String> {
     result
 }
 
-fn sign_up() -> Result<String, String> {
+pub(crate) fn sign_up() -> Result<String, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
     match load_account() {
         None => new_account(false),
@@ -370,6 +371,8 @@ fn waiting() -> Option<Result<String, String>> {
 /// with a waiting captcha, or signs in to the account of a sign-up whose reply was lost.
 fn new_account(rejected: bool) -> Result<String, String> {
     if let Some(reply) = waiting() { return reply; }
+    // The old account's calls must not share a connection with the new one's.
+    crate::control_http::new_connection();
     match unconfirmed() {
         Some(hash) => recover_login(&hash, begin(false, &hash, rejected)),
         None => begin(true, &new_hash()?, rejected),
@@ -427,7 +430,7 @@ fn prepare_later() -> bool {
     std::thread::spawn(|| {
         let start = Instant::now();
         let mut answered = false;
-        let result = crate::setup_tunnel::alone(HOST, || {
+        let result = crate::setup_tunnel::alone(HOST, || crate::control_http::session(|| {
             let result = sign_up();
             answered = !result.as_ref().is_err_and(|error| unreachable(error));
             result?;
@@ -436,7 +439,7 @@ fn prepare_later() -> bool {
                 if let Err(error) = regions() { crate::diagnostic("WARN", &format!("Windscribe server list: {error}")); }
             }
             Ok(())
-        });
+        }));
         match result {
             Ok(()) => crate::timing("Windscribe account setup for Automatic", start),
             Err(error) => {
@@ -715,9 +718,11 @@ fn server_list(account: &Account, fresh: bool) -> Result<Vec<Server>, String> {
     }
     let start = Instant::now();
     let session = account.session.as_str();
-    let locations = call(http::Method::GET, "Inventory/locations", session, &[], LIST_LIMIT)?;
-    let servers = call(http::Method::GET, "Inventory/servers", session, &[], LIST_LIMIT)?;
-    let portmap = call(http::Method::GET, "PortMap", session, &[("version", "6")], crate::control_http::LIMIT)?;
+    let get = |endpoint, fields: &[(&str, &str)], limit| call(http::Method::GET, endpoint, session, fields, limit);
+    let ((locations, servers), portmap) = both(
+        || both(|| get("Inventory/locations", &[], LIST_LIMIT), || get("Inventory/servers", &[], LIST_LIMIT)),
+        || get("PortMap", &[("version", "6")], crate::control_http::LIMIT));
+    let (locations, servers, portmap) = (locations?, servers?, portmap?);
     crate::timing("Windscribe server list", start);
     let list = servers_from(&locations, &servers, &portmap);
     if list.is_empty() { return Err("Windscribe listed no servers this account can use.".into()); }
@@ -839,7 +844,7 @@ fn warm(account: &Account) -> bool {
     std::thread::spawn(move || {
         if let Ok(_lock) = AUTH.lock() {
             if load_account().as_ref() == Some(&account) {
-                if let Err(error) = status(&account, false).and_then(|_| server_list(&account, false)) {
+                if let Err(error) = crate::control_http::session(|| status(&account, false).and_then(|_| server_list(&account, false))) {
                     eprintln!("Mustela VPN Windscribe: background refresh failed: {error}");
                     if let Ok(mut time) = NOT_BEFORE.lock() { *time = Some(Instant::now() + LIST_WAIT); }
                 }

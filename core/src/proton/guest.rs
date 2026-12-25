@@ -146,7 +146,7 @@ fn cached_guest_now() -> Result<Guest, String> {
     let Some(mut guest) = current().filter(|g| reusable(g.at, SystemTime::now())) else {
         return sign_up();
     };
-    match update(&mut guest) {
+    match crate::control_http::session(|| update(&mut guest)) {
         Ok(()) if reusable(guest.at, SystemTime::now()) => Ok(guest),
         Ok(()) => sign_up(),
         Err(error) if unauthorized(&error) => {
@@ -186,19 +186,16 @@ fn sign_up() -> Result<Guest, String> {
     let device = Device::random();
     let (secret, public_pem, seed) = key_pair()?;
     let start = Instant::now();
-    let (uid, access, refresh) = guest_session(&device)?;
-    crate::timing("Proton guest session", start);
-    // The certificate and the server list need only the session, so fetch
-    // them together: over Tor each round trip takes 2 to 3 s.
-    let step = Instant::now();
-    let source = crate::attempt::source();
-    let (signed, logicals) = std::thread::scope(|scope| {
-        let list = scope.spawn(|| crate::attempt::scoped(source, || free_logicals(&device, &uid, &access)));
-        let signed = register_key(&device, &uid, &access, &public_pem);
-        (signed, list.join().unwrap_or_else(|_| Err(ERR.to_owned())))
-    });
-    let (signed, logicals) = (signed?, logicals?);
-    crate::timing("Proton certificate and server list", step);
+    let (signed, logicals, uid, access, refresh) = crate::control_http::session(|| {
+        let (uid, access, refresh) = guest_session(&device)?;
+        crate::timing("Proton guest session", start);
+        // The certificate and the server list need only the session, so fetch them together.
+        let step = Instant::now();
+        let (signed, logicals) = crate::control_http::both(
+            || register_key(&device, &uid, &access, &public_pem), || free_logicals(&device, &uid, &access));
+        crate::timing("Proton certificate and server list", step);
+        Ok::<_, String>((signed?, logicals?, uid, access, refresh))
+    })?;
     let now = SystemTime::now();
     let guest = Guest {
         device, renew: signed.renew,
