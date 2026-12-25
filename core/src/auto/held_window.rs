@@ -43,8 +43,6 @@ impl Hold {
         tcp.fill_checksum(&from, &to);
     }
 
-    /// Ends the hold: the packet that opens the window of the connection from `port`.
-    pub(super) fn release(self, port: u16) -> Option<Vec<u8>> {
-        self.streams.into_iter().find(|stream| stream.port == port).map(|stream| stream.last)
-    }
+    /// Ends the hold: the packets that open each connection's window.
+    pub(super) fn release(self) -> impl Iterator<Item = Vec<u8>> { self.streams.into_iter().map(|stream| stream.last) }
 }
