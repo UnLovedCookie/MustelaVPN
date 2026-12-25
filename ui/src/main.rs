@@ -83,6 +83,8 @@ fn main() -> std::process::ExitCode {
 
     let logo = theme::decode(theme::LOGO);
     let tray = start_tray(&logo, in_tray);
+    #[cfg(not(windows))]
+    if args.iter().any(|a| a == RESTARTED) { tray::Placeholder::release(); }
     let visible = !(in_tray && tray.is_some());
     let icon = std::sync::Arc::new(egui::IconData { width: logo.width(), height: logo.height(), rgba: logo.into_raw() });
     // The app outlives its window: on Wayland, where a window cannot be hidden, going to the tray closes the
@@ -129,9 +131,12 @@ fn restart_in_tray() {
     {
         use std::os::unix::process::CommandExt;
         diagnostics::info("Restarting in the tray to unload the graphics driver");
+        let placeholder = tray::Placeholder::new()
+            .inspect_err(|error| diagnostics::warn(&format!("The tray icon will flicker during the restart: {error}")));
+        let stdin = placeholder.as_ref().ok().and_then(|p| p.stdin().ok()).unwrap_or_else(std::process::Stdio::null);
         // Files open with close-on-exec, so the new copy can take the instance lock.
         let error = match std::env::current_exe() {
-            Ok(exe) => std::process::Command::new(exe).args(["--tray", RESTARTED]).exec(),
+            Ok(exe) => std::process::Command::new(exe).args(["--tray", RESTARTED]).stdin(stdin).exec(),
             Err(error) => error,
         };
         diagnostics::warn(&format!("Could not restart in the tray: {error}"));

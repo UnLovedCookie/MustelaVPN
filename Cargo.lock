@@ -3762,9 +3762,12 @@ dependencies = [
  "mustela-core",
  "open",
  "rfd",
+ "rustix 1.1.6",
  "serde_json",
+ "tokio",
  "tray-icon",
  "windows-sys 0.101.0",
+ "zbus",
 ]
 
 [[package]]
