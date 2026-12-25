@@ -11,8 +11,9 @@
 //! the user's address (`routed`, `setup_route`). The account hash and session
 //! live in the service's root-only state directory.
 //!
-//! Creating the account needs one captcha, which the user solves in the
-//! desktop: Mustela asks for Windscribe's text (ASCII art) captcha. A free
+//! Automatic makes the account by itself, in the background (`prepare_later`).
+//! Windscribe sometimes asks for a captcha, as text (ASCII art), which only the
+//! user solves. Automatic connects elsewhere while it waits. A free
 //! account's allowance and status come from Windscribe. Managed accounts
 //! can be replaced once during connection setup. Never replace a disabled
 //! account, or interpret a network error as a credential rejection.
@@ -25,7 +26,7 @@ use crate::{json::{self, Json}, object, quote};
 use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD}, Engine as _};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use sha2::{Digest, Sha256};
-use std::{fs, net::{Ipv4Addr, Ipv6Addr, SocketAddr}, path::PathBuf, sync::Mutex, time::{Duration, Instant}};
+use std::{fs, net::{Ipv4Addr, Ipv6Addr, SocketAddr}, path::PathBuf, sync::{atomic::{AtomicBool, Ordering}, Mutex}, time::{Duration, Instant}};
 
 pub(crate) const HOST: &str = "api.windscribe.com";
 /// The platform Windscribe's desktop app reports for this system.
@@ -48,6 +49,12 @@ const LIST_LIMIT: usize = 4 << 20;
 const LIST_FOR: Duration = Duration::from_secs(15 * 60);
 /// How long an account's data use is reused before asking again.
 const STATUS_FOR: Duration = Duration::from_secs(60);
+/// How long Windscribe takes an answer to a captcha (it refused one after about 75 s).
+const ANSWER_FOR: Duration = Duration::from_secs(60);
+/// How long the background sign-in waits after Windscribe refused it (a limit,
+/// a disabled account), and after it could not be reached.
+const REFUSED_FOR: Duration = Duration::from_secs(3600);
+const UNREACHED_FOR: Duration = Duration::from_secs(300);
 /// How long a server that failed is skipped.
 const FAILED_FOR: Duration = Duration::from_secs(15 * 60);
 const ERR: &str = "Windscribe returned an invalid reply.";
@@ -66,7 +73,10 @@ pub(crate) const REGIONS: &str = "windscribe-regions";
 pub(crate) const FASTEST: &str = "windscribe-fastest ";
 const HASH_REJECTED: &str = "Windscribe did not accept this account hash.";
 const CAPTCHA_EXPIRED: &str = "The captcha expired. Try again.";
+const CAPTCHA_NEEDED: &str = "Windscribe asks for a captcha first.";
 const SIGNED_OUT: &str = "Windscribe signed this account out.";
+/// Whether a captcha waits for the user (see `captcha_waiting`), asked without contacting Windscribe.
+pub(crate) const WAITING: &str = "windscribe-waiting";
 pub(crate) const SIGNUP: &str = "windscribe-signup";
 pub(crate) const CAPTCHA: &str = "windscribe-captcha ";
 
@@ -249,19 +259,26 @@ fn forget_session(bearer: &str) {
 }
 
 /// A sign-in or sign-up waiting for the user to solve its captcha.
-struct Pending { rejected: bool, previous: Option<Account>, signup: bool, hash: String, token: String }
+struct Pending { rejected: bool, previous: Option<Account>, signup: bool, hash: String, token: String, art: String, at: Instant }
+impl Pending {
+    fn reply(&self) -> String { object(&[("captcha", quote(&self.art)), ("signup", self.signup.to_string())]) }
+}
 static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 
 /// `windscribe-signup`: makes a new hashed account. Replies with the captcha
 /// to solve, or, when Windscribe asks for none, with the finished account.
 /// The app may ask again before it has heard that the account exists (Connect
-/// pressed right after the sign-up): that carries on with the saved account.
+/// pressed right after the sign-up): that carries on with the saved account,
+/// unless it is due for replacement.
 pub(crate) fn signup() -> Result<String, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
     match load_account() {
-        None => begin(true, &new_hash()?, false),
+        None => new_account(false),
         Some(account) if account.session.is_empty() => authenticate(&account.hash),
-        Some(_) => Ok(done(false)),
+        Some(account) => {
+            let time = now()?;
+            if status(&account, false).is_ok_and(|status| due(&account, &status, time)) { new_account(false) } else { Ok(done(false)) }
+        }
     }
 }
 
@@ -269,14 +286,14 @@ pub(crate) fn signup() -> Result<String, String> {
 fn done(rotated: bool) -> String { object(&[("done", "true".into()), ("rotated", rotated.to_string())]) }
 
 fn authenticate(hash: &str) -> Result<String, String> {
-    let result = begin(false, hash, false);
+    let result = waiting().unwrap_or_else(|| begin(false, hash, false));
     recover_login(hash, result)
 }
 
 fn recover_login(hash: &str, result: Result<String, String>) -> Result<String, String> {
     match result {
         Err(error) if load_account().is_some_and(|a| a.hash == hash && rejected_hash(&a, &error)) =>
-            begin(true, &new_hash()?, true),
+            new_account(true),
         other => other,
     }
 }
@@ -293,10 +310,70 @@ fn begin(signup: bool, hash: &str, rejected: bool) -> Result<String, String> {
     if art.is_empty() {
         return Err("Windscribe asked for a picture captcha, which Mustela VPN cannot show. Try again in a few minutes.".into());
     }
-    if let Ok(mut pending) = PENDING.lock() {
-        *pending = Some(Pending { rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned() });
+    crate::diagnostic("INFO", &format!("Windscribe asks for a captcha to {}.", if signup { "make an account" } else { "sign in" }));
+    let pending = Pending { rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned(), art, at: Instant::now() };
+    let reply = pending.reply();
+    if let Ok(mut slot) = PENDING.lock() { *slot = Some(pending); }
+    Ok(reply)
+}
+
+/// The captcha already waiting for this account, so that asking again does not start another sign-up.
+/// One that Windscribe no longer takes an answer to is swapped for a new one.
+fn waiting() -> Option<Result<String, String>> {
+    let pending = PENDING.lock().ok()?.take_if(|pending| pending.previous != load_account() || pending.at.elapsed() >= ANSWER_FOR);
+    match pending {
+        Some(old) if old.previous == load_account() => Some(begin(old.signup, &old.hash, old.rejected)),
+        _ => PENDING.lock().ok()?.as_ref().map(|pending| Ok(pending.reply())),
     }
-    Ok(object(&[("captcha", quote(&art)), ("signup", signup.to_string())]))
+}
+
+/// Replaces the saved account with a new one.
+fn new_account(rejected: bool) -> Result<String, String> { waiting().unwrap_or_else(|| begin(true, &new_hash()?, rejected)) }
+
+/// Whether a captcha waits for the user to solve it.
+pub(crate) fn captcha_waiting() -> bool { PENDING.lock().is_ok_and(|pending| pending.is_some()) }
+
+/// Whether the sign-in a connect needed made a new account, or why the connect cannot go on
+/// without the user: Windscribe asked for a captcha.
+#[allow(dead_code)] // The desktop reads the reply in its own process.
+pub(crate) fn signed_in_again(reply: &str) -> Result<bool, String> {
+    let reply = json::parse(reply)?;
+    if reply.get("captcha").is_some() { return Err(CAPTCHA_NEEDED.into()); }
+    Ok(matches!(reply.get("rotated"), Some(Json::Bool(true))))
+}
+
+/// Makes the account Automatic lacks, replaces one that is due, or signs in to the saved one again,
+/// in the background, so the next comparison counts Windscribe. As with Proton's guest, no connect
+/// waits for it: it goes through a WARP tunnel of its own (`setup_tunnel::alone`). When Windscribe
+/// wants a captcha, it waits (`captcha_waiting`) until the app shows it, and nothing more is asked meanwhile.
+fn prepare_later() {
+    static PREPARING: AtomicBool = AtomicBool::new(false);
+    static NOT_BEFORE: Mutex<Option<Instant>> = Mutex::new(None);
+    if captcha_waiting() || (crate::kill_switch::armed() && !crate::kill_switch::offline_armed()) { return; }
+    if NOT_BEFORE.lock().is_ok_and(|at| at.is_some_and(|at| Instant::now() < at)) || PREPARING.swap(true, Ordering::SeqCst) { return; }
+    std::thread::spawn(|| {
+        let start = Instant::now();
+        let mut answered = false;
+        let result = crate::setup_tunnel::alone(HOST, unreachable, || {
+            let result = signup();
+            answered = !result.as_ref().is_err_and(|error| unreachable(error));
+            result?;
+            // The account is ready even if the list has to wait for the next comparison.
+            if !captcha_waiting() {
+                if let Err(error) = regions() { crate::diagnostic("WARN", &format!("Windscribe server list: {error}")); }
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => crate::timing("Windscribe account setup for Automatic", start),
+            Err(error) => {
+                let pause = if answered { REFUSED_FOR } else { UNREACHED_FOR };
+                if let Ok(mut at) = NOT_BEFORE.lock() { *at = Some(Instant::now() + pause); }
+                crate::diagnostic("WARN", &format!("Windscribe stays out of Automatic, next try in {} min or later: {error}", pause.as_secs() / 60));
+            }
+        }
+        PREPARING.store(false, Ordering::SeqCst);
+    });
 }
 
 /// The captcha's lines of text. Windscribe sends them in base64; text that is
@@ -338,7 +415,12 @@ fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<Strin
     ];
     // Windscribe treats a signup without `installer` as from an old app.
     if signup { fields.push(("installer", "none")); }
-    let data = call(http::Method::POST, if signup { "Users" } else { "Session" }, "", &fields, crate::control_http::LIMIT)?;
+    // A sign-up whose reply was lost may have made the account, so it is not sent again through the next hop.
+    let data = call(http::Method::POST, if signup { "Users" } else { "Session" }, "", &fields, crate::control_http::LIMIT)
+        .map_err(|error| match error.strip_prefix(UNREACHABLE) {
+            Some(why) if signup => format!("Windscribe did not confirm the new account: {why}"),
+            _ => error,
+        })?;
     let session = text(&data, "session_auth_hash");
     if session.is_empty() || session.len() > 512 || !session.bytes().all(|b| b.is_ascii_graphic()) { return Err(ERR.into()); }
     let previous = load_account();
@@ -587,10 +669,16 @@ fn timing(servers: &[Server]) -> Vec<crate::auto::fastest::Candidate> {
     }).collect()
 }
 
-/// `windscribe-regions`: the countries the account's servers are in.
+/// `windscribe-regions`: the countries the account's servers are in, or none without an
+/// account (one is then made in the background). Only Windscribe's page with an account, and
+/// Automatic, ask for them. Also keeps the data use at hand for the first comparison.
 pub(crate) fn regions() -> Result<String, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
-    let Ok(account) = signed_in() else { return Ok(object(&[("ok", "true".into()), ("regions", "[]".into())])) };
+    let Ok(account) = signed_in() else {
+        prepare_later();
+        return Ok(object(&[("ok", "true".into()), ("regions", "[]".into())]));
+    };
+    status(&account, false)?;
     let list = server_list(&account, false)?;
     let mut countries: Vec<String> = list.iter().map(|server| server.country.clone()).collect();
     countries.sort_unstable();
@@ -603,17 +691,20 @@ pub(crate) fn regions() -> Result<String, String> {
 
 /// `windscribe-fastest <region> <probe 0|1>`: Automatic's Windscribe offer, or
 /// `{"none":true}` when there is no signed-in account with data left, or the
-/// server list is not in memory yet (it is then fetched in the background).
+/// server list is not in memory yet. What is missing is then made or fetched
+/// in the background.
 pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     let (region, probe) = request.split_once(' ').ok_or("Invalid Windscribe comparison request.")?;
     if !crate::auto::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Windscribe comparison request.".into()) };
     let none = || Ok(object(&[("none", "true".into())]));
-    let Ok(account) = signed_in() else { return none() };
+    let Ok(account) = signed_in() else { prepare_later(); return none() };
     // Data use and the list come from the last connect or page visit; without
     // them, fetch both in the background for the next comparison.
     let (Some(status), Some(list)) = (cached_status(), cached_list()) else { warm(account); return none() };
-    if let (Some(reason), false) = (blocked(&status), due(&account, &status, now()?)) {
+    // Replaced ahead of the connect, and at once when its data is used up, as it would then never win.
+    if due(&account, &status, now()?) { prepare_later(); }
+    if let Some(reason) = blocked(&status) {
         eprintln!("Mustela VPN Windscribe: left out of Automatic: {reason}");
         return none();
     }
@@ -638,8 +729,8 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
 
 /// Fetches data use and the server list in the background, once at a time.
 fn warm(account: Account) {
-    static WARMING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if crate::kill_switch::armed() || WARMING.swap(true, std::sync::atomic::Ordering::SeqCst) { return; }
+    static WARMING: AtomicBool = AtomicBool::new(false);
+    if (crate::kill_switch::armed() && !crate::kill_switch::offline_armed()) || WARMING.swap(true, Ordering::SeqCst) { return; }
     std::thread::spawn(move || {
         if let Ok(_lock) = AUTH.lock() {
             if load_account().as_ref() == Some(&account) {
@@ -648,7 +739,7 @@ fn warm(account: Account) {
                 }
             }
         }
-        WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
+        WARMING.store(false, Ordering::SeqCst);
     });
 }
 
@@ -805,14 +896,17 @@ pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, r
     let start = Instant::now();
     let status = match status(&account, true) {
         Err(error) if !resume && rejected_hash(&account, &error) =>
-            return begin(true, &new_hash()?, true).map(Enrollment::Rotation),
+            return new_account(true).map(Enrollment::Rotation),
+        // A managed account whose fresh sign-in is refused at once no longer works.
+        Err(error) if reauthenticated && account.daily_since.is_some() && error == SIGNED_OUT =>
+            return new_account(true).map(Enrollment::Rotation),
         Err(error) if !resume && !reauthenticated && error == SIGNED_OUT =>
             return authenticate(&account.hash).map(Enrollment::Rotation),
         result => result?,
     };
     if !resume && due(&account, &status, now()?) {
         crate::attempt::check()?;
-        return begin(true, &new_hash()?, false).map(Enrollment::Rotation);
+        return new_account(false).map(Enrollment::Rotation);
     }
     if let Some(reason) = blocked(&status) { return Err(reason); }
     let list = server_list(&account, false)?;
@@ -892,6 +986,24 @@ mod tests {
         for error in [SIGNED_OUT, "timeout", "disabled", "rate limited", KEY_REJECTED] {
             assert!(!rejected_hash(&account, error));
         }
+    }
+
+    #[test]
+    fn a_captcha_stops_a_connect_that_cannot_ask_for_it() {
+        assert_eq!(signed_in_again(&done(true)), Ok(true));
+        assert_eq!(signed_in_again(&done(false)), Ok(false));
+        assert_eq!(signed_in_again(&object(&[("captcha", quote("+-+")), ("signup", "true".into())])), Err(CAPTCHA_NEEDED.into()));
+    }
+
+    #[test]
+    fn a_waiting_captcha_is_shown_again_rather_than_signing_up_again() {
+        *PENDING.lock().unwrap() = Some(Pending { rejected: false, previous: load_account(), signup: true, hash: new_hash().unwrap(),
+            token: "token".into(), art: "+-+".into(), at: Instant::now() });
+        let shown = object(&[("captcha", quote("+-+")), ("signup", "true".into())]);
+        assert!(captcha_waiting());
+        // A repeat would need the network, which this reply does not.
+        assert_eq!((new_account(false), new_account(true)), (Ok(shown.clone()), Ok(shown)));
+        *PENDING.lock().unwrap() = None;
     }
 
     #[test]

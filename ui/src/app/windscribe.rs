@@ -5,6 +5,8 @@ use super::*;
 
 /// How often the account's data use is checked while it is shown or connected.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
+/// How often Automatic looks for a waiting captcha while its window is open.
+const CAPTCHA_EVERY: Duration = Duration::from_secs(10);
 
 impl App {
     /// Whether a hashed account is saved and signed in.
@@ -44,6 +46,20 @@ impl App {
                 app.windscribe_offered = true;
                 app.create_windscribe_account(false);
             }
+        });
+    }
+
+    /// Under Automatic, shows the captcha of an account made in the background once no connect is
+    /// under way. One the user closes is not shown again until the app restarts.
+    pub(super) fn windscribe_captcha_check(&mut self) {
+        let idle = |app: &Self| app.auto() && app.window_visible && !app.windscribe_busy && !app.operation_busy
+            && app.intent == Intent::None && !app.auto_connect_pending;
+        if !idle(self) || self.windscribe_captcha_shown || self.windscribe_asked.is_some_and(|at| at.elapsed() < CAPTCHA_EVERY) { return; }
+        self.windscribe_asked = Some(Instant::now());
+        self.background(|| invoke("windscribe_waiting", "", ""), move |app, reply| {
+            if !flag(&reply, "captcha") || !idle(app) { return; }
+            app.windscribe_captcha_shown = true;
+            app.create_windscribe_account(false);
         });
     }
 
@@ -109,6 +125,9 @@ impl App {
         let connect = std::mem::take(&mut self.windscribe_connect_after);
         self.windscribe_checked = None;
         self.menus_mut("windscribe").expire();
+        self.windscribe_captcha_shown = false;
+        // Automatic's region menu gains the account's countries, which also readies the next comparison.
+        if self.auto() { self.menus_mut(AUTO).expire(); self.refresh_regions(); }
         self.refresh_windscribe(true);
         if connect && self.provider() == "windscribe" {
             self.enrolling_warp = true;
@@ -120,14 +139,16 @@ impl App {
     /// Connects to Windscribe: first the account when there is none (with the
     /// captcha), then a fresh WireGuard profile for the chosen region.
     pub(crate) fn start_windscribe(&mut self, another: bool) {
+        // Automatic only picks Windscribe with an account the service has signed in to.
+        let known = self.auto();
         // Not known yet whether an account exists: ask, then come back here.
-        if self.windscribe.is_empty() {
+        if !known && self.windscribe.is_empty() {
             if self.smoke { return; }
             self.windscribe_connect_after = true;
             self.refresh_windscribe(true);
             return;
         }
-        if !flag(&self.windscribe, "account") {
+        if !known && !flag(&self.windscribe, "account") {
             self.create_windscribe_account(true);
             return;
         }

@@ -12,6 +12,7 @@ impl App {
         if (self.window_visible && self.tab == 1 && self.selected_provider == "windscribe") || self.active_provider == "windscribe" {
             self.refresh_windscribe(false);
         }
+        self.windscribe_captcha_check();
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));
@@ -143,6 +144,14 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
+            // Automatic never holds a connect for a captcha: the next fastest provider takes over,
+            // and `windscribe_captcha_check` shows it afterwards.
+            if self.auto() && reply.contains_key("captcha") {
+                info("Windscribe asks for a captcha; Automatic goes on without it");
+                self.intent = Intent::None;
+                if !self.auto_retry(action, a) { self.error("Windscribe asks for a captcha first."); }
+                return;
+            }
             if action == "windscribe_enroll" && (reply.contains_key("captcha") || flag(&reply, "done")) {
                 self.intent = Intent::None;
                 self.windscribe_busy = true;

@@ -158,9 +158,17 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
 
 /// A new Windscribe profile for `region`, on another server when `another`.
 fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
-    match crate::windscribe::enroll(if region.is_empty() { "auto" } else { region }, another, false, false, false)? {
-        crate::windscribe::Enrollment::Profile(config, _) => save_profile("windscribe", &config),
-        crate::windscribe::Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
+    use crate::windscribe::{enroll, routed, signed_in_again, Enrollment};
+    let region = if region.is_empty() { "auto" } else { region };
+    let mut enrollment = routed(|| enroll(region, another, false, false, false))?;
+    if let Enrollment::Rotation(reply) = &enrollment {
+        // A new account resumes, an old one re-authenticated. A captcha needs the Windscribe page.
+        let rotated = signed_in_again(reply)?;
+        enrollment = routed(|| enroll(region, false, false, rotated, !rotated))?;
+    }
+    match enrollment {
+        Enrollment::Profile(config, _) => save_profile("windscribe", &config),
+        Enrollment::Rotation(_) => Err("Windscribe needs you to sign in again.".into()),
     }
 }
 /// Registers a free WARP device when none is saved or its key is over a day old, as the
@@ -561,6 +569,7 @@ pub(crate) fn status() -> String {
     }
     drop(active);
     fields.push(("kill_switch", crate::kill_switch::armed().to_string()));
+    fields.push(("windscribe_captcha", crate::windscribe::captcha_waiting().to_string()));
     fields.push(("tor_setup", crate::kill_switch::tor_setup_enabled().to_string()));
     object(&fields)
 }
@@ -629,7 +638,7 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
                 "replace-oldest" => (false, true, true, false),
                 _ => return Err("Invalid Windscribe request.".to_owned()),
             };
-            match crate::windscribe::enroll(region, another, replace, resume, reauth)? {
+            match crate::windscribe::routed(|| crate::windscribe::enroll(region, another, replace, resume, reauth))? {
                 crate::windscribe::Enrollment::Profile(config, _) => {
                     save_profile("windscribe", &config)?;
                     Ok(crate::object(&[("ok", "true".into()), ("message", quote("Windscribe profile ready."))]))

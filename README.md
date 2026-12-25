@@ -30,14 +30,14 @@ Five providers, no account needed, encrypted DNS and a system-wide kill switch.<
 | **Riseup VPN** | OpenVPN UDP or TCP | Certificates are renewed automatically. |
 | **Cloudflare WARP** | WireGuard or MASQUE | Each transport has its own registration. Mustela rotates them after 24 hours, or sooner if rejected. |
 | **Proton VPN** | WireGuard or Stealth | Free guest servers, no account. Connections share one guest identity for up to 24 hours, so Proton can link them. You can also import a WireGuard profile from your own account. |
-| **Windscribe** | WireGuard | Mustela manages a free hashed account and rotates it after 24 hours or when the allowance runs out. Windscribe may ask for a CAPTCHA. Paid or imported accounts are left alone. |
+| **Windscribe** | WireGuard | Mustela manages a free hashed account and replaces it after 24 hours, when the allowance runs out or when Windscribe no longer accepts it. Automatic makes it in the background. Windscribe may ask for a CAPTCHA; Automatic connects through another provider meanwhile. Paid or imported accounts are left alone. |
 | **VPN Gate** | OpenVPN UDP or TCP | Run by volunteers, so **not private**: operators can see unencrypted traffic and the project keeps logs for 3 months. Mustela routes it through Warp MASQUE by default. |
 
 Each provider has three settings, all **Automatic** by default: **VPN region**, **VPN protocol** and **Route through**.
 
 - **Automatic region** times a handshake to servers in several countries, weighs it by load or speed, and picks the best. If it can't measure, it falls back to distance from your time zone.
 - **Automatic protocol** starts with the fastest transport and falls back when a network blocks it (Riseup UDP → TCP, WARP WireGuard → MASQUE, Proton WireGuard → Stealth).
-- **Automatic provider** tests every provider afresh on every connect and keeps no history. On Linux and Windows, Proton, WARP and Windscribe each run a real tunnel inside the app and time a short download (about 0.4 s), all set up in parallel. Riseup is tested through a system tunnel. The fastest wins, a failed one is skipped, and the whole comparison takes about 4–5 s. On Android the same tests run inside the app, except Riseup, which is compared by round-trip time. VPN Gate is not tested. Its countries are in the region list, and one that only VPN Gate serves connects through Warp MASQUE.
+- **Automatic provider** tests every provider afresh on every connect and keeps no history. On Linux and Windows, Proton, WARP and Windscribe each run a real tunnel inside the app and time a short download (about 0.4 s), all set up in parallel. Riseup is tested through a system tunnel. Only measured round trip and speed count, and no provider or protocol is favored. The fastest wins, a failed one is skipped, and the whole comparison takes about 4–5 s. On Android the same tests run inside the app, except Riseup, which is compared by round-trip time. VPN Gate is not tested. Its countries are in the region list, and one that only VPN Gate serves connects through Warp MASQUE.
 
 ### Layered VPN
 

@@ -22,6 +22,7 @@ pub(crate) fn set(guard: bool, tor: bool) {
 }
 /// Probe sockets are protected from the VPN, so the kill switch never stops them.
 pub(crate) fn probes_blocked() -> bool { false }
+pub(crate) fn with_probe_window<T>(work: impl FnOnce() -> T) -> Result<T, String> { Ok(work()) }
 pub(crate) fn armed() -> bool { GUARD.load(Ordering::Acquire) }
 /// The kill switch holds traffic and no tunnel is up.
 pub(crate) fn offline_armed() -> bool { armed() && !crate::controller::tunnel_up() }
