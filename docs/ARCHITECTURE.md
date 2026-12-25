@@ -114,7 +114,7 @@ Shared modules reach the system only through `crate::sys::...` and `crate::diagn
 
 - Put new logic in Rust in `core/`, not in `ui/`. The interface only shows state and calls actions.
 - Platform differences belong in `core/src/sys/`. Shared modules call `crate::sys::...` and stay free of `#[cfg]` where possible.
-- The service trusts nothing from the desktop: every request is parsed and validated in `control.rs`, `kill_switch.rs` or the module it is handed to.
+- The service trusts nothing from the desktop: every request is parsed and validated in `control.rs`, `kill_switch.rs` or the module it is handed to. No request carries a WireGuard profile: the service saves only those it registered itself.
 - CI builds Linux, Windows and Android. Pull requests limited to Markdown, `tests/` or the emulator test script skip the workflow. Run tests locally before merging.
 - After a CMake build, test Riseup's speed test against a real OpenVPN server on this computer (Linux, needs `openvpn`): build the core's tests with `MUSTELA_OPENVPN3_TEST_LINK=<build>/openvpn3-link-Release.txt cargo test --lib --no-run`, then run the printed program as root with `unshare --net sh -c 'ip link set lo up; <program> --ignored --nocapture without_an_adapter'`.
 - Releases come from `main`. CI publishes the AppImage, the service tarball, the Windows installer and the arm64 APK together.

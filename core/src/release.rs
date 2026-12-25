@@ -70,6 +70,16 @@ impl Drop for Partial {
     fn drop(&mut self) { let _ = fs::remove_file(&self.0); }
 }
 
+/// Removes every download that is not of the release `tag`. The cache is in memory (/run) and used to
+/// keep each version until a restart, so any app of the user could fill it.
+fn remove_others(cache: &std::path::Path, tag: &str) {
+    for old in fs::read_dir(cache).into_iter().flatten().flatten() {
+        if old.file_name().to_string_lossy().contains(&tag[1..]) { continue; }
+        let removed = fs::remove_file(old.path());
+        eprintln!("Mustela VPN: removing the old download {}: {removed:?}", old.path().display());
+    }
+}
+
 pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let _download = DOWNLOAD.try_lock().map_err(|_| "An update download is already running.")?;
     let (kind, tag) = request.split_once(' ').ok_or("Missing release package.")?;
@@ -85,6 +95,7 @@ pub(crate) fn stage(request: &str) -> Result<PathBuf, String> {
     let path = cache.join(&name);
     if path.is_file() && signed(&path).is_ok() { return Ok(path); }
 
+    remove_others(&cache, tag);
     let partial = Partial(cache.join(format!(".{}", sys::random_uuid()?)));
     let mut file = sys::create_private_file(&partial.0).map_err(|error| error.to_string())?;
     crate::control_http::download(&url(tag, &name), &mut file, 150_000_000)?;
@@ -126,6 +137,20 @@ mod tests {
         let input = vec![b'a'; 100_000];
         let digest = sha256(input.as_slice()).unwrap();
         assert_eq!(digest, "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee");
+    }
+
+    #[test]
+    fn keeps_only_the_downloads_of_one_release() {
+        let cache = std::env::temp_dir().join(format!("mustela-release-cache-{}", std::process::id()));
+        fs::create_dir_all(&cache).unwrap();
+        for name in ["MustelaVPN-v1.2.0-x86_64.AppImage", "MustelaService-v1.2.0-x86_64.tar.gz", "MustelaVPN-v1.1.0-x86_64.AppImage", ".partial"] {
+            fs::write(cache.join(name), "").unwrap();
+        }
+        remove_others(&cache, "v1.2.0");
+        let mut left: Vec<_> = fs::read_dir(&cache).unwrap().map(|file| file.unwrap().file_name()).collect();
+        left.sort();
+        fs::remove_dir_all(&cache).unwrap();
+        assert_eq!(left, ["MustelaService-v1.2.0-x86_64.tar.gz", "MustelaVPN-v1.2.0-x86_64.AppImage"]);
     }
 
     #[test]

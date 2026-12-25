@@ -207,8 +207,6 @@ impl App {
             dns_editable: editable,
             custom_dns: self.custom_dns(),
             protocol_enabled: open,
-            wireguard_setup_visible: self.selected_provider == "warp" && ready && !engaged,
-            wireguard_setup_enabled: !self.operation_busy && !self.choosing_profile,
             tray_action: if can_cancel { "Cancel connection" } else if engaged { "Disconnect" } else { "Connect" },
             interval: if self.intent != Intent::None || (online && self.dns_setup == DnsSetup::Pending) || self.active_transition() {
                 Duration::from_millis(250) } else if self.window_visible { Duration::from_secs(5) } else { Duration::from_secs(30) },
