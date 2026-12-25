@@ -1,10 +1,41 @@
 #!/bin/sh
+# Packages build/: the service tarball, then the AppImage that carries it.
+#   --service-only  stop after the service
+#   --package-only  skip the checks at the end
 set -eu
 cd -- "$(dirname -- "$0")/../.."
 version=$(sed -n 's/^project(MustelaVPN VERSION \([0-9][0-9.]*\) LANGUAGES CXX)$/\1/p' CMakeLists.txt)
 [ -n "$version" ] && [ "$(uname -m)" = x86_64 ]
 tools=$(mktemp -d)
 trap 'rm -rf -- "$tools"' EXIT
+
+copy_dependencies() {
+    libraries=$1 destination=$2
+    if grep '=> not found' "$libraries"; then
+        echo 'Error: unresolved Mustela dependency.' >&2
+        return 1
+    fi
+    awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' "$libraries" | sort -u > "$tools/dependencies"
+    while read -r name path; do
+        case $name in
+            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|ld-linux*) continue ;;
+        esac
+        install -m 0644 "$path" "$destination/$name"
+    done < "$tools/dependencies"
+}
+
+service_layout=$tools/service
+install -d "$service_layout/lib"
+install -m 0755 build/mustela-service "$service_layout/"
+# The service has this unit built in. The updaters of 1.18.1 and earlier read this copy.
+install -m 0644 packaging/mustela.service "$service_layout/"
+ldd "$service_layout/mustela-service" > "$tools/service-libraries"
+copy_dependencies "$tools/service-libraries" "$service_layout/lib"
+
+mkdir -p dist
+service=MustelaService-v$version-x86_64.tar.gz
+tar -C "$service_layout" -I "gzip -9" -cf "dist/$service" mustela-service mustela.service lib
+if [ "${1-}" = --service-only ]; then exit 0; fi
 
 # The upstream continuous tags can move. Pin both assets by ID and checksum.
 download_tool() {
@@ -20,8 +51,7 @@ download_tool AppImage/type2-runtime 657374641 runtime-x86_64 \
 appdir=$tools/AppDir
 share=$appdir/usr/share/mustela
 install -d "$share/packaging" "$appdir/usr/bin" "$appdir/usr/lib"
-install -m 0755 packaging/dns-routing-install.sh packaging/uninstall.sh "$share/packaging/"
-install -m 0644 packaging/mustela.service "$share/packaging/"
+install -m 0755 packaging/uninstall.sh "$share/packaging/"
 install -m 0644 packaging/mustela.desktop "$share/"
 cat /proc/sys/kernel/random/uuid > "$share/appimage-build-id"
 install -m 0644 ui/assets/mustela.png "$appdir/"
@@ -35,36 +65,11 @@ ln -s mustela.png "$appdir/.DirIcon"
 
 # The egui desktop loads the host's OpenGL, X11 and Wayland libraries at run time.
 ldd "$appdir/usr/bin/mustela" > "$tools/libraries"
-copy_dependencies() {
-    libraries=$1 destination=$2
-    if grep '=> not found' "$libraries"; then
-        echo 'Error: unresolved Mustela dependency.' >&2
-        return 1
-    fi
-    awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' "$libraries" | sort -u > "$tools/dependencies"
-    while read -r name path; do
-        case $name in
-            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|ld-linux*) continue ;;
-        esac
-        install -m 0644 "$path" "$destination/$name"
-    done < "$tools/dependencies"
-}
 copy_dependencies "$tools/libraries" "$appdir/usr/lib"
 
-service_layout=$tools/service
-install -d "$service_layout/lib"
-install -m 0755 build/mustela-service packaging/dns-routing-install.sh "$service_layout/"
-mv -- "$service_layout/dns-routing-install.sh" "$service_layout/install-service"
-install -m 0644 packaging/mustela.service "$service_layout/"
-ldd "$service_layout/mustela-service" > "$tools/service-libraries"
-copy_dependencies "$tools/service-libraries" "$service_layout/lib"
-
-mkdir -p dist
-image=MustelaVPN-v$version-x86_64.AppImage
-service=MustelaService-v$version-x86_64.tar.gz
-tar -C "$service_layout" -I "gzip -9" -cf "dist/$service" mustela-service install-service mustela.service lib
-# Stored unpacked here: the image compresses it better than gzip does. AppRun packs it for the installer.
+# Stored unpacked here: the image compresses it better than gzip does. AppRun and uninstall.sh unpack it.
 gzip -dc "dist/$service" > "$share/service.tar"
+image=MustelaVPN-v$version-x86_64.AppImage
 # Embed zsync update information so AppImageUpdate and similar tools can fetch only changed blocks
 # from the latest GitHub release. appimagetool writes the .zsync file when zsyncmake is available.
 repository=$(cat build/release-repository.txt)

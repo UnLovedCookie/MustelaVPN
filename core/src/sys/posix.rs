@@ -9,7 +9,7 @@ use std::path::Path;
 
 extern "C" { fn geteuid() -> u32; fn flock(fd: c_int, operation: c_int) -> c_int; }
 
-const O_NOFOLLOW: c_int = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0o100000 } else { 0o400000 };
+pub(crate) const O_NOFOLLOW: c_int = if cfg!(any(target_arch = "aarch64", target_arch = "arm")) { 0o100000 } else { 0o400000 };
 
 pub(crate) fn uid() -> u32 { unsafe { geteuid() } }
 
