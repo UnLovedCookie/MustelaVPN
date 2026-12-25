@@ -40,7 +40,7 @@ shot launched
 center() {
   local bounds attempt
   for attempt in 1 2 3; do
-    bounds=$(screen_text | grep -o "\(text\|content-desc\)=\"$1\"[^>]*bounds=\"\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]\"" \
+    bounds=$(screen_text | grep -o "\(text\|content-desc\)=\"\($1\)\"[^>]*bounds=\"\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]\"" \
     | grep -o '\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]' | sed -n '1p') || bounds=
     [ -z "$bounds" ] || break
     sleep 1
@@ -81,6 +81,8 @@ for _ in $(seq 1 60); do
   sleep 3
   [ -z "$(crashed)" ] || { crashed; fail "The app crashed while connecting."; }
   if screen_text > "$out/connected-ui.xml" && grep -q 'text="Connected"' "$out/connected-ui.xml"; then connected=1; break; fi
+  # Windscribe may ask for a captcha, over the connected screen.
+  if grep -q 'text="Windscribe captcha"' "$out/connected-ui.xml"; then adb shell input tap $(center "Cancel\|CANCEL") || true; fi
 done
 shot connect-result
 grep -o 'text="[^"]*"' "$out/connected-ui.xml" | grep -v 'text=""' || true
@@ -101,23 +103,36 @@ pages dark-connected
 adb shell cmd uimode night no
 sleep 3
 
-# The kill switch: turning it on reconnects behind the blocking interface,
-# where Android keeps the VPN network and swaps the interface behind it.
-activated() { grep -Fc "VPN connected with kill switch enabled." "$out/logcat.txt" || true; }
-before=$(activated)
+# The kill switch is Android's own: the row says that it is off and opens Android's VPN settings.
+# With it on there, the VPN stays up and the row says so.
+tap() {
+  local point
+  point=$(center "$1") || fail "No \"$1\" on screen."
+  adb shell input tap $point
+  sleep 2
+}
 tab 3
-point=$(center "Kill switch, off") || fail "No kill switch on the Settings page."
-adb shell input tap $point
-reconnected=
+center "Off" >/dev/null || fail "The kill switch row does not say that it is off."
+tap "Kill switch"; shot kill-switch-steps
+tap "Open"
+tap "Settings"
+tap "Always-on VPN"
+tap "Block connections without VPN"
+# Android asks before it blocks.
+if center "Turn on\|TURN ON" >/dev/null; then tap "Turn on\|TURN ON"; fi
+shot android-kill-switch
+# Android's settings opened inside the app's task: start that over.
+adb shell am start -W -f 0x10008000 -n "$package/.MainActivity"
+sleep 2; tab 3
+blocked=
 for _ in $(seq 1 60); do
   sleep 3
-  [ -z "$(crashed)" ] || { crashed; fail "The app crashed while reconnecting with the kill switch."; }
-  if [ "$(activated)" -gt "$before" ]; then reconnected=1; break; fi
+  [ -z "$(crashed)" ] || { crashed; fail "The app crashed after turning on Android's kill switch."; }
+  if center "On" >/dev/null; then blocked=1; break; fi
 done
-grep -E "MustelaVPN" "$out/logcat.txt" | tail -20 || true
 shot kill-switch-result
-[ -n "$reconnected" ] || fail "The app did not reconnect with the kill switch on within 3 minutes."
+[ -n "$blocked" ] || fail "The kill switch row did not say that Android's kill switch is on within 3 minutes."
 if grep -q "tunnel's network is not ready" "$out/logcat.txt"; then fail "Encrypted DNS could not use the tunnel."; fi
 adb shell dumpsys connectivity > "$out/reconnected-network.txt"
-grep -qE "ni\{VPN|Transports: VPN" "$out/reconnected-network.txt" || fail "Android lost the VPN network after reconnecting."
-echo "Reconnected with the kill switch on."
+grep -qE "ni\{VPN|Transports: VPN" "$out/reconnected-network.txt" || fail "Android lost the VPN network."
+echo "Connected with Android's kill switch on."

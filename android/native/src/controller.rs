@@ -1,10 +1,9 @@
 //! Connections: the Android form of the desktop's change(), status and
 //! request (core/src/desktop.rs), for one tunnel at a time.
 //!
-//! Options use the desktop's form, "region/transport/dns" with "/guard"
-//! when the kill switch is on: "auto/udp/default" for Riseup,
+//! Options use the desktop's form, "region/transport/dns": "auto/udp/default" for Riseup,
 //! "endpoint/wireguard/quad9-h3-fallback" for WARP or Proton over
-//! WireGuard, "endpoint/masque/default/guard" for WARP over MASQUE.
+//! WireGuard, "endpoint/masque/default" for WARP over MASQUE.
 use crate::tun::Interface;
 use crate::{failure, object, quote, success};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -149,8 +148,8 @@ static WINDSCRIBE_DAILY: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 fn daily_accounts() -> bool { WINDSCRIBE_DAILY.load(std::sync::atomic::Ordering::Acquire) }
 
 /// The connect options (connect_options.rs) for these choices.
-fn connect_value(region: &str, protocol: &str, mode: &str, guard: bool) -> String {
-    format!("{region}/{protocol}/{mode}{}", if guard { "/guard" } else { "" })
+fn connect_value(region: &str, protocol: &str, mode: &str) -> String {
+    format!("{region}/{protocol}/{mode}")
 }
 
 /// Proton guest profiles are short-lived, so each attempt enrolls a fresh
@@ -159,9 +158,8 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
     let parsed = options(value)?;
     if !matches!(parsed.protocol, "wireguard" | "stealth") { return Err("Choose a Proton protocol.".into()); }
     let region = if parsed.region == "endpoint" { "auto" } else { parsed.region };
-    let pinned_options = connect_value("endpoint", parsed.protocol, parsed.mode, parsed.guard);
+    let pinned_options = connect_value("endpoint", parsed.protocol, parsed.mode);
     crate::attempt::check()?;
-    crate::kill_switch::arm(parsed.guard);
     save_profile("proton", &crate::proton::enroll(region, parsed.protocol == "stealth", another)?.0)?;
     start_once("proton", &pinned_options).map(|mut active| { active.options = value.to_owned(); active })
 }
@@ -211,15 +209,15 @@ fn windscribe_another_server() -> Result<(), String> { windscribe_enroll(&lock(&
 
 /// Connects, and moves to what the shared fallback rules (core/src/fallback.rs)
 /// name when an attempt fails: another transport, or another server. `value` is
-/// the app's own choice, "region/protocol/dns[/guard]"; only an "auto" protocol
+/// the app's own choice, "region/protocol/dns"; only an "auto" protocol
 /// may move to another transport.
 fn start(provider: &str, value: &str) -> Result<Active, String> {
     use crate::fallback::{next, Failure, Next};
-    let Options { region, protocol, mode, guard } = options(value)?;
+    let Options { region, protocol, mode, .. } = options(value)?;
     let fallback_allowed = protocol == "auto";
     // WARP has no regions, and Windscribe's profile was made for its region.
     let region = if matches!(provider, "warp" | "windscribe") { "endpoint" } else { region };
-    let mut value = connect_value(region, crate::providers::first_transport(provider, protocol), mode, guard);
+    let mut value = connect_value(region, crate::providers::first_transport(provider, protocol), mode);
     let (mut proton_retries, mut proton_dns_retried, mut windscribe_retries) = (0, false, 0);
     let mut another = false;
     loop {
@@ -252,10 +250,10 @@ fn start(provider: &str, value: &str) -> Result<Active, String> {
 /// Automatic: asks the shared comparison (core/src/auto/) for a provider,
 /// region and protocol, and connects with it. A provider or protocol that
 /// fails is skipped and the comparison runs again, up to four times, as the
-/// desktop's Automatic does. The value is "region/protocol/dns[/guard]" with
+/// desktop's Automatic does. The value is "region/protocol/dns" with
 /// Automatic's region and protocol choices.
 fn start_auto(value: &str) -> Result<Active, String> {
-    let Options { region, protocol, mode, guard } = options(value)?;
+    let Options { region, protocol, mode, .. } = options(value)?;
     let mut skip: Vec<String> = Vec::new();
     let mut last = String::new();
     for _ in 0..4 {
@@ -269,7 +267,7 @@ fn start_auto(value: &str) -> Result<Active, String> {
         let (provider, chosen_region, chosen) = (text("provider"), text("region"), text("protocol"));
         // WARP and Windscribe use their saved profile; the others take the region in the options.
         let target = if matches!(provider.as_str(), "riseup" | "proton" | "vpngate") { chosen_region.as_str() } else { "endpoint" };
-        let value = connect_value(target, &chosen, mode, guard);
+        let value = connect_value(target, &chosen, mode);
         // Automatic keeps the user's address from VPN Gate's volunteers, as on the desktop.
         let value = if provider == "vpngate" { format!("{MASQUE_ENTRY}{value}") } else { value };
         crate::log::info(&format!("Automatic: connecting {provider} ({value})."));
@@ -352,8 +350,7 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
     let layered = value.strip_prefix(MASQUE_ENTRY);
     let parsed = options(layered.unwrap_or(value))?;
     let encrypted = parsed.custom_dns();
-    let Options { region, protocol, mode, guard } = parsed;
-    crate::kill_switch::arm(guard);
+    let Options { region, protocol, mode, .. } = parsed;
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let active = |engine, interface, exit: Option<(String, String)>, city, message: String| Active {
         id, provider: provider.to_owned(), options: value.to_owned(), protocol: protocol.to_owned(), engine, entry: None, interface,
@@ -365,7 +362,7 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
             struct ForgetTried;
             impl Drop for ForgetTried { fn drop(&mut self) { crate::riseup::forget_tried(); } }
             let _forget = ForgetTried;
-            openvpn_rounds("Riseup gateway", &active, || crate::riseup::connect(region, protocol, mode, guard),
+            openvpn_rounds("Riseup gateway", &active, || crate::riseup::connect(region, protocol, mode),
                 |server| {
                     if let Some(ip) = server {
                         if encrypted { crate::riseup::record_dns(ip, true); }
@@ -379,14 +376,14 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
         "warp" if region == "endpoint" && protocol == "masque" => {
             crate::masque::prepare()?;
             crate::attempt::check()?;
-            let interface = crate::masque::interface(encrypted)?.establish(guard)?;
+            let interface = crate::masque::interface(encrypted)?.establish()?;
             let session = crate::masque::start(mode, &interface)?;
             let exit = Some(session.exit.clone());
             Ok(active(Engine::Masque(session), Some(interface), exit, None, "MASQUE tunnel egress verified.".into()))
         }
         "vpngate" => {
             let entry = layered.map(|_| crate::masque_entry::Entry::open()).transpose()?;
-            openvpn_rounds("VPN Gate server", &active, || crate::vpngate_connect::connect(region, protocol, mode, guard, entry.as_ref()),
+            openvpn_rounds("VPN Gate server", &active, || crate::vpngate_connect::connect(region, protocol, mode, entry.as_ref()),
                 |server| server.and_then(crate::vpngate_connect::location),
                 |_| crate::vpngate::record_dns_failure("")).map(|active| Active { entry, ..active })
         }
@@ -396,7 +393,7 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
             let profile = crate::wireguard::parse(&profile, endpoint)?;
             let session_name = match provider { "warp" => "Mustela VPN · WARP", "windscribe" => "Mustela VPN · Windscribe", _ => "Mustela VPN · Proton VPN" };
             crate::attempt::check()?;
-            let interface = profile.interface(session_name, encrypted)?.establish(guard)?;
+            let interface = profile.interface(session_name, encrypted)?.establish()?;
             let session = crate::wireguard::start(crate::wireguard::Provider::from_id(provider).ok_or("Unknown WireGuard provider")?, profile, mode, &interface, protocol == "stealth")?;
             let exit = Some(session.exit.clone());
             Ok(active(Engine::WireGuard(session), Some(interface), exit, None, "GotaTun WireGuard tunnel egress verified.".into()))
@@ -414,7 +411,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
     let _busy = lock(&BUSY);
     let started = Instant::now();
     // Switching providers: the old tunnel's interface stays until the new
-    // one replaces it, or until the kill switch's blocking interface does.
+    // one replaces it, or until the old kill switch's blocking interface does.
     if let Some(previous) = take_active() { previous.stop(); }
     *lock(&CONNECTING) = Some(provider.to_owned());
     *lock(&LAST_ERROR) = None;
@@ -437,9 +434,6 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
             crate::log::info(&message);
             *lock(&ACTIVE) = Some(active);
             crate::tailnet::start();
-            if crate::kill_switch::armed() {
-                crate::log::info("VPN connected with kill switch enabled.");
-            }
             success(&message)
         }
         Err(error) => {
@@ -607,7 +601,6 @@ pub(crate) fn status() -> String {
 }
 
 pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
-    let flag = |value: &str| match value { "on" => Ok(true), "off" => Ok(false), _ => Err("Expected on or off.".to_owned()) };
     let result = match action {
         // What both apps show: provider and DNS cards, on/off settings, and the line for a chosen route.
         "providers" => return crate::providers::table(),
@@ -626,16 +619,12 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
         // so setup requests made while disconnected take the right route.
         "settings" => {
             let on = |id: &str| first.split(' ').any(|on| on == id);
+            crate::kill_switch::arm(on(crate::switches::KILL_SWITCH));
             crate::kill_switch::set_tor(on(crate::switches::TOR_SETUP));
             WINDSCRIBE_DAILY.store(on(crate::switches::DAILY_ACCOUNTS), std::sync::atomic::Ordering::Release);
             if crate::tailnet::enable(on(crate::switches::TAILSCALE)) { std::thread::spawn(switch_tailscale); }
             Ok(success("Settings applied."))
         }
-        // The service holds the kill switch, or lets go of it. A tunnel that is up keeps its own.
-        "arm" => flag(first).map(|guard| {
-            if lock(&ACTIVE).is_none() { crate::kill_switch::arm(guard); }
-            success("Kill switch applied.")
-        }),
         // Android lost its last network; network_changed clears this.
         "network_lost" => {
             OFFLINE.store(true, std::sync::atomic::Ordering::Release);
@@ -710,6 +699,6 @@ mod tests {
     fn status_without_a_tunnel_reports_settings() {
         let text = status();
         assert!(text.contains(r#""state":"disconnected""#));
-        assert!(request("arm", "maybe", "").contains(r#""ok":false"#));
+        assert!(text.contains(r#""kill_switch":"#));
     }
 }

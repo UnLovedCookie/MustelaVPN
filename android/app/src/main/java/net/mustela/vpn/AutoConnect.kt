@@ -10,10 +10,11 @@ import android.net.NetworkRequest
 import android.net.VpnService
 
 /**
- * Auto connect: connects whenever an internet connection comes up, as a
- * typical VPN does. The callback is registered with a PendingIntent, so
+ * Auto connect: connects when the app opens and after the phone restarts, as
+ * soon as there is internet. The callback is registered with a PendingIntent, so
  * Android delivers it to [NetworkReceiver] even when this app is not running.
- * A tunnel the user turned off stays off until the next connection appears.
+ * It does so once: Android drops the callback 5 s after it fires, and one
+ * registered while online fires at once, so it cannot wait for the next network.
  */
 object AutoConnect {
     private fun pending(context: Context) = PendingIntent.getBroadcast(context, 0,
