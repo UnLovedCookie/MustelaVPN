@@ -11,6 +11,8 @@ pub const START_AT_LOGIN: &str = "startAtLogin";
 pub const AUTO_UPDATE: &str = "autoUpdate";
 #[cfg(not(target_os = "android"))]
 pub const CLOSE_TO_TRAY: &str = "closeToTray";
+/// Android only: elsewhere the Tailscale app runs beside the VPN.
+pub const TAILSCALE: &str = "tailscale";
 pub const DAILY_ACCOUNTS: &str = "windscribeDaily";
 
 pub struct Switch {
@@ -29,13 +31,18 @@ const fn either(desktop: &'static str, android: &'static str) -> &'static str {
 }
 
 /// The Settings page's switches in display order, one list per card.
-pub const CARDS: [&[Switch]; 2] = [
+pub const CARDS: &[&[Switch]] = &[
     &[
         Switch { id: KILL_SWITCH, title: "Kill switch", summary: "Blocks internet whenever the VPN is off", default: false,
             note: either("Block internet access even after disconnecting and at startup.",
                 "Blocks all traffic whenever the VPN is not connected, including while it connects or reconnects. Turn it off to use the network without the VPN.") },
         Switch { id: TOR_SETUP, title: "Use Tor in app", summary: "Hides setup, lookups and updates", default: true,
             note: "Sends everything Mustela VPN fetches itself through Tor: provider setup, server and region lists, and updates. Your VPN traffic does not use Tor." },
+    ],
+    #[cfg(target_os = "android")]
+    &[
+        Switch { id: TAILSCALE, title: "Tailscale", summary: "Reach your devices through the VPN", default: false,
+            note: "Reach your Tailscale devices while the VPN is on. Tailscale runs inside the VPN, so it sees the VPN's address and not yours. Turn off the Tailscale app: Android allows one VPN at a time." },
     ],
     &[
         Switch { id: AUTO_CONNECT, title: "Auto connect", summary: "", default: false,
@@ -60,7 +67,7 @@ pub const WINDSCRIBE: &[Switch] = &[
 
 /// Every switch, wherever it is shown.
 fn all() -> impl Iterator<Item = &'static Switch> {
-    CARDS.into_iter().chain(crate::providers::VPN.iter().map(|card| card.switches)).flatten()
+    CARDS.iter().copied().chain(crate::providers::VPN.iter().map(|card| card.switches)).flatten()
 }
 
 /// Whether a setting starts out on.
@@ -78,7 +85,7 @@ pub fn rows(switches: &[Switch]) -> String {
 /// The Settings page's cards, and every switch's default: `{"ok":true,"cards":[[...]],"defaults":{id:bool}}`.
 pub fn table() -> String {
     let defaults: Vec<_> = all().map(|switch| (switch.id, switch.default.to_string())).collect();
-    crate::object(&[("ok", "true".into()), ("cards", format!("[{}]", CARDS.map(rows).join(","))), ("defaults", crate::object(&defaults))])
+    crate::object(&[("ok", "true".into()), ("cards", format!("[{}]", CARDS.iter().map(|card| rows(card)).collect::<Vec<_>>().join(","))), ("defaults", crate::object(&defaults))])
 }
 
 #[cfg(test)]
