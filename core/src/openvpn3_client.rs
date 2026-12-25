@@ -6,7 +6,7 @@
 //!
 //! OpenVPN 3 Core itself is C++ (`service/openvpn3.cpp`), linked only into
 //! the service executable, which passes its two entry points in as `Engine`.
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::io::BufRead;
 use std::sync::{atomic::{AtomicBool, Ordering}, OnceLock};
 
@@ -20,7 +20,8 @@ pub type Ready = unsafe extern "C" fn(context: *mut c_void, report: *const c_cha
 /// OpenVPN 3 Core's entry points, from `service/openvpn3.cpp`.
 pub struct Engine {
     /// Connects with `profile` and blocks until the session ends; 0 means a clean end.
-    pub run: unsafe extern "C" fn(profile: *const c_char, dco: c_int, ready: Ready, context: *mut c_void) -> c_int,
+    /// On Linux its sockets carry the firewall `mark`.
+    pub run: unsafe extern "C" fn(profile: *const c_char, dco: c_int, mark: c_uint, ready: Ready, context: *mut c_void) -> c_int,
     /// Asks a running session to disconnect. Safe from any thread.
     pub stop: unsafe extern "C" fn(),
     /// Drops the connection and makes it again, from any thread.
@@ -142,8 +143,12 @@ pub fn run(engine: Engine) -> i32 {
         std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).ok();
         request_stop();
     });
+    #[cfg(unix)]
+    let mark = crate::gota::MARK.parse().expect("numeric mark");
+    #[cfg(windows)]
+    let mark = 0;
     let context = (&engine as *const Engine).cast_mut().cast();
-    let failed = unsafe { (engine.run)(profile.as_ptr(), c_int::from(dco), on_ready, context) } != 0;
+    let failed = unsafe { (engine.run)(profile.as_ptr(), c_int::from(dco), mark, on_ready, context) } != 0;
     let _ = std::fs::remove_file(crate::sys::path(READY));
     // Leave without waiting for the standard input reader.
     std::process::exit(i32::from(failed && !STOPPING.load(Ordering::Relaxed)))
