@@ -11,7 +11,7 @@
 //! the user's address (`routed`, `setup_route`). The account hash and session
 //! live in the service's root-only state directory.
 //!
-//! Automatic makes the account by itself, in the background (`prepare_later`).
+//! Automatic makes the account by itself (`prepare_later`).
 //! Windscribe sometimes asks for a captcha, as text (ASCII art), which only the
 //! user solves. Automatic connects elsewhere while it waits. A free
 //! account's allowance and status come from Windscribe. Managed accounts
@@ -48,8 +48,10 @@ const TUNNEL_DNS: &str = "10.255.255.1";
 const LIST_LIMIT: usize = 4 << 20;
 /// How long the server list and port map are reused.
 const LIST_FOR: Duration = Duration::from_secs(15 * 60);
-/// How long a comparison waits for the first list.
+/// How long a comparison waits for the first list, and for a new account with its list. Both leave
+/// time for the tunnel's own test within the comparison (`crate::auto::WAIT`).
 const LIST_WAIT: Duration = Duration::from_secs(2);
+const ACCOUNT_WAIT: Duration = Duration::from_secs(5);
 /// How long an account's data use is reused before asking again.
 const STATUS_FOR: Duration = Duration::from_secs(60);
 /// How long Windscribe takes an answer to a captcha (it refused one after about 75 s).
@@ -406,17 +408,19 @@ pub(crate) fn signed_in_again(reply: &str) -> Result<bool, String> {
     Ok(matches!(reply.get("rotated"), Some(Json::Bool(true))))
 }
 
+/// Whether `prepare_later` is at work.
+static PREPARING: AtomicBool = AtomicBool::new(false);
+
 /// Makes the account Automatic lacks, replaces one that is due, or signs in to the saved one again,
-/// in the background, so the next comparison counts Windscribe. Only a comparison starts it, so
-/// opening the app never does. As with Proton's guest, no connect
-/// waits for it: it goes through a WARP tunnel of its own (`setup_tunnel::alone`). When Windscribe
+/// in the background. The comparison that starts it waits a while for it (`service_fastest`); opening
+/// the app never starts it. It goes through a WARP tunnel of its own (`setup_tunnel::alone`). When Windscribe
 /// wants a captcha, it waits (`captcha_waiting`) until the app shows it, and unless
-/// it is solved nothing more is asked for a day, restarts included.
-fn prepare_later() {
-    static PREPARING: AtomicBool = AtomicBool::new(false);
+/// it is solved nothing more is asked for a day, restarts included. False when nothing is under way.
+fn prepare_later() -> bool {
     static NOT_BEFORE: Mutex<Option<Instant>> = Mutex::new(None);
-    if captcha_unsolved() || (crate::kill_switch::armed() && !crate::kill_switch::offline_armed()) { return; }
-    if NOT_BEFORE.lock().is_ok_and(|at| at.is_some_and(|at| Instant::now() < at)) || PREPARING.swap(true, Ordering::SeqCst) { return; }
+    if captcha_unsolved() || (crate::kill_switch::armed() && !crate::kill_switch::offline_armed()) { return false; }
+    if NOT_BEFORE.lock().is_ok_and(|at| at.is_some_and(|at| Instant::now() < at)) { return false; }
+    if PREPARING.swap(true, Ordering::SeqCst) { return true; }
     std::thread::spawn(|| {
         let start = Instant::now();
         let mut answered = false;
@@ -440,6 +444,7 @@ fn prepare_later() {
         }
         PREPARING.store(false, Ordering::SeqCst);
     });
+    true
 }
 
 /// The captcha's lines of text. Windscribe sends them in base64; text that is
@@ -756,29 +761,35 @@ pub(crate) fn regions() -> Result<String, String> {
 }
 
 /// `windscribe-fastest <region> <probe 0|1>`: Automatic's Windscribe offer, or
-/// `{"none":true}` when there is no signed-in account with data left, or the
-/// server list does not come in time. What is missing is then made or fetched
-/// in the background.
+/// `{"none":true}` when a signed-in account with data left and its server list are not
+/// ready in time. What is missing is made or fetched meanwhile, and goes on in the background.
 pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     let (region, probe) = request.split_once(' ').ok_or("Invalid Windscribe comparison request.")?;
     if !crate::auto::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Windscribe comparison request.".into()) };
     let none = || Ok(object(&[("none", "true".into())]));
-    let Ok(account) = signed_in() else { prepare_later(); return none() };
-    // Data use and the list come from the last connect or page visit. The first comparison
-    // after the service starts has neither: it waits for them a moment (they take about 1 s),
-    // and leaves Windscribe out when they come later.
-    let deadline = Instant::now() + LIST_WAIT;
-    let (status, list) = loop {
-        if let (Some(status), Some(list)) = (cached_status(), cached_list()) { break (status, list); }
-        if !warm(&account) || Instant::now() >= deadline {
-            eprintln!("Mustela VPN Windscribe: left out of Automatic: its server list is not here yet");
+    // Data use and the list come from the last connect or page visit. The first comparison after
+    // the service starts waits for them (about 1 s), and one without a usable account for a new one.
+    let start = Instant::now();
+    let (account, status, list) = loop {
+        let account = signed_in().ok();
+        let (running, wait) = match account {
+            _ if PREPARING.load(Ordering::SeqCst) => (true, ACCOUNT_WAIT),
+            None => (prepare_later(), ACCOUNT_WAIT),
+            Some(account) => match (cached_status(), cached_list()) {
+                // With no data left it cannot be tested and so would never win: replace it now.
+                (Some(status), Some(_)) if due(&account, &status, now()?, false) => (prepare_later(), ACCOUNT_WAIT),
+                (Some(status), Some(list)) => break (account, status, list),
+                _ => (warm(&account), LIST_WAIT),
+            },
+        };
+        if !running || start.elapsed() >= wait {
+            eprintln!("Mustela VPN Windscribe: left out of Automatic after {} ms: {}", start.elapsed().as_millis(),
+                if captcha_waiting() { CAPTCHA_NEEDED } else { "its account or server list is not ready" });
             return none();
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    // With no data left it cannot be tested and so would never win: replace it now.
-    if due(&account, &status, now()?, false) { prepare_later(); }
     if let Some(reason) = blocked(&status) {
         eprintln!("Mustela VPN Windscribe: left out of Automatic: {reason}");
         return none();

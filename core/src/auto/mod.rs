@@ -361,8 +361,6 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
                 let (shown, mbps) = match protocol { "wireguard" => (tunnels.wireguard, tunnels.wireguard.flatten()), _ => (tunnels.stealth, tunnels.stealth.flatten()) };
                 // A tunnel that came up shows UDP (or TLS) passes; WireGuard silent while
                 // Stealth answered shows UDP does not reach Proton here.
-                // A good speed over WireGuard made a test of Stealth pointless, and so an offer of it.
-                if protocol == "stealth" && tunnels.stealth.is_none() && tunnels.wireguard.flatten().is_some() { continue; }
                 let udp_answer = match protocol { "wireguard" => if shown.is_some() { Some(true) } else { tunnels.stealth.map(|_| false) }, _ => None };
                 let detail = match (shown, mbps) { (Some(_), Some(mbps)) => format!("{}, {mbps:.0} Mbit/s", base.detail), _ => base.detail.clone() };
                 out.push(Offer { protocol, needs_udp: protocol == "wireguard" && shown.is_none(), udp_answer, mbps, detail, ..base.clone() });
@@ -380,13 +378,13 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
     Ok(out)
 }
 
-/// Proton's offer, from the service, which holds the guest session. Both
-/// protocols run on the same server, timed on its Stealth port.
-/// What the in-process tunnels to Proton's chosen server showed: whether each protocol's
+/// What the in-process tunnels to Proton's servers showed: whether each protocol's
 /// handshake completed, and its burst speed.
 #[derive(Default)]
 struct Tunnels { wireguard: Option<Option<f64>>, stealth: Option<Option<f64>> }
 
+/// Proton's offer, from the service, which holds the guest session. Both protocols count the
+/// round trip of its best server, timed on that server's Stealth port.
 fn proton(region: &str, protocols: &[&str], probe: bool) -> Result<Option<(Offer, Tunnels)>, String> {
     let reply = crate::control::read_service_data(&format!("{}{region} {} {}", crate::proton::FASTEST, u8::from(probe), protocols.join(",")))?;
     let reply = crate::json::parse(&reply)?;
@@ -408,8 +406,8 @@ fn proton(region: &str, protocols: &[&str], probe: bool) -> Result<Option<(Offer
 }
 
 /// Windscribe's WireGuard offer, from the service, which holds the account.
-/// None without a signed-in account with data left; a missing account is made in
-/// the background (see `windscribe::service_fastest`).
+/// A missing account is made first; None when that takes too long or needs a captcha
+/// (see `windscribe::service_fastest`).
 fn windscribe(region: &str, probe: bool) -> Result<Option<Offer>, String> {
     let reply = crate::control::read_service_data(&format!("{}{region} {}", crate::windscribe::FASTEST, u8::from(probe)))?;
     let reply = crate::json::parse(&reply)?;
