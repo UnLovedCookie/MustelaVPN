@@ -270,20 +270,16 @@ async fn lookup(host: &str, mark: Option<u32>) -> Result<Vec<std::net::Ipv4Addr>
     Err(last)
 }
 
-/// GitHub blocks Tor exit relays, so update checks and release downloads
-/// always connect directly, even with the Tor setting on.
+/// The hosts of update checks and release downloads.
 pub(crate) fn github_host(host: &str) -> bool {
-    host == "github.com" || host.ends_with(".github.com") || host.ends_with(".githubusercontent.com")
+    host == "github.com" || host.ends_with(".githubusercontent.com")
 }
 
-/// Hosts that refuse Tor exit relays, which always connect directly, even
-/// with the Tor setting on: GitHub (update checks and release downloads) and
-/// Windscribe's API, whose edge closes connections from Tor exits during the
-/// TLS handshake. Windscribe's account calls go through an entry layer
-/// instead (`windscribe::routed`).
-pub(crate) fn refuses_tor(host: &str) -> bool {
-    github_host(host) || host == crate::windscribe::HOST
-}
+/// Windscribe's API refuses Tor exit relays: its edge closes their connections
+/// during the TLS handshake. It always connects directly, even with the Tor
+/// setting on, and account calls go through an entry layer instead
+/// (`windscribe::routed`).
+pub(crate) fn refuses_tor(host: &str) -> bool { host == crate::windscribe::HOST }
 
 thread_local! {
     /// The in-process tunnel a pinned host is reached through, when the entry layer is one
@@ -388,7 +384,7 @@ pub(crate) fn request_limited(
     }
     let request = builder.body(Full::new(Bytes::copy_from_slice(body.as_bytes())))
         .map_err(|_| "Invalid HTTPS setup request headers.")?;
-    routed(host, limit, |stream| send(stream, host, request, limit))
+    routed(host, extra(limit), |stream| send(stream, host, request, limit))
 }
 
 /// As `request_limited`, shaped the way a phone app's HTTP client (OkHttp)
@@ -402,7 +398,7 @@ pub(crate) fn request_like_app(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     let call = app_call(host, path, method, headers, body)?;
-    routed(host, limit, |stream| app_send(stream, crate::control_http::chrome_tls::Profile::Android, call, limit))
+    routed(host, extra(limit), |stream| app_send(stream, crate::control_http::chrome_tls::Profile::Android, call, limit))
 }
 
 /// `request_like_app` for an app whose client is curl on OpenSSL
@@ -412,7 +408,7 @@ pub(crate) fn request_like_curl(
     host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str, limit: usize,
 ) -> Result<Reply, String> {
     let call = app_call(host, path, method, headers, body)?;
-    routed(host, limit, |stream| app_send(stream, crate::control_http::chrome_tls::Profile::Curl, call, limit))
+    routed(host, extra(limit), |stream| app_send(stream, crate::control_http::chrome_tls::Profile::Curl, call, limit))
 }
 
 fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], body: &str) -> Result<AppCall, String> {
@@ -424,16 +420,18 @@ fn app_call(host: &str, path: &str, method: Method, headers: &[(&str, &str)], bo
     Ok(AppCall { host: host.to_owned(), path: path.to_owned(), method, headers, body: body.to_owned() })
 }
 
+/// A long list needs more time than an API reply.
+fn extra(limit: usize) -> Duration { Duration::from_secs(if limit > LIMIT { 20 } else { 0 }) }
+
 /// Runs one setup exchange on a connection to `host`, over Tor or direct as
 /// the kill switch and the Tor setting decide.
-fn routed<S, F>(host: &str, limit: usize, send: S) -> Result<Reply, String>
+/// `extra` is the time it gets beyond that of an API reply.
+fn routed<T, S, F>(host: &str, extra: Duration, send: S) -> Result<T, String>
 where
     S: FnOnce(Box<dyn Io>) -> F,
-    F: Future<Output = Result<Reply, String>>,
+    F: Future<Output = Result<T, String>>,
 {
     let pinned = pin_for(host);
-    // A long list needs more time than an API reply.
-    let extra = if limit > LIMIT { 20 } else { 0 };
     crate::kill_switch::with_control_https(host, |route| {
         // A pinned address is never reached over Tor: it is an entry layer's.
         let use_tor = pinned.is_none() && uses_tor(route, host);
@@ -441,7 +439,7 @@ where
             crate::diagnostic("INFO", &format!("Mustela VPN setup HTTPS to {host} via Tor."));
             60
         } else { 10 };
-        wait(Duration::from_secs(deadline + extra), async {
+        wait(Duration::from_secs(deadline) + extra, async {
             let tunnel = TUNNEL.with(|slot| slot.borrow().clone());
             let stream: Box<dyn Io> = if let (Some(addresses), Some(tunnel)) = (&pinned, &tunnel) {
                 Box::new(connect_tunnel(tunnel, host, addresses).await?)
@@ -463,44 +461,53 @@ where
     })
 }
 
-/// Release links can redirect to GitHub's asset servers. Restrict redirects
-/// before opening a socket and stream the body without buffering the installer.
+/// Downloads a release file of up to `limit` bytes. Release links redirect to GitHub's asset servers. Each
+/// request over Tor has its own exit, and one that fails is tried once more, as some exits are dead or refused.
 pub(crate) fn download(url: &str, file: &mut impl std::io::Write, limit: usize) -> Result<(), String> {
-    // Releases come from GitHub, which blocks Tor, so downloads never use it.
-    crate::kill_switch::with_control_https("github.com", |route| {
-        wait(Duration::from_secs(300), async {
-            let mut url = url.to_owned();
-            for _ in 0..4 {
-                let (host, path) = url.strip_prefix("https://").and_then(|value| value.split_once('/'))
-                    .ok_or("Invalid release download address.")?;
-                if !matches!(host, "github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")
-                    || path.len() > 8_192 {
-                    return Err("The release redirected outside GitHub's asset servers.".into());
-                }
-                let request = Request::get(format!("/{path}")).header(header::HOST, host)
-                    .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
-                    .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
-                let (response, _driver) =
-                    exchange(direct_connect(host, setup_mark(route)).await?, host, request).await?;
-                if response.status().is_redirection() {
-                    url = response.headers().get(header::LOCATION)
-                        .and_then(|value| value.to_str().ok()).ok_or("Missing release redirect.")?.to_owned();
-                    continue;
-                }
-                if response.status() != http::StatusCode::OK {
-                    return Err(format!("Release download returned HTTP {}.", response.status()));
-                }
-                let mut body = Limited::new(response.into_body(), limit);
-                while let Some(frame) = body.frame().await {
-                    let frame = frame.map_err(|error| format!("Release download failed: {error}"))?;
-                    if let Some(bytes) = frame.data_ref() {
-                        file.write_all(bytes).map_err(|error| error.to_string())?;
-                    }
-                }
-                return Ok(());
+    let (mut url, mut started, mut retried) = (url.to_owned(), false, false);
+    for _ in 0..5 {
+        match download_step(&url, file, limit, &mut started) {
+            Ok(Some(redirect)) => url = redirect,
+            Ok(None) => return Ok(()),
+            Err(error) if started || retried || error == crate::attempt::CANCELLED => return Err(error),
+            Err(error) => {
+                crate::diagnostic("WARN", &format!("Release download: {error}. Trying once more."));
+                retried = true;
             }
-            Err("Too many release redirects.".into())
-        })
+        }
+    }
+    Err("Too many release redirects.".into())
+}
+
+/// One request of `download`: the redirect it got, or None once the body is in `file`, streamed so the
+/// installer is never held in memory. `started` tells that some of it was written.
+fn download_step(url: &str, file: &mut impl std::io::Write, limit: usize, started: &mut bool) -> Result<Option<String>, String> {
+    let (host, path) = url.strip_prefix("https://").and_then(|value| value.split_once('/'))
+        .ok_or("Invalid release download address.")?;
+    if !github_host(host) || path.len() > 8_192 { return Err("The release redirected outside GitHub's asset servers.".into()); }
+    let request = Request::get(format!("/{path}")).header(header::HOST, host)
+        .header(header::CONNECTION, "close").header(header::USER_AGENT, "Mustela VPN")
+        .body(Full::new(Bytes::new())).map_err(|error| error.to_string())?;
+    // Tor can take minutes for an installer.
+    let extra = Duration::from_secs(if limit > LIMIT { 540 } else { 0 });
+    routed(host, extra, |stream| async move {
+        let (response, _driver) = exchange(stream, host, request).await?;
+        if response.status().is_redirection() {
+            return response.headers().get(header::LOCATION).and_then(|value| value.to_str().ok())
+                .map(|url| Some(url.to_owned())).ok_or_else(|| "Missing release redirect.".into());
+        }
+        if response.status() != http::StatusCode::OK {
+            return Err(format!("Release download returned HTTP {}.", response.status()));
+        }
+        let mut body = Limited::new(response.into_body(), limit);
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|error| format!("Release download failed: {error}"))?;
+            if let Some(bytes) = frame.data_ref() {
+                *started = true;
+                file.write_all(bytes).map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(None)
     })
 }
 
@@ -514,8 +521,7 @@ pub(crate) fn control_url(resource: &str) -> Option<&'static str> {
         "vpngate-servers" => "https://www.vpngate.net/api/iphone/",
         "release-mustela" => {
             static RELEASE_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            RELEASE_URL.get_or_init(|| format!("https://github.com/{}/releases/latest/download/{}",
-                option_env!("MUSTELA_RELEASE_REPOSITORY").unwrap_or("UnLovedCookie/MustelaVPN"), crate::signing::ASSET)).as_str()
+            RELEASE_URL.get_or_init(crate::release::latest_url).as_str()
         }
         _ => return None,
     })
@@ -583,16 +589,51 @@ mod tests {
     }
 
     #[test]
-    fn github_requests_never_use_tor() {
-        for host in ["api.github.com", "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"] {
+    fn everything_but_windscribe_uses_tor() {
+        assert!(super::refuses_tor("api.windscribe.com"));
+        for host in ["windscribe.com.example", "api.black.riseup.net", "github.com"] { assert!(!super::refuses_tor(host), "{host}"); }
+    }
+
+    #[test]
+    fn releases_come_only_from_github() {
+        for host in ["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"] {
             assert!(super::github_host(host), "{host}");
         }
-        for host in ["api.black.riseup.net", "www.vpngate.net", "notgithub.com", "github.com.example"] {
+        for host in ["api.black.riseup.net", "notgithub.com", "github.com.example", "evilgithubusercontent.com"] {
             assert!(!super::github_host(host), "{host}");
         }
-        assert!(super::refuses_tor("api.windscribe.com") && super::refuses_tor("api.github.com"));
-        assert!(!super::refuses_tor("windscribe.com.example") && !super::refuses_tor("api.black.riseup.net"));
+        let mut file = Vec::new();
+        assert!(super::download("https://github.com.example/file", &mut file, 1).unwrap_err().contains("outside GitHub"));
+        assert!(super::download("http://github.com/file", &mut file, 1).is_err());
     }
+
+    /// An update as the app fetches it, over Tor, while the idle Tor client is let go:
+    /// `cargo test -p mustela-core --lib live_update -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "needs the Internet"]
+    fn live_update_over_tor() {
+        struct Update(Vec<u8>);
+        impl std::io::Write for Update {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0.is_empty() { super::tor::forget(); }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        assert!(crate::kill_switch::tor_setup_enabled());
+        let start = std::time::Instant::now();
+        let signatures = super::control_get("release-mustela").unwrap();
+        let tag = crate::release::latest_tag(&signatures).unwrap();
+        println!("{tag} after {:?}", start.elapsed());
+        let name = format!("MustelaVPN-{tag}-x86_64.AppImage");
+        let mut update = Update(Vec::new());
+        super::download(&crate::release::url(tag, &name), &mut update, 150_000_000).unwrap();
+        println!("{} bytes after {:?}", update.0.len(), start.elapsed());
+        let digest: String = ring::digest::digest(&ring::digest::SHA256, &update.0).as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        crate::signing::verify(&signatures, &name, &digest).unwrap();
+    }
+
     #[test]
     fn control_requests_use_only_fixed_provider_resources() {
         assert!(super::control_url("riseup-gateways").unwrap().ends_with("/3/config/eip-service.json"));
