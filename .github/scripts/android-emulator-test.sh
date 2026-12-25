@@ -40,7 +40,7 @@ shot launched
 center() {
   local bounds attempt
   for attempt in 1 2 3; do
-    bounds=$(screen_text | grep -o "\(text\|content-desc\)=\"$1\"[^>]*bounds=\"\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]\"" \
+    bounds=$(screen_text | grep -o "\(text\|content-desc\)=\"\($1\)\"[^>]*bounds=\"\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]\"" \
     | grep -o '\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]' | sed -n '1p') || bounds=
     [ -z "$bounds" ] || break
     sleep 1
@@ -119,7 +119,8 @@ tap "Block connections without VPN"
 # Android asks before it blocks.
 if center "Turn on\|TURN ON" >/dev/null; then tap "Turn on\|TURN ON"; fi
 shot android-kill-switch
-adb shell am start -W -n "$package/.MainActivity"
+# Android's settings opened inside the app's task: start that over.
+adb shell am start -W -f 0x10008000 -n "$package/.MainActivity"
 blocked=
 for _ in $(seq 1 60); do
   sleep 3

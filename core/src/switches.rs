@@ -47,7 +47,8 @@ pub const CARDS: &[&[Switch]] = &[
     ],
     &[
         Switch { id: AUTO_CONNECT, title: "Auto connect", summary: "", default: false,
-            note: "Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection." },
+            note: either("Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection.",
+                "Connects when you open Mustela VPN and after the phone restarts, as soon as there is internet.") },
         // On Android, Auto connect starts with the phone.
         #[cfg(not(target_os = "android"))]
         Switch { id: START_AT_LOGIN, title: "Start at login", summary: "", default: false,

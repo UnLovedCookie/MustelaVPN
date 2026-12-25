@@ -164,11 +164,13 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
         }
-        AutoConnect.apply(this)
         Updater.schedule(this)
-        // A new start of the app connects with Auto connect; a rotation does not.
-        if (savedInstanceState == null && settings.autoConnect && !settings.wanted) AutoConnect.connect(this)
-        if (savedInstanceState == null && settings.oldKillSwitch) moveKillSwitch()
+        // A new start of the app, and not a rotation.
+        if (savedInstanceState == null) {
+            AutoConnect.apply(this)
+            if (settings.autoConnect && !settings.wanted) AutoConnect.connect(this)
+            if (settings.oldKillSwitch) moveKillSwitch()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -514,7 +516,7 @@ class MainActivity : Activity() {
                 }
             }
         }
-        killSwitchRow = OptionRow(this, theme, getString(R.string.kill_switch), Icon.RIGHT, 56f).apply {
+        killSwitchRow = OptionRow(this, theme, getString(R.string.kill_switch), Icon.RIGHT, 56f, main = true).apply {
             setOnClickListener {
                 prompt(context, theme, getString(R.string.kill_switch), getString(R.string.kill_switch_note), getString(R.string.open),
                     other = getString(android.R.string.cancel), accepted = ::openVpnSettings)
