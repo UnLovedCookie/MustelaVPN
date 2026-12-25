@@ -81,6 +81,8 @@ for _ in $(seq 1 60); do
   sleep 3
   [ -z "$(crashed)" ] || { crashed; fail "The app crashed while connecting."; }
   if screen_text > "$out/connected-ui.xml" && grep -q 'text="Connected"' "$out/connected-ui.xml"; then connected=1; break; fi
+  # Windscribe may ask for a captcha, over the connected screen.
+  if grep -q 'text="Windscribe captcha"' "$out/connected-ui.xml"; then adb shell input tap $(center "Cancel\|CANCEL") || true; fi
 done
 shot connect-result
 grep -o 'text="[^"]*"' "$out/connected-ui.xml" | grep -v 'text=""' || true
@@ -121,6 +123,7 @@ if center "Turn on\|TURN ON" >/dev/null; then tap "Turn on\|TURN ON"; fi
 shot android-kill-switch
 # Android's settings opened inside the app's task: start that over.
 adb shell am start -W -f 0x10008000 -n "$package/.MainActivity"
+sleep 2; tab 3
 blocked=
 for _ in $(seq 1 60); do
   sleep 3
