@@ -46,8 +46,6 @@ class Settings(context: Context) {
     val torSetup by switch()
     /** Connect whenever the app starts and whenever an internet connection comes up. */
     val autoConnect by switch()
-    /** With [autoConnect], connect when the phone starts. */
-    val startAtLogin by switch()
     /** Install new releases while the phone is not in use (see [Updater]). */
     val autoUpdate by switch()
     /** The release that Android refused to install, which the automatic update leaves alone. */
