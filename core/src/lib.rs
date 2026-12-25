@@ -65,6 +65,7 @@ mod gota;
 mod layer;
 mod setup_hops;
 mod setup_route;
+mod setup_tunnel;
 mod auto;
 pub use auto::openvpn_speed;
 #[allow(dead_code)] mod tunnel_stream;

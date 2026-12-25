@@ -12,6 +12,7 @@ impl App {
         if (self.window_visible && self.tab == 1 && self.selected_provider == "windscribe") || self.active_provider == "windscribe" {
             self.refresh_windscribe(false);
         }
+        self.windscribe_captcha_check();
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));
@@ -114,7 +115,7 @@ impl App {
             // A full key ring can include other devices. Automatic can
             // choose another provider without removing any of their keys.
             if action == "windscribe_enroll" && message == "Windscribe has no available WireGuard key slots."
-                && !self.auto() && b != "replace-oldest" && self.provider() == "windscribe" {
+                && !self.auto() && !b.starts_with("replace-oldest") && self.provider() == "windscribe" {
                 let region = a.to_owned();
                 self.choosing_profile = true;
                 self.prompt("Windscribe key limit",
@@ -123,7 +124,7 @@ impl App {
                         app.choosing_profile = false;
                         if replace && app.provider() == "windscribe" && !app.operation_busy {
                             app.enrolling_warp = true;
-                            app.run("windscribe_enroll", &region, "replace-oldest");
+                            app.windscribe_enroll(&region, "replace-oldest");
                         } else { app.poll(); }
                     });
                 return;
@@ -143,6 +144,14 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
+            // Automatic never holds a connect for a captcha: the next fastest provider takes over,
+            // and `windscribe_captcha_check` shows it afterwards.
+            if self.auto() && reply.contains_key("captcha") {
+                info("Windscribe asks for a captcha; Automatic goes on without it");
+                self.intent = Intent::None;
+                if !self.auto_retry(action, a) { self.error("Windscribe asks for a captcha first."); }
+                return;
+            }
             if action == "windscribe_enroll" && (reply.contains_key("captcha") || flag(&reply, "done")) {
                 self.intent = Intent::None;
                 self.windscribe_busy = true;

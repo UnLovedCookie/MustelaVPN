@@ -146,7 +146,7 @@ impl App {
         let title = |provider: &str| if provider.is_empty() { "the fastest provider" } else { provider_title(provider) };
         let mut line = match text {
             "Connecting…" if self.picking => "Finding the fastest provider".into(),
-            "Connecting…" | "Not connected" if self.windscribe_busy => "Setting up Windscribe".into(),
+            "Connecting…" | "Not connected" if self.windscribe_busy && !self.auto() => "Setting up Windscribe".into(),
             "Connecting…" | "Reconnecting…" => format!("Reaching {}", title(self.provider())),
             "Internet blocked" => "The kill switch is on".into(),
             "Not connected" => "Your traffic isn’t protected".into(),
@@ -155,7 +155,7 @@ impl App {
         };
         let phase = if online { Phase::Online } else if connecting { Phase::Connecting } else { Phase::Idle };
         let can_cancel = self.operation_busy && (self.intent == Intent::Connect || self.enrolling_warp || self.picking) && !self.cancelling;
-        let power_enabled = can_cancel || (!self.operation_busy && !self.windscribe_busy && ready && display != "disconnecting");
+        let power_enabled = can_cancel || (!self.operation_busy && (!self.windscribe_busy || self.auto()) && ready && display != "disconnecting");
         let power_name = if can_cancel { "Cancel connection" } else if engaged { "Disconnect VPN" } else { "Connect VPN" };
         let system_route = self.system_owns_dns();
         let dns_on = !system_route && flag(&self.dns_state, "running") && flag(&self.dns_state, "selected");

@@ -220,6 +220,9 @@ pub struct App {
     /// The automatic sign-up already started once this session, so a declined
     /// captcha is not asked again until the user asks.
     windscribe_offered: bool,
+    /// Under Automatic: when a waiting captcha was last looked for, and whether it was already shown.
+    windscribe_asked: Option<Instant>,
+    windscribe_captcha_shown: bool,
     windscribe_retries: u32,
     /// The text of the modal input that was just answered.
     modal_text: Option<String>,
@@ -383,6 +386,8 @@ impl App {
             windscribe_busy: false,
             windscribe_connect_after: false,
             windscribe_offered: false,
+            windscribe_asked: None,
+            windscribe_captcha_shown: false,
             windscribe_retries: 0,
             modal_text: None,
             auto_pick: None,
