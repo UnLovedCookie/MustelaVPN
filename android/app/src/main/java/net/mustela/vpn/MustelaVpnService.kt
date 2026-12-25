@@ -322,6 +322,7 @@ class MustelaVpnService : VpnService() {
 
     private fun applySettings() {
         Native.request("settings", if (settings.killSwitch) "on" else "off", if (settings.torSetup) "on" else "off")
+        Native.request("windscribe_daily", if (settings.windscribeDaily) "on" else "off", "")
     }
 
     /** Runs on [worker]. */

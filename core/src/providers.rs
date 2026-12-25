@@ -31,16 +31,20 @@ pub struct Card {
     pub protocol_note: &'static str,
     /// The "VPN region" menu's tooltip. Empty for a provider without regions.
     pub region_note: &'static str,
+    /// What Daily Accounts does, for a provider with that setting.
+    pub daily_accounts_note: &'static str,
 }
 
 /// The parts of a card that most do not have.
-const PLAIN: Card = Card { id: "", title: "", summary: "", note: "", policy: None, protocols: &[], protocol_note: "", region_note: "" };
+const PLAIN: Card = Card { id: "", title: "", summary: "", note: "", policy: None, protocols: &[], protocol_note: "", region_note: "", daily_accounts_note: "" };
 
 pub const VPNGATE_WARNING: &str = "VPN Gate servers are run by volunteers, not a company. They are not private: \
     the operator can see traffic that is not encrypted end to end, and VPN Gate keeps connection logs for 3 months.";
 
-const WINDSCRIBE_NOTE: &str = "Mustela manages a free hashed account and replaces it after 24 hours, when the data allowance \
-    runs out, or if Windscribe rejects the hash. Windscribe may request a captcha.";
+const DAILY_ACCOUNTS_NOTE: &str = "Connecting to Windscribe replaces a free account over 24 hours old, so days cannot be linked. \
+    Windscribe may ask for a captcha more often. When off, an account is kept until its data runs out or it stops working.";
+const WINDSCRIBE_NOTE: &str = "Mustela manages a free hashed account and replaces it when the data allowance \
+    runs out or Windscribe rejects it, and with Daily Accounts after 24 hours. Windscribe may request a captcha.";
 
 /// The VPN providers, in display order, Automatic first.
 pub const VPN: [Card; 6] = [
@@ -48,11 +52,11 @@ pub const VPN: [Card; 6] = [
         note: "Compare every provider and connect to the fastest, in its fastest region, with its fastest protocol.", policy: None,
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth / MASQUE"), ("udp", "OpenVPN UDP"), ("tcp", "OpenVPN TCP")],
         protocol_note: "Automatic times every provider's protocols on this network and connects with the fastest, then moves to the next fastest if it fails. Stealth / MASQUE (Proton Stealth or Warp MASQUE) gets through networks that block VPNs. Choosing a protocol compares only the providers that offer it.",
-        region_note: "Countries any provider serves. Automatic compares every provider's fastest server anywhere, except VPN Gate's. A country leaves out Cloudflare WARP, which has no regions. One that only VPN Gate serves uses its volunteer servers, through Warp MASQUE." },
+        region_note: "Countries any provider serves. Automatic compares every provider's fastest server anywhere, except VPN Gate's. A country leaves out Cloudflare WARP, which has no regions. One that only VPN Gate serves uses its volunteer servers, through Warp MASQUE.", ..PLAIN },
     Card { id: "riseup", title: "Riseup VPN", summary: "Open source, no logs", note: "",
         policy: Some("https://riseup.net/en/about-us/policy/privacy-policy"),
         protocols: OPENVPN, protocol_note: "Automatic uses UDP and retries over TCP when this network blocks UDP.",
-        region_note: "Regions advertised by Riseup for the selected protocol." },
+        region_note: "Regions advertised by Riseup for the selected protocol.", ..PLAIN },
     Card { id: "warp", title: "Cloudflare WARP", summary: "Closed source, minimal logs", note: "",
         policy: Some("https://developers.cloudflare.com/warp-client/privacy/"),
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("masque", "MASQUE")],
@@ -61,14 +65,15 @@ pub const VPN: [Card; 6] = [
         policy: Some("https://protonvpn.com/privacy-policy"),
         protocols: &[("auto", "Automatic"), ("wireguard", "WireGuard"), ("stealth", "Stealth")],
         protocol_note: "Automatic uses WireGuard and retries over Stealth (WireGuard over TLS, which looks like HTTPS) when this network blocks WireGuard.",
-        region_note: "Free Proton guest regions. Automatic picks an available server anywhere." },
+        region_note: "Free Proton guest regions. Automatic picks an available server anywhere.", ..PLAIN },
     Card { id: "windscribe", title: "Windscribe", summary: "Open source, no logs", note: WINDSCRIBE_NOTE,
         policy: Some("https://windscribe.com/privacy"),
-        region_note: "Countries your Windscribe account's servers are in. Automatic picks the fastest server anywhere.", ..PLAIN },
+        region_note: "Countries your Windscribe account's servers are in. Automatic picks the fastest server anywhere.",
+        daily_accounts_note: DAILY_ACCOUNTS_NOTE, ..PLAIN },
     Card { id: "vpngate", title: "VPN Gate", summary: "Volunteer servers, keeps logs for 3 months", note: VPNGATE_WARNING,
         policy: Some("https://www.vpngate.net/en/about_abuse.aspx"),
         protocols: OPENVPN, protocol_note: "Each VPN Gate server offers one protocol. Automatic tries either.",
-        region_note: "Regions VPN Gate lists servers in right now. Automatic picks the best-rated servers anywhere." },
+        region_note: "Regions VPN Gate lists servers in right now. Automatic picks the best-rated servers anywhere.", ..PLAIN },
 ];
 
 /// The encrypted DNS choices, in display order.
@@ -127,7 +132,7 @@ pub fn table() -> String {
         ("id", crate::quote(card.id)), ("title", crate::quote(card.title)),
         ("summary", crate::quote(card.summary)), ("note", crate::quote(card.note)), ("policy", crate::quote(card.policy.unwrap_or(""))),
         ("protocols", menu(card.protocols)), ("protocol_note", crate::quote(card.protocol_note)),
-        ("region_note", crate::quote(card.region_note)),
+        ("region_note", crate::quote(card.region_note)), ("daily_accounts_note", crate::quote(card.daily_accounts_note)),
     ])).collect());
     crate::object(&[("ok", "true".into()), ("vpn", rows(&VPN)), ("dns", rows(&DNS)), ("dns_protocols", menu(DNS_PROTOCOLS))])
 }

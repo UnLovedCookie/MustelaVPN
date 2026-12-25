@@ -208,8 +208,8 @@ pub fn install_app_image() -> Result<(), String> {
     let output = command.stdin(Stdio::null()).output()
         .map_err(|e| format!("Couldn’t start installation: {e}"))?;
     if output.status.success() { return Ok(()); }
-    let mut message = String::from_utf8_lossy(&output.stdout).into_owned();
-    message.push_str(&String::from_utf8_lossy(&output.stderr));
+    // Standard output only tells the steps.
+    let message = String::from_utf8_lossy(&output.stderr);
     let message = message.trim();
     if message.is_empty() {
         return Err("Installation was cancelled or administrator authorization was unavailable.".into());

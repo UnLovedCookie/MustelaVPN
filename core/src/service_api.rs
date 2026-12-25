@@ -14,7 +14,7 @@ pub(crate) fn is_download(message: &str) -> bool {
 /// change no tunnel state, so they run beside other requests like downloads.
 pub(crate) fn windscribe_account_request(message: &str) -> bool {
     use crate::windscribe::*;
-    [ACCOUNT, REGIONS, SIGNUP].contains(&message) || message.starts_with(CAPTCHA)
+    [ACCOUNT, REGIONS, SIGNUP, WAITING].contains(&message) || message.starts_with(CAPTCHA)
 }
 
 /// The reply to a Windscribe account request (see `windscribe_account_request`).
@@ -22,6 +22,7 @@ fn windscribe_account(message: &str) -> Result<String, String> {
     use crate::windscribe::*;
     let reply = if message == ACCOUNT { account_summary() }
         else if message == REGIONS { regions() }
+        else if message == WAITING { Ok(crate::object(&[("captcha", captcha_waiting().to_string())])) }
         else if message == SIGNUP { routed(signup) }
         else if let Some(solution) = message.strip_prefix(CAPTCHA) { routed(|| solve(solution)) }
         else { Err("Unknown Windscribe request.".into()) };
