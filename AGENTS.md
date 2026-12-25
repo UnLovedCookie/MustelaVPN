@@ -17,7 +17,7 @@ Read `docs/ARCHITECTURE.md` first. It shows where each part lives.
 - OS-specific code goes in `core/src/sys/`, not in shared modules. What Linux and Android do alike goes in `sys/posix.rs`.
 - Before adding a helper, look for it: `json.rs` reads and writes JSON, `atomic.rs` replaces files, `user.rs` writes private ones.
 - `Cargo.lock` pins every crate, so builds and CI caches stay reproducible. Commit it when it changes, and update crates on purpose with `cargo update`.
-- The install scripts, `install.sh` and `install.ps1`, are in `UnLovedCookie/mustela-web` and served by https://mustelavpn.pages.dev/. Its `install.sh --uninstall` downloads `packaging/uninstall.sh` from `main`, so keep that path, and update that script when the service installs a new file.
+- The install scripts, `install.sh` and `install.ps1`, are in `UnLovedCookie/mustela-web` and served by https://mustelavpn.pages.dev/. They hold a copy of `KEYS` in `core/src/signing.rs`, so change both together. `install.sh --uninstall` runs the latest signed AppImage's `AppRun --uninstall`. Update `packaging/uninstall.sh` when the service installs a new file.
 - Do not commit binaries, provider profiles or keys.
 - Bump the version in `CMakeLists.txt`, `core/Cargo.toml` and `Cargo.lock` together, and the example file names in `README.md`. The desktop reads it from the core. A push to `main` with a new version publishes the release.
 

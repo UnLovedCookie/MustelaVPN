@@ -2,10 +2,8 @@
 # Removes Mustela VPN from Linux: the service, its network settings and app data.
 #
 # Run by the AppImage's --uninstall, by build.sh --uninstall, and by install.sh
-# --uninstall on the website (UnLovedCookie/mustela-web), which downloads it from main.
-#
-# Everything is defined in functions and run from the last line, so a download
-# cut short by the network runs nothing.
+# --uninstall on the website (UnLovedCookie/mustela-web), which runs the copy in the
+# latest signed AppImage.
 set -eu
 
 usage='Usage: uninstall.sh [--audit]
@@ -77,6 +75,7 @@ uninstall() {
     fi
 
     if pgrep -u "$uid" -x mustela >/dev/null; then
+        echo 'Closing Mustela VPN'
         pkill -TERM -u "$uid" -x mustela || :
         attempt=0
         while [ "$attempt" -lt 50 ] && pgrep -u "$uid" -x mustela >/dev/null; do
@@ -94,6 +93,7 @@ uninstall() {
         elif command -v pkexec >/dev/null 2>&1; then elevate=pkexec
         else die 'Install sudo or Polkit to uninstall the system service.'
         fi
+        echo "Removing the system service. $elevate asks for administrator approval."
         "$elevate" /bin/bash -s <<'SYSTEM_CLEANUP'
 set -euo pipefail
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -133,9 +133,11 @@ fi
 # Clear the persistent lock before systemd calls the service's recovery hook.
 rm -f -- "$directory/state/block-offline"
 if [[ -f $unit ]]; then
+    echo 'Stopping mustela.service'
     systemctl disable --now mustela.service || :
     if systemctl is-active --quiet mustela.service; then die 'Mustela VPN service is still running.'; fi
 fi
+echo 'Restoring DNS, routes and firewall settings'
 recovery_tmp=$(mktemp -d /tmp/mustela-recovery.XXXXXXXX)
 trap 'rm -rf -- "$recovery_tmp"' EXIT
 recover() {
@@ -180,6 +182,7 @@ else
         if systemctl is-active --quiet systemd-resolved; then systemctl restart systemd-resolved; fi
     fi
 fi
+echo "Removing $directory and $unit"
 rm -f -- /run/mustela-firewall.sock \
     /run/mustela-{dns-status,dns-error,dns-version,openvpn-status,wireguard-status,masque,profiles,preferences} \
     /run/mustela-riseup-ipv6{,.tmp} /run/mustela-killswitch-armed "$unit"
@@ -193,8 +196,14 @@ SYSTEM_CLEANUP
             "$binary"|"$data/mustela/mustela") rm -- "$launcher" ;;
         esac
     fi
-    if [ -n "$download" ]; then rm -- "$download"; fi
-    rm -rf -- "$@"
+    if [ -n "$download" ]; then
+        echo "Removing $download"
+        rm -- "$download"
+    fi
+    for path; do
+        if [ -e "$path" ] || [ -L "$path" ]; then echo "Removing $path"; fi
+        rm -rf -- "$path"
+    done
     printf '%s\n' 'Mustela VPN removed.'
 }
 
