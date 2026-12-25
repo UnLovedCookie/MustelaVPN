@@ -30,6 +30,14 @@
     <string name="dns_filtering">Filtering</string>
     <string name="dns_note">Lookups are answered inside the tunnel and sent encrypted through it. Automatic uses DoH3 and switches to encrypted DoH2 when UDP is blocked or slow. If encrypted DNS does not work, Mustela VPN disconnects instead of using unencrypted DNS.</string>
 
+    <string name="tailscale">Tailscale</string>
+    <string name="status">Status</string>
+    <string name="tailscale_waiting">VPN is off</string>
+    <string name="tailscale_waiting_note">Tailscale connects when the VPN is on.</string>
+    <string name="tailscale_connecting_note">Connecting to Tailscale through the VPN.</string>
+    <string name="tailscale_sign_in">Sign in</string>
+    <string name="tailscale_connected_note">This phone is %1$s in your Tailscale network. Use your devices\' 100.x.y.z addresses, or full names ending in .ts.net with an encrypted DNS provider.</string>
+    <string name="tailscale_failed">Not connected</string>
     <string name="always_on_note">To stay protected when this app is not running, open Android\'s VPN settings, tap the gear next to Mustela VPN, and turn on Always-on VPN and Block connections without VPN.</string>
     <string name="updates">Updates</string>
     <string name="check_updates">Check for updates</string>

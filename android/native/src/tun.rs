@@ -4,9 +4,9 @@ use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::{IpRecv, IpSend, MtuWatcher};
 use ipnetwork::IpNetwork;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use tokio::io::unix::AsyncFd;
 
 /// What the service passes to VpnService.Builder.
@@ -45,8 +45,21 @@ impl Config {
     pub(crate) fn establish(&self, guard: bool) -> Result<Interface, String> {
         let fd = crate::bridge::establish(&self.json())?;
         // SAFETY: the service detached this descriptor for us; we own it now.
-        Ok(Interface { fd: Some(unsafe { OwnedFd::from_raw_fd(fd) }), guard })
+        let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
+        let address = self.addresses.iter().find_map(|network| match network.ip() { IpAddr::V4(ip) => Some(ip), IpAddr::V6(_) => None });
+        if let Ok(mut current) = CURRENT.lock() { *current = address.map(|address| (Arc::downgrade(&fd), address)); }
+        Ok(Interface { fd: Some(fd), guard })
     }
+}
+
+/// The newest interface and its IPv4 address, for the tailnet (tailnet.rs),
+/// which outlives an interface that OpenVPN replaces. Weak, so it never keeps one open.
+static CURRENT: Mutex<Option<(Weak<OwnedFd>, Ipv4Addr)>> = Mutex::new(None);
+
+pub(crate) fn current() -> Option<(Arc<OwnedFd>, Ipv4Addr)> {
+    let current = CURRENT.lock().ok()?;
+    let (fd, address) = current.as_ref()?;
+    Some((fd.upgrade()?, *address))
 }
 
 /// The VPN interface's original descriptor. Engines work on duplicates, so
@@ -56,11 +69,11 @@ impl Config {
 /// With the kill switch on, dropping it first asks the service for its
 /// blocking interface, which replaces this one without a moment in which
 /// traffic could leave outside a VPN.
-pub(crate) struct Interface { fd: Option<OwnedFd>, guard: bool }
+pub(crate) struct Interface { fd: Option<Arc<OwnedFd>>, guard: bool }
 
 impl Interface {
     pub(crate) fn duplicate(&self) -> io::Result<OwnedFd> {
-        duplicate(self.fd.as_ref().map_or(-1, AsRawFd::as_raw_fd))
+        duplicate(self.fd.as_ref().map_or(-1, |fd| fd.as_raw_fd()))
     }
     /// Closes an interface that a newer one already replaced, so there is
     /// nothing to block.
@@ -102,6 +115,18 @@ fn write_packet(fd: RawFd, packet: &[u8]) -> io::Result<usize> {
     if written < 0 { Err(io::Error::last_os_error()) } else { Ok(written as usize) }
 }
 
+/// Writes a packet into the interface. Its queue is full only under heavy
+/// load; a lost packet is sent again by the other side, like a lost datagram.
+pub(crate) fn deliver(fd: &OwnedFd, packet: &[u8]) {
+    for _ in 0..3 {
+        match write_packet(fd.as_raw_fd(), packet) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(2)),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            _ => return,
+        }
+    }
+}
+
 /// Writes resolver replies into the interface. It holds its own descriptor,
 /// which [`Sink::close`] releases when the tunnel stops: an open descriptor
 /// would keep Android's interface alive.
@@ -116,16 +141,7 @@ impl FdSink {
 impl Sink for FdSink {
     fn send(&self, packet: &[u8]) {
         let Ok(fd) = self.0.lock() else { return };
-        let Some(fd) = fd.as_ref() else { return };
-        // The interface queue is full only under heavy load; a lost reply is
-        // retried by the client, like a lost datagram.
-        for _ in 0..3 {
-            match write_packet(fd.as_raw_fd(), packet) {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(2)),
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                _ => return,
-            }
-        }
+        if let Some(fd) = fd.as_ref() { deliver(fd, packet); }
     }
     fn close(&self) {
         if let Ok(mut fd) = self.0.lock() { *fd = None; }
@@ -181,6 +197,7 @@ impl IpRecv for Tun {
             };
             if read == 0 { return Err(io::Error::from(io::ErrorKind::UnexpectedEof)); }
             packet.truncate(read);
+            if crate::tailnet::intercept(&packet) { continue; }
             if let Some(resolver) = &self.resolver {
                 if resolver.intercept(&packet) { continue; }
             }

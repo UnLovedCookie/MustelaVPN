@@ -106,6 +106,8 @@ class MainActivity : Activity() {
     /** The Region rows of Home and of the VPN page. */
     private lateinit var homeRegion: OptionRow
     private var vpnRegion: OptionRow? = null
+    /** Tailscale's state under its switch; it opens the sign-in page or explains the state. */
+    private lateinit var tailscaleRow: OptionRow
     private var regions = listOf<Region>()
     /** The code of the country the VPN comes out in, while connected and when known. */
     private var country = ""
@@ -487,7 +489,15 @@ class MainActivity : Activity() {
             addView(IconView(context, Icon.RIGHT, ARROW) { theme.muted })
             setOnClickListener { clicked() }
         }
-        val switches = Settings.switches.map { card -> card(this, theme).apply { card.forEach { addView(switch(it)) } } }
+        tailscaleRow = OptionRow(this, theme, getString(R.string.status), Icon.RIGHT)
+        val switches = Settings.switches.map { card ->
+            card(this, theme).apply {
+                card.forEach {
+                    addView(switch(it))
+                    if (it.getString("id") == "tailscale") addView(tailscaleRow)
+                }
+            }
+        }
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
         val more = card(this, theme).apply {
             addView(opener(R.string.always_on) {
@@ -794,6 +804,7 @@ class MainActivity : Activity() {
         }
         // Holding the line under the status shows the whole route, as the desktop does on hover.
         lineText.explain(stateText.text.toString(), if (state in ACTIVE_STATES && state != "connecting") reply.optString("route") else chosenRoute())
+        showTailscale(reply.getJSONObject("tailscale"))
         val seconds = reply.optLong("connected_seconds")
         clock.text = if (state == "connected") String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60) else ""
         if (state in ACTIVE_STATES) { hideNotice(); lastError = "" } else {
@@ -803,6 +814,25 @@ class MainActivity : Activity() {
             lastError = message
         }
         if (reply.optBoolean("windscribe_captcha") && state == "connected") showWaitingCaptcha()
+    }
+
+    private fun showTailscale(tailscale: JSONObject) {
+        val (value, detail) = when (tailscale.getString("state")) {
+            "waiting" -> R.string.tailscale_waiting to getString(R.string.tailscale_waiting_note)
+            "connecting" -> R.string.state_connecting to getString(R.string.tailscale_connecting_note)
+            "sign_in" -> R.string.tailscale_sign_in to ""
+            "connected" -> R.string.state_connected to getString(R.string.tailscale_connected_note, tailscale.getString("address"))
+            "failed" -> R.string.tailscale_failed to tailscale.getString("message")
+            else -> 0 to ""
+        }
+        tailscaleRow.visibility = shownIf(value != 0)
+        if (value == 0) return
+        if (tailscaleRow.value.toString() != getString(value)) tailscaleRow.value = getString(value)
+        val url = tailscale.optString("url")
+        tailscaleRow.setOnClickListener {
+            if (url.isEmpty()) prompt(this, theme, getString(R.string.tailscale), detail, getString(android.R.string.ok))
+            else try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) { showError(url) }
+        }
     }
 
     private fun show(phase: Phase, text: Int, line: String) {

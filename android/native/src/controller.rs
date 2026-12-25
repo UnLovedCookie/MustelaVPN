@@ -38,6 +38,8 @@ impl Active {
     /// Stops the engine, then closes the interface: until then the
     /// interface still captures traffic, so nothing leaves outside the VPN.
     fn stop(self) {
+        // The tailnet first: its sockets must not outlive the tunnel that carries them.
+        crate::tailnet::stop();
         match self.engine {
             Engine::WireGuard(session) => session.stop(),
             Engine::Masque(session) => session.stop(),
@@ -416,6 +418,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
             let message = active.message.clone();
             crate::log::info(&message);
             *lock(&ACTIVE) = Some(active);
+            crate::tailnet::start();
             if crate::kill_switch::armed() {
                 crate::log::info("VPN connected with kill switch enabled.");
             }
@@ -523,6 +526,14 @@ fn route(active: &Active) -> (String, &'static str) {
     (crate::providers::route_summary_with_dns(&active.provider, &active.options, reported), crate::providers::resolver_title(id))
 }
 
+/// Starts or stops Tailscale after its switch changed. Waits for a connect in progress,
+/// so call it on a thread of its own; the last choice wins.
+fn switch_tailscale() {
+    let _busy = lock(&BUSY);
+    if !crate::tailnet::enabled() { crate::tailnet::stop(); }
+    else if tunnel_up() { crate::tailnet::start(); }
+}
+
 pub(crate) fn status() -> String {
     // The app polls status, which is a cheap moment to free an idle Tor client.
     crate::control_http::tor::release_idle();
@@ -571,6 +582,7 @@ pub(crate) fn status() -> String {
         if let Some(error) = lock(&LAST_ERROR).as_ref() { fields.push(("message", quote(error))); }
     }
     drop(active);
+    fields.push(("tailscale", crate::tailnet::status()));
     fields.push(("kill_switch", crate::kill_switch::armed().to_string()));
     fields.push(("windscribe_captcha", crate::windscribe::captcha_waiting().to_string()));
     fields.push(("tor_setup", crate::kill_switch::tor_setup_enabled().to_string()));
@@ -599,6 +611,7 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             let on = |id: &str| first.split(' ').any(|on| on == id);
             crate::kill_switch::set_tor(on(crate::switches::TOR_SETUP));
             WINDSCRIBE_DAILY.store(on(crate::switches::DAILY_ACCOUNTS), std::sync::atomic::Ordering::Release);
+            if crate::tailnet::enable(on(crate::switches::TAILSCALE)) { std::thread::spawn(switch_tailscale); }
             Ok(success("Settings applied."))
         }
         // The service holds the kill switch, or lets go of it. A tunnel that is up keeps its own.
