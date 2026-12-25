@@ -293,7 +293,10 @@ pub(crate) fn signup() -> Result<String, String> { shown(sign_up()) }
 /// `result`, which the app now shows. A captcha in it is not offered to the user again.
 fn shown(result: Result<String, String>) -> Result<String, String> {
     if result.is_ok() {
-        if let Some(pending) = PENDING.lock().map_err(|_| ERR)?.as_mut() { pending.shown = true; }
+        if let Some(pending) = PENDING.lock().map_err(|_| ERR)?.as_mut() {
+            pending.shown = true;
+            if let Err(error) = note_captcha(true) { crate::diagnostic("WARN", &format!("Windscribe captcha note: {error}")); }
+        }
     }
     result
 }
@@ -341,7 +344,7 @@ fn begin(signup: bool, hash: &str, rejected: bool) -> Result<String, String> {
         return Err("Windscribe asked for a picture captcha, which Mustela VPN cannot show. Try again in a few minutes.".into());
     }
     crate::diagnostic("INFO", &format!("Windscribe asks for a captcha to {}.", if signup { "make an account" } else { "sign in" }));
-    note_captcha()?;
+    note_captcha(false)?;
     let pending = Pending { shown: false, rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned(), art, at: Instant::now() };
     let reply = pending.reply();
     if let Ok(mut slot) = PENDING.lock() { *slot = Some(pending); }
@@ -368,19 +371,30 @@ fn new_account(rejected: bool) -> Result<String, String> {
     }
 }
 
-/// Whether a captcha waits that the user has not seen yet.
-pub(crate) fn captcha_waiting() -> bool { PENDING.lock().is_ok_and(|pending| pending.as_ref().is_some_and(|pending| !pending.shown)) }
+/// Whether a captcha waits that the user has not seen yet. One from before a restart counts:
+/// `signup` then gets a new one to show.
+pub(crate) fn captcha_waiting() -> bool {
+    PENDING.lock().is_ok_and(|pending| pending.as_ref().map_or_else(|| captcha_note().is_some_and(|(_, shown)| !shown), |pending| !pending.shown))
+}
 
-/// Where the time of Windscribe's last captcha is kept until an account is saved, so that a
-/// restart does not ask for another one.
+/// Where the time of Windscribe's last captcha, and whether the user saw it, are kept until an
+/// account is saved, so that a restart neither asks for another one nor forgets to show it.
 fn captcha_path() -> PathBuf { directory().join("captcha") }
 
-fn note_captcha() -> Result<(), String> { crate::user::write_private(&captcha_path(), now()?.to_string().as_bytes()) }
+fn note_captcha(shown: bool) -> Result<(), String> {
+    crate::user::write_private(&captcha_path(), format!("{} {}", now()?, if shown { "shown" } else { "waiting" }).as_bytes())
+}
+
+fn captcha_note() -> Option<(u64, bool)> { parse_captcha_note(&fs::read_to_string(captcha_path()).ok()?) }
+
+fn parse_captcha_note(note: &str) -> Option<(u64, bool)> {
+    let (time, state) = note.trim().split_once(' ')?;
+    Some((time.parse().ok()?, state == "shown"))
+}
 
 /// Whether Windscribe asked for a captcha within the last day and nobody has solved it.
 fn captcha_unsolved() -> bool {
-    let asked = fs::read_to_string(captcha_path()).ok().and_then(|time| time.trim().parse::<u64>().ok());
-    asked.is_some_and(|asked| now().is_ok_and(|now| now.abs_diff(asked) < CAPTCHA_AGAIN))
+    captcha_note().is_some_and(|(asked, _)| now().is_ok_and(|now| now.abs_diff(asked) < CAPTCHA_AGAIN))
 }
 
 /// Whether the sign-in a connect needed made a new account, or why the connect cannot go on
@@ -1117,11 +1131,18 @@ mod tests {
         let reply = object(&[("captcha", quote("+-+")), ("signup", "true".into())]);
         assert!(captcha_waiting());
         // A repeat would need the network, which this reply does not.
-        assert_eq!((new_account(false), new_account(true)), (Ok(reply.clone()), Ok(reply.clone())));
+        assert_eq!((new_account(false), new_account(true)), (Ok(reply.clone()), Ok(reply)));
         assert!(captcha_waiting(), "nobody has seen it yet");
-        assert_eq!(shown(new_account(false)), Ok(reply));
+        PENDING.lock().unwrap().as_mut().unwrap().shown = true;
         assert!(!captcha_waiting(), "the app does not show it a second time by itself");
         *PENDING.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn a_captcha_note_tells_whether_the_user_saw_it() {
+        assert_eq!(parse_captcha_note("1766000000 waiting"), Some((1_766_000_000, false)));
+        assert_eq!(parse_captcha_note("1766000000 shown"), Some((1_766_000_000, true)));
+        for note in ["", "1766000000", "x shown"] { assert_eq!(parse_captcha_note(note), None, "{note}"); }
     }
 
     #[test]
