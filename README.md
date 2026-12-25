@@ -38,7 +38,7 @@ Each provider has three settings, all **Automatic** by default: **VPN region**, 
 - **Automatic region** times a handshake to servers in several countries, weighs it by load or speed, and picks the best. If it can't measure, it falls back to distance from your time zone.
 - **Automatic protocol** starts with the fastest transport and falls back when a network blocks it (Riseup UDP → TCP, WARP WireGuard → MASQUE, Proton WireGuard → Stealth).
 - **Automatic provider** tests every provider afresh on every connect and keeps no history. Proton, WARP, Windscribe and Riseup each run a real tunnel inside the app and time a short download (about 0.4 s), all set up in parallel, on every platform. Only measured round trip and speed count, and no provider or protocol is favored. The fastest wins, a failed one is skipped, and the whole comparison takes about 4–5 s. VPN Gate is not tested. Its countries are in the region list, and one that only VPN Gate serves connects through Warp MASQUE.
-- **Tailscale on Android** (Settings) reaches your Tailscale devices while the VPN is on. Tailscale's traffic itself goes through the VPN, so it does not see your address. Exit nodes and subnet routes are not supported.
+- **Tailscale on Android** (Settings → Tailscale) reaches your Tailscale devices while the VPN is on. Tailscale's traffic itself goes through the VPN, so it does not see your address. You can set the device name, reach networks behind your devices (subnet routes), block incoming connections, sign in with an auth key, and use your own server such as Headscale. Exit nodes are not supported.
 
 ### Layered VPN
 

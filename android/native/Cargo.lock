@@ -3023,6 +3023,7 @@ dependencies = [
  "ts_keys",
  "ts_netstack_smoltcp",
  "ts_runtime",
+ "url",
  "webpki-roots",
  "x509-cert",
 ]

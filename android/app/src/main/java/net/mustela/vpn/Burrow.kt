@@ -32,7 +32,7 @@ class Burrow(context: Context, private val theme: Theme, private val glow: () ->
         const val DEN = 292f
         const val CELL = 6f
         const val OVER = 48f
-        const val STEP = 8f
+        const val STEP = 9f
         /** How fast a pulse runs, in dp per millisecond, how long it is, and how often one comes while connecting. */
         const val SPEED = 0.8f
         const val LENGTH = 700f
