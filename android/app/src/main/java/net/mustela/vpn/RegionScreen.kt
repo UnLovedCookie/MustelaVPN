@@ -29,7 +29,7 @@ class RegionScreen(context: Context, private val theme: Theme, private val flags
     private val list = ChoiceList(context, theme)
     private val bar: ScrollBar = ScrollBar(context, theme) { scroll }
     private val scroll: BounceScroll = BounceScroll(context, list) { bar.update() }
-    /** How far the map's camera is from where it is with no region chosen, on the map's own scale. */
+    /** How far the map's camera is from where it is with no dot, on the map's own scale. */
     val drift get() = map.drift()
     private val back = FrameLayout(context).apply {
         background = Fill(dp(INNER)) { pressed -> if (pressed) theme.menu else theme.surface }
@@ -70,7 +70,7 @@ class RegionScreen(context: Context, private val theme: Theme, private val flags
         bar.update()
     }
 
-    /** Lists [names], each before the flag of its [countries], with the one at [current] chosen. [spot] is where that region is on the map, when it is a place. */
+    /** Lists [names], each before the flag of its [countries], with the one at [current] chosen. [spot] is where the map's dot goes, if anywhere. */
     fun show(names: List<String>, countries: List<String>, current: Int, spot: PointF?) {
         if (names != this.names) {
             this.names = names
@@ -98,7 +98,7 @@ class RegionScreen(context: Context, private val theme: Theme, private val flags
     }
 }
 
-/** The world in dots, over a veil that dims the burrows. It fades in over the lead-in, and out under the list. It flies to the chosen region and marks it. */
+/** The world in dots, over a veil that dims the burrows. It fades in over the lead-in, and out under the list. It flies to its [spot] and marks it. */
 @SuppressLint("ViewConstructor")
 private class MapView(context: Context, private val theme: Theme, map: JSONObject, private val moved: () -> Unit) : View(context) {
     private val size = PointF(map.getDouble("width").toFloat(), map.getDouble("height").toFloat())

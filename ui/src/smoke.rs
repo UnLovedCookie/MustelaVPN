@@ -3,6 +3,7 @@
 use crate::app::{App, DnsSetup, Intent, Phase, HEIGHT, WIDTH};
 use crate::settings::Settings;
 use crate::widgets::{ANIMATE, INSET, ITEM};
+use mustela_core::map::place;
 use mustela_core::switches::{CARDS, CLOSE_TO_TRAY, KILL_SWITCH};
 use eframe::egui::{self, pos2, Event, Pos2, Rect};
 use std::process::ExitCode;
@@ -398,9 +399,18 @@ fn navigation(h: &mut Harness) -> Result<(), String> {
     let row = h.placed("region-row")[0].center();
     h.click(row);
     check(h.app.map_open && h.placed("region").len() == 3, "Region did not open its screen")?;
+    // On Automatic the dot is where the VPN comes out, and goes away with the connection.
+    h.app.latest.insert("proton".into(), serde_json::json!({"state": "connected", "country": "NL"}));
+    (h.app.vpn_state, h.app.active_provider) = ("connected".into(), "proton".into());
+    check(h.app.spot(&h.app.view()) == place("nl", ""), "no dot where Automatic connected")?;
+    h.app.latest.insert("proton".into(), serde_json::json!({"state": "connected", "country": "US", "city": "Seattle"}));
+    check(h.app.spot(&h.app.view()) == place("us", "Seattle"), "the dot is not at the city Automatic connected to")?;
+    (h.app.vpn_state, h.app.active_provider) = ("disconnected".into(), String::new());
+    check(h.app.spot(&h.app.view()).is_none(), "the dot stayed after disconnecting")?;
     let japan = h.placed("region")[1].center();
     h.click(japan);
     check(h.app.map_open && h.app.region("proton") == "jp", "clicking Japan did not choose it")?;
+    check(h.app.spot(&h.app.view()) == place("jp", ""), "the dot is not at the chosen region")?;
     let back = h.placed("back")[0].center();
     h.click(back);
     check(!h.app.map_open && h.app.tab == 0, "Back did not return to Home")?;

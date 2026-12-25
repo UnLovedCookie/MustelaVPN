@@ -109,6 +109,8 @@ class MainActivity : Activity() {
     private var regions = listOf<Region>()
     /** The code of the country the VPN comes out in, while connected and when known. */
     private var country = ""
+    /** The city, where the provider names one. */
+    private var city = ""
 
     /** A menu from the library: the ids it saves and the labels it shows. */
     private class Menu(rows: JSONArray) {
@@ -585,7 +587,7 @@ class MainActivity : Activity() {
     /** The chosen entry of the region list, where 0 is Automatic. */
     private fun regionIndex() = regions.indexOfFirst { it.id == settings.region() } + 1
 
-    /** Shows the chosen region on its rows and on the map. */
+    /** Shows the chosen region on its rows and on the map, where Automatic is the place it connected to. */
     private fun showRegion() {
         val saved = settings.region()
         val region = regions.getOrNull(regionIndex() - 1)
@@ -596,7 +598,11 @@ class MainActivity : Activity() {
             else if (regions.isEmpty() && saved.length == 2) flags.named(saved, countryName(saved)) else automatic
         homeRegion.value = if (homeRegion.isEnabled) name else automatic
         vpnRegion?.value = name
-        val spot = region?.let { JSONObject(Native.request("map_spot", it.flag, it.name)) }?.takeIf { it.has("x") }
+        val spot = when {
+            region != null -> JSONObject(Native.request("map_spot", region.flag, region.name))
+            country.isNotEmpty() && settings.region() == "auto" -> JSONObject(Native.request("map_spot", country, city))
+            else -> null
+        }?.takeIf { it.has("x") }
         regionScreen.show(listOf(getString(R.string.region_auto)) + regions.map { it.name }, listOf("") + regions.map { it.flag }, regionIndex(),
             spot?.let { PointF(it.getDouble("x").toFloat(), it.getDouble("y").toFloat()) })
     }
@@ -768,8 +774,9 @@ class MainActivity : Activity() {
         if (busy) return
         val reply = JSONObject(Native.status())
         state = reply.optString("state", "disconnected")
-        val exit = if (state == "connected") reply.optString("country") else ""
-        if (exit != country) { country = exit; showRegion() }
+        val exit = if (state == "connected") reply else JSONObject()
+        val (exitCountry, exitCity) = exit.optString("country") to exit.optString("city")
+        if (exitCountry != country || exitCity != city) { country = exitCountry; city = exitCity; showRegion() }
         val id = reply.optString("provider").ifEmpty { settings.provider }
         val title = if (id == "auto") getString(R.string.fastest_provider) else provider(id).getString("title")
         when {

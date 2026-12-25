@@ -43,7 +43,7 @@ impl App {
         let bar = tab_bar(window);
         let position = self.page_position(ui, bar);
         // The burrows run on behind every page and Region, where they drift along with the map.
-        let camera = self.camera(ui, window);
+        let camera = self.camera(ui, window, &view);
         let den = ferret_center(content(window)) - window.min - DEN;
         let burrows = |much: f32| den + camera.drift * much * map - pushed - vec2(position * window.width(), 0.0);
         let pulse = match view.phase { Phase::Idle => Pulse::Off, Phase::Connecting => Pulse::Connecting, Phase::Online => Pulse::Connected };
@@ -229,14 +229,19 @@ impl App {
         Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, OPTION))
     }
 
+    /// Whether the selected provider picks its region itself, and is the one in use when connected.
+    pub(super) fn region_automatic(&self) -> bool {
+        let provider = &self.selected_provider;
+        self.menus(provider).region(&self.settings, provider) == "auto" && (self.auto() || self.active_provider == *provider)
+    }
+
     /// The selected provider's region: its flag and name. While Automatic is connected, the flag is that of the
     /// country it chose, which is named last.
     fn region_shown<'a>(&self, view: &'a View) -> (Option<usize>, String, &'a str) {
         let provider = &self.selected_provider;
         let (flag, name) = self.menus(provider).region_name(&self.settings, provider);
-        let automatic = self.menus(provider).region(&self.settings, provider) == "auto" && (self.auto() || self.active_provider == *provider);
         match &view.country {
-            Some((flag, country)) if automatic => (Some(*flag), name, country),
+            Some((flag, country)) if self.region_automatic() => (Some(*flag), name, country),
             _ => (flag, name, ""),
         }
     }
