@@ -6,7 +6,7 @@ use ipnetwork::IpNetwork;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use tokio::io::unix::AsyncFd;
 
 /// What the service passes to VpnService.Builder.
@@ -49,6 +49,7 @@ impl Config {
         // SAFETY: the service detached this descriptor for us; we own it now.
         let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
         let address = self.addresses.iter().find_map(|network| match network.ip() { IpAddr::V4(ip) => Some(ip), IpAddr::V6(_) => None });
+        if let Ok(mut resolvers) = RESOLVERS.write() { resolvers.clone_from(&self.dns); }
         if let Ok(mut current) = CURRENT.lock() { *current = address.map(|address| (Arc::downgrade(&fd), address)); }
         Ok(Interface { fd: Some(fd), guard })
     }
@@ -57,6 +58,11 @@ impl Config {
 /// The newest interface and its IPv4 address, for the tailnet (tailnet.rs),
 /// which outlives an interface that OpenVPN replaces. Weak, so it never keeps one open.
 static CURRENT: Mutex<Option<(Weak<OwnedFd>, Ipv4Addr)>> = Mutex::new(None);
+
+/// The resolvers Android uses on the newest interface.
+static RESOLVERS: RwLock<Vec<IpAddr>> = RwLock::new(Vec::new());
+
+pub(crate) fn is_resolver(address: Ipv4Addr) -> bool { RESOLVERS.read().is_ok_and(|resolvers| resolvers.contains(&address.into())) }
 
 pub(crate) fn current() -> Option<(Arc<OwnedFd>, Ipv4Addr)> {
     let current = CURRENT.lock().ok()?;

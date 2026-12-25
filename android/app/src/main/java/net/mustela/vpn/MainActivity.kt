@@ -23,7 +23,6 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowInsets
 import android.view.WindowInsetsController
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -40,7 +39,7 @@ import kotlin.concurrent.thread
 
 /**
  * The app's screen, laid out as the desktop app: Home, VPN, DNS and Settings
- * side by side over the tabs, and the Region screen to their right. Changing
+ * side by side over the tabs, and the Region or Tailscale screen to their right. Changing
  * a connection setting while connected reconnects with it, as the desktop
  * app does.
  */
@@ -84,9 +83,12 @@ class MainActivity : Activity() {
     private lateinit var tabs: TabBar
     private lateinit var pager: Pager
     private lateinit var regionScreen: RegionScreen
-    /** How far the Region screen has pushed the app out to the left: 1 when it fills the screen. */
+    private lateinit var tailscaleScreen: TailscaleScreen
+    /** The screen to the right of the app: the one that is open, or was last. */
+    private lateinit var side: View
+    /** How far that screen has pushed the app out to the left: 1 when it fills the window. */
     private val slide = Tween(0f, 500, ::placeScreens)
-    private var choosingRegion = false
+    private var sideOpen = false
         set(value) { field = value; watchBack() }
     /** Back from Android 13 on; [onBackPressed] is for older versions. */
     private val back by lazy { OnBackInvokedCallback { goBack() } }
@@ -114,8 +116,8 @@ class MainActivity : Activity() {
     /** The Region rows of Home and of the VPN page. */
     private lateinit var homeRegion: OptionRow
     private var vpnRegion: OptionRow? = null
-    /** Tailscale's state under its switch; it opens the sign-in page or explains the state. */
-    private lateinit var tailscaleRow: OptionRow
+    /** Tailscale's state on the Settings page. */
+    private lateinit var tailscaleState: TextView
     private var regions = listOf<Region>()
     /** The code of the country the VPN comes out in, while connected and when known. */
     private var country = ""
@@ -211,16 +213,16 @@ class MainActivity : Activity() {
 
     @Deprecated("Back handling without AndroidX")
     override fun onBackPressed() {
-        if (choosingRegion || tab != 0) goBack() else @Suppress("DEPRECATION") super.onBackPressed()
+        if (sideOpen || tab != 0) goBack() else @Suppress("DEPRECATION") super.onBackPressed()
     }
 
-    /** Back closes the Region screen, then returns to Home before leaving the app. */
-    private fun goBack() = if (choosingRegion) showRegions(false) else pager.turn(0)
+    /** Back closes the screen at the side, then returns to Home before leaving the app. */
+    private fun goBack() = if (sideOpen) closeSide() else pager.turn(0)
 
     /** Takes Back only while it stays in the app, so Android can animate leaving it. */
     private fun watchBack() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
-        if (choosingRegion || tab != 0) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
+        if (sideOpen || tab != 0) onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, back)
         else onBackInvokedDispatcher.unregisterOnBackInvokedCallback(back)
     }
 
@@ -247,8 +249,10 @@ class MainActivity : Activity() {
             addView(pager, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
             addView(tabs, LinearLayout.LayoutParams(MATCH_PARENT, px(56f)).apply { setMargins(px(EDGE), px(GAP), px(EDGE), 0) })
         }
-        regionScreen = RegionScreen(this, theme, flags, map, back = { showRegions(false) }, chosen = ::setRegion,
+        regionScreen = RegionScreen(this, theme, flags, map, back = ::closeSide, chosen = ::setRegion,
             moved = { placeScreens(slide.value) })
+        tailscaleScreen = TailscaleScreen(this, theme, Settings.tailscale.map(::switch), back = ::closeSide)
+        side = regionScreen
         burrow = Burrow(this, theme) { ferret.tint }
         this.app = app
         root = FrameLayout(this).apply {
@@ -258,12 +262,14 @@ class MainActivity : Activity() {
             addView(burrow)
             addView(app)
             addView(regionScreen)
+            addView(tailscaleScreen)
             addView(notice, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             setOnApplyWindowInsetsListener { _, insets ->
                 val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 app.setPadding(bars.left, bars.top, bars.right, (bars.bottom + px(6f)).coerceAtLeast(px(EDGE)))
                 regionScreen.setPadding(bars.left, 0, bars.right, 0)
                 regionScreen.inset(bars.top, bars.bottom)
+                tailscaleScreen.setPadding(bars.left, bars.top, bars.right, bars.bottom)
                 val edge = px(NOTICE_EDGE)
                 (notice.layoutParams as FrameLayout.LayoutParams).setMargins(bars.left + edge, bars.top + edge, bars.right + edge, 0)
                 notice.requestLayout()
@@ -278,27 +284,35 @@ class MainActivity : Activity() {
     }
 
     /**
-     * The app at the left and the Region screen at its right, which pushes it out as [at] goes to 1. The burrows run on
-     * behind both and every page, and drift along with the Region screen's map.
+     * The app at the left and the [side] screen at its right, which pushes it out as [at] goes to 1. The burrows run on
+     * behind all of them, and drift along with the Region screen's map.
      */
     private fun placeScreens(at: Float) {
         if (!::root.isInitialized) return
-        val step = root.width + px(RegionScreen.LEAD)
+        val step = root.width + if (side === regionScreen) px(RegionScreen.LEAD) else 0
         val density = resources.displayMetrics.density
         app.translationX = -at * step
         app.visibility = if (at < 1f) View.VISIBLE else View.INVISIBLE
-        regionScreen.translationX = (1 - at) * step
-        regionScreen.visibility = if (at > 0f) View.VISIBLE else View.INVISIBLE
-        val drift = regionScreen.drift.apply { x *= at * density; y *= at * density }
+        side.translationX = (1 - at) * step
+        for (screen in listOf(regionScreen, tailscaleScreen)) screen.visibility = if (screen === side && at > 0f) View.VISIBLE else View.INVISIBLE
+        val drift = if (side === regionScreen) regionScreen.drift.apply { x *= at * density; y *= at * density } else PointF()
         // Where the ferret is laid out on the Home page, wherever that page has moved.
         val place = Rect(0, 0, ferret.width, ferret.height).also { root.offsetDescendantRectToMyCoords(ferret, it) }
-        burrow.place(PointF(place.exactCenterX(), place.exactCenterY()), at * step + tabs.position * root.width, drift, if (choosingRegion) 1.1f else 1f)
+        burrow.place(PointF(place.exactCenterX(), place.exactCenterY()), at * step + tabs.position * root.width, drift, if (sideOpen && side === regionScreen) 1.1f else 1f)
     }
 
-    private fun showRegions(show: Boolean) {
-        choosingRegion = show
-        if (show) { loadRegions(); regionScreen.reveal(regionIndex()) }
-        slide.to(if (show) 1f else 0f)
+    private fun open(screen: View) {
+        side = screen
+        sideOpen = true
+        slide.to(1f)
+    }
+
+    private fun closeSide() { sideOpen = false; slide.to(0f) }
+
+    private fun showRegions() {
+        loadRegions()
+        regionScreen.reveal(regionIndex())
+        open(regionScreen)
     }
 
     private fun scroll(content: View) = ScrollView(this).apply {
@@ -361,7 +375,7 @@ class MainActivity : Activity() {
     }
 
     private fun regionRow(height: Float) =
-        OptionRow(this, theme, getString(R.string.vpn_region), Icon.RIGHT, height).apply { setOnClickListener { showRegions(true) } }
+        OptionRow(this, theme, getString(R.string.vpn_region), Icon.RIGHT, height).apply { setOnClickListener { showRegions() } }
 
     /** Accent-colored text to tap. */
     private fun link(text: Int, clicked: () -> Unit) = label(this, getString(text), 15f, theme.accentText, Theme.SEMIBOLD).apply {
@@ -502,22 +516,17 @@ class MainActivity : Activity() {
     }
 
     private fun settingsPage(): View {
-        fun opener(name: Int, clicked: () -> Unit) = Row(this, theme, 56f).apply {
+        fun opener(name: Int, value: View? = null, clicked: () -> Unit) = Row(this, theme, 56f).apply {
             names(theme, getString(name))
+            value?.let(::addView)
             addView(IconView(context, Icon.RIGHT, ARROW) { theme.muted })
             setOnClickListener { clicked() }
         }
-        tailscaleRow = OptionRow(this, theme, getString(R.string.status), Icon.RIGHT)
-        val switches = Settings.switches.map { card ->
-            card(this, theme).apply {
-                card.forEach {
-                    addView(switch(it))
-                    if (it.getString("id") == "tailscale") addView(tailscaleRow)
-                }
-            }
-        }
+        tailscaleState = label(this, "", 15f, theme.muted).apply { setPadding(0, 0, px(8f), 0) }
+        val switches = Settings.switches.map { card -> card(this, theme).apply { card.forEach { addView(switch(it)) } } }
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
         val more = card(this, theme).apply {
+            addView(opener(R.string.tailscale, tailscaleState) { open(tailscaleScreen) })
             addView(opener(R.string.always_on) {
                 prompt(context, theme, getString(R.string.always_on), getString(R.string.always_on_note), getString(R.string.open),
                     other = getString(android.R.string.cancel)) { startActivity(Intent(SystemSettings.ACTION_VPN_SETTINGS)) }
@@ -710,13 +719,7 @@ class MainActivity : Activity() {
     }
 
     private fun askCaptcha(art: String, signup: Boolean, solved: (String) -> Unit) {
-        val input = EditText(this).apply {
-            setSingleLine()
-            setTextColor(theme.text)
-            contentDescription = getString(R.string.windscribe_captcha_title)
-            background = Fill(dp(INNER)) { theme.ground }
-            setPadding(px(INNER), px(12f), px(INNER), px(12f))
-        }
+        val input = field(this, theme, getString(R.string.windscribe_captcha_title))
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(HorizontalScrollView(context).apply { addView(label(context, art, 14f, theme.text, Typeface.MONOSPACE)) })
@@ -819,7 +822,8 @@ class MainActivity : Activity() {
         }
         // Holding the line under the status shows the whole route, as the desktop does on hover.
         lineText.explain(stateText.text.toString(), if (state in ACTIVE_STATES && state != "connecting") reply.optString("route") else chosenRoute())
-        showTailscale(reply.getJSONObject("tailscale"))
+        tailscaleScreen.show(reply.getJSONObject("tailscale"))
+        if (tailscaleState.text != tailscaleScreen.state) tailscaleState.text = tailscaleScreen.state
         val seconds = reply.optLong("connected_seconds")
         clock.text = if (state == "connected") String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60) else ""
         if (state in ACTIVE_STATES) { hideNotice(); lastError = "" } else {
@@ -829,25 +833,6 @@ class MainActivity : Activity() {
             lastError = message
         }
         if (reply.optBoolean("windscribe_captcha") && state == "connected") showWaitingCaptcha()
-    }
-
-    private fun showTailscale(tailscale: JSONObject) {
-        val (value, detail) = when (tailscale.getString("state")) {
-            "waiting" -> R.string.tailscale_waiting to getString(R.string.tailscale_waiting_note)
-            "connecting" -> R.string.state_connecting to getString(R.string.tailscale_connecting_note)
-            "sign_in" -> R.string.tailscale_sign_in to ""
-            "connected" -> R.string.state_connected to getString(R.string.tailscale_connected_note, tailscale.getString("address"))
-            "failed" -> R.string.tailscale_failed to tailscale.getString("message")
-            else -> 0 to ""
-        }
-        tailscaleRow.visibility = shownIf(value != 0)
-        if (value == 0) return
-        if (tailscaleRow.value.toString() != getString(value)) tailscaleRow.value = getString(value)
-        val url = tailscale.optString("url")
-        tailscaleRow.setOnClickListener {
-            if (url.isEmpty()) prompt(this, theme, getString(R.string.tailscale), detail, getString(android.R.string.ok))
-            else try { startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) } catch (_: Exception) { showError(url) }
-        }
     }
 
     private fun show(phase: Phase, text: Int, line: String) {

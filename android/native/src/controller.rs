@@ -544,12 +544,16 @@ fn route(active: &Active) -> String {
     crate::providers::connected_summary(entry, &active.provider, &active.protocol, (id, resolver.as_ref().map_or(configured, |status| status.protocol)))
 }
 
-/// Starts or stops Tailscale after its switch changed. Waits for a connect in progress,
-/// so call it on a thread of its own; the last choice wins.
-fn switch_tailscale() {
+/// Starts, restarts or stops Tailscale after its switch or an option changed. Waits for a
+/// connect in progress, so call it on a thread of its own; the last choice wins.
+fn switch_tailscale(change: crate::tailnet::Change) {
+    use crate::tailnet::{enabled, sign_out, start, stop, Change};
     let _busy = lock(&BUSY);
-    if !crate::tailnet::enabled() { crate::tailnet::stop(); }
-    else if tunnel_up() { crate::tailnet::start(); }
+    if change != Change::Nothing || !enabled() { stop(); }
+    if change == Change::SignOut {
+        if let Err(error) = sign_out() { crate::log::warn(&format!("Tailscale could not sign out: {error}")); }
+    }
+    if enabled() && tunnel_up() { start(); }
 }
 
 pub(crate) fn status() -> String {
@@ -628,9 +632,17 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             let on = |id: &str| first.split(' ').any(|on| on == id);
             crate::kill_switch::set_tor(on(crate::switches::TOR_SETUP));
             WINDSCRIBE_DAILY.store(on(crate::switches::DAILY_ACCOUNTS), std::sync::atomic::Ordering::Release);
-            if crate::tailnet::enable(on(crate::switches::TAILSCALE)) { std::thread::spawn(switch_tailscale); }
+            if crate::tailnet::enable(on(crate::switches::TAILSCALE)) {
+                std::thread::spawn(|| switch_tailscale(crate::tailnet::Change::Nothing));
+            }
+            crate::tailnet::block_incoming(on(crate::switches::TAILSCALE_BLOCK));
             Ok(success("Settings applied."))
         }
+        // One of Tailscale's options (tailnet.rs): its id and what the user typed.
+        "tailscale" => crate::tailnet::set(first, second).map(|change| {
+            if change != crate::tailnet::Change::Nothing { std::thread::spawn(move || switch_tailscale(change)); }
+            success("Saved.")
+        }),
         // The service holds the kill switch, or lets go of it. A tunnel that is up keeps its own.
         "arm" => flag(first).map(|guard| {
             if lock(&ACTIVE).is_none() { crate::kill_switch::arm(guard); }
