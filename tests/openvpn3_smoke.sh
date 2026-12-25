@@ -36,8 +36,8 @@ failure() {
 }
 stage=setup
 trap failure ERR
-if ip link add mustela-dco-test type ovpn 2>/dev/null; then
-    ip link del mustela-dco-test
+if ip link add dco-test type ovpn 2>/dev/null; then
+    ip link del dco-test
     MUSTELA_REQUIRE_OVPN=1
     printf '%s\n' 'Kernel ovpn available. Requiring offload and tunnel traffic.'
 else
@@ -80,6 +80,23 @@ done
         printf '</%s>\n' "${item%%:*}"
     done
 } > "$work/client.ovpn"
+# The kill switch's rules (core/src/kill_switch.rs): only the client's marked packets reach the server.
+stage=kill-switch
+nft -f - <<RULES
+table inet mustela_killswitch {
+    chain outbound { type filter hook output priority filter; policy drop;
+        oifname { "lo", "mustela0" } accept;
+        ip daddr 203.0.113.1 meta mark 42427 $protocol dport 1194 accept;
+    }
+}
+RULES
+# The service's routing rules for those packets (core/src/route_guard.rs): never into the tunnel itself.
+ip rule add priority 11028 fwmark 42427 lookup main suppress_ifgroup 42425
+ip rule add priority 11028 fwmark 42427 unreachable
+# Another program, even root's, does not get through the opening.
+other_program_blocked() { ! timeout 2 bash -c "echo stray > /dev/$protocol/203.0.113.1/1194" 2>/dev/null; }
+other_program_blocked
+stage=connect
 # As the service does: the profile and its end marker, then standard input
 # stays open until the service asks the client to stop.
 mkfifo "$work/input"
@@ -102,11 +119,14 @@ stage=connected-gateway
 grep -Fx 'remote 203.0.113.1' /run/mustela-openvpn/core-ready
 stage=full-tunnel-route
 ip route get 198.51.100.1 | grep -F 'dev mustela0'
+if ip route get 198.51.100.1 mark 42427 2>/dev/null; then failure; exit 1; fi
 stage=data-channel-offload
 if [[ ${MUSTELA_REQUIRE_OVPN:-0} == 1 ]]; then
     ip -d -j link show dev mustela0 | grep -Eq '"info_kind"[[:space:]]*:[[:space:]]*"ovpn"'
     ip netns exec mustela-smoke ping -w 4 -c 1 10.67.0.2
 fi
+stage=kill-switch-connected
+other_program_blocked
 stage=network-return
 # A stand-in resolvectl records what the client sets on the recreated link.
 mkdir "$work/bin"

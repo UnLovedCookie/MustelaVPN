@@ -6,9 +6,9 @@ use std::process::ExitCode;
 #[cfg(openvpn3)]
 fn openvpn3_client() -> i32 {
     use mustela_core::openvpn3_client::{Engine, Ready};
-    use std::ffi::{c_char, c_int, c_void};
+    use std::ffi::{c_char, c_int, c_uint, c_void};
     extern "C" {
-        fn mustela_openvpn3_run(profile: *const c_char, dco: c_int, ready: Ready, context: *mut c_void) -> c_int;
+        fn mustela_openvpn3_run(profile: *const c_char, dco: c_int, mark: c_uint, ready: Ready, context: *mut c_void) -> c_int;
         fn mustela_openvpn3_stop();
         fn mustela_openvpn3_reconnect();
     }

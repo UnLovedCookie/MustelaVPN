@@ -5,6 +5,7 @@ import android.content.Context
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 
@@ -18,7 +19,10 @@ private fun popup(context: Context, card: View) = Dialog(context, R.style.Popup)
         addView(card)
     })
     window!!.setLayout(MATCH_PARENT, WRAP_CONTENT)
+    // A card with a field is ready to type in; without one no keyboard appears.
+    window!!.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE)
     show()
+    card.restoreDefaultFocus()
 }
 
 /** Shows [text], and [body] under it. [accept] runs [accepted]; [other] is a second button beside it. */

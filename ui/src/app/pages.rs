@@ -421,7 +421,7 @@ impl App {
         let mut down = 0.0;
         for card in switches::CARDS {
             let mut row = self.settings_card(ui, page, &mut down, card.len());
-            for switch in *card {
+            for switch in card {
                 let enabled = match switch.id { KILL_SWITCH => view.offline_lock_enabled, TOR_SETUP => view.tor_enabled, _ => true };
                 if self.switch(ui, &mut row, switch, enabled) { self.flip(switch.id); }
             }
