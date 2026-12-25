@@ -30,6 +30,9 @@ type Known = (&'static str, &'static str, Ipv4Addr);
 const ASK_AHEAD: usize = 4_000_000;
 /// A download counts from this many bytes: less shows a connection, not a speed.
 const MIN_BYTES: u64 = 50_000;
+/// A download ends early only after this many bytes: TCP can start so slowly that it looks steady
+/// far below the line's speed.
+const STEADY_BYTES: u64 = 500_000;
 /// The receive window: 4 MB carries 320 Mbit/s over a 100 ms round trip. Untouched pages take no memory.
 const RECEIVE_BUFFER: usize = 4 << 20;
 const SEND_BUFFER: usize = 16 << 10;
@@ -430,7 +433,9 @@ impl Meter {
     }
     /// Bytes in the fastest window before slot `now`.
     fn fastest(&self, now: usize) -> u64 { (self.window..=now).map(|end| self.moved(end)).max().unwrap_or(0) }
-    fn settled(&self, now: usize) -> bool { self.total() >= MIN_BYTES && (now >= Self::MOST || self.steady(now)) }
+    fn settled(&self, now: usize) -> bool {
+        self.total() >= MIN_BYTES && now >= Self::MOST || self.total() >= STEADY_BYTES && self.steady(now)
+    }
     fn total(&self) -> u64 { self.slots.iter().sum() }
     /// The average of the last two windows once they are about equal: Wi-Fi delivers in bursts, so
     /// the fastest window alone reads above the line. A download still speeding up shows its fastest.
@@ -658,7 +663,10 @@ pub(super) mod tests {
         assert!(!meter.steady(6) && !meter.steady(7));
         assert_eq!(meter.mbps(Meter::MOST).map(f64::round), Some(16.0));
         meter.slots.fill(100_000);
-        assert!(meter.steady(6));
+        assert!(meter.steady(6) && meter.settled(6));
+        // A flat start this slow is TCP's, not the line's.
+        meter.slots.fill(8_000);
+        assert!(meter.steady(6) && !meter.settled(6) && meter.settled(Meter::MOST));
     }
 
     /// Runs a meter over a simulated TCP download: slow start from 14 KB per round trip up to the line's speed.
