@@ -20,7 +20,7 @@ On CachyOS or Arch, run these commands from the source directory.
 
 ```sh
 sudo pacman -S --needed base-devel rust cmake pkgconf curl asio jsoncpp libnl nftables iproute2 iputils
-./install.sh
+./build.sh --install
 ```
 
 Run the installer as your desktop user. It builds Mustela VPN, asks for administrator access to install `mustela.service`, and adds a launcher to your application menu. The desktop app runs as your user. The headless `mustela-service` executable lives in the root-owned `/usr/local/mustela` directory. The service authorizes privileged requests from the installing account.
@@ -79,22 +79,22 @@ On Linux, **Check for updates** verifies the new AppImage and replaces the runni
 
 Update checks and downloads use the VPN when connected, and never Tor, because GitHub blocks it. While disconnected with the kill switch enabled, the service uses a scoped direct HTTPS exception.
 
-On Windows, updates install without a question once 1.17.0 or later is installed. Source developers can use the dependency update options in `./install.sh --help`.
+On Windows, updates install without a question once 1.17.0 or later is installed.
 
 **Linux** (run as your desktop user):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://mustelavpn.pages.dev/install.sh | sh -s -- --uninstall
 ```
 
-From a source checkout, run `./install.sh --uninstall`. Both commands close Mustela VPN, stop the service, restore DNS and firewall settings, and remove app data. The quick-installed AppImage is removed along with its launcher entry. Add `--audit` after `--uninstall` to list the installed paths without removing them.
+From a source checkout, run `./build.sh --uninstall`. Both commands close Mustela VPN, stop the service, restore DNS and firewall settings, and remove app data. The quick-installed AppImage is removed along with its launcher entry. Add `--audit` after `--uninstall` to list the installed paths without removing them.
 
 For a standalone AppImage, run it with `--uninstall --remove-appimage` to remove the downloaded file too. If a package manager manages your AppImage and desktop entry, remove those through that package manager.
 
 **Windows** (in PowerShell):
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://mustelavpn.pages.dev/install.ps1))) -Uninstall
 ```
 
 If you downloaded the script, run `.\install.ps1 -Uninstall`. Both commands open the uninstaller registered by Mustela VPN Setup.

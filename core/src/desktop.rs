@@ -70,7 +70,7 @@ pub(crate) fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str
         }
         if openvpn { ipv6::nft_available(runner)?; }
         if custom && !service_ready {
-            return Err("Encrypted DNS requires the Mustela VPN service. Run install.sh.".into());
+            return Err("Encrypted DNS requires the Mustela VPN service. Reinstall Mustela VPN.".into());
         }
         if guard && !crate::control::available() { return Err("Set up the Mustela VPN kill switch before connecting.".into()); }
         if !guard && kill_switch::armed() { return Err("Turn off the firewall block before making an unprotected connection.".into()); }
@@ -79,7 +79,7 @@ pub(crate) fn change<R: Runner + Sync>(runner: &R, connect: bool, provider: &str
         let (message, uuid) = match provider {
             "warp" if region=="endpoint" && protocol=="masque" => {
                 ensure_other_vpn_idle()?;
-                if !crate::control::available(){return Err("MASQUE requires the Mustela VPN system service. Run install.sh.".into());}
+                if !crate::control::available(){return Err("MASQUE requires the Mustela VPN system service. Reinstall Mustela VPN.".into());}
                 // Through Proton Stealth, the layer first carries the WARP
                 // server's address; MASQUE then connects through it.
                 if entry.is_some() {

@@ -59,13 +59,13 @@ Each provider has three settings, all **Automatic** by default: **VPN region**, 
 **Linux** (x86-64, as your desktop user):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh
+curl -fsSL https://mustelavpn.pages.dev/install.sh | sh
 ```
 
 **Windows** (x64, in PowerShell):
 
 ```powershell
-irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1 | iex
+irm https://mustelavpn.pages.dev/install.ps1 | iex
 ```
 
 Both commands download the latest release from [GitHub Releases](../../releases), verify its SHA-256 checksums, and install nothing if they don't match. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
@@ -81,11 +81,11 @@ To pick a version, use `... | sh -s -- --version v1.17.1` on Linux, or set `$env
 **Uninstall:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://mustelavpn.pages.dev/install.sh | sh -s -- --uninstall
 ```
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/UnLovedCookie/MustelaVPN/main/install.ps1))) -Uninstall
+& ([scriptblock]::Create((irm https://mustelavpn.pages.dev/install.ps1))) -Uninstall
 ```
 
 Requirements, building from source, the Windows design, the Android app, updates and where files are stored are in [docs/INSTALL.md](docs/INSTALL.md).

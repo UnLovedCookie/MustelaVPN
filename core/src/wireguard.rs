@@ -475,7 +475,7 @@ pub(crate) fn connect<R: Runner>(r: &R, provider: Provider, mode: Option<&str>, 
     let _lock = user::lock()?;
     crate::ensure_nm_clear(r)?;
     if !crate::control::available() {
-        return Err("WireGuard requires the Mustela VPN system service. Run install.sh.".into());
+        return Err("WireGuard requires the Mustela VPN system service. Reinstall Mustela VPN.".into());
     }
     match entry {
         None => prepare_endpoint(provider,guard)?,
