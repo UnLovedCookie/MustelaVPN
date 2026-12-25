@@ -75,6 +75,7 @@ impl App {
             // An update that waited for the VPN to be off goes first; the restarted app then connects.
             if next == "disconnected" && !self.install_ready_update(true) {
                 self.toggle_vpn(false);
+                self.windscribe_captcha_due = false;
                 self.auto_connecting = self.operation_busy && self.intent == Intent::Connect;
             }
         }
@@ -369,6 +370,7 @@ impl App {
         let down = active(&self.vpn_state) || self.intent == Intent::Connect;
         // Automatic compares the providers again on every connect.
         if !down && self.auto() && !profile_saved {
+            self.windscribe_captcha_due = true;
             self.auto_failed.clear();
             self.intent = Intent::Connect;
             self.pick_automatic();
