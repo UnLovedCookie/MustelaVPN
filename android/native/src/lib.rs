@@ -80,6 +80,8 @@ mod layer { pub(crate) fn layered() -> bool { false } }
 pub mod api {
     /// Sets the app's private files directory. Call once, first.
     pub fn init(files: &str) -> String {
+        static STDERR: std::sync::Once = std::sync::Once::new();
+        STDERR.call_once(crate::log::capture_stderr);
         crate::openvpn::install_speed_test();
         match crate::sys::set_root(std::path::Path::new(files)) {
             Ok(()) => crate::success("ready"),

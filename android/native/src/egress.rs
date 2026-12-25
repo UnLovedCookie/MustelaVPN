@@ -55,11 +55,14 @@ pub(crate) use crate::wireguard_profile::trace_location as location;
 /// Retries a probe that timed out once, as the desktop does: the first
 /// packets through a new tunnel can be slow on mobile networks.
 pub(crate) fn trace_with_retry() -> Result<String, String> {
-    trace().or_else(|error| {
+    let started = std::time::Instant::now();
+    let trace = trace().or_else(|error| {
         if !crate::is_timeout(&error) { return Err(error); }
         crate::log::info("The first egress check timed out; retrying.");
         trace()
-    })
+    })?;
+    crate::timing("Egress check", started);
+    Ok(trace)
 }
 
 #[cfg(test)]

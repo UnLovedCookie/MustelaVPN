@@ -43,7 +43,9 @@ impl Config {
     /// Asks Android for the interface. With `guard`, closing it later puts
     /// the service's blocking interface in its place first.
     pub(crate) fn establish(&self, guard: bool) -> Result<Interface, String> {
+        let started = std::time::Instant::now();
         let fd = crate::bridge::establish(&self.json())?;
+        crate::timing("VPN interface", started);
         // SAFETY: the service detached this descriptor for us; we own it now.
         let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
         let address = self.addresses.iter().find_map(|network| match network.ip() { IpAddr::V4(ip) => Some(ip), IpAddr::V6(_) => None });

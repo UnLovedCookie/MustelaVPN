@@ -103,7 +103,9 @@ pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String
         let sink = Arc::new(FdSink::new(interface.duplicate().map_err(|e| e.to_string())?));
         Some(Resolver::start(mode, sink, usize::from(connect_ip::MTU))?)
     } else { None };
+    let started = std::time::Instant::now();
     let (runtime, tunnel) = connect(open())?;
+    crate::timing("MASQUE tunnel", started);
     let fd = interface.duplicate().map_err(|e| e.to_string())?;
     crate::tun::set_nonblocking(fd.as_raw_fd(), true).map_err(|e| e.to_string())?;
     // SAFETY: the AsyncFd owns this OwnedFd, which stays open and is the same

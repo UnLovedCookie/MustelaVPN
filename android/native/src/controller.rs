@@ -124,11 +124,13 @@ pub(crate) fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
 /// the first to answer is used. A resolver that refuses this exit (REFUSED)
 /// keeps refusing, so that ends the wait at once.
 fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(15);
     loop {
         crate::attempt::check()?;
         match resolver.select() {
             Ok(status) => {
+                crate::timing("DNS resolver choice", started);
                 let name = status.resolver.map(|id| format!("{id}, ")).unwrap_or_default();
                 return Ok(format!("{name}{}", status.protocol));
             }
@@ -400,6 +402,7 @@ fn take_active() -> Option<Active> { lock(&ACTIVE).take() }
 pub(crate) fn connect(provider: &str, value: &str) -> String {
     crate::attempt::reset();
     let _busy = lock(&BUSY);
+    let started = Instant::now();
     // Switching providers: the old tunnel's interface stays until the new
     // one replaces it, or until the kill switch's blocking interface does.
     if let Some(previous) = take_active() { previous.stop(); }
@@ -420,6 +423,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
                 return failure("OpenVPN stopped during activation.");
             }
             let message = active.message.clone();
+            crate::timing("The whole connect", started);
             crate::log::info(&message);
             *lock(&ACTIVE) = Some(active);
             crate::tailnet::start();
