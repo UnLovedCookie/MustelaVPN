@@ -182,7 +182,7 @@ type Certificate = (Cipher, [u8; 32], [u8; 8], u64);
 /// XSalsa20, then the highest serial.
 fn best_certificate(reply: &[u8], query: &[u8], key: &[u8; 32], now: u64) -> Result<Certificate, String> {
     let records = txt_records(reply, query).ok_or("Invalid DNSCrypt certificate reply.")?;
-    let verifier = ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key);
+    let verifier = aws_lc_rs::signature::UnparsedPublicKey::new(&aws_lc_rs::signature::ED25519, key);
     let mut best: Option<(u8, u32, Certificate)> = None;
     for cert in records {
         if cert.len() < CERT_LENGTH || &cert[..4] != CERT_MAGIC { continue; }
@@ -303,7 +303,7 @@ mod tests {
         assert!(unpad(vec![1, 2, 0, 0]).is_none());
     }
 
-    fn certificate(signing: &ring::signature::Ed25519KeyPair, version: u16, serial: u32, start: u32, end: u32) -> Vec<u8> {
+    fn certificate(signing: &aws_lc_rs::signature::Ed25519KeyPair, version: u16, serial: u32, start: u32, end: u32) -> Vec<u8> {
         let mut signed = vec![9; 32];
         signed.extend_from_slice(&[version as u8; 8]);
         for number in [serial, start, end] { signed.extend_from_slice(&number.to_be_bytes()); }
@@ -331,9 +331,9 @@ mod tests {
     #[test]
     fn picks_a_valid_signed_certificate() {
         let seed = [3u8; 32];
-        let signing = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
-        let key: [u8; 32] = ring::signature::KeyPair::public_key(&signing).as_ref().try_into().unwrap();
-        let other = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[4u8; 32]).unwrap();
+        let signing = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let key: [u8; 32] = aws_lc_rs::signature::KeyPair::public_key(&signing).as_ref().try_into().unwrap();
+        let other = aws_lc_rs::signature::Ed25519KeyPair::from_seed_unchecked(&[4u8; 32]).unwrap();
         let query = txt_query("2.dnscrypt-cert.example", [1, 2]);
         let certs = [
             certificate(&signing, 1, 9, 100, 200),
