@@ -31,13 +31,7 @@ class RegionScreen(context: Context, private val theme: Theme, private val flags
     private val scroll: BounceScroll = BounceScroll(context, list) { bar.update() }
     /** How far the map's camera is from where it is with no dot, on the map's own scale. */
     val drift get() = map.drift()
-    private val back = FrameLayout(context).apply {
-        background = Fill(dp(INNER)) { pressed -> if (pressed) theme.menu else theme.surface }
-        contentDescription = context.getString(R.string.back)
-        isFocusable = true
-        setOnClickListener { back() }
-        addView(IconView(context, Icon.BACK, 24f) { theme.text }, LayoutParams(MATCH_PARENT, MATCH_PARENT))
-    }
+    private val back = backButton(context, theme, back)
     private var names = emptyList<String>()
 
     init {

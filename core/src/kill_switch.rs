@@ -275,15 +275,15 @@ fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
         let family = if peer.is_ipv4() { "ip" } else { "ip6" };
         // The sockets of MASQUE and of an entry layer belong to the service
         // (root); MASQUE's QUIC socket has no mark, so these rules match the
-        // owner. OpenVPN's cannot: with kernel offload its packets keep the
-        // owner of the app that sent them.
-        // Proton Stealth (WireGuard over TLS) uses TCP with WireGuard's mark,
+        // owner. OpenVPN's must match the mark: with kernel offload its
+        // packets keep the owner of the app that sent them, but carry the
+        // socket's mark. Only a privileged program can set one.
+        // Proton Stealth (WireGuard over TLS) uses TCP with the same mark,
         // and an entry layer may be Stealth too.
         let sockets: &[&str] = match protocol {
-            "wireguard" => &["meta mark 42427 udp"],
-            "stealth" => &["meta mark 42427 tcp"],
             "masque" | "layer" => &["meta skuid 0 udp", "meta skuid 0 tcp"],
-            other => &[other],
+            "tcp" | "stealth" => &["meta mark 42427 tcp"],
+            _ => &["meta mark 42427 udp"],
         };
         for socket in sockets {
             let _ = writeln!(script, "        {family} daddr {} {socket} dport {} accept;", peer.ip(), peer.port());
@@ -429,12 +429,12 @@ mod tests {
         let endpoints = ["192.0.2.4:2408".parse().unwrap(), "[2001:db8::4]:2408".parse().unwrap()];
         let script = rules("mustela0", "udp", &endpoints);
         assert_eq!(script.matches("policy drop").count(), 2);
-        assert!(script.contains("ip daddr 192.0.2.4 udp dport 2408 accept"));
-        assert!(script.contains("ip6 daddr 2001:db8::4 udp dport 2408 accept"));
+        assert!(script.contains("ip daddr 192.0.2.4 meta mark 42427 udp dport 2408 accept"));
+        assert!(script.contains("ip6 daddr 2001:db8::4 meta mark 42427 udp dport 2408 accept"));
         assert!(script.contains("oifname \"mustela0\" accept"));
         assert!(!script.contains("oifname \"wlan0\" accept"));
         assert!(!script.contains(crate::LAYER_TUNNEL));
-        // Proton Stealth admits only the service's marked TCP connection to its server.
+        // OpenVPN and Proton Stealth admit only the service's marked connection to its server.
         let masque = rules("mustela0", "masque", &["162.159.198.1:443".parse().unwrap(), "162.159.198.2:443".parse().unwrap()]);
         for host in ["162.159.198.1", "162.159.198.2"] {
             assert!(masque.contains(&format!("ip daddr {host} meta skuid 0 udp dport 443 accept;")));

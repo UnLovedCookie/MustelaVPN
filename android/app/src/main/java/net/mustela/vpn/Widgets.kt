@@ -27,6 +27,8 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.animation.DecelerateInterpolator
+import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.Locale
@@ -188,6 +190,25 @@ class IconView(context: Context, private val icon: Icon, private val size: Float
 
 internal fun label(context: Context, text: CharSequence, size: Float, color: Int, font: android.graphics.Typeface = Theme.REGULAR) =
     TextView(context).apply { this.text = text; textSize = size; setTextColor(color); typeface = font }
+
+/** The arrow at the top left of a screen that slides in over the app. */
+internal fun backButton(context: Context, theme: Theme, back: () -> Unit) = FrameLayout(context).apply {
+    background = Fill(dp(INNER)) { pressed -> if (pressed) theme.menu else theme.surface }
+    contentDescription = context.getString(R.string.back)
+    isFocusable = true
+    setOnClickListener { back() }
+    addView(IconView(context, Icon.BACK, 24f) { theme.text }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+}
+
+/** One line to type in, named [name] for a screen reader. */
+internal fun field(context: Context, theme: Theme, name: String) = EditText(context).apply {
+    setSingleLine()
+    isFocusedByDefault = true
+    setTextColor(theme.text)
+    contentDescription = name
+    background = Fill(dp(INNER)) { theme.ground }
+    setPadding(dpi(INNER), dpi(12f), dpi(INNER), dpi(12f))
+}
 
 /** Rows on a rounded surface. */
 internal fun card(context: Context, theme: Theme) = LinearLayout(context).apply { onCard(theme) }

@@ -38,7 +38,7 @@ Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs crea
 Name: "{autoprograms}\Mustela VPN"; Filename: "{app}\mustela.exe"
 
 [Run]
-; Register the service and authorize the user running Setup, as dns-routing-install.sh
+; Register the service and authorize the user running Setup, as sys/service.rs
 ; does on Linux. To authorize another account later, run as administrator:
 ;   "C:\Program Files\Mustela VPN\mustela-service.exe" --install-service <DOMAIN\user>
 ; The service is registered from [Code] (CurStepChanged) so a failure is shown.

@@ -2,7 +2,7 @@
 # Builds Mustela VPN from source. --install also installs it for this user.
 set -eu
 cd -- "$(dirname -- "$0")"
-usage() { printf 'Usage: %s [--test | --install | --uninstall [--audit]]\n' "$0" >&2; exit 2; }
+usage() { printf 'Usage: %s [--test | --install | --uninstall [--audit | --force]]\n' "$0" >&2; exit 2; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
 install_source() {
@@ -21,7 +21,7 @@ install_source() {
     target=$data/mustela
     install -m 0755 "$desktop" "$tmp/mustela"
     install -m 0644 "$icon" "$data/icon.png"
-    sudo /bin/sh "$PWD/packaging/dns-routing-install.sh" "$binary" packaging/mustela.service "$(id -u)" disconnect
+    sudo "$binary" --install-service "$(id -u)" disconnect
     mv -fT -- "$tmp/mustela" "$target"
     launcher_dir=$(mktemp -d "$bindir/.mustela.XXXXXXXX")
     trap 'rm -f -- "$entry"; rm -rf -- "$tmp" "$launcher_dir"' EXIT
