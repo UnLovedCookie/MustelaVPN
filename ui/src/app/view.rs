@@ -173,8 +173,10 @@ impl App {
                 title.to_owned()
             }
         } else if self.default_dns() && online && !system_route { "VPN Default".into() } else { "System DNS".into() };
-        let country = online.then(|| super::text(&child(&self.latest, if self.active_provider.is_empty() { self.provider() } else { &self.active_provider }), "country"))
-            .and_then(|code| Some((mustela_core::map::flag(&code)?, mustela_core::country_name(&code.to_lowercase()))));
+        let exit = online.then(|| child(&self.latest, if self.active_provider.is_empty() { self.provider() } else { &self.active_provider })).unwrap_or_default();
+        let code = super::text(&exit, "country");
+        let country = mustela_core::map::flag(&code).map(|flag| (flag, mustela_core::country_name(&code.to_lowercase())));
+        let spot = mustela_core::map::place(&code, &super::text(&exit, "city"));
         if online && self.dns_setup != DnsSetup::Pending {
             let dns = if dns_on { providers::resolver_title(id) } else { active_dns.as_str() };
             if !dns.is_empty() { line = format!("{line} · {dns}"); }
@@ -200,7 +202,7 @@ impl App {
         View {
             text: text.into(),
             phase, online, engaged, changing, can_cancel, power_enabled, power_name,
-            line, country,
+            line, country, spot,
             state_tip: if online && self.dns_setup == DnsSetup::Failed && system_route {
                 "The system resolver owns the default DNS route.".into() } else { String::new() },
             endpoint,

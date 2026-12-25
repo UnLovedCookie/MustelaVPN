@@ -110,6 +110,8 @@ pub struct View {
     pub line: String,
     /// The flag and name of the country the VPN comes out in, once connected and when known.
     pub country: Option<(usize, String)>,
+    /// Where that is on the map: at its city when that is known.
+    pub spot: Option<(f32, f32)>,
     pub phase: Phase,
     pub online: bool,
     pub engaged: bool,
