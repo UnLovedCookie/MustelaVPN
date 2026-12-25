@@ -1,0 +1,96 @@
+//! The on/off settings of both apps. The desktop and Android (`table` is what the
+//! `switches` request returns) draw them from here, on the Settings page or on a
+//! provider's page (`Card::switches` in providers.rs), and save each under its id.
+//! A new setting is one entry here, plus the code that acts on it. An id is what
+//! people have saved, so it never changes.
+
+pub const KILL_SWITCH: &str = "killSwitch";
+pub const TOR_SETUP: &str = "torSetup";
+pub const AUTO_CONNECT: &str = "autoConnect";
+pub const START_AT_LOGIN: &str = "startAtLogin";
+pub const AUTO_UPDATE: &str = "autoUpdate";
+#[cfg(not(target_os = "android"))]
+pub const CLOSE_TO_TRAY: &str = "closeToTray";
+pub const DAILY_ACCOUNTS: &str = "windscribeDaily";
+
+pub struct Switch {
+    pub id: &'static str,
+    pub title: &'static str,
+    /// One line under the title. Empty for a setting that needs none.
+    pub summary: &'static str,
+    pub note: &'static str,
+    /// What it is until the user changes it.
+    pub default: bool,
+}
+
+/// The wording for this app, where the two work differently.
+const fn either(desktop: &'static str, android: &'static str) -> &'static str {
+    if cfg!(target_os = "android") { android } else { desktop }
+}
+
+/// The Settings page's switches in display order, one list per card.
+pub const CARDS: [&[Switch]; 2] = [
+    &[
+        Switch { id: KILL_SWITCH, title: "Kill switch", summary: "Blocks internet whenever the VPN is off", default: false,
+            note: either("Block internet access even after disconnecting and at startup.",
+                "Blocks all traffic whenever the VPN is not connected, including while it connects or reconnects. Turn it off to use the network without the VPN.") },
+        Switch { id: TOR_SETUP, title: "Use Tor in app", summary: "Hides setup and server lookups", default: true,
+            note: either("Send everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Update checks and downloads go directly to GitHub, which blocks Tor. Your VPN traffic does not use Tor.",
+                "Sends everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Your VPN traffic does not use Tor, and neither do app updates: they use the VPN when it is connected.") },
+    ],
+    &[
+        Switch { id: AUTO_CONNECT, title: "Auto connect", summary: "", default: false,
+            note: "Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection." },
+        Switch { id: START_AT_LOGIN, title: either("Start at login", "Start with phone"), summary: "", default: false,
+            note: either("Start Mustela VPN when you log in. With Auto connect it also connects.",
+                "Starts Mustela VPN when the phone starts, so the kill switch applies before you open the app. With Auto connect it also connects.") },
+        Switch { id: AUTO_UPDATE, title: "Auto update", summary: "", default: true,
+            note: either("Download and install new versions by itself, then restart into them. While the VPN is connected, an update waits until it is off.",
+                "Installs new versions while you are not using the phone. The VPN stops for a few seconds and connects again. With the kill switch on, you are asked first, unless Android blocks connections without VPN.") },
+        #[cfg(not(target_os = "android"))]
+        Switch { id: CLOSE_TO_TRAY, title: "Close to tray", summary: "", default: true,
+            note: "Keep Mustela VPN in the system tray when the window is closed." },
+    ],
+];
+
+/// The switches on Windscribe's page.
+pub const WINDSCRIBE: &[Switch] = &[
+    Switch { id: DAILY_ACCOUNTS, title: "Daily Accounts", summary: "", default: false,
+        note: "Connecting to Windscribe replaces a free account over 24 hours old, so days cannot be linked. Windscribe may ask for a captcha more often. When off, an account is kept until its data runs out or it stops working." },
+];
+
+/// Every switch, wherever it is shown.
+fn all() -> impl Iterator<Item = &'static Switch> {
+    CARDS.into_iter().chain(crate::providers::VPN.iter().map(|card| card.switches)).flatten()
+}
+
+/// Whether a setting starts out on.
+pub fn default(id: &str) -> bool { all().any(|switch| switch.id == id && switch.default) }
+
+/// Switches as JSON: `[{id,title,summary,note}]`.
+pub fn rows(switches: &[Switch]) -> String {
+    let rows: Vec<_> = switches.iter().map(|switch| crate::object(&[
+        ("id", crate::quote(switch.id)), ("title", crate::quote(switch.title)),
+        ("summary", crate::quote(switch.summary)), ("note", crate::quote(switch.note)),
+    ])).collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// The Settings page's cards, and every switch's default: `{"ok":true,"cards":[[...]],"defaults":{id:bool}}`.
+pub fn table() -> String {
+    let defaults: Vec<_> = all().map(|switch| (switch.id, switch.default.to_string())).collect();
+    crate::object(&[("ok", "true".into()), ("cards", format!("[{}]", CARDS.map(rows).join(","))), ("defaults", crate::object(&defaults))])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saved_ids_and_defaults_stay() {
+        let ids: Vec<_> = all().map(|switch| (switch.id, switch.default)).collect();
+        assert!(ids.starts_with(&[("killSwitch", false), ("torSetup", true), ("autoConnect", false), ("startAtLogin", false), ("autoUpdate", true)]));
+        assert!(ids.contains(&("windscribeDaily", false)));
+        assert!(default(TOR_SETUP) && !default(AUTO_CONNECT) && !default("nothing"));
+        assert!(table().starts_with(r#"{"ok":true,"cards":[[{"id":"killSwitch","title":"Kill switch""#));
+    }
+}
