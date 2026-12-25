@@ -6,8 +6,8 @@
 //! own, a VPN interface that takes every route while no provider is connected.
 //! Whoever had it on keeps it (`arm`) until they have moved to Android's.
 //! Setup requests therefore always use protected sockets and resolve their
-//! hosts over HTTPS, never through the system resolver. With "Use Tor for
-//! setup" on, they go through Tor, as on the desktop.
+//! hosts over HTTPS, never through the system resolver. With "Use Tor
+//! relays" on, they go through Tor, as on the desktop.
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static GUARD: AtomicBool = AtomicBool::new(false);

@@ -37,7 +37,7 @@ pub const CARDS: &[&[Switch]] = &[
         #[cfg(not(target_os = "android"))]
         Switch { id: KILL_SWITCH, title: "Kill switch", summary: "Blocks internet whenever the VPN is off", default: false,
             note: "Block internet access even after disconnecting and at startup." },
-        Switch { id: TOR_SETUP, title: "Use Tor in app", summary: "Hides setup, lookups and updates", default: true,
+        Switch { id: TOR_SETUP, title: "Use Tor relays", summary: "Hides setup, lookups and updates", default: true,
             note: "Sends everything Mustela VPN fetches itself through Tor: provider setup, server and region lists, and updates. Your VPN traffic does not use Tor." },
     ],
     #[cfg(target_os = "android")]

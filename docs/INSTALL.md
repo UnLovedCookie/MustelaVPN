@@ -55,7 +55,7 @@ To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.2
 
 ## Android
 
-Android 10 or later. The Android app supports **Automatic** (the desktop's provider comparison), **Riseup** (OpenVPN UDP or TCP), **VPN Gate**, **Cloudflare WARP** over WireGuard or MASQUE, **Proton VPN** (signs in as a guest; WireGuard or Stealth) and **Windscribe** (a hashed account, with its captcha), with the desktop's encrypted DNS choices (Automatic DNS by default, or Quad9, AdGuard, Control D or Cloudflare with their filtering configurations, over Automatic, DoH3 or DoQ), **Auto connect**, **Start at login** and **Use Tor in app**. It uses the same Rust and OpenVPN 3 code as the desktop, inside Android's VPN service. The **Route through** setting is desktop-only for now; Automatic still routes VPN Gate through Warp MASQUE.
+Android 10 or later. The Android app supports **Automatic** (the desktop's provider comparison), **Riseup** (OpenVPN UDP or TCP), **VPN Gate**, **Cloudflare WARP** over WireGuard or MASQUE, **Proton VPN** (signs in as a guest; WireGuard or Stealth) and **Windscribe** (a hashed account, with its captcha), with the desktop's encrypted DNS choices (Automatic DNS by default, or Quad9, AdGuard, Control D or Cloudflare with their filtering configurations, over Automatic, DoH3 or DoQ), **Auto connect**, **Start at login** and **Use Tor relays**. It uses the same Rust and OpenVPN 3 code as the desktop, inside Android's VPN service. The **Route through** setting is desktop-only for now; Automatic still routes VPN Gate through Warp MASQUE.
 
 Each release carries `MustelaVPN-<version>-android-arm64.apk` for phones, and the app keeps itself updated (**Auto update** in its settings). Obtainium can install and update it too. Without a release key, CI signs it with a debug key that it keeps between runs, so test builds install over each other. To sign with your own key, set `MUSTELA_KEYSTORE`, `MUSTELA_KEYSTORE_PASSWORD`, `MUSTELA_KEY_ALIAS` and `MUSTELA_KEY_PASSWORD` for a local build, or add the keystore as base64 in the `MUSTELA_KEYSTORE_BASE64` repository secret, with the other three as secrets, for CI. Keep that key: Android only installs updates signed with the same key.
 
@@ -77,7 +77,7 @@ To build it yourself, install JDK 17, the Android SDK with platform 37.0, Build 
 
 On Linux, **Check for updates** verifies the new AppImage and replaces the running AppImage at its existing path. When running a source build, choose where to save the AppImage. Automatic checks are on by default. You can also update through your package manager. The updated app then updates its system service.
 
-Update checks and downloads use Tor while **Use Tor in app** is on, and otherwise the VPN when connected or a direct connection. While disconnected with the kill switch enabled, the service opens the firewall only for them.
+Update checks and downloads use Tor while **Use Tor relays** is on, and otherwise the VPN when connected or a direct connection. While disconnected with the kill switch enabled, the service opens the firewall only for them.
 
 On Windows, updates install without a question once 1.17.0 or later is installed.
 
