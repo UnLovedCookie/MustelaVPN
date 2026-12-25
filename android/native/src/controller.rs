@@ -137,6 +137,9 @@ fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<
 
 /// The Windscribe region the app last enrolled for, for a retry on another server.
 static WINDSCRIBE_REGION: Mutex<String> = Mutex::new(String::new());
+/// The Daily Accounts setting, which the app sends before it connects and when it changes.
+static WINDSCRIBE_DAILY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn daily_accounts() -> bool { WINDSCRIBE_DAILY.load(std::sync::atomic::Ordering::Acquire) }
 
 /// The connect options (connect_options.rs) for these choices.
 fn connect_value(region: &str, protocol: &str, mode: &str, guard: bool) -> String {
@@ -158,13 +161,13 @@ fn proton_attempt(value: &str, another: bool) -> Result<Active, String> {
 
 /// A new Windscribe profile for `region`, on another server when `another`.
 fn windscribe_enroll(region: &str, another: bool) -> Result<(), String> {
-    use crate::windscribe::{enroll, routed, signed_in_again, Enrollment};
+    use crate::windscribe::{enroll, routed, signed_in_again, Ask, Enrollment};
     let region = if region.is_empty() { "auto" } else { region };
-    let mut enrollment = routed(|| enroll(region, another, false, false, false))?;
+    let mut enrollment = routed(|| enroll(region, Ask { another, daily: daily_accounts(), ..Ask::default() }))?;
     if let Enrollment::Rotation(reply) = &enrollment {
         // A new account resumes, an old one re-authenticated. A captcha needs the Windscribe page.
         let rotated = signed_in_again(reply)?;
-        enrollment = routed(|| enroll(region, false, false, rotated, !rotated))?;
+        enrollment = routed(|| enroll(region, Ask { resume: rotated, reauthenticated: !rotated, ..Ask::default() }))?;
     }
     match enrollment {
         Enrollment::Profile(config, _) => save_profile("windscribe", &config),
@@ -596,6 +599,10 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             else { crate::kill_switch::set(crate::kill_switch::armed(), tor); }
             success("Settings applied.")
         })),
+        "windscribe_daily" => flag(first).map(|daily| {
+            WINDSCRIBE_DAILY.store(daily, std::sync::atomic::Ordering::Release);
+            success("Settings applied.")
+        }),
         // Android lost its last network; network_changed clears this.
         "network_lost" => {
             OFFLINE.store(true, std::sync::atomic::Ordering::Release);
@@ -632,13 +639,8 @@ pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
             let _busy = lock(&BUSY);
             let region = if first.is_empty() { "auto" } else { first };
             *lock(&WINDSCRIBE_REGION) = region.to_owned();
-            let (another, replace, resume, reauth) = match second {
-                "" => (false, false, false, false), "another" => (true, false, false, false),
-                "resume" => (false, false, true, false), "reauth" => (false, false, false, true),
-                "replace-oldest" => (false, true, true, false),
-                _ => return Err("Invalid Windscribe request.".to_owned()),
-            };
-            match crate::windscribe::routed(|| crate::windscribe::enroll(region, another, replace, resume, reauth))? {
+            let ask = crate::windscribe::Ask { daily: daily_accounts(), ..crate::windscribe::Ask::parse(second)? };
+            match crate::windscribe::routed(|| crate::windscribe::enroll(region, ask))? {
                 crate::windscribe::Enrollment::Profile(config, _) => {
                     save_profile("windscribe", &config)?;
                     Ok(crate::object(&[("ok", "true".into()), ("message", quote("Windscribe profile ready."))]))

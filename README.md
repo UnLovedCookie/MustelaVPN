@@ -30,7 +30,7 @@ Five providers, no account needed, encrypted DNS and a system-wide kill switch.<
 | **Riseup VPN** | OpenVPN UDP or TCP | Certificates are renewed automatically. |
 | **Cloudflare WARP** | WireGuard or MASQUE | Each transport has its own registration. Mustela rotates them after 24 hours, or sooner if rejected. |
 | **Proton VPN** | WireGuard or Stealth | Free guest servers, no account. Connections share one guest identity for up to 24 hours, so Proton can link them. You can also import a WireGuard profile from your own account. |
-| **Windscribe** | WireGuard | Mustela manages a free hashed account and replaces it after 24 hours, when the allowance runs out or when Windscribe no longer accepts it. Automatic makes it in the background. Windscribe may ask for a CAPTCHA; Automatic connects through another provider meanwhile. Paid or imported accounts are left alone. |
+| **Windscribe** | WireGuard | Mustela manages a free hashed account and replaces it when the allowance runs out or Windscribe no longer accepts it. **Daily Accounts** (off by default) also replaces one over 24 hours old when you connect to Windscribe. Automatic makes the account in the background and keeps it for its speed tests. Windscribe may ask for a CAPTCHA; Automatic connects through another provider meanwhile. Paid or imported accounts are left alone. |
 | **VPN Gate** | OpenVPN UDP or TCP | Run by volunteers, so **not private**: operators can see unencrypted traffic and the project keeps logs for 3 months. Mustela routes it through Warp MASQUE by default. |
 
 Each provider has three settings, all **Automatic** by default: **VPN region**, **VPN protocol** and **Route through**.

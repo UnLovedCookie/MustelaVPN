@@ -115,7 +115,7 @@ impl App {
             // A full key ring can include other devices. Automatic can
             // choose another provider without removing any of their keys.
             if action == "windscribe_enroll" && message == "Windscribe has no available WireGuard key slots."
-                && !self.auto() && b != "replace-oldest" && self.provider() == "windscribe" {
+                && !self.auto() && !b.starts_with("replace-oldest") && self.provider() == "windscribe" {
                 let region = a.to_owned();
                 self.choosing_profile = true;
                 self.prompt("Windscribe key limit",
@@ -124,7 +124,7 @@ impl App {
                         app.choosing_profile = false;
                         if replace && app.provider() == "windscribe" && !app.operation_busy {
                             app.enrolling_warp = true;
-                            app.run("windscribe_enroll", &region, "replace-oldest");
+                            app.windscribe_enroll(&region, "replace-oldest");
                         } else { app.poll(); }
                     });
                 return;

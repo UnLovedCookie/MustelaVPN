@@ -38,6 +38,8 @@ class Settings(context: Context) {
     /** Requests the app makes itself (provider setup, server lists) go
      *  through Tor, except GitHub's, which blocks Tor. */
     var torSetup by flag(true)
+    /** Replace a Windscribe account over a day old when connecting to it. */
+    var windscribeDaily by flag(false)
     /** Connect whenever the app starts and whenever an internet connection comes up. */
     var autoConnect by flag(false)
     /** Start Mustela VPN when the phone starts (it then applies the kill switch, and connects with [autoConnect]). */

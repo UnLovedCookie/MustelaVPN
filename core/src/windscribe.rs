@@ -15,7 +15,8 @@
 //! Windscribe sometimes asks for a captcha, as text (ASCII art), which only the
 //! user solves. Automatic connects elsewhere while it waits. A free
 //! account's allowance and status come from Windscribe. Managed accounts
-//! can be replaced once during connection setup. Never replace a disabled
+//! are replaced when their data runs out or Windscribe rejects them, and with
+//! Daily Accounts once a day, by a connect. Never replace a disabled
 //! account, or interpret a network error as a credential rejection.
 //!
 //! The requests follow Windscribe's open-source clients
@@ -221,9 +222,21 @@ fn now() -> Result<u64, String> {
         .map(|d| d.as_secs()).map_err(|_| "Check the system clock before using Windscribe.".into())
 }
 
-fn due(account: &Account, status: &Status, time: u64) -> bool {
+/// Whether a managed free account is to be replaced: its data is used up, or with `daily` (the Daily
+/// Accounts setting) it is over a day old. Age only counts when a connect is about to use the account,
+/// so one kept for Automatic's speed tests brings no sign-ups.
+fn due(account: &Account, status: &Status, time: u64, daily: bool) -> bool {
     matches!(status.state, 1 | 2) && !status.premium && status.max > 0.0
-        && account.daily_since.is_some_and(|start| status.out_of_data() || time.saturating_sub(start) >= 86_400)
+        && account.daily_since.is_some_and(|start| status.out_of_data() || (daily && time.saturating_sub(start) >= 86_400))
+}
+
+/// Where the hash of a sign-up waits from just before it is sent until its account is saved.
+fn unconfirmed_path() -> PathBuf { directory().join("signup") }
+
+/// A sign-up that was sent but whose reply never came: Windscribe may have made the account.
+fn unconfirmed() -> Option<String> {
+    let hash = fs::read_to_string(unconfirmed_path()).ok()?;
+    (valid_hash(&hash) && load_account().is_none_or(|account| account.hash != hash)).then_some(hash)
 }
 
 fn rejected_hash(account: &Account, error: &str) -> bool {
@@ -269,7 +282,7 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 /// to solve, or, when Windscribe asks for none, with the finished account.
 /// The app may ask again before it has heard that the account exists (Connect
 /// pressed right after the sign-up): that carries on with the saved account,
-/// unless it is due for replacement.
+/// unless its data is used up.
 pub(crate) fn signup() -> Result<String, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
     match load_account() {
@@ -277,7 +290,7 @@ pub(crate) fn signup() -> Result<String, String> {
         Some(account) if account.session.is_empty() => authenticate(&account.hash),
         Some(account) => {
             let time = now()?;
-            if status(&account, false).is_ok_and(|status| due(&account, &status, time)) { new_account(false) } else { Ok(done(false)) }
+            if status(&account, false).is_ok_and(|status| due(&account, &status, time, false)) { new_account(false) } else { Ok(done(false)) }
         }
     }
 }
@@ -294,6 +307,8 @@ fn recover_login(hash: &str, result: Result<String, String>) -> Result<String, S
     match result {
         Err(error) if load_account().is_some_and(|a| a.hash == hash && rejected_hash(&a, &error)) =>
             new_account(true),
+        // The sign-up that got no reply never arrived: send it again, still for the same account.
+        Err(error) if error == HASH_REJECTED && unconfirmed().as_deref() == Some(hash) => begin(true, hash, true),
         other => other,
     }
 }
@@ -327,8 +342,15 @@ fn waiting() -> Option<Result<String, String>> {
     }
 }
 
-/// Replaces the saved account with a new one.
-fn new_account(rejected: bool) -> Result<String, String> { waiting().unwrap_or_else(|| begin(true, &new_hash()?, rejected)) }
+/// Replaces the saved account with a new one. One replacement never makes two accounts: it carries on
+/// with a waiting captcha, or signs in to the account of a sign-up whose reply was lost.
+fn new_account(rejected: bool) -> Result<String, String> {
+    if let Some(reply) = waiting() { return reply; }
+    match unconfirmed() {
+        Some(hash) => recover_login(&hash, begin(false, &hash, rejected)),
+        None => begin(true, &new_hash()?, rejected),
+    }
+}
 
 /// Whether a captcha waits for the user to solve it.
 pub(crate) fn captcha_waiting() -> bool { PENDING.lock().is_ok_and(|pending| pending.is_some()) }
@@ -395,7 +417,7 @@ pub(crate) fn solve(solution: &str) -> Result<String, String> {
     if pending.previous != load_account() { return Err("The Windscribe account changed. Connect again.".into()); }
     if pending.signup && !pending.rejected && pending.previous.is_some() {
         let account = signed_in()?;
-        if !due(&account, &status(&account, true)?, now()?) {
+        if !due(&account, &status(&account, true)?, now()?, true) {
             return Err("Windscribe account rotation is no longer due.".into());
         }
     }
@@ -415,19 +437,18 @@ fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<Strin
     ];
     // Windscribe treats a signup without `installer` as from an old app.
     if signup { fields.push(("installer", "none")); }
-    // A sign-up whose reply was lost may have made the account, so it is not sent again through the next hop.
-    let data = call(http::Method::POST, if signup { "Users" } else { "Session" }, "", &fields, crate::control_http::LIMIT)
-        .map_err(|error| match error.strip_prefix(UNREACHABLE) {
-            Some(why) if signup => format!("Windscribe did not confirm the new account: {why}"),
-            _ => error,
-        })?;
+    // Kept first, so that a try after a lost reply finds this account instead of making another.
+    if signup { crate::user::write_private(&unconfirmed_path(), hash.as_bytes())?; }
+    let data = call(http::Method::POST, if signup { "Users" } else { "Session" }, "", &fields, crate::control_http::LIMIT)?;
+    let new = signup || unconfirmed().as_deref() == Some(hash);
     let session = text(&data, "session_auth_hash");
     if session.is_empty() || session.len() > 512 || !session.bytes().all(|b| b.is_ascii_graphic()) { return Err(ERR.into()); }
     let previous = load_account();
     let same = previous.as_ref().filter(|a| a.hash == hash);
     let daily_since = if number(&data, "is_premium") == Some(1.0) { None }
-        else if signup { Some(now()?) } else { same.and_then(|a| a.daily_since) };
+        else if new { Some(now()?) } else { same.and_then(|a| a.daily_since) };
     save_account(&Account { hash: hash.to_owned(), session: session.to_owned(), daily_since })?;
+    let _ = fs::remove_file(unconfirmed_path());
     if same.is_none() {
         // No previous key, registration or server cache follows a new hash.
         for file in ["wireguard-key", "wireguard-config"] { let _ = fs::remove_file(directory().join(file)); }
@@ -436,7 +457,7 @@ fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<Strin
         if let Ok(mut failed) = FAILED.lock() { failed.clear(); }
     }
     if let Ok(mut status) = STATUS.lock() { *status = parse_status(&data).map(|status| (status, Instant::now())); }
-    Ok(done(signup))
+    Ok(done(new))
 }
 
 /// The account's data use, as Windscribe's session reports it.
@@ -527,7 +548,7 @@ pub(crate) fn account_summary() -> Result<String, String> {
                 ("signed_in", "true".to_owned()), ("premium", status.premium.to_string()),
                 ("used", format!("{:.0}", status.used)), ("max", format!("{:.0}", status.max)),
                 ("out_of_data", status.out_of_data().to_string()),
-                ("replace", (status.out_of_data() && due(&account, &status, now()?)).to_string()),
+                ("replace", (status.out_of_data() && due(&account, &status, now()?, false)).to_string()),
                 ("reset", quote(&reset_date(&status.last_reset).unwrap_or_default())),
             ]);
             if let Some(reason) = blocked(&status) { fields.push(("blocked", quote(&reason))); }
@@ -702,8 +723,8 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     // Data use and the list come from the last connect or page visit; without
     // them, fetch both in the background for the next comparison.
     let (Some(status), Some(list)) = (cached_status(), cached_list()) else { warm(account); return none() };
-    // Replaced ahead of the connect, and at once when its data is used up, as it would then never win.
-    if due(&account, &status, now()?) { prepare_later(); }
+    // With no data left it cannot be tested and so would never win: replace it now.
+    if due(&account, &status, now()?, false) { prepare_later(); }
     if let Some(reason) = blocked(&status) {
         eprintln!("Mustela VPN Windscribe: left out of Automatic: {reason}");
         return none();
@@ -875,9 +896,42 @@ fn profile(secret: &str, public: &str, registration: &Registration, server: &Ser
 #[allow(dead_code)]
 pub(crate) enum Enrollment { Profile(String, String), Rotation(String) }
 
+/// How a connect asks for its profile, sent as words: at most one of the first four, and "daily".
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Ask {
+    /// "another": a server other than the one handed out last, which failed.
+    pub another: bool,
+    /// "resume": carry on with the account just made.
+    pub resume: bool,
+    /// "reauth": carry on after signing in to the saved account again.
+    pub reauthenticated: bool,
+    /// "replace-oldest": take the oldest key's slot when none is free.
+    pub replace: bool,
+    /// "daily": the Daily Accounts setting, which replaces an account over a day old.
+    pub daily: bool,
+}
+
+impl Ask {
+    pub(crate) fn parse(words: &str) -> Result<Self, String> {
+        let mut ask = Self::default();
+        for word in words.split_ascii_whitespace() {
+            let chosen = ask.another || ask.resume || ask.reauthenticated || ask.replace;
+            match word {
+                "daily" if !ask.daily => ask.daily = true,
+                "another" if !chosen => ask.another = true,
+                "resume" if !chosen => ask.resume = true,
+                "reauth" if !chosen => ask.reauthenticated = true,
+                "replace-oldest" if !chosen => ask.replace = true,
+                _ => return Err("Invalid Windscribe request.".into()),
+            }
+        }
+        Ok(ask)
+    }
+}
+
 /// A WireGuard profile for the signed-in account on the fastest free server
-/// in `region` ("auto" for any). `another` skips the server handed out last.
-pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, reauthenticated: bool) -> Result<Enrollment, String> {
+/// in `region` ("auto" for any).
+pub(crate) fn enroll(region: &str, Ask { another, resume, reauthenticated, replace, daily }: Ask) -> Result<Enrollment, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
     if !crate::auto::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let account = load_account().ok_or("No Windscribe account is saved.")?;
@@ -904,7 +958,7 @@ pub(crate) fn enroll(region: &str, another: bool, replace: bool, resume: bool, r
             return authenticate(&account.hash).map(Enrollment::Rotation),
         result => result?,
     };
-    if !resume && due(&account, &status, now()?) {
+    if !resume && !replace && due(&account, &status, now()?, daily) {
         crate::attempt::check()?;
         return new_account(false).map(Enrollment::Rotation);
     }
@@ -948,6 +1002,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn requests_name_one_way_to_carry_on() {
+        assert_eq!(Ask::parse(""), Ok(Ask::default()));
+        assert_eq!(Ask::parse("another daily"), Ok(Ask { another: true, daily: true, ..Ask::default() }));
+        assert_eq!(Ask::parse("replace-oldest"), Ok(Ask { replace: true, ..Ask::default() }));
+        for words in ["another resume", "daily daily", "x"] { assert!(Ask::parse(words).is_err(), "{words}"); }
+    }
+
+    #[test]
     fn rejected_key_is_replaced_once_without_rotating_on_account_errors() {
         assert!(key_error("WireGuard public key revoked"));
         assert!(!key_error("Invalid session"));
@@ -971,16 +1033,19 @@ mod tests {
     fn rotation_requires_a_managed_free_account_and_a_specific_trigger() {
         let legacy = "0x0123456789abcdef0123456789abcdef\nsession\n";
         let free = Status { state: 1, premium: false, used: 1.0, max: 2.0, last_reset: String::new() };
-        assert!(!due(&parse_account(legacy).unwrap(), &free, 100_000));
+        assert!(!due(&parse_account(legacy).unwrap(), &free, 100_000, true));
         let account = parse_account(&format!("{legacy}daily 100\n")).unwrap();
-        assert!(!due(&account, &free, 99));
-        assert!(!due(&account, &free, 86_499));
-        assert!(due(&account, &free, 86_500));
-        assert!(!due(&account, &Status { premium: true, ..free.clone() }, 90_000));
-        assert!(!due(&account, &Status { state: 3, ..free.clone() }, 90_000));
-        assert!(due(&account, &Status { used: 2.0, ..free.clone() }, 101));
-        assert!(due(&account, &Status { state: 2, ..free.clone() }, 101));
-        assert!(!due(&parse_account(legacy).unwrap(), &Status { state: 2, ..free }, 101));
+        assert!(!due(&account, &free, 99, true));
+        assert!(!due(&account, &free, 86_499, true));
+        assert!(due(&account, &free, 86_500, true));
+        // Without Daily Accounts age does not count, but used-up data does.
+        assert!(!due(&account, &free, 86_500, false));
+        assert!(due(&account, &Status { state: 2, ..free.clone() }, 101, false));
+        assert!(!due(&account, &Status { premium: true, ..free.clone() }, 90_000, true));
+        assert!(!due(&account, &Status { state: 3, ..free.clone() }, 90_000, true));
+        assert!(due(&account, &Status { used: 2.0, ..free.clone() }, 101, true));
+        assert!(due(&account, &Status { state: 2, ..free.clone() }, 101, true));
+        assert!(!due(&parse_account(legacy).unwrap(), &Status { state: 2, ..free }, 101, true));
         assert!(rejected_hash(&account, HASH_REJECTED));
         assert!(!rejected_hash(&parse_account(legacy).unwrap(), HASH_REJECTED));
         for error in [SIGNED_OUT, "timeout", "disabled", "rate limited", KEY_REJECTED] {

@@ -419,6 +419,10 @@ class MainActivity : Activity() {
             showProvider()
             changed()
         }
+        val dailyNote = card.optString("daily_accounts_note")
+        if (dailyNote.isNotEmpty()) vpnOptions.addView(SwitchRow(this, theme, getString(R.string.daily_accounts), "", settings.windscribeDaily) {
+            settings.windscribeDaily = it
+        }.apply { explain(getString(R.string.daily_accounts), dailyNote) })
         vpnOptions.policyRow(card.getString("policy"))
         vpnOptions.visibility = shownIf(vpnOptions.childCount > 0)
         homeRegion.isEnabled = hasRegions
@@ -618,6 +622,7 @@ class MainActivity : Activity() {
         if (busy) return
         setBusy()
         background.execute {
+            Native.request("windscribe_daily", if (settings.windscribeDaily) "on" else "off", "")
             val account = JSONObject(Native.request("windscribe_account", "", ""))
             val reply = if (account.optBoolean("ok") && !account.optBoolean("account"))
                 JSONObject(Native.request("windscribe_signup", "", ""))
