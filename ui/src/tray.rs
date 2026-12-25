@@ -57,13 +57,11 @@ mod handover {
                 _ => return Err("the session bus is not a Unix socket".into()),
             };
             let stream = UnixStream::connect_addr(&address)?;
-            stream.set_nonblocking(true)?;
             let socket = stream.try_clone()?.into();
             let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
             let connection = runtime.block_on(async {
-                let stream = tokio::net::UnixStream::from_std(stream)?;
                 let connection = zbus::connection::Builder::unix_stream(stream).build().await?;
-                connection.request_name_with_flags(name, RequestNameFlags::AllowReplacement.into()).await?;
+                connection.request_name_with_flags(name, RequestNameFlags::ALLOW_REPLACEMENT).await?;
                 Ok::<_, zbus::Error>(connection)
             })?;
             Ok(Self { socket, _connection: connection, _runtime: runtime })
@@ -113,12 +111,12 @@ mod imp {
         fn tool_tip(&self) -> ksni::ToolTip {
             ksni::ToolTip { title: self.tooltip.clone(), ..Default::default() }
         }
-        fn activate(&mut self, _x: i32, _y: i32) { self.send(Event::Activate); }
+        fn activate(&mut self, _x: i32, _y: i32, _token: Option<String>) { self.send(Event::Activate); }
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::StandardItem;
             let item = |label: &str, enabled: bool, event: Event| StandardItem {
                 label: label.into(), enabled,
-                activate: Box::new(move |tray: &mut Self| tray.send(event)),
+                activate: Box::new(move |tray: &mut Self, _token| tray.send(event)),
                 ..Default::default()
             }.into();
             vec![
@@ -231,7 +229,7 @@ mod tests {
         let bus: zbus::Address = address.trim().parse().unwrap();
         let name = "org.kde.StatusNotifierItem-1-1";
         let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().unwrap();
-        let connect = || runtime.block_on(async { zbus::connection::Builder::address(bus.clone()).unwrap().build().await.unwrap() });
+        let connect = || runtime.block_on(async { zbus::connection::Builder::address(bus.clone()).build().await.unwrap() });
         let watcher = connect();
         let owner = || runtime.block_on(async {
             zbus::fdo::DBusProxy::new(&watcher).await.unwrap().get_name_owner(name.try_into().unwrap()).await.unwrap().to_string()

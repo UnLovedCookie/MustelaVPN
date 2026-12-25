@@ -10,17 +10,14 @@ target_compile_options(${OPENVPN3_TARGET} PRIVATE "@${AWSLC_FLAGS_FILE}")
 get_target_property(openvpn3_sources ${OPENVPN3_TARGET} SOURCES)
 set_source_files_properties(${openvpn3_sources} PROPERTIES OBJECT_DEPENDS "${AWSLC_FLAGS_FILE}")
 
-# Overlay copies of the headers AWS-LC needs changed; a header another overlay
-# already wrote (sslctx.hpp on Linux) is patched in place.
+# Overlay copies of the headers AWS-LC needs changed.
 find_program(PATCH_EXECUTABLE patch REQUIRED)
 set(awslc_patch "${CMAKE_CURRENT_LIST_DIR}/openvpn3-awslc.patch")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${awslc_patch}")
 foreach(header IN ITEMS openvpn/openssl/util/error.hpp openvpn/openssl/pki/pkey.hpp
         openvpn/openssl/bio/bio_memq_stream.hpp openvpn/openssl/crypto/tls1prf.hpp openvpn/openssl/crypto/api.hpp
         openvpn/openssl/ssl/sslctx.hpp)
-    if(NOT header STREQUAL "${ssl_header}")
-        configure_file("${openvpn3_SOURCE_DIR}/${header}" "${OPENVPN3_OVERLAY_DIR}/${header}" COPYONLY)
-    endif()
+    configure_file("${openvpn3_SOURCE_DIR}/${header}" "${OPENVPN3_OVERLAY_DIR}/${header}" COPYONLY)
 endforeach()
 execute_process(COMMAND "${PATCH_EXECUTABLE}" --batch --forward --fuzz=0 -p1 -i "${awslc_patch}"
     WORKING_DIRECTORY "${OPENVPN3_OVERLAY_DIR}" RESULT_VARIABLE awslc_patch_result OUTPUT_VARIABLE awslc_patch_output)
