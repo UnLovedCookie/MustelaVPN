@@ -560,8 +560,10 @@ fn status(account: &Account, fresh: bool) -> Result<Status, String> {
     Ok(status)
 }
 
-/// The cached data use, without asking Windscribe.
-fn cached_status() -> Option<Status> { STATUS.lock().ok()?.as_ref().map(|(status, _)| status.clone()) }
+/// The cached data use, without asking Windscribe, and whether it is at most `STATUS_FOR` old.
+fn cached_status() -> Option<(Status, bool)> {
+    STATUS.lock().ok()?.as_ref().map(|(status, at)| (status.clone(), at.elapsed() < STATUS_FOR))
+}
 
 /// The date a free allowance resets: a month after its last reset.
 fn reset_date(last_reset: &str) -> Option<String> {
@@ -768,8 +770,9 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     if !crate::auto::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let probe = match probe { "1" => true, "0" => false, _ => return Err("Invalid Windscribe comparison request.".into()) };
     let none = || Ok(object(&[("none", "true".into())]));
-    // Data use and the list come from the last connect or page visit. The first comparison after
-    // the service starts waits for them (about 1 s), and one without a usable account for a new one.
+    // Data use is asked anew once it is a minute old (the data may have run out since), and the
+    // server list when there is none. A comparison waits for them, about 1 s, and one without a
+    // usable account for a new one.
     let start = Instant::now();
     let (account, status, list) = loop {
         let account = signed_in().ok();
@@ -778,9 +781,14 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
             None => (prepare_later(), ACCOUNT_WAIT),
             Some(account) => match (cached_status(), cached_list()) {
                 // With no data left it cannot be tested and so would never win: replace it now.
-                (Some(status), Some(_)) if due(&account, &status, now()?, false) => (prepare_later(), ACCOUNT_WAIT),
-                (Some(status), Some(list)) => break (account, status, list),
-                _ => (warm(&account), LIST_WAIT),
+                (Some((status, true)), Some(_)) if due(&account, &status, now()?, false) => (prepare_later(), ACCOUNT_WAIT),
+                (Some((status, true)), Some(list)) => break (account, status, list),
+                (known, list) => {
+                    let running = warm(&account) && start.elapsed() < LIST_WAIT;
+                    // Windscribe's API does not answer, but its servers may.
+                    if let (false, Some((status, _)), Some(list)) = (running, known, list) { break (account, status, list); }
+                    (running, LIST_WAIT)
+                }
             },
         };
         if !running || start.elapsed() >= wait {
