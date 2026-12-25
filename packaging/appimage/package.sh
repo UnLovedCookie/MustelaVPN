@@ -18,7 +18,7 @@ copy_dependencies() {
     awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' "$libraries" | sort -u > "$tools/dependencies"
     while read -r name path; do
         case $name in
-            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|ld-linux*) continue ;;
+            libc.so.*|libm.so.*|libdl.so.*|libpthread.so.*|librt.so.*|libresolv.so.*|libutil.so.*|*ld-linux*) continue ;;
         esac
         install -m 0644 "$path" "$destination/$name"
     done < "$tools/dependencies"
