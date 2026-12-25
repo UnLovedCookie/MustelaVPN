@@ -44,13 +44,17 @@ const CREDENTIALS: [(&str, &str, Validate); 2] = [
 /// ones are used once more and replaced in the background: the certificate
 /// names no account, but Riseup would see the same one on every connect.
 pub(crate) fn prepare_credentials(dir: &Path, fetch: fn(&str) -> Result<String, String>) -> Result<(), String> {
-    let mut old = Vec::new();
-    for credential in CREDENTIALS {
+    // Whether a credential is usable but a day old, once there is one.
+    let prepare = |credential: (&'static str, &'static str, Validate)| {
         let (_, file, validate) = credential;
         let path = dir.join(file);
-        if read_credential(&path).and_then(|bytes| validate(&bytes)).is_err() { save_credential(dir, credential, fetch)?; }
-        else if !crate::wireguard::key_current(&path) { old.push(credential); }
-    }
+        if read_credential(&path).and_then(|bytes| validate(&bytes)).is_err() { return save_credential(dir, credential, fetch).map(|()| None); }
+        Ok::<_, String>((!crate::wireguard::key_current(&path)).then_some(credential))
+    };
+    // They come from two hosts, so neither waits for the other.
+    let [ca, client] = CREDENTIALS;
+    let (ca, client) = crate::control_http::both(|| prepare(ca), || prepare(client));
+    let old: Vec<_> = [ca?, client?].into_iter().flatten().collect();
     if !old.is_empty() { renew_later(dir.to_owned(), old, fetch); }
     Ok(())
 }
