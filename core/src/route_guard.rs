@@ -33,15 +33,22 @@ pub(crate) fn prepare(family: &str, servers: &[Ipv4Addr]) -> Result<(), String> 
     // `throw` sends the lookup on to the main table.
     for network in private { commands += &format!("route replace throw {network} table {TABLE}\n"); }
     for server in servers { commands += &format!("route replace throw {server} table {TABLE}\n"); }
-    commands += &format!("rule add priority {PRIORITY} not fwmark {} lookup {TABLE}\n", crate::gota::MARK);
+    let mark = crate::gota::MARK;
+    // OpenVPN's marked packets never enter its own tunnel, whose link is in the group TABLE (`carry`).
+    // When the network goes, the servers' host routes go with it, and the kernel offload would then
+    // wrap each packet in the tunnel again until the kernel's stack overflows and the system crashes.
+    if !servers.is_empty() {
+        commands += &format!("rule add priority {PRIORITY} fwmark {mark} lookup main suppress_ifgroup {TABLE}\n");
+        commands += &format!("rule add priority {PRIORITY} fwmark {mark} unreachable\n");
+    }
+    commands += &format!("rule add priority {PRIORITY} not fwmark {mark} lookup {TABLE}\n");
     batch(family, &commands)
 }
 
 /// Sends the family's traffic to `device`, at `mtu` bytes or the device's own.
 pub(crate) fn carry(family: &str, device: &str, mtu: Option<&str>) -> Result<(), String> {
-    let mut args = vec![family, "route", "replace", "default", "dev", device, "table", TABLE];
-    if let Some(mtu) = mtu { args.extend(["mtu", mtu]); }
-    checked(&System, "ip", &args, 4).map(drop)
+    let mtu = mtu.map(|mtu| format!(" mtu {mtu}")).unwrap_or_default();
+    batch(family, &format!("link set dev {device} group {TABLE}\nroute replace default dev {device} table {TABLE}{mtu}\n"))
 }
 
 pub(crate) fn release() {
@@ -76,6 +83,8 @@ mod tests {
         carry("-4", "vpn", Some("1280")).unwrap();
         for address in ["8.8.8.8", "1.1.1.1", "10.9.0.1"] { assert!(through(address, "vpn"), "{address}"); }
         for address in ["8.8.8.1", "192.168.1.9", "8.8.8.8 mark 42427"] { assert!(through(address, "lan"), "{address}"); }
+        let marked = checked(&System, "ip", &["route", "get", "1.1.1.1", "mark", crate::gota::MARK], 4);
+        assert!(marked.is_err(), "the VPN's own packets must not enter its tunnel: {marked:?}");
         release();
         assert!(through("8.8.8.8", "lan"));
         assert!(!ip("rule show").contains(PRIORITY));

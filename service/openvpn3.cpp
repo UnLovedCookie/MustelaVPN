@@ -11,6 +11,8 @@
 #include <openvpn/tun/builder/capture.hpp>
 #include "openvpn3_speed.hpp"
 
+#include <cerrno>
+#include <cstring>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -36,9 +38,10 @@ class Client final : public OpenVPNClient {
     std::vector<std::string> dnsServers;
     MustelaReady ready;
     void *context;
+    [[maybe_unused]] unsigned mark;
 
 public:
-    Client(MustelaReady callback, void *data) : ready(callback), context(data) {}
+    Client(MustelaReady callback, void *data, unsigned socket_mark) : ready(callback), context(data), mark(socket_mark) {}
     bool pause_on_connection_timeout() override { return false; }
     openvpn::Stop *get_async_stop() override { return &stopper; }
     void acc_event(const AppCustomControlMessageEvent &) override {}
@@ -47,11 +50,17 @@ public:
     void log(const LogInfo &info) override { std::cerr << "OpenVPN 3: " << info.text << '\n'; }
 
 #ifndef _WIN32
-    // OpenVPN 3 hands over each transport socket before it connects. A TCP
+    // OpenVPN 3 hands over each transport socket before it connects. The kill
+    // switch admits only marked packets to the server, and the kernel offload
+    // copies the socket's mark to the packets it sends. A TCP
     // tunnel asks for BBR (BBRv3 where the kernel carries it), which keeps its
     // rate on lossy links where CUBIC backs off. Without BBR the socket keeps
     // the system default; the system setting itself is left alone.
     bool socket_protect(openvpn_io::detail::socket_type socket, std::string, bool) override {
+        if (setsockopt(socket, SOL_SOCKET, SO_MARK, &mark, sizeof mark) != 0) {
+            std::cerr << "OpenVPN 3: could not mark its socket: " << std::strerror(errno) << '\n';
+            return false;
+        }
         int type = 0;
         socklen_t size = sizeof type;
         if (getsockopt(socket, SOL_SOCKET, SO_TYPE, &type, &size) == 0 && type == SOCK_STREAM) {
@@ -104,7 +113,7 @@ extern "C" void mustela_openvpn3_reconnect() noexcept {
     if (running) running->reconnect(0);
 }
 
-extern "C" int mustela_openvpn3_run(const char *profile, int dco, MustelaReady ready, void *context) noexcept {
+extern "C" int mustela_openvpn3_run(const char *profile, int dco, unsigned mark, MustelaReady ready, void *context) noexcept {
     try {
         Config config;
         config.content = profile;
@@ -116,7 +125,7 @@ extern "C" int mustela_openvpn3_run(const char *profile, int dco, MustelaReady r
         config.compressionMode = "no";
         config.googleDnsFallback = false;
         config.generateTunBuilderCaptureEvent = true;
-        Client client(ready, context);
+        Client client(ready, context, mark);
         const auto evaluation = client.eval_config(config);
         if (evaluation.error || !evaluation.autologin) {
             std::cerr << "OpenVPN 3 profile rejected: " << evaluation.message << '\n';
