@@ -110,10 +110,12 @@ pub(crate) fn register_warp_ahead() {
     }
     let profile = Provider::Warp.service_profile();
     // An imported profile keeps its key.
-    if fs::read_to_string(&profile).is_ok_and(|text| crate::warp::managed(&text)) {
-        crate::warp::register_ahead(profile, busy, || crate::warp::enroll(&service_directory(Provider::Warp)));
+    let used = fs::read_to_string(&profile).is_ok_and(|text| crate::warp::managed(&text));
+    if used {
+        crate::warp::register_ahead(profile, false, busy, || crate::warp::enroll(&service_directory(Provider::Warp)));
     }
-    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), busy, crate::warp::enroll_masque);
+    // Whoever uses WARP gets a MASQUE key too: without one Automatic cannot test its speed.
+    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), used, busy, crate::warp::enroll_masque);
 }
 
 pub(crate) fn recover_warp() -> Result<bool, String> {

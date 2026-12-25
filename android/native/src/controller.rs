@@ -194,8 +194,10 @@ fn register_warp() -> Result<(), String> {
 /// Registers the next WARP keys, for WireGuard and MASQUE, once the VPN is off.
 fn register_warp_ahead() {
     let directory = crate::sys::path("/usr/local/mustela/state/warp");
-    crate::warp::register_ahead(directory.join("profile.conf"), tunnel_up, move || crate::warp::enroll(&directory));
-    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), tunnel_up, crate::warp::enroll_masque);
+    let used = directory.join("profile.conf").is_file();
+    crate::warp::register_ahead(directory.join("profile.conf"), false, tunnel_up, move || crate::warp::enroll(&directory));
+    // Whoever uses WARP gets a MASQUE key too: without one Automatic cannot test its speed.
+    crate::warp::register_ahead(crate::sys::path(crate::connect_ip::IDENTITY), used, tunnel_up, crate::warp::enroll_masque);
 }
 fn windscribe_profile(region: &str) -> Result<(), String> { windscribe_enroll(region, false) }
 fn windscribe_another_server() -> Result<(), String> { windscribe_enroll(&lock(&WINDSCRIBE_REGION).clone(), true) }
