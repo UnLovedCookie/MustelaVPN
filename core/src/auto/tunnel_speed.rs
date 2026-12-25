@@ -211,8 +211,9 @@ fn race(tunnel: &str, link: &Link, local: Ipv4Addr, servers: &[Target], first_in
             match lane.advance(sockets.get_mut(lane.socket), start) {
                 Ok(Some(speed)) => {
                     let ms = |at: Option<Instant>| at.map_or(0, |at| (at - start).as_millis());
-                    eprintln!("Mustela VPN speed test over {tunnel}: {speed:.0} Mbit/s from {}; round trip {} ms, ready after {} ms, had the line from {} to {} ms",
-                        lane.fetch.server.host, lane.round_trip.unwrap_or_default().as_millis(), ms(ready), ms(lane.fetch.began), start.elapsed().as_millis());
+                    eprintln!("Mustela VPN speed test over {tunnel}: {speed:.0} Mbit/s from {}; round trip {} ms, ready after {} ms, had the line from {} to {} ms, KB per {} ms: {:?}",
+                        lane.fetch.server.host, lane.round_trip.unwrap_or_default().as_millis(), ms(ready), ms(lane.fetch.began), start.elapsed().as_millis(),
+                        Meter::SLOT.as_millis(), lane.fetch.meter.as_ref().map(|meter| meter.slots.map(|bytes| bytes / 1000)).unwrap_or_default());
                     return Ok(speed);
                 }
                 Ok(None) => at += 1,
@@ -418,8 +419,15 @@ impl Meter {
     }
     /// Bytes in the window that ends before slot `end`.
     fn moved(&self, end: usize) -> u64 { self.slots[end - self.window..end].iter().sum() }
-    /// Whether the last complete window was hardly faster than the one before it.
-    fn steady(&self, now: usize) -> bool { now >= 2 * self.window && self.moved(now) * 10 <= self.moved(now - self.window) * 11 }
+    /// Whether the last complete window was hardly faster than the one before it, and not far below
+    /// the fastest: a download that stalled after a burst says nothing about the tunnel's speed.
+    fn steady(&self, now: usize) -> bool {
+        if now < 2 * self.window { return false; }
+        let last = self.moved(now);
+        last * 10 <= self.moved(now - self.window) * 11 && last * 2 >= self.fastest(now)
+    }
+    /// Bytes in the fastest window before slot `now`.
+    fn fastest(&self, now: usize) -> u64 { (self.window..=now).map(|end| self.moved(end)).max().unwrap_or(0) }
     fn settled(&self, now: usize) -> bool { self.total() >= MIN_BYTES && (now >= Self::MOST || self.steady(now)) }
     fn total(&self) -> u64 { self.slots.iter().sum() }
     /// The average of the last two windows once they are about equal: Wi-Fi delivers in bursts, so
@@ -428,7 +436,7 @@ impl Meter {
         let now = now.min(Self::MOST);
         if now < self.window || self.total() < MIN_BYTES { return None; }
         let bytes = if self.steady(now) { (self.moved(now) + self.moved(now - self.window)) as f64 / 2.0 }
-            else { (self.window..=now).map(|end| self.moved(end)).max()? as f64 };
+            else { self.fastest(now) as f64 };
         Some(bytes * 8.0 / (Self::SLOT.as_secs_f64() * self.window as f64) / 1_000_000.0)
     }
 }
@@ -639,6 +647,16 @@ pub(super) mod tests {
         let syn = collect.packets.try_recv().unwrap();
         assert_eq!(syn[0] >> 4, 4);
         assert_eq!(syn[9], 6);
+    }
+
+    #[test]
+    fn a_download_that_stalls_is_not_steady() {
+        let mut meter = Meter::new(Duration::ZERO);
+        meter.slots[..4].fill(100_000);
+        assert!(!meter.steady(6) && !meter.steady(7));
+        assert_eq!(meter.mbps(Meter::MOST).map(f64::round), Some(16.0));
+        meter.slots.fill(100_000);
+        assert!(meter.steady(6));
     }
 
     /// Runs a meter over a simulated TCP download: slow start from 14 KB per round trip up to the line's speed.
