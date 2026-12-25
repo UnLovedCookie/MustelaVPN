@@ -66,6 +66,7 @@ mod gota;
 mod layer;
 mod setup_hops;
 mod setup_route;
+mod setup_tunnel;
 mod auto;
 #[allow(dead_code)] mod tunnel_stream;
 mod riseup_speed;

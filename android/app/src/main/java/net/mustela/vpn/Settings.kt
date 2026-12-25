@@ -53,7 +53,7 @@ class Settings(context: Context) {
         set(value) = turn("wanted", value)
 
     /** Whether one of the [switches] is on. */
-    fun on(id: String): Boolean = prefs.getBoolean(id, id in onByDefault)
+    fun on(id: String): Boolean = prefs.getBoolean(id, defaults.getBoolean(id))
     fun turn(id: String, on: Boolean) = prefs.edit().putBoolean(id, on).apply()
 
     /** The DNS mode the library takes: "default", or "<configuration>-<protocol>"
@@ -64,8 +64,8 @@ class Settings(context: Context) {
     /** The options string the library takes (see controller.rs). */
     fun options(): String = "${region()}/${protocol()}/$dnsMode" + if (killSwitch) "/guard" else ""
 
-    /** Gives the library the settings it acts on. */
-    fun sendToLibrary() { Native.request("settings", if (killSwitch) "on" else "off", if (torSetup) "on" else "off") }
+    /** Tells the library which [switches] are on. */
+    fun sendToLibrary() { Native.request("settings", defaults.keys().asSequence().filter(::on).joinToString(" "), "") }
 
     private fun get(key: String, default: String = "auto"): String = prefs.getString(key, null) ?: default
     private fun put(key: String, value: String) = prefs.edit().putString(key, value).apply()
@@ -79,13 +79,13 @@ class Settings(context: Context) {
     private fun switch() = ReadOnlyProperty<Settings, Boolean> { _, property -> on(property.name) }
 
     companion object {
-        /** The on/off settings, one list per card (core/src/switches.rs). */
+        private val table by lazy { JSONObject(Native.request("switches", "", "")) }
+        /** Every on/off setting (core/src/switches.rs) and whether it starts out on. */
+        private val defaults by lazy { table.getJSONObject("defaults") }
+        /** The Settings page's switches, one list per card. A provider's own are on its card. */
         val switches: List<List<JSONObject>> by lazy {
-            val cards = JSONObject(Native.request("switches", "", "")).getJSONArray("cards")
+            val cards = table.getJSONArray("cards")
             (0 until cards.length()).map { cards.getJSONArray(it).objects() }
-        }
-        private val onByDefault by lazy {
-            switches.flatten().filter { it.getBoolean("default") }.map { it.getString("id") }.toSet()
         }
     }
 

@@ -320,10 +320,16 @@ class MustelaVpnService : VpnService() {
         try { worker.execute(task) } catch (_: java.util.concurrent.RejectedExecutionException) {}
     }
 
+    /** Gives the library the settings, and arms or disarms its kill switch. */
+    private fun applySettings() {
+        settings.sendToLibrary()
+        Native.request("arm", if (settings.killSwitch) "on" else "off", "")
+    }
+
     /** Runs on [worker]. */
     private fun connect(provider: String = settings.provider, options: String = settings.options()) {
         if (!settings.wanted) return
-        settings.sendToLibrary()
+        applySettings()
         // With the kill switch on, nothing leaves while the tunnel is set up;
         // setup requests use protected sockets (or Tor).
         if (settings.killSwitch && !blockTraffic()) Log.w(TAG, "Kill switch interface unavailable")
@@ -377,7 +383,7 @@ class MustelaVpnService : VpnService() {
      */
     private fun stopTunnel() {
         Native.disconnect()
-        settings.sendToLibrary()
+        applySettings()
         if (settings.killSwitch) {
             if (synchronized(lock) { blocking == null } && !blockTraffic()) Log.w(TAG, "Kill switch interface unavailable")
             foreground(getString(R.string.notification_blocked))

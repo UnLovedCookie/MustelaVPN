@@ -69,6 +69,8 @@ class MainActivity : Activity() {
     private var state = "disconnected"
     /** The app is setting up a provider itself (a Windscribe account or profile). */
     private var busy = false
+    /** A captcha that Automatic's Windscribe account waits for was shown, and is not shown again until it is solved. */
+    private var captchaShown = false
     private var tab = 0
 
     private lateinit var root: FrameLayout
@@ -133,6 +135,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         settings = Settings(this)
         Native.ready(this)
+        settings.sendToLibrary()
         val design = JSONObject(Native.request("design", "", ""))
         theme = Theme(this, design)
         flags = Flags(this, design.getString("flags"))
@@ -417,6 +420,7 @@ class MainActivity : Activity() {
             showProvider()
             changed()
         }
+        card.getJSONArray("switches").objects().forEach { vpnOptions.addView(switch(it)) }
         vpnOptions.policyRow(card.getString("policy"))
         vpnOptions.visibility = shownIf(vpnOptions.childCount > 0)
         homeRegion.isEnabled = hasRegions
@@ -447,17 +451,26 @@ class MainActivity : Activity() {
         dnsOptions.policyRow(card.getString("policy"))
     }
 
+    /** The row of an on/off setting (core/src/switches.rs). */
+    private fun switch(entry: JSONObject): View {
+        val id = entry.getString("id")
+        val title = entry.getString("title")
+        return SwitchRow(this, theme, title, entry.getString("summary"), settings.on(id)) { on ->
+            settings.turn(id, on)
+            switched(id, on)
+        }.apply { explain(title, entry.getString("note")) }
+    }
+
     /** What turning a setting on or off does beyond saving it. */
     private fun switched(id: String, on: Boolean) {
+        // The next setup request follows it; no reconnect needed.
+        settings.sendToLibrary()
         when (id) {
             "killSwitch" -> if (state == "disconnected" && !settings.wanted) {
                 // Applies at once: blocks now, or stops blocking.
                 if (on) requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS) }
                 else MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS)
             } else changed()
-            // Takes effect for the next setup request; no reconnect needed.
-            // While a tunnel is up the library keeps its kill switch state and takes only the Tor choice.
-            "torSetup" -> settings.sendToLibrary()
             "autoConnect" -> {
                 AutoConnect.apply(this)
                 if (on && !settings.wanted) requestVpn { AutoConnect.connect(this) }
@@ -472,18 +485,7 @@ class MainActivity : Activity() {
             addView(IconView(context, Icon.RIGHT, ARROW) { theme.muted })
             setOnClickListener { clicked() }
         }
-        val switches = Settings.switches.map { card ->
-            card(this, theme).apply {
-                for (entry in card) {
-                    val id = entry.getString("id")
-                    val title = entry.getString("title")
-                    addView(SwitchRow(context, theme, title, entry.getString("summary"), settings.on(id)) { on ->
-                        settings.turn(id, on)
-                        switched(id, on)
-                    }.apply { explain(title, entry.getString("note")) })
-                }
-            }
-        }
+        val switches = Settings.switches.map { card -> card(this, theme).apply { card.forEach { addView(switch(it)) } } }
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
         val more = card(this, theme).apply {
             addView(opener(R.string.always_on) {
@@ -647,6 +649,31 @@ class MainActivity : Activity() {
         then()
     }
 
+    /**
+     * Under Automatic, Windscribe's account is made in the background. When that needs a captcha,
+     * this shows it once no connect is under way. The answer readies Windscribe for the next connect.
+     */
+    private fun showWaitingCaptcha() {
+        if (captchaShown || settings.provider != "auto") return
+        captchaShown = true
+        background.execute {
+            val reply = JSONObject(Native.request("windscribe_signup", "", ""))
+            main.post { if (!isDestroyed) answerWaitingCaptcha(reply) }
+        }
+    }
+
+    private fun answerWaitingCaptcha(reply: JSONObject) {
+        if (!reply.optBoolean("ok")) { showNotice(reply.optString("message")); return }
+        val captcha = reply.optString("captcha")
+        if (captcha.isEmpty()) { captchaShown = false; loadRegions(); return }
+        askCaptcha(captcha, reply.optBoolean("signup")) { solution ->
+            background.execute {
+                val next = JSONObject(Native.request("windscribe_captcha", solution, ""))
+                main.post { if (!isDestroyed) answerWaitingCaptcha(next) }
+            }
+        }
+    }
+
     private fun askCaptcha(art: String, signup: Boolean, solved: (String) -> Unit) {
         val input = EditText(this).apply {
             setSingleLine()
@@ -767,6 +794,7 @@ class MainActivity : Activity() {
             if (message.isNotEmpty() && message != lastError) showNotice(message)
             lastError = message
         }
+        if (reply.optBoolean("windscribe_captcha") && (state == "connected" || (state == "disconnected" && !settings.wanted))) showWaitingCaptcha()
     }
 
     private fun show(phase: Phase, text: Int, line: String) {

@@ -39,6 +39,7 @@ pub(crate) use json::{failure, object, quote, success};
 #[path = "../../../core/src/wireguard_watch.rs"] mod wireguard_watch;
 
 #[path = "../../../core/src/setup_hops.rs"] mod setup_hops;
+#[path = "../../../core/src/setup_tunnel.rs"] mod setup_tunnel;
 #[path = "../../../core/src/tunnel_stream.rs"] mod tunnel_stream;
 
 // Android's own layers.

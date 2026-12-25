@@ -1,7 +1,8 @@
-//! The on/off settings of both apps: the desktop's Settings page and the
-//! Android app's (`table` is what the `switches` request returns) draw these
-//! cards and save each switch under its id. A new setting is one entry here,
-//! plus the code that acts on it. An id is what people have saved, so it never changes.
+//! The on/off settings of both apps. The desktop and Android (`table` is what the
+//! `switches` request returns) draw them from here, on the Settings page or on a
+//! provider's page (`Card::switches` in providers.rs), and save each under its id.
+//! A new setting is one entry here, plus the code that acts on it. An id is what
+//! people have saved, so it never changes.
 
 pub const KILL_SWITCH: &str = "killSwitch";
 pub const TOR_SETUP: &str = "torSetup";
@@ -10,6 +11,7 @@ pub const START_AT_LOGIN: &str = "startAtLogin";
 pub const AUTO_UPDATE: &str = "autoUpdate";
 #[cfg(not(target_os = "android"))]
 pub const CLOSE_TO_TRAY: &str = "closeToTray";
+pub const DAILY_ACCOUNTS: &str = "windscribeDaily";
 
 pub struct Switch {
     pub id: &'static str,
@@ -26,7 +28,7 @@ const fn either(desktop: &'static str, android: &'static str) -> &'static str {
     if cfg!(target_os = "android") { android } else { desktop }
 }
 
-/// The settings in display order, one list per card.
+/// The Settings page's switches in display order, one list per card.
 pub const CARDS: [&[Switch]; 2] = [
     &[
         Switch { id: KILL_SWITCH, title: "Kill switch", summary: "Blocks internet whenever the VPN is off", default: false,
@@ -51,17 +53,33 @@ pub const CARDS: [&[Switch]; 2] = [
     ],
 ];
 
-/// Whether a setting starts out on.
-pub fn default(id: &str) -> bool { CARDS.iter().copied().flatten().any(|switch| switch.id == id && switch.default) }
+/// The switches on Windscribe's page.
+pub const WINDSCRIBE: &[Switch] = &[
+    Switch { id: DAILY_ACCOUNTS, title: "Daily Accounts", summary: "", default: false,
+        note: "Connecting to Windscribe replaces a free account over 24 hours old, so days cannot be linked. Windscribe may ask for a captcha more often. When off, an account is kept until its data runs out or it stops working." },
+];
 
-/// The cards as JSON: `{"ok":true,"cards":[[{id,title,summary,note,default}]]}`.
+/// Every switch, wherever it is shown.
+fn all() -> impl Iterator<Item = &'static Switch> {
+    CARDS.into_iter().chain(crate::providers::VPN.iter().map(|card| card.switches)).flatten()
+}
+
+/// Whether a setting starts out on.
+pub fn default(id: &str) -> bool { all().any(|switch| switch.id == id && switch.default) }
+
+/// Switches as JSON: `[{id,title,summary,note}]`.
+pub fn rows(switches: &[Switch]) -> String {
+    let rows: Vec<_> = switches.iter().map(|switch| crate::object(&[
+        ("id", crate::quote(switch.id)), ("title", crate::quote(switch.title)),
+        ("summary", crate::quote(switch.summary)), ("note", crate::quote(switch.note)),
+    ])).collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// The Settings page's cards, and every switch's default: `{"ok":true,"cards":[[...]],"defaults":{id:bool}}`.
 pub fn table() -> String {
-    let list = |items: Vec<String>| format!("[{}]", items.join(","));
-    let card = |switches: &&[Switch]| list(switches.iter().map(|switch| crate::object(&[
-        ("id", crate::quote(switch.id)), ("title", crate::quote(switch.title)), ("summary", crate::quote(switch.summary)),
-        ("note", crate::quote(switch.note)), ("default", switch.default.to_string()),
-    ])).collect());
-    crate::object(&[("ok", "true".into()), ("cards", list(CARDS.iter().map(card).collect()))])
+    let defaults: Vec<_> = all().map(|switch| (switch.id, switch.default.to_string())).collect();
+    crate::object(&[("ok", "true".into()), ("cards", format!("[{}]", CARDS.map(rows).join(","))), ("defaults", crate::object(&defaults))])
 }
 
 #[cfg(test)]
@@ -69,8 +87,9 @@ mod tests {
     use super::*;
     #[test]
     fn saved_ids_and_defaults_stay() {
-        let ids: Vec<_> = CARDS.iter().copied().flatten().map(|switch| (switch.id, switch.default)).collect();
+        let ids: Vec<_> = all().map(|switch| (switch.id, switch.default)).collect();
         assert!(ids.starts_with(&[("killSwitch", false), ("torSetup", true), ("autoConnect", false), ("startAtLogin", false), ("autoUpdate", true)]));
+        assert!(ids.contains(&("windscribeDaily", false)));
         assert!(default(TOR_SETUP) && !default(AUTO_CONNECT) && !default("nothing"));
         assert!(table().starts_with(r#"{"ok":true,"cards":[[{"id":"killSwitch","title":"Kill switch""#));
     }

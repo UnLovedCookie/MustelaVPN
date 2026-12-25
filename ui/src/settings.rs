@@ -96,6 +96,13 @@ fn encode(value: &str) -> String {
 mod tests {
     use super::*;
     #[test]
+    fn saved_switches_win_over_their_defaults() {
+        use mustela_core::switches::*;
+        let settings = Settings { path: PathBuf::new(), values: parse("[General]\nautoConnect=true\nautoUpdate=false\nwindscribeDaily=true\n") };
+        assert!(settings.on(AUTO_CONNECT) && !settings.on(AUTO_UPDATE) && settings.on(DAILY_ACCOUNTS));
+        assert!(settings.on(CLOSE_TO_TRAY) && !settings.on(START_AT_LOGIN));
+    }
+    #[test]
     fn reads_and_writes_the_general_section() {
         let values = parse("[General]\nautoConnect=true\nregion=\"a, b\"\nname=C:\\\\x\n[Other]\nskip=1\n");
         assert_eq!(values["autoConnect"], "true");

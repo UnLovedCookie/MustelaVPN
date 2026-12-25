@@ -220,6 +220,9 @@ pub struct App {
     /// The automatic sign-up already started once this session, so a declined
     /// captcha is not asked again until the user asks.
     windscribe_offered: bool,
+    /// Under Automatic: when a waiting captcha was last looked for, and whether it was already shown.
+    windscribe_asked: Option<Instant>,
+    windscribe_captcha_shown: bool,
     windscribe_retries: u32,
     /// The text of the modal input that was just answered.
     modal_text: Option<String>,
@@ -246,7 +249,7 @@ pub struct App {
 
 use mustela_core::providers::{self, dns_title, privacy_policy, provider_title, route_summary_with_dns, AUTO, DEFAULT_DNS_PROVIDER, DNS_PROTOCOLS};
 pub use mustela_core::providers::route_summary;
-use mustela_core::switches::{self, Switch, AUTO_CONNECT, AUTO_UPDATE, CLOSE_TO_TRAY, KILL_SWITCH, START_AT_LOGIN, TOR_SETUP};
+use mustela_core::switches::{self, Switch, AUTO_CONNECT, AUTO_UPDATE, CLOSE_TO_TRAY, DAILY_ACCOUNTS, KILL_SWITCH, START_AT_LOGIN, TOR_SETUP};
 
 
 /// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
@@ -378,6 +381,8 @@ impl App {
             windscribe_busy: false,
             windscribe_connect_after: false,
             windscribe_offered: false,
+            windscribe_asked: None,
+            windscribe_captcha_shown: false,
             windscribe_retries: 0,
             modal_text: None,
             auto_pick: None,

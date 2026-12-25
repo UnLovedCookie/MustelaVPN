@@ -185,6 +185,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
         h.app.windscribe = summary.as_object().cloned().unwrap_or_default();
         h.frames(2);
         check(h.placed("option").len() == 2, "Windscribe only shows region and routing")?;
+        check(h.placed("switch").len() == 1, "Windscribe shows Daily Accounts")?;
     }
     h.app.windscribe.clear();
     // Automatic and Direct are the defaults, except that VPN Gate routes through Warp MASQUE over UDP.

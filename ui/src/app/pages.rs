@@ -304,7 +304,7 @@ impl App {
             _ => "",
         };
         let has = [!card.region_note.is_empty(), !card.protocols.is_empty(), !benefit.is_empty(), card.policy.is_some()];
-        let mut row = self.options_card(ui, page, providers::VPN.len(), has.iter().filter(|has| **has).count());
+        let mut row = self.options_card(ui, page, providers::VPN.len(), has.iter().filter(|has| **has).count() + card.switches.len());
         if has[0] {
             let rect = self.place(row, "option");
             row = row.translate(vec2(0.0, OPTION));
@@ -328,6 +328,9 @@ impl App {
             if let Some(index) = self.menu_option(ui, &mut row, "Route through", &labels, current, view.protocol_enabled, &tip, &unavailable) {
                 self.set_route(index);
             }
+        }
+        for switch in card.switches {
+            if self.switch(ui, &mut row, switch, true) { self.flip(switch.id); }
         }
         if let Some(url) = card.policy { self.policy_option(ui, row, url); }
     }
@@ -393,12 +396,14 @@ impl App {
     fn switch(&mut self, ui: &Ui, row: &mut Rect, switch: &'static Switch, enabled: bool) -> bool {
         let (palette, on) = (self.palette, self.on(switch.id));
         let rect = self.place(*row, "switch");
-        *row = row.translate(vec2(0.0, ROW));
+        *row = row.translate(vec2(0.0, row.height()));
         let id = Id::unique(("switch", switch.id));
         let response = widgets::row(ui, rect, id, enabled, &palette).on_hover_text(switch.note);
         let text = rect.left_center() + vec2(12.0, 0.0);
         let up = if switch.summary.is_empty() { 0.0 } else { 9.0 };
-        widgets::label(ui, text - vec2(0.0, up), Align2::LEFT_CENTER, switch.title, theme::semibold(15.0), palette.text, 1.0);
+        // Among a provider's options it looks like one of them.
+        let (font, color) = if row.height() > OPTION { (theme::semibold(15.0), palette.text) } else { (theme::regular(theme::REGULAR), palette.muted) };
+        widgets::label(ui, text - vec2(0.0, up), Align2::LEFT_CENTER, switch.title, font, color, 1.0);
         if !switch.summary.is_empty() { widgets::label(ui, text + vec2(0.0, up), Align2::LEFT_CENTER, switch.summary, theme::regular(12.0), palette.muted, 1.0); }
         let track = Rect::from_center_size(rect.right_center() - vec2(12.0 + 21.0, 0.0), vec2(42.0, 24.0));
         widgets::paint_switch(ui.painter(), track, widgets::tween(ui.ctx(), id.with("slide"), if on { 1.0 } else { 0.0 }, 0.2), enabled, &palette);
