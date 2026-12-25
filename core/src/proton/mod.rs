@@ -217,6 +217,8 @@ struct Server {
     country: String,
     /// Where the server is, when the list says.
     place: Option<(f64, f64)>,
+    /// Whether it carries IPv6. Most free servers do not.
+    ipv6: bool,
     /// Its logical server's load, 0 to 100.
     load: f64,
 }
@@ -322,12 +324,13 @@ fn valid_key(key: &str) -> bool {
 const WG_PORT: u16 = 51820;
 
 /// Assemble the WireGuard profile. The addresses and resolver are Proton's
-/// fixed tunnel endpoints. The IPv6 address keeps the profile dual-stack, as
-/// Mustela requires, and tunnels through Proton's gateway like the IPv4 one.
+/// fixed tunnel endpoints. The profile always has an IPv6 address, as Mustela
+/// requires: `NO_IPV6` when the server carries none.
 /// With `stealth`, the endpoint is the server's Stealth (TLS) entry.
 fn config_profile(secret: &str, server: &Server, stealth: bool) -> String {
     let endpoint = if stealth { server.stealth } else { std::net::SocketAddrV4::new(server.entry, WG_PORT) };
-    format!("[Interface]\nPrivateKey = {secret}\nAddress = 10.2.0.2/32, 2a07:b944::2:2/128\nDNS = 10.2.0.1\nMTU = 1420\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\n",
+    let ipv6 = if server.ipv6 { std::net::Ipv6Addr::new(0x2a07, 0xb944, 0, 0, 0, 0, 2, 2) } else { crate::wireguard_profile::NO_IPV6 };
+    format!("[Interface]\nPrivateKey = {secret}\nAddress = 10.2.0.2/32, {ipv6}/128\nDNS = 10.2.0.1\nMTU = 1420\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {endpoint}\n",
         server.public)
 }
 
@@ -396,15 +399,18 @@ mod tests {
             entry: "185.159.157.1".parse().unwrap(),
             public: "cGFzc3dvcmRwYXNzd29yZHBhc3N3b3JkcGFzc3dvcmQ=".into(),
             stealth: "185.159.157.2:443".parse().unwrap(),
-            country: "nl".into(), place: None, load: 0.0,
+            country: "nl".into(), place: None, ipv6: true, load: 0.0,
         };
         let profile = config_profile("c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U=", &server, false);
         assert!(profile.contains("Endpoint = 185.159.157.1:51820\n"));
         assert!(profile.contains("AllowedIPs = 0.0.0.0/0, ::/0\n"));
         // The service validator must accept the generated profile.
         crate::wireguard::validate(&profile).unwrap();
+        assert!(profile.contains("Address = 10.2.0.2/32, 2a07:b944::2:2/128\n"));
+        let server = Server { ipv6: false, ..server };
         let stealth = config_profile("c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2VjcmV0c2U=", &server, true);
         assert!(stealth.contains("Endpoint = 185.159.157.2:443\n"));
+        assert!(stealth.contains(&format!("Address = 10.2.0.2/32, {}/128\n", crate::wireguard_profile::NO_IPV6)));
         crate::wireguard::validate(&stealth).unwrap();
     }
 
@@ -523,7 +529,7 @@ mod tests {
                 {{"Status":0,"EntryIP":"2.2.2.2","X25519PublicKey":"{KEY}"}},
                 {{"Status":1,"EntryIP":"185.159.157.9","X25519PublicKey":"{KEY}"}}
             ]}},
-            {{"Tier":0,"Status":1,"ExitCountry":"JP","Servers":[
+            {{"Tier":0,"Status":1,"Features":24,"ExitCountry":"JP","Servers":[
                 {{"Status":1,"EntryIP":"185.159.158.9","X25519PublicKey":"{KEY}"}}
             ]}}
         ]}}"#)).unwrap()
@@ -540,6 +546,12 @@ mod tests {
         assert!(!entries.contains(&"2.2.2.2".to_owned()));
         // pick_server returns one of the candidates.
         assert!(entries.contains(&pick_server(&sample_logicals(), "auto", false).unwrap().entry.to_string()));
+    }
+
+    #[test]
+    fn the_server_list_says_which_servers_carry_ipv6() {
+        let ipv6 = |region| candidates(&sample_logicals(), region)[0].ipv6;
+        assert!(ipv6("jp") && !ipv6("nl"));
     }
 
     #[test]

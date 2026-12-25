@@ -12,6 +12,9 @@ pub(super) fn usable(logical: &Json, region: &str) -> bool {
             || exit_country(logical).as_deref() == Some(region))
 }
 
+/// The bit of a logical server's "Features" that says it carries IPv6.
+const IPV6: u32 = 1 << 4;
+
 /// All online free-tier servers in `region` ("" / "auto" matches any country).
 pub(super) fn candidates(logicals: &Json, region: &str) -> Vec<Server> {
     let Some(logicals) = logicals.get("LogicalServers").and_then(Json::array) else { return Vec::new() };
@@ -27,6 +30,7 @@ pub(super) fn candidates(logicals: &Json, region: &str) -> Vec<Server> {
             found.push(Server {
                 entry, public: public.to_owned(), stealth: stealth_entry(server, entry),
                 country: exit_country(logical).unwrap_or_default(), place: place(logical),
+                ipv6: number(logical, "Features").is_some_and(|features| features as u32 & IPV6 != 0),
                 load: number(logical, "Load").filter(|load| (0.0..=100.0).contains(load)).unwrap_or(50.0),
             });
         }

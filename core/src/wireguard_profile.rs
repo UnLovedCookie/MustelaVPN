@@ -27,6 +27,11 @@ impl Provider {
     }
 }
 
+/// The IPv6 address of a tunnel whose server carries no IPv6. The tunnel still takes all of it, so
+/// none leaks outside. Android then refuses it at once (`Profile::interface`), and the desktop once
+/// nothing answers (`gota::refuse_dead_ipv6`), so apps use IPv4 instead of waiting for a timeout.
+pub(crate) const NO_IPV6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0xfd6d, 0x7573, 0x7465, 0x6c61, 0, 0, 0, 2);
+
 pub(crate) fn validate(config: &str) -> Result<String, String> {
     if config.len() > 16384 { return Err("WireGuard profile is too large.".into()); }
     let mut section = "";
