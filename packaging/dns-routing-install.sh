@@ -52,6 +52,7 @@ if [ -d "$directory" ]; then
     [ -z "$unexpected" ] || die "Unexpected file in the Mustela VPN installation: $unexpected"
 fi
 
+echo 'Unpacking the service'
 temp=$(mktemp -d /usr/local/.mustela-install.XXXXXXXX)
 trap 'rm -rf -- "$temp"' EXIT
 install -d -m 0755 "$temp/new"
@@ -112,6 +113,7 @@ if [ -d "$state" ]; then
 fi
 was_active=false
 if [ -f "$unit" ]; then
+    echo 'Stopping the previous service'
     if systemctl is-active --quiet mustela.service; then
         was_active=true
         [ "$approval" = disconnect ] || [ ! -e /sys/class/net/mustela0 ] ||
@@ -134,6 +136,7 @@ service_ready() {
     service_name=mustela.service
     [ ! -L "$unit" ] || service_name=$directory/mustela.service
     systemctl daemon-reload && systemctl enable --now "$service_name" || return 1
+    echo 'Waiting for the service to start'
     attempts=0
     while [ "$attempts" -lt 80 ]; do
         if [ -s /run/mustela-dns-version ] && systemctl is-active --quiet mustela.service; then return 0; fi
@@ -147,7 +150,10 @@ apply_install() {
     mv -- "$temp/new" "$directory" && ln -sfn -- "$directory/mustela.service" "$unit" || return 1
     rm -f -- /run/mustela-dns-version && service_ready
 }
+echo "Installing $("$temp/new/mustela-service" --version) in $directory"
 if ! apply_install; then
+    echo 'The service did not start. Its last messages:' >&2
+    journalctl --unit mustela.service --lines 20 --no-pager --output cat >&2 || :
     systemctl disable --now mustela.service || :
     if [ ! -d "$temp/new" ]; then rm -rf -- "$directory"; fi
     if [ -d "$temp/previous" ]; then mv -- "$temp/previous" "$directory"; fi
