@@ -23,6 +23,12 @@ pub(crate) fn status<R: Runner>(runner: &R, provider: &str) -> Result<String, St
     };
     let mut fields = vec![("ok", "true".into()), ("state", quote(state.name())), ("message", quote(&detail))];
     if state == State::Connected {
+        let protocol = match provider {
+            "riseup" | "vpngate" => openvpn::protocol(),
+            "warp" if masque::active().is_some() => Some("masque"),
+            _ => Some(gota::protocol()),
+        };
+        if let Some(protocol) = protocol { fields.push(("protocol", quote(protocol))); }
         if gota::silent() { fields.push(("silent", "true".into())); }
         let openvpn = matches!(provider, "riseup" | "vpngate");
         let marker = if openvpn { openvpn::STATUS }

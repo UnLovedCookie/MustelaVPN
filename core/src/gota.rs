@@ -87,10 +87,16 @@ fn active_status() -> Option<(Provider, String, String)> {
     let provider = Provider::from_id(fields.next()?)?;
     let uuid = fields.next()?;
     let mode = fields.next()?;
-    if !crate::valid_uuid(uuid) || (mode != "default" && !dns::valid_mode(mode)) || fields.next().is_some() {
+    if !crate::valid_uuid(uuid) || (mode != "default" && !dns::valid_mode(mode)) || !matches!(fields.next(), None | Some("stealth")) {
         return None;
     }
     Some((provider, uuid.into(), mode.into()))
+}
+
+/// The running tunnel's protocol, which its status ends with when it is Proton Stealth.
+pub(crate) fn protocol() -> &'static str {
+    let stealth = fs::read_to_string(crate::sys::path(STATUS)).is_ok_and(|status| status.ends_with(" stealth"));
+    if stealth { "stealth" } else { "wireguard" }
 }
 
 /// True while the WireGuard tunnel carries only another VPN's connection.
@@ -437,7 +443,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
             let marker = if stealth { format!("{iface}\nstealth") } else { iface.to_owned() };
             fs::write(crate::sys::path(LAYER), marker).map_err(|error| error.to_string())?;
         }
-        fs::write(crate::sys::path(STATUS), format!("{} {} {mode}", provider.id(), uuid)).map_err(|error| error.to_string())
+        fs::write(crate::sys::path(STATUS), format!("{} {uuid} {mode}{}", provider.id(), if stealth { " stealth" } else { "" })).map_err(|error| error.to_string())
     })();
     if let Err(error) = setup {
         #[cfg(windows)]

@@ -806,10 +806,7 @@ class MainActivity : Activity() {
         val id = reply.optString("provider").ifEmpty { settings.provider }
         val title = if (id == "auto") getString(R.string.fastest_provider) else provider(id).getString("title")
         when {
-            state == "connected" -> {
-                val dns = reply.optString("dns_provider")
-                show(Phase.ONLINE, R.string.state_connected, if (dns.isEmpty()) title else "$title · $dns")
-            }
+            state == "connected" -> show(Phase.ONLINE, R.string.state_connected, reply.getString("route"))
             // The network or server went away and the tunnel is coming back;
             // the kill switch, if on, blocks traffic meanwhile.
             state == "reconnecting" || (state == "disconnected" && settings.wanted) ->
@@ -868,7 +865,7 @@ class MainActivity : Activity() {
         connect.contentDescription = getString(action)
     }
 
-    /** What a connect would use, worded by the library as the desktop's summary line is. */
+    /** What a connect would use, worded as the line is while connected. */
     private fun chosenRoute(): String =
         JSONObject(Native.request("route_summary", settings.provider, settings.options())).optString("route")
 }

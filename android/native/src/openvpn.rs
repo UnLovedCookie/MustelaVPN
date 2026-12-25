@@ -92,6 +92,8 @@ pub(crate) struct Session {
 /// A connected OpenVPN session and what to tell the user about it.
 pub(crate) struct Connected {
     pub(crate) session: Session,
+    /// "udp" or "tcp".
+    pub(crate) protocol: &'static str,
     pub(crate) message: String,
 }
 
