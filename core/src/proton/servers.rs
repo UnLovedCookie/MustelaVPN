@@ -49,13 +49,10 @@ pub(super) const FAILED_FOR: Duration = Duration::from_secs(15 * 60);
 
 /// Marks the server handed out last as failed, so the next pick avoids it.
 pub(super) fn skip_last_pick() {
-    if let Some(last) = LAST_PICK.lock().ok().and_then(|mut last| last.take()) { mark_failed(last); }
-}
-
-fn mark_failed(server: std::net::Ipv4Addr) {
+    let Some(last) = LAST_PICK.lock().ok().and_then(|mut last| last.take()) else { return };
     if let Ok(mut failed) = FAILED.lock() {
-        failed.retain(|(ip, at)| *ip != server && at.elapsed() < FAILED_FOR);
-        failed.push((server, Instant::now()));
+        failed.retain(|(ip, at)| *ip != last && at.elapsed() < FAILED_FOR);
+        failed.push((last, Instant::now()));
     }
 }
 
@@ -136,35 +133,21 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
     ]))
 }
 
-/// What a test of Proton's tunnels needs: a profile per protocol and its server, and
-/// the local agent's sign-in.
-pub(super) struct Trial { wireguard: String, stealth: String, servers: [std::net::Ipv4Addr; 2], agent: std::sync::Arc<rustls::ClientConfig> }
+/// What a test of Proton's tunnels needs: a profile per protocol and the local agent's sign-in.
+pub(super) struct Trial { wireguard: String, stealth: String, agent: std::sync::Arc<rustls::ClientConfig> }
 
 /// Proton's tunnels, tried in process (see `crate::auto::handshake_probe`): each
 /// one's setup time and speed in ms and Mbit/s, as JSON numbers or "null".
 ///
-/// Both use one key, and a server answers only the tunnel that shook hands last. So Stealth is
-/// tried on the next best server, at the same time, and waits for WireGuard only where the region
-/// has a single server. A server whose tunnel came up but carried nothing, while the other's did,
-/// is left out of the next picks, so that the connect does not land on it.
+/// One after the other on the same server: they use one key, and a server answers only the tunnel
+/// that shook hands last. On two servers at once both get their speed, but then Proton's local
+/// agents ignored the next connect in 6 of 47 tries, for up to 20 s (laptop, 2026-12-25; 0 of 32 before).
 fn tunnels(trial: &Trial, protocols: &str) -> [String; 4] {
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
     let wants = |protocol| protocols.split(',').any(|wanted| wanted == protocol) && crate::wireguard::validate(&trial.wireguard).is_ok();
     let test = |profile: &str, stealth| crate::auto::handshake_probe::profile(profile, stealth, Some(trial.agent.clone()));
-    let wireguard = || wants("wireguard").then(|| test(&trial.wireguard, false)).flatten();
-    let stealth = || (wants("stealth") && crate::proton::stealth::AVAILABLE).then(|| test(&trial.stealth, true)).flatten();
-    let (wireguard, stealth) = if trial.servers[0] == trial.servers[1] { (wireguard(), stealth()) } else {
-        std::thread::scope(|scope| {
-            let stealth = scope.spawn(stealth);
-            (wireguard(), stealth.join().ok().flatten())
-        })
-    };
-    let speed = |found: &Option<crate::auto::handshake_probe::Found>| found.as_ref().map(|found| found.mbps.is_some());
-    let dead = match (speed(&wireguard), speed(&stealth)) { (Some(false), Some(true)) => Some(trial.servers[0]), (Some(true), Some(false)) => Some(trial.servers[1]), _ => None };
-    if let Some(server) = dead.filter(|_| trial.servers[0] != trial.servers[1]) {
-        crate::diagnostic("WARN", &format!("Proton's server {server} carried no traffic in its test; other servers go first."));
-        mark_failed(server);
-    }
+    let wireguard = wants("wireguard").then(|| test(&trial.wireguard, false)).flatten();
+    let stealth = (wants("stealth") && crate::proton::stealth::AVAILABLE).then(|| test(&trial.stealth, true)).flatten();
     let ms = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().map(|found| found.handshake.as_secs_f64() * 1000.0));
     let mbps = |found: &Option<crate::auto::handshake_probe::Found>| number(found.as_ref().and_then(|found| found.mbps));
     [ms(&wireguard), mbps(&wireguard), ms(&stealth), mbps(&stealth)]
@@ -180,16 +163,9 @@ pub(super) fn fastest(region: &str, probe: bool) -> Option<(crate::auto::fastest
     let list = json::parse_bounded(&guest.logicals, LOGICALS_LIMIT).ok()?;
     let mut servers = working_candidates(&list, region);
     if servers.is_empty() && region == "gb" { servers = working_candidates(&list, "uk"); }
-    let choices = timing_choices(&servers);
-    let best = crate::auto::fastest::best(&choices, probe)?;
+    let best = crate::auto::fastest::best(&timing_choices(&servers), probe)?;
     let server = &servers[best.index];
-    // Ranked by the times `best` has just taken.
-    let next = crate::auto::fastest::order(&choices, false).into_iter().map(|(index, _)| &servers[index])
-        .find(|other| other.entry != server.entry && other.public != server.public).unwrap_or(server);
-    let trial = Trial {
-        wireguard: super::config_profile(&guest.secret, server, false),
-        stealth: super::config_profile(&guest.secret, next, true),
-        servers: [server.entry, next.entry], agent: agent_tls(&guest).ok()?,
-    };
+    let profile = |stealth| super::config_profile(&guest.secret, server, stealth);
+    let trial = Trial { wireguard: profile(false), stealth: profile(true), agent: agent_tls(&guest).ok()? };
     Some((best, format!("{} {} load {:.0}%", server.entry, server.country.to_ascii_uppercase(), server.load), server.country.clone(), trial))
 }

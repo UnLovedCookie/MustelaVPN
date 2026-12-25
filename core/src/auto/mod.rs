@@ -358,7 +358,7 @@ fn offers(provider: &'static str, protocols: &[&'static str], region: &str, prob
     Ok(out)
 }
 
-/// What the in-process tunnels to Proton's servers showed: whether each protocol's
+/// What the in-process tunnels to Proton's chosen server showed: whether each protocol's
 /// handshake completed, and its burst speed.
 #[derive(Default)]
 struct Tunnels { wireguard: Option<Option<f64>>, stealth: Option<Option<f64>> }
