@@ -14,7 +14,7 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 path = "src/lib.rs"
 
-# Its own workspace: the desktop build and its lock file stay as they are.
+# Its own workspace and lock file, apart from the desktop build.
 [workspace]
 
 [dependencies]
