@@ -143,10 +143,10 @@ pub(crate) fn release_idle() {
     }
 }
 
-/// Lets the clients go, as `release_idle` does during a long download.
+/// Lets the client go, as `release_idle` does during a long download.
 #[cfg(test)]
 pub(super) fn forget() {
-    for client in &CLIENTS { *client.blocking_lock() = None; }
+    *CLIENTS[Way::Straight as usize].try_lock().expect("an idle Tor client") = None;
 }
 
 /// Where Tor keeps `name`. Unit tests run unprivileged, so they use a temp dir.
