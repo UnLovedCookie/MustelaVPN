@@ -3,7 +3,7 @@
 //! On Linux, systemd runs `mustela-service --dns-router` as root. On Windows
 //! the Service Control Manager runs the same mode as LocalSystem. The
 //! installer registers it with `--install-service`, naming the desktop user
-//! whose requests the service accepts, as install.sh does on Linux.
+//! whose requests the service accepts, as dns-routing-install.sh does on Linux.
 use super::net::wide;
 use std::sync::OnceLock;
 use windows_sys::Win32::Security::{LookupAccountNameW, PSID, SID_NAME_USE};
