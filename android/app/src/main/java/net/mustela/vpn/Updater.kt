@@ -86,7 +86,8 @@ object Updater {
     fun finish(context: Context) {
         File(context.filesDir, "run/mustela-updates").deleteRecursively()
         val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        notify(context, context.getString(R.string.update_installed, version), Intent(context, MainActivity::class.java))
+        val text = if (Settings(context).oldKillSwitch) R.string.update_moves_kill_switch else R.string.update_installed
+        notify(context, context.getString(text, version), Intent(context, MainActivity::class.java))
     }
 
     fun notify(context: Context, text: String, open: Intent) {
@@ -130,7 +131,8 @@ class UpdateJob : JobService() {
         // Someone picked up the phone: next time.
         if (stopped) return
         Log.i(TAG, "Updating to $release")
-        Updater.install(this, release, apk, ask = MustelaVpnService.guarding)
+        // The old kill switch cannot block while Android replaces the app.
+        Updater.install(this, release, apk, ask = Settings(this).oldKillSwitch)
     }
 
     override fun onStopJob(parameters: JobParameters): Boolean {
@@ -148,7 +150,7 @@ class UpdateReceiver : BroadcastReceiver() {
                 @Suppress("DEPRECATION")
                 val question = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT) ?: return
                 if (MainActivity.visible) context.startActivity(question.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                else Updater.notify(context, context.getString(if (MustelaVpnService.guarding) R.string.update_ready_guarded else R.string.update_ready), question)
+                else Updater.notify(context, context.getString(R.string.update_ready), question)
             }
             else -> {
                 val message = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)

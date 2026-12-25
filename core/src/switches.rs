@@ -34,21 +34,24 @@ const fn either(desktop: &'static str, android: &'static str) -> &'static str {
 /// The Settings page's switches in display order, one list per card.
 pub const CARDS: [&[Switch]; 2] = [
     &[
+        // Android has its own, which the app only shows (`killSwitchRow` in MainActivity.kt).
+        #[cfg(not(target_os = "android"))]
         Switch { id: KILL_SWITCH, title: "Kill switch", summary: "Blocks internet whenever the VPN is off", default: false,
-            note: either("Block internet access even after disconnecting and at startup.",
-                "Blocks all traffic whenever the VPN is not connected, including while it connects or reconnects. Turn it off to use the network without the VPN.") },
-        Switch { id: TOR_SETUP, title: "Use Tor in app", summary: "Hides setup, lookups and updates", default: true,
+            note: "Block internet access even after disconnecting and at startup." },
+        Switch { id: TOR_SETUP, title: "Use Tor relays", summary: "Hides setup, lookups and updates", default: true,
             note: "Sends everything Mustela VPN fetches itself through Tor: provider setup, server and region lists, and updates. Your VPN traffic does not use Tor." },
     ],
     &[
         Switch { id: AUTO_CONNECT, title: "Auto connect", summary: "", default: false,
-            note: "Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection." },
-        Switch { id: START_AT_LOGIN, title: either("Start at login", "Start with phone"), summary: "", default: false,
-            note: either("Start Mustela VPN when you log in. With Auto connect it also connects.",
-                "Starts Mustela VPN when the phone starts, so the kill switch applies before you open the app. With Auto connect it also connects.") },
+            note: either("Connect to the selected VPN when Mustela VPN starts and whenever an internet connection comes up. Turning the VPN off stays off until the next connection.",
+                "Connects when you open Mustela VPN and after the phone restarts, as soon as there is internet.") },
+        // On Android, Auto connect starts with the phone.
+        #[cfg(not(target_os = "android"))]
+        Switch { id: START_AT_LOGIN, title: "Start at login", summary: "", default: false,
+            note: "Start Mustela VPN when you log in. With Auto connect it also connects." },
         Switch { id: AUTO_UPDATE, title: "Auto update", summary: "", default: true,
             note: either("Download and install new versions by itself, then restart into them. While the VPN is connected, an update waits until it is off.",
-                "Installs new versions while you are not using the phone. The VPN stops for a few seconds and connects again. With the kill switch on, you are asked first, unless Android blocks connections without VPN.") },
+                "Installs new versions while you are not using the phone. The VPN stops for a few seconds and connects again.") },
         #[cfg(not(target_os = "android"))]
         Switch { id: CLOSE_TO_TRAY, title: "Close to tray", summary: "", default: true,
             note: "Keep Mustela VPN in the system tray when the window is closed." },

@@ -118,6 +118,8 @@ class MainActivity : Activity() {
     private var vpnRegion: OptionRow? = null
     /** Tailscale's state on the Settings page. */
     private lateinit var tailscaleState: TextView
+    /** Android's "Block connections without VPN", which only Android's settings can change. */
+    private lateinit var killSwitchRow: OptionRow
     private var regions = listOf<Region>()
     /** The code of the country the VPN comes out in, while connected and when known. */
     private var country = ""
@@ -164,10 +166,13 @@ class MainActivity : Activity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQUEST_NOTIFICATIONS)
         }
-        AutoConnect.apply(this)
         Updater.schedule(this)
-        // A new start of the app connects with Auto connect; a rotation does not.
-        if (savedInstanceState == null && settings.autoConnect && !settings.wanted) AutoConnect.connect(this)
+        // A new start of the app, and not a rotation.
+        if (savedInstanceState == null) {
+            AutoConnect.apply(this)
+            if (settings.autoConnect && !settings.wanted) AutoConnect.connect(this)
+            if (settings.oldKillSwitch) moveKillSwitch()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -502,11 +507,6 @@ class MainActivity : Activity() {
         // The next setup request follows it; no reconnect needed.
         settings.sendToLibrary()
         when (id) {
-            "killSwitch" -> if (state == "disconnected" && !settings.wanted) {
-                // Applies at once: blocks now, or stops blocking.
-                if (on) requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS) }
-                else MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS)
-            } else changed()
             "autoConnect" -> {
                 AutoConnect.apply(this)
                 if (on && !settings.wanted) requestVpn { AutoConnect.connect(this) }
@@ -524,13 +524,16 @@ class MainActivity : Activity() {
         }
         tailscaleState = label(this, "", 15f, theme.muted).apply { setPadding(0, 0, px(8f), 0) }
         val switches = Settings.switches.map { card -> card(this, theme).apply { card.forEach { addView(switch(it)) } } }
+        killSwitchRow = OptionRow(this, theme, getString(R.string.kill_switch), Icon.RIGHT, 56f, main = true).apply {
+            setOnClickListener {
+                prompt(context, theme, getString(R.string.kill_switch), getString(R.string.kill_switch_note), getString(R.string.open),
+                    other = getString(android.R.string.cancel), accepted = ::openVpnSettings)
+            }
+        }
+        switches.first().addView(killSwitchRow, 0)
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { null }
         val more = card(this, theme).apply {
             addView(opener(R.string.tailscale, tailscaleState) { open(tailscaleScreen) })
-            addView(opener(R.string.always_on) {
-                prompt(context, theme, getString(R.string.always_on), getString(R.string.always_on_note), getString(R.string.open),
-                    other = getString(android.R.string.cancel)) { startActivity(Intent(SystemSettings.ACTION_VPN_SETTINGS)) }
-            })
             addView(opener(R.string.diagnostic_log) { showLogs() })
             addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
@@ -538,7 +541,7 @@ class MainActivity : Activity() {
                 setPadding(px(INNER), 0, 0, 0)
                 addView(label(context, getString(R.string.version, version ?: ""), 15f, theme.muted), LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
                 lateinit var check: TextView
-                check = link(R.string.check_updates) { askToUpdate(check) }
+                check = link(R.string.check_updates) { update(check) }
                 addView(check)
             })
         }
@@ -546,6 +549,21 @@ class MainActivity : Activity() {
     }
 
     // Actions ----------------------------------------------------------------
+
+    /** Android lists only the VPN apps that have its permission. */
+    private fun openVpnSettings() = requestVpn { startActivity(Intent(SystemSettings.ACTION_VPN_SETTINGS)) }
+
+    /** Asks whoever had the app's old kill switch on to turn on Android's. The old one blocks until then. */
+    private fun moveKillSwitch() {
+        prompt(this, theme, getString(R.string.kill_switch), getString(R.string.kill_switch_moved), getString(R.string.open),
+            other = getString(R.string.turn_off), otherwise = ::dropOldKillSwitch, accepted = ::openVpnSettings)
+    }
+
+    private fun dropOldKillSwitch() {
+        settings.oldKillSwitch = false
+        settings.sendToLibrary()
+        if (state == "disconnected" && !settings.wanted) MustelaVpnService.start(this, MustelaVpnService.ACTION_SETTINGS)
+    }
 
     /** A connection setting changed: reconnect if a tunnel is up. */
     private fun changed() {
@@ -733,13 +751,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /** While Android replaces the app, nothing of it is left to hold traffic back. */
-    private fun askToUpdate(button: TextView) {
-        if (!MustelaVpnService.guarding) return update(button)
-        prompt(this, theme, getString(R.string.check_updates), getString(R.string.update_unguarded), getString(R.string.continue_button),
-            getString(android.R.string.cancel)) { update(button) }
-    }
-
     /** Checks for an update and installs it at once. The new version connects again if this one was connected. */
     private fun update(button: TextView) {
         fun show(text: Int, enabled: Boolean = false) { button.setText(text); button.isEnabled = enabled }
@@ -813,17 +824,18 @@ class MainActivity : Activity() {
         when {
             state == "connected" -> show(Phase.ONLINE, R.string.state_connected, reply.getString("route"))
             // The network or server went away and the tunnel is coming back;
-            // the kill switch, if on, blocks traffic meanwhile.
+            // a kill switch, if on, blocks traffic meanwhile.
             state == "reconnecting" || (state == "disconnected" && settings.wanted) ->
                 show(Phase.CONNECTING, R.string.state_reconnecting, getString(R.string.reaching, title))
             state == "connecting" -> show(Phase.CONNECTING, R.string.state_connecting, getString(R.string.reaching, title))
-            reply.optBoolean("kill_switch") && settings.killSwitch -> show(Phase.IDLE, R.string.state_blocked, getString(R.string.blocked_line))
+            reply.optBoolean("kill_switch") -> show(Phase.IDLE, R.string.state_blocked, getString(R.string.blocked_line))
             else -> show(Phase.IDLE, R.string.state_disconnected, getString(R.string.disconnected_line))
         }
         // Holding the line under the status shows the whole route, as the desktop does on hover.
         lineText.explain(stateText.text.toString(), if (state in ACTIVE_STATES && state != "connecting") reply.optString("route") else chosenRoute())
         tailscaleScreen.show(reply.getJSONObject("tailscale"))
         if (tailscaleState.text != tailscaleScreen.state) tailscaleState.text = tailscaleScreen.state
+        showKillSwitch(reply.optBoolean("kill_switch"))
         val seconds = reply.optLong("connected_seconds")
         clock.text = if (state == "connected") String.format(Locale.ROOT, "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60) else ""
         if (state in ACTIVE_STATES) { hideNotice(); lastError = "" } else {
@@ -833,6 +845,17 @@ class MainActivity : Activity() {
             lastError = message
         }
         if (reply.optBoolean("windscribe_captcha") && state == "connected") showWaitingCaptcha()
+    }
+
+    /** Android only says whether it blocks while this app has an interface up; otherwise the row shows no state. */
+    private fun showKillSwitch(old: Boolean) {
+        val lockdown = MustelaVpnService.lockdown
+        killSwitchRow.value = when {
+            lockdown -> getString(R.string.kill_switch_on)
+            state == "connected" || state == "reconnecting" -> getString(R.string.kill_switch_off)
+            else -> ""
+        }
+        if (old && lockdown) dropOldKillSwitch()
     }
 
     private fun show(phase: Phase, text: Int, line: String) {

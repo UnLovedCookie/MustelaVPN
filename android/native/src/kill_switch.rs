@@ -1,13 +1,13 @@
 //! How setup requests leave the device, the Android form of the desktop
 //! kill switch's scoped HTTPS exception.
 //!
-//! Android has no firewall for apps to program. The kill switch is the
-//! tunnel itself: while it is on, the app keeps a VPN interface that takes
-//! every route even when no provider is connected, and Android's
-//! "Block connections without VPN" setting does the same at system level.
+//! Android has no firewall for apps to program: its own "Block connections
+//! without VPN" setting is the kill switch. Up to 1.18.1 the app had one of its
+//! own, a VPN interface that takes every route while no provider is connected.
+//! Whoever had it on keeps it (`arm`) until they have moved to Android's.
 //! Setup requests therefore always use protected sockets and resolve their
-//! hosts over HTTPS, never through the system resolver. With "Use Tor for
-//! setup" on, they go through Tor, as on the desktop.
+//! hosts over HTTPS, never through the system resolver. With "Use Tor
+//! relays" on, they go through Tor, as on the desktop.
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static GUARD: AtomicBool = AtomicBool::new(false);

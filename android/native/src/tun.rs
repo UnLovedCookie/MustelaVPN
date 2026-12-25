@@ -40,9 +40,8 @@ impl Config {
         ])
     }
 
-    /// Asks Android for the interface. With `guard`, closing it later puts
-    /// the service's blocking interface in its place first.
-    pub(crate) fn establish(&self, guard: bool) -> Result<Interface, String> {
+    /// Asks Android for the interface.
+    pub(crate) fn establish(&self) -> Result<Interface, String> {
         let started = std::time::Instant::now();
         let fd = crate::bridge::establish(&self.json())?;
         crate::timing("VPN interface", started);
@@ -51,7 +50,7 @@ impl Config {
         let address = self.addresses.iter().find_map(|network| match network.ip() { IpAddr::V4(ip) => Some(ip), IpAddr::V6(_) => None });
         if let Ok(mut resolvers) = RESOLVERS.write() { resolvers.clone_from(&self.dns); }
         if let Ok(mut current) = CURRENT.lock() { *current = address.map(|address| (Arc::downgrade(&fd), address)); }
-        Ok(Interface { fd: Some(fd), guard })
+        Ok(Interface { fd: Some(fd), replaced: false })
     }
 }
 
@@ -85,10 +84,10 @@ pub(crate) fn current_name() -> io::Result<String> {
 /// the interface lasts exactly as long as this value: Android removes the
 /// VPN when the last descriptor closes.
 ///
-/// With the kill switch on, dropping it first asks the service for its
+/// With the app's old kill switch on (kill_switch.rs), dropping it first asks the service for its
 /// blocking interface, which replaces this one without a moment in which
 /// traffic could leave outside a VPN.
-pub(crate) struct Interface { fd: Option<Arc<OwnedFd>>, guard: bool }
+pub(crate) struct Interface { fd: Option<Arc<OwnedFd>>, replaced: bool }
 
 impl Interface {
     pub(crate) fn duplicate(&self) -> io::Result<OwnedFd> {
@@ -96,12 +95,12 @@ impl Interface {
     }
     /// Closes an interface that a newer one already replaced, so there is
     /// nothing to block.
-    pub(crate) fn release(mut self) { self.guard = false; }
+    pub(crate) fn release(mut self) { self.replaced = true; }
 }
 
 impl Drop for Interface {
     fn drop(&mut self) {
-        if self.guard && !crate::bridge::block() {
+        if !self.replaced && crate::kill_switch::armed() && !crate::bridge::block() {
             crate::log::warn("The blocking interface could not replace the tunnel.");
         }
         drop(self.fd.take());

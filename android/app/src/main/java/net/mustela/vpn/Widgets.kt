@@ -280,14 +280,14 @@ class ChoiceList(context: Context, private val theme: Theme) : LinearLayout(cont
 
 /** A name on the left and the current choice on the right. */
 @SuppressLint("ViewConstructor")
-class OptionRow(context: Context, theme: Theme, name: CharSequence, icon: Icon, height: Float = 48f) : Row(context, theme, height) {
+class OptionRow(context: Context, theme: Theme, name: CharSequence, icon: Icon, height: Float = 48f, main: Boolean = false) : Row(context, theme, height) {
     private val choice = label(context, "", 16f, theme.text, Theme.SEMIBOLD).apply {
         gravity = Gravity.END; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
     }
     var value: CharSequence by choice::text
 
     init {
-        addView(label(context, name, 16f, theme.muted))
+        addView(if (main) label(context, name, 16f, theme.text, Theme.SEMIBOLD) else label(context, name, 16f, theme.muted))
         addView(choice, LayoutParams(0, WRAP_CONTENT, 1f).apply { marginStart = dpi(12f); marginEnd = dpi(8f) })
         addView(IconView(context, icon, ARROW) { theme.muted })
     }

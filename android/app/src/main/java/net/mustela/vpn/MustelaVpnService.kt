@@ -26,7 +26,7 @@ import java.util.concurrent.Executors
 /**
  * The VPN service. The Rust library does the tunnelling; this class owns
  * what only Android code can do: the VPN interface (establishTunnel), the
- * kill switch's blocking interface (blockTraffic), protecting sockets (the
+ * old kill switch's blocking interface (blockTraffic), protecting sockets (the
  * inherited protect), the foreground notification and network changes.
  *
  * The library calls establishTunnel, blockTraffic, protect, onStatusChanged and onTunnelDown
@@ -36,7 +36,7 @@ class MustelaVpnService : VpnService() {
     companion object {
         const val ACTION_CONNECT = "net.mustela.vpn.CONNECT"
         const val ACTION_DISCONNECT = "net.mustela.vpn.DISCONNECT"
-        /** Applies a kill switch change while disconnected. */
+        /** Starts or stops the old kill switch's block while disconnected. */
         const val ACTION_SETTINGS = "net.mustela.vpn.SETTINGS"
         private const val CHANNEL = "vpn"
         private const val NOTIFICATION = 1
@@ -48,7 +48,7 @@ class MustelaVpnService : VpnService() {
         private const val NETWORK_RETURN_SETTLE_MS = 3000L
         /** The longest extra wait for a network Android is still validating. */
         private const val NETWORK_VALIDATION_WAIT_MS = 5000L
-        // Kill switch interface: private addresses and the tunnel resolver's
+        // Old kill switch's interface: private addresses and the tunnel resolver's
         // address, with every route, so nothing leaves while it is up.
         private const val BLOCK_IPV4 = "10.111.0.1"
         private const val BLOCK_IPV6 = "fd6d:7573:7465:6c61::1"
@@ -61,8 +61,11 @@ class MustelaVpnService : VpnService() {
         val running get() = instance != null
         /** The open screen's refresh, called on the main thread when the connection's state changes. */
         var onChange: (() -> Unit)? = null
-        /** Whether only this app holds traffic back, so it would get out if the app stopped. */
-        val guarding get() = instance?.let { it.settings.killSwitch && !it.isLockdownEnabled } ?: false
+        /**
+         * Whether Android blocks connections without VPN. Android only tells the app
+         * whose interface is up, so without one this is false whatever the setting is.
+         */
+        val lockdown get() = instance?.isLockdownEnabled ?: false
 
         fun start(context: Context, action: String) {
             val intent = Intent(context, MustelaVpnService::class.java).setAction(action)
@@ -76,14 +79,17 @@ class MustelaVpnService : VpnService() {
     }
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
-    /** The kill switch's interface while it blocks traffic. */
+    /** The old kill switch's interface while it blocks traffic. */
     private var blocking: ParcelFileDescriptor? = null
     /** The current tunnel's first address, and its network once Android lists it. */
     @Volatile private var tunnelAddress: String? = null
     @Volatile private var tunnelNetwork: Network? = null
     private var retries = 0
-    /** A tunnel came up since the user last asked to connect. */
-    @Volatile private var connectedOnce = false
+    /**
+     * Retry a connect that fails, rather than report it and stop: a tunnel came up since the
+     * user last asked to connect, or Android wants the VPN on (always-on) or blocks traffic without it.
+     */
+    @Volatile private var persistent = false
     private var retryPending: Runnable? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
     private lateinit var settings: Settings
@@ -111,11 +117,11 @@ class MustelaVpnService : VpnService() {
             ACTION_SETTINGS -> background { if (!settings.wanted) stopTunnel() }
             // A restart after the system stopped the service: back to what
             // the user last chose.
-            null -> background { if (settings.wanted) connect() else stopTunnel() }
+            null -> { persistent = true; background { if (settings.wanted) connect() else stopTunnel() } }
             // ACTION_CONNECT, or an always-on start (SERVICE_INTERFACE).
             else -> {
                 settings.wanted = true
-                connectedOnce = false
+                persistent = intent.action != ACTION_CONNECT || isLockdownEnabled
                 retries = 0
                 cancelRetry()
                 Native.cancel()
@@ -174,7 +180,7 @@ class MustelaVpnService : VpnService() {
             for (index in 0 until dns.length()) builder.addDnsServer(dns.getString(index))
             synchronized(lock) {
                 // Replaces any earlier interface of this app, including the
-                // kill switch's. Android drops the old routes about 10 ms
+                // old kill switch's. Android drops the old routes about 10 ms
                 // before it adds the new ones; only its own "Block
                 // connections without VPN" holds traffic back meanwhile.
                 tunnelNetwork = null
@@ -191,7 +197,7 @@ class MustelaVpnService : VpnService() {
         }
     }
 
-    /** Puts the kill switch's interface in place: every route, nothing read. */
+    /** Puts the old kill switch's interface in place: every route, nothing read. */
     @Suppress("unused")
     fun blockTraffic(): Boolean = synchronized(lock) {
         try {
@@ -249,8 +255,8 @@ class MustelaVpnService : VpnService() {
      * once Android routes through it. Android lists a new interface's network
      * a moment after establish(), and may refuse to bind to it, or bind
      * without routing yet, a moment longer: so wait until a socket bound to
-     * it takes the tunnel's address as its own. With the kill switch on,
-     * Android keeps the same network and swaps the interface behind it, so
+     * it takes the tunnel's address as its own. When one interface
+     * replaces another, Android keeps the same network and swaps what is behind it, so
      * a network seen before qualifies too once it routes to the new address.
      */
     private fun findTunnelNetwork(): Network? {
@@ -324,24 +330,18 @@ class MustelaVpnService : VpnService() {
         try { worker.execute(task) } catch (_: java.util.concurrent.RejectedExecutionException) {}
     }
 
-    /** Gives the library the settings, and arms or disarms its kill switch. */
-    private fun applySettings() {
-        settings.sendToLibrary()
-        Native.request("arm", if (settings.killSwitch) "on" else "off", "")
-    }
-
     /** Runs on [worker]. */
     private fun connect(provider: String = settings.provider, options: String = settings.options()) {
         if (!settings.wanted) return
-        applySettings()
-        // With the kill switch on, nothing leaves while the tunnel is set up;
+        settings.sendToLibrary()
+        // With the old kill switch on, nothing leaves while the tunnel is set up;
         // setup requests use protected sockets (or Tor).
-        if (settings.killSwitch && !blockTraffic()) Log.w(TAG, "Kill switch interface unavailable")
+        if (settings.oldKillSwitch && !blockTraffic()) Log.w(TAG, "Kill switch interface unavailable")
         foreground(getString(R.string.notification_connecting, providerName(provider)))
         val reply = JSONObject(Native.connect(this, provider, options))
         if (reply.optBoolean("ok")) {
             retries = 0
-            connectedOnce = true
+            persistent = true
             showConnected()
             return
         }
@@ -352,14 +352,13 @@ class MustelaVpnService : VpnService() {
     }
 
     /**
-     * Tries again later while the user wants the VPN on. With the kill
+     * Tries again later while the user wants the VPN on. With a kill
      * switch on, traffic stays blocked meanwhile.
      */
     private fun scheduleRetry(reason: String) {
         if (!settings.wanted) return
-        // Without the kill switch, a connection that never came up is
-        // reported and stopped, as on the desktop; one that dropped is retried.
-        if (!settings.killSwitch && !connectedOnce) {
+        // As on the desktop without its kill switch.
+        if (!settings.oldKillSwitch && !persistent) {
             settings.wanted = false
             notifyFailure(reason)
             background { stopTunnel() }
@@ -381,14 +380,14 @@ class MustelaVpnService : VpnService() {
     }
 
     /**
-     * Runs on [worker]. Stops the tunnel. With the kill switch on, the
+     * Runs on [worker]. Stops the tunnel. With the old kill switch on, the
      * blocking interface stays (the library puts it in place first); the
      * service then keeps running so it does. Otherwise the service stops.
      */
     private fun stopTunnel() {
         Native.disconnect()
-        applySettings()
-        if (settings.killSwitch) {
+        settings.sendToLibrary()
+        if (settings.oldKillSwitch) {
             if (synchronized(lock) { blocking == null } && !blockTraffic()) Log.w(TAG, "Kill switch interface unavailable")
             foreground(getString(R.string.notification_blocked))
             return

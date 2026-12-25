@@ -35,13 +35,17 @@ class Settings(context: Context) {
         get() = get("dnsConfiguration.$dnsProvider", dnsProvider)
         set(value) = put("dnsConfiguration.$dnsProvider", value)
 
-    val killSwitch by switch()
+    /**
+     * The app's own kill switch, on until 1.18.1. It keeps blocking traffic for whoever
+     * had it on, until Android's is on or they turn it off (`moveKillSwitch` in MainActivity.kt).
+     */
+    var oldKillSwitch: Boolean
+        get() = prefs.getBoolean(OLD_KILL_SWITCH, false)
+        set(value) = turn(OLD_KILL_SWITCH, value)
     /** Requests the app makes itself (provider setup, server lists, updates) go through Tor. */
     val torSetup by switch()
     /** Connect whenever the app starts and whenever an internet connection comes up. */
     val autoConnect by switch()
-    /** Start Mustela VPN when the phone starts (it then applies the kill switch, and connects with [autoConnect]). */
-    val startAtLogin by switch()
     /** Install new releases while the phone is not in use (see [Updater]). */
     val autoUpdate by switch()
     /** The release that Android refused to install, which the automatic update leaves alone. */
@@ -52,7 +56,7 @@ class Settings(context: Context) {
         set(value) = turn("wanted", value)
 
     /** Whether one of the [switches] is on. */
-    fun on(id: String): Boolean = prefs.getBoolean(id, defaults.getBoolean(id))
+    fun on(id: String): Boolean = prefs.getBoolean(id, defaults.optBoolean(id))
     fun turn(id: String, on: Boolean) = prefs.edit().putBoolean(id, on).apply()
 
     /** The DNS mode the library takes: "default", or "<configuration>-<protocol>"
@@ -61,10 +65,10 @@ class Settings(context: Context) {
         get() = JSONObject(Native.request("dns_mode", dnsConfiguration, dnsProtocol)).getString("mode")
 
     /** The options string the library takes (see controller.rs). */
-    fun options(): String = "${region()}/${protocol()}/$dnsMode" + if (killSwitch) "/guard" else ""
+    fun options(): String = "${region()}/${protocol()}/$dnsMode"
 
     /** Tells the library which [switches] are on. */
-    fun sendToLibrary() { Native.request("settings", defaults.keys().asSequence().filter(::on).joinToString(" "), "") }
+    fun sendToLibrary() { Native.request("settings", (defaults.keys().asSequence() + OLD_KILL_SWITCH).filter(::on).joinToString(" "), "") }
 
     private fun get(key: String, default: String = "auto"): String = prefs.getString(key, null) ?: default
     private fun put(key: String, value: String) = prefs.edit().putString(key, value).apply()
@@ -78,6 +82,7 @@ class Settings(context: Context) {
     private fun switch() = ReadOnlyProperty<Settings, Boolean> { _, property -> on(property.name) }
 
     companion object {
+        private const val OLD_KILL_SWITCH = "killSwitch"
         private val table by lazy { JSONObject(Native.request("switches", "", "")) }
         /** Every on/off setting (core/src/switches.rs) and whether it starts out on. */
         private val defaults by lazy { table.getJSONObject("defaults") }

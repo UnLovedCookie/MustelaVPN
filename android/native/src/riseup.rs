@@ -38,8 +38,7 @@ pub(crate) fn regions(protocol: &str) -> Result<String, String> {
 }
 
 /// Gateways for `region`, fastest first, timed as on the desktop
-/// (auto/fastest.rs) from sockets protected from the VPN. With the kill switch on
-/// they are not timed, so no packet leaves outside a tunnel.
+/// (auto/fastest.rs) from sockets protected from the VPN.
 fn ranked(region: &str, protocol: &str) -> Result<Vec<(Gateway, Option<f64>)>, String> {
     let text = directory()?;
     let list = gateways(&text, region, protocol)?;
@@ -59,7 +58,7 @@ fn profile(credentials: &std::path::Path, protocol: &str, endpoints: &[SocketAdd
 
 pub(crate) use crate::openvpn::Connected;
 
-pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> Result<Connected, String> {
+pub(crate) fn connect(region: &str, protocol: &str, mode: &str) -> Result<Connected, String> {
     if !valid_region(region) || !matches!(protocol, "udp" | "tcp") {
         return Err("Choose a supported Riseup region and protocol.".into());
     }
@@ -71,9 +70,9 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool) -> 
         Ok::<_, String>((credentials?, list?))
     })?;
     crate::attempt::check()?;
-    let endpoints = state::endpoints(&mut ranked, region, protocol, mode, guard);
+    let endpoints = state::endpoints(&mut ranked, region, protocol, mode, crate::kill_switch::armed());
     if endpoints.is_empty() { return Err("No Riseup gateways available".into()); }
-    let session = crate::openvpn::start(&profile(&credentials, protocol, &endpoints)?, mode, guard, std::time::Duration::from_secs(30))?;
+    let session = crate::openvpn::start(&profile(&credentials, protocol, &endpoints)?, mode, std::time::Duration::from_secs(30))?;
     let gateway = session.server.and_then(|ip| ranked.iter().find(|(gateway, _)| gateway.ip == ip)
         .map(|(gateway, _)| (ip, gateway.host.clone())));
     let message = gateway.as_ref().map_or_else(|| "VPN activated.".to_owned(),
