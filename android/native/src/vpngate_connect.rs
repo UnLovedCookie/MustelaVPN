@@ -65,7 +65,7 @@ pub(crate) fn connect(region: &str, protocol: &str, mode: &str, guard: bool, ent
             Ok(session)
         });
         match attempt {
-            Ok(session) => return Ok(Connected { session, message: format!(
+            Ok(session) => return Ok(Connected { session, protocol: server.protocol(), message: format!(
                 "VPN activated. Connected{} to a community-run VPN Gate server in {} ({}). \
                  Its operator can see traffic that is not encrypted end to end.", if entry.is_some() { " through Cloudflare WARP (MASQUE)" } else { "" }, server.country_name, server.ip) }),
             Err(error) => {

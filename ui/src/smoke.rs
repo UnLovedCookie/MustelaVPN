@@ -52,7 +52,6 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.frames(2);
     check(h.app.dns_selection() == "auto-auto", "Automatic DNS and protocol are selected by default")?;
     check(h.app.selected_provider == "auto" && h.app.provider().is_empty(), "Automatic is the default provider")?;
-    check(h.app.view().endpoint == "Automatic", &format!("Automatic summary: {}", h.app.view().endpoint))?;
     // Include the Proton setup panel and the missing-profile state.
     h.app.latest.insert("proton".into(), serde_json::json!({"state": "needs_setup"}));
     h.app.initialized = true;
@@ -81,26 +80,36 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.dns_provider = "quad9".into();
     let view = h.app.view();
     check(view.custom_dns && view.dns_editable && view.offline_lock_enabled, "encrypted DNS options")?;
+    // Connected, the line names the VPN, the DNS and what each runs over.
+    h.app.vpn_state = "connected".into();
+    h.app.active_provider = "proton".into();
+    h.app.active_options = "endpoint/wireguard/quad9-auto".into();
+    let line = |h: &Harness, expected: &str, tip: &str| {
+        let view = h.app.view();
+        check(view.line == expected && view.line_tip == format!("Active resolver: {tip}"), &format!("Home line: {} / {}", view.line, view.line_tip))
+    };
     h.app.dns_state.insert("global_route".into(), true.into());
-    let view = h.app.view();
-    check(view.endpoint == "Proton WireGuard - Quad9" && view.endpoint_tip == "Active resolver: System DNS",
-        &format!("route summary with the system resolver: {} / {}", view.endpoint, view.endpoint_tip))?;
+    line(h, "Proton WireGuard", "System DNS")?;
+    h.app.dns_setup = DnsSetup::Failed;
+    line(h, "Proton WireGuard · System DNS", "System DNS")?;
+    h.app.dns_setup = DnsSetup::Confirmed;
     h.app.dns_state = serde_json::json!({"running": true, "selected": true, "mode": "adguard-doq"}).as_object().unwrap().clone();
     h.app.dns_provider = "adguard".into();
-    let view = h.app.view();
-    check(view.endpoint == "Proton WireGuard - AdGuard" && view.endpoint_tip == "Active resolver: AdGuard DNS", "AdGuard route summary")?;
+    line(h, "Proton WireGuard · AdGuard DoQ", "AdGuard DNS")?;
     h.app.dns_state = serde_json::json!({
         "running": true, "selected": true, "mode": "auto_ads-auto", "resolver": "controld_ads", "protocol": "h2"
     }).as_object().unwrap().clone();
-    h.app.vpn_state = "connected".into();
-    h.app.active_provider = "proton".into();
-    h.app.dns_setup = DnsSetup::Confirmed;
     h.app.dns_provider = "auto".into();
-    let view = h.app.view();
-    check(view.endpoint.ends_with(" - Control D DoH2"), &format!("Active DNS summary: {}", view.endpoint))?;
-    check(view.endpoint_tip == "Active resolver: Control D (Ads & Tracking)", "Automatic DNS displays its winning provider and configuration")?;
+    line(h, "Proton WireGuard · Control D DoH2", "Control D (Ads & Tracking)")?;
     h.app.dns_state.insert("protocol".into(), "h3".into());
-    check(h.app.view().endpoint.ends_with(" - Control D DoH3"), "DNS summary follows protocol changes")?;
+    line(h, "Proton WireGuard · Control D DoH3", "Control D (Ads & Tracking)")?;
+    // What the service runs wins over what was asked for.
+    h.app.latest.insert("proton".into(), serde_json::json!({"state": "connected", "protocol": "stealth", "via": "masque"}));
+    line(h, "Warp Masque → Proton Stealth · Control D DoH3", "Control D (Ads & Tracking)")?;
+    h.app.tab = 0;
+    h.frames(2);
+    check(h.placed("line")[0].width() < crate::app::WIDTH - 32.0, "the Home line fits the window")?;
+    h.app.latest.insert("proton".into(), serde_json::json!({"state": "needs_setup"}));
     h.app.vpn_state = "needs_setup".into();
     h.app.active_provider.clear();
     h.app.dns_setup = DnsSetup::Pending;
@@ -258,7 +267,7 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     let at = popup_option(h, 2.0); h.click(at);
     let chosen = h.app.connection_options();
     check(chosen.starts_with("stealth>endpoint/masque/"), &format!("WARP through Proton Stealth: {chosen}"))?;
-    check(crate::app::route_summary("warp", &chosen).starts_with("Proton Stealth → Warp Masque - "), &format!("WARP Stealth summary: {}", crate::app::route_summary("warp", &chosen)))?;
+    check(crate::app::route_summary("warp", &chosen).starts_with("Proton Stealth → Warp Masque · "), &format!("WARP Stealth summary: {}", crate::app::route_summary("warp", &chosen)))?;
     // WARP's WireGuard shares Stealth's engine, so choosing it leaves the route Direct.
     let protocol = h.placed("option")[0];
     h.click(protocol.center());
@@ -272,10 +281,10 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     check(h.app.connection_options().starts_with("endpoint/wireguard/"), "WARP back to Direct")?;
 
     // Layered and VPN Gate connections name their entry layer and summarize it.
-    check(crate::app::route_summary("riseup", "masque>auto/udp/default") == "Warp Masque → Riseup UDP - VPN Default", "layered route summary")?;
-    check(crate::app::route_summary("riseup", "stealth>auto/udp/default") == "Proton Stealth → Riseup UDP - VPN Default", "Stealth route summary")?;
-    check(crate::app::route_summary("proton", "endpoint/stealth/default") == "Proton Stealth - VPN Default", "Proton Stealth summary")?;
-    check(crate::app::route_summary("vpngate", "jp/auto/quad9-h3") == "VPN Gate - Quad9 DoH3", "VPN Gate route summary")?;
+    check(crate::app::route_summary("riseup", "masque>auto/udp/default") == "Warp Masque → Riseup UDP · VPN Default", "layered route summary")?;
+    check(crate::app::route_summary("riseup", "stealth>auto/udp/default") == "Proton Stealth → Riseup UDP · VPN Default", "Stealth route summary")?;
+    check(crate::app::route_summary("proton", "endpoint/stealth/default") == "Proton Stealth · VPN Default", "Proton Stealth summary")?;
+    check(crate::app::route_summary("vpngate", "jp/auto/quad9-h3") == "VPN Gate · Quad9 DoH3", "VPN Gate route summary")?;
 
     // VPN and DNS start their provider lists and settings at the same offsets.
     h.app.select_provider("proton");

@@ -120,8 +120,7 @@ pub struct View {
     pub power_enabled: bool,
     pub power_name: &'static str,
     pub state_tip: String,
-    pub endpoint: String,
-    pub endpoint_tip: String,
+    pub line_tip: String,
     pub show_duration: bool,
     pub offline_lock_enabled: bool,
     pub tor_enabled: bool,
@@ -203,7 +202,7 @@ pub struct App {
     pub(crate) connected_clock: Option<Instant>,
     pub(crate) connected_base: i64,
     pub(crate) active_provider: String,
-    active_options: String,
+    pub(crate) active_options: String,
     pub(crate) restart_after_disconnect: bool,
     update_checked: Option<Instant>,
     updates_label: String,
@@ -252,7 +251,7 @@ pub struct App {
     pub(crate) notice: Option<(String, String)>,
 }
 
-use mustela_core::providers::{self, dns_title, privacy_policy, provider_title, route_summary_with_dns, AUTO, DEFAULT_DNS_PROVIDER, DNS_PROTOCOLS};
+use mustela_core::providers::{self, dns_title, privacy_policy, provider_title, connected_summary, AUTO, DEFAULT_DNS_PROVIDER, DNS_PROTOCOLS};
 pub use mustela_core::providers::route_summary;
 use mustela_core::switches::{self, Switch, AUTO_CONNECT, AUTO_UPDATE, CLOSE_TO_TRAY, DAILY_ACCOUNTS, KILL_SWITCH, START_AT_LOGIN, TOR_SETUP};
 

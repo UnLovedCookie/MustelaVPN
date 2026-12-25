@@ -23,6 +23,8 @@ struct Active {
     id: u64,
     provider: String,
     options: String,
+    /// What runs: a VPN Gate server decides its own, whatever `options` asks for.
+    protocol: String,
     engine: Engine,
     /// The layer the engine's connection runs through. Closed after it.
     entry: Option<crate::masque_entry::Entry>,
@@ -309,7 +311,7 @@ fn openvpn_rounds(
             Ok(upstream) => {
                 let (city, exit) = worked(server).map(|(city, country)| (city, (country, String::new()))).unzip();
                 let message = match upstream { Some(upstream) => format!("{} Encrypted DNS is on ({upstream}).", connected.message), None => connected.message };
-                return Ok(active(Engine::OpenVpn, None, exit, city, message));
+                return Ok(Active { protocol: connected.protocol.to_owned(), ..active(Engine::OpenVpn, None, exit, city, message) });
             }
             Err(error) => {
                 let other = error.contains("rcode 5") && refused(server);
@@ -340,7 +342,7 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
     crate::kill_switch::arm(guard);
     let id = IDS.fetch_add(1, Ordering::Relaxed);
     let active = |engine, interface, exit: Option<(String, String)>, city, message: String| Active {
-        id, provider: provider.to_owned(), options: value.to_owned(), engine, entry: None, interface,
+        id, provider: provider.to_owned(), options: value.to_owned(), protocol: protocol.to_owned(), engine, entry: None, interface,
         since: Instant::now(), exit, city, mode: mode.to_owned(), message,
     };
     match provider {
@@ -515,8 +517,8 @@ pub(crate) fn server_silent() -> bool {
     volunteer
 }
 
-/// The route summary for an active connection and the name of its DNS provider, both naming the resolver Automatic DNS chose.
-fn route(active: &Active) -> (String, &'static str) {
+/// The Home line for an active connection, naming the resolver Automatic DNS chose.
+fn route(active: &Active) -> String {
     let resolver = match &active.engine {
         Engine::WireGuard(session) => session.resolver.clone(),
         Engine::Masque(session) => session.resolver.clone(),
@@ -524,8 +526,8 @@ fn route(active: &Active) -> (String, &'static str) {
     }.and_then(|resolver| resolver.status());
     let (configuration, configured) = active.mode.split_once('-').unwrap_or((&active.mode, ""));
     let id = resolver.as_ref().and_then(|status| status.resolver).unwrap_or(configuration);
-    let reported = (active.mode != "default").then(|| (id, resolver.as_ref().map_or(configured, |status| status.protocol)));
-    (crate::providers::route_summary_with_dns(&active.provider, &active.options, reported), crate::providers::resolver_title(id))
+    let entry = if active.entry.is_some() { "masque" } else { "" };
+    crate::providers::connected_summary(entry, &active.provider, &active.protocol, (id, resolver.as_ref().map_or(configured, |status| status.protocol)))
 }
 
 /// Starts or stops Tailscale after its switch changed. Waits for a connect in progress,
@@ -555,8 +557,7 @@ pub(crate) fn status() -> String {
         fields.push(("message", quote(&active.message)));
         fields.push(("dns", quote(&active.mode)));
         fields.push(("connected_seconds", active.since.elapsed().as_secs().to_string()));
-        let (route, dns_provider) = route(active);
-        fields.extend([("route", quote(&route)), ("dns_provider", quote(dns_provider))]);
+        fields.push(("route", quote(&route(active))));
         if let Some((country, colo)) = &active.exit {
             if !country.is_empty() { fields.push(("country", quote(country))); }
             if !colo.is_empty() { fields.push(("colo", quote(colo))); }
@@ -594,7 +595,7 @@ pub(crate) fn status() -> String {
 pub(crate) fn request(action: &str, first: &str, second: &str) -> String {
     let flag = |value: &str| match value { "on" => Ok(true), "off" => Ok(false), _ => Err("Expected on or off.".to_owned()) };
     let result = match action {
-        // What both apps show: provider and DNS cards, on/off settings, and a route's summary line.
+        // What both apps show: provider and DNS cards, on/off settings, and the line for a chosen route.
         "providers" => return crate::providers::table(),
         "switches" => return crate::switches::table(),
         // The colors and the map, and where a region (its country code and name) is on the map.
