@@ -35,8 +35,7 @@ class Settings(context: Context) {
         set(value) = put("dnsConfiguration.$dnsProvider", value)
 
     var killSwitch by flag(false)
-    /** Requests the app makes itself (provider setup, server lists) go
-     *  through Tor, except GitHub's, which blocks Tor. */
+    /** Requests the app makes itself (provider setup, server lists, updates) go through Tor. */
     var torSetup by flag(true)
     /** Connect whenever the app starts and whenever an internet connection comes up. */
     var autoConnect by flag(false)

@@ -394,8 +394,8 @@ impl App {
             "Block internet access even after disconnecting and at startup.") {
             self.run(if self.offline_lock { "lock_off" } else { "lock_on" }, "", "");
         }
-        if self.switch(ui, &mut row, "Use Tor in app", "Hides setup and server lookups", self.tor_setup, view.tor_enabled,
-            "Send everything Mustela VPN fetches itself through Tor: provider setup and server and region lists. Update checks and downloads go directly to GitHub, which blocks Tor. Your VPN traffic does not use Tor.") {
+        if self.switch(ui, &mut row, "Use Tor in app", "Hides setup, lookups and updates", self.tor_setup, view.tor_enabled,
+            "Send everything Mustela VPN fetches itself through Tor: provider setup, server and region lists, and updates. Your VPN traffic does not use Tor.") {
             self.run(if self.tor_setup { "tor_setup_off" } else { "tor_setup_on" }, "", "");
         }
         let mut row = self.settings_card(ui, page, &mut down, 4);

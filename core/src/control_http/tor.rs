@@ -143,6 +143,12 @@ pub(crate) fn release_idle() {
     }
 }
 
+/// Lets the clients go, as `release_idle` does during a long download.
+#[cfg(test)]
+pub(super) fn forget() {
+    for client in &CLIENTS { *client.blocking_lock() = None; }
+}
+
 /// Where Tor keeps `name`. Unit tests run unprivileged, so they use a temp dir.
 pub(super) fn state(name: &str) -> std::path::PathBuf {
     if !cfg!(test) { return crate::sys::path(&format!("/usr/local/mustela/state/{name}")); }
