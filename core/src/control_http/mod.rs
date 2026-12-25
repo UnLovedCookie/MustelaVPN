@@ -741,7 +741,7 @@ mod tests {
         time("proton", &crate::proton::regions);
         time("riseup", &|| crate::riseup_servers::state::prepare_credentials(&state, super::control_get).map(|()| String::new()));
         time("windscribe", &|| crate::setup_tunnel::alone(crate::windscribe::HOST, || super::session(|| {
-            crate::windscribe::sign_up()?;
+            crate::windscribe::signed_in_again(&crate::windscribe::sign_up()?)?;
             crate::windscribe::regions()
         })));
     }
