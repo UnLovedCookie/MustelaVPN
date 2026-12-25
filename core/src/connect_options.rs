@@ -1,6 +1,6 @@
 //! The connect request's value, as the desktop and the Android app both send
-//! it: "region/protocol/dns", with "/guard" after the DNS mode when the kill
-//! switch is on. Examples: "auto/udp/default" (Riseup),
+//! it: "region/protocol/dns", with "/guard" after the DNS mode when the
+//! desktop's kill switch is on. Examples: "auto/udp/default" (Riseup),
 //! "endpoint/wireguard/quad9-h3-fallback" (WARP or Proton over WireGuard),
 //! "endpoint/masque/default/guard" (WARP over MASQUE).
 
