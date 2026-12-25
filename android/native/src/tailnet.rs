@@ -16,10 +16,9 @@
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use ts_netstack_smoltcp::CreateSocket;
 use ts_runtime::control_runner::{AuthResponse, AuthUrl, Ipv4};
 use ts_runtime::{ActorRef, GetChannel, PeerByName, Runtime, Spawn};
 
@@ -30,7 +29,6 @@ const KEYS: &str = "/usr/local/mustela/state/tailscale.json";
 const MSS: u16 = 1160;
 const QUEUE: usize = 1024;
 const RETRY: Duration = Duration::from_secs(15);
-const ICMP: u8 = 1;
 const TCP: u8 = 6;
 const UDP: u8 = 17;
 /// Where an IPv4 header holds its addresses.
@@ -165,36 +163,31 @@ async fn run(packets: &mut mpsc::Receiver<Vec<u8>>) -> Result<std::convert::Infa
     // Answered once the sign-in is complete.
     let address = client.ask(Ipv4).await.map_err(|error| error.to_string())?.ok_or("Tailscale assigned no address.")?;
     let (channel,) = client.ask(GetChannel).await.map_err(|error| error.to_string())?;
-    let mut receivers = tokio::task::JoinSet::new();
-    let mut sockets = Vec::new();
-    for protocol in [ICMP, TCP, UDP] {
-        let socket = Arc::new(channel.raw_open(true, protocol.into()).await.map_err(|error| error.to_string())?);
-        sockets.push((protocol, socket.clone()));
-        receivers.spawn(async move {
-            loop {
-                let mut packet = match socket.recv_bytes().await { Ok(packet) => packet.to_vec(), Err(error) => break error.to_string() };
-                let Some((interface, local)) = crate::tun::current() else { continue };
-                if rewrite(&mut packet, DESTINATION, local) { crate::tun::deliver(&interface, &packet); }
-            }
-        });
-    }
     *lock(&CLIENT) = Some((tokio::runtime::Handle::current(), client.clone()));
     *lock(&STATE) = State::Connected(address);
     crate::log::info("Tailscale is connected through the VPN.");
-    loop {
-        tokio::select! {
-            Some(mut packet) = packets.recv() => {
-                if !rewrite(&mut packet, SOURCE, address) { continue; }
-                if let Some((_, socket)) = sockets.iter().find(|(protocol, _)| *protocol == packet[9]) {
-                    // A packet too large for the tailnet is dropped, as on any link.
-                    let _ = socket.send(&packet).await;
-                }
-            }
-            Some(ended) = receivers.join_next() => return Err(ended.unwrap_or_else(|error| error.to_string())),
-            () = client.wait_for_shutdown() => return Err("The client stopped.".into()),
+    let outgoing = async {
+        while let Some(mut packet) = packets.recv().await {
+            if rewrite(&mut packet, SOURCE, address) && !channel.send(packet).await { break; }
         }
+    };
+    let incoming = async {
+        while let Some(mut packet) = channel.receive().await {
+            let Some((interface, local)) = crate::tun::current() else { continue };
+            if is_for(&packet, address) && rewrite(&mut packet, DESTINATION, local) { crate::tun::deliver(&interface, &packet); }
+        }
+    };
+    // Together in one task but independent: a full queue one way never holds up the other.
+    tokio::select! {
+        () = outgoing => {}
+        () = incoming => {}
+        () = client.wait_for_shutdown() => {}
     }
+    Err("The client stopped.".into())
 }
+
+/// Whether this is an IPv4 packet to `address`.
+fn is_for(packet: &[u8], address: Ipv4Addr) -> bool { packet.len() >= 20 && packet[0] >> 4 == 4 && packet[DESTINATION..DESTINATION + 4] == address.octets() }
 
 /// Updates a checksum for a 16-bit field that changed (RFC 1624).
 fn adjust(checksum: &mut [u8], old: [u8; 2], new: [u8; 2]) {

@@ -55,17 +55,20 @@ x509-cert = { version = "0.3", default-features = false }
 # The userspace TCP/IP stack that speed-tests a tunnel in process (`tunnel_speed`).
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "assembler-max-segment-count-32"] }
 
-# Tailscale's own Rust client, without its socket wrapper (tailnet.rs exchanges IP packets with it).
+# Tailscale's own Rust client. tailnet.rs exchanges IP packets with it through tailnet-pipe/ (see [patch.crates-io]).
 serde_json = "1"
 ts_control = "0.8.1"
 ts_keys = { version = "0.8.1", features = ["serde"] }
-ts_netstack_smoltcp = { version = "0.8.1", features = ["tokio"] }
+ts_netstack_smoltcp = "0.8.1"
 ts_runtime = "0.8.1"
 
 # Proton Stealth's Chrome-shaped TLS and Windscribe's curl-shaped TLS: AWS-LC's libssl,
 # built with a version prefix by the same build script as the desktop's (core/build.rs).
 aws-lc-sys = "0.48"
 brotli-decompressor = "6"
+
+[patch.crates-io]
+ts_netstack_smoltcp = { path = "tailnet-pipe" }
 
 [build-dependencies]
 cc = "1"
