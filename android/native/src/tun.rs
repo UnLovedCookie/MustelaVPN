@@ -43,7 +43,9 @@ impl Config {
     /// Asks Android for the interface. With `guard`, closing it later puts
     /// the service's blocking interface in its place first.
     pub(crate) fn establish(&self, guard: bool) -> Result<Interface, String> {
+        let started = std::time::Instant::now();
         let fd = crate::bridge::establish(&self.json())?;
+        crate::timing("VPN interface", started);
         // SAFETY: the service detached this descriptor for us; we own it now.
         let fd = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
         let address = self.addresses.iter().find_map(|network| match network.ip() { IpAddr::V4(ip) => Some(ip), IpAddr::V6(_) => None });
@@ -60,6 +62,17 @@ pub(crate) fn current() -> Option<(Arc<OwnedFd>, Ipv4Addr)> {
     let current = CURRENT.lock().ok()?;
     let (fd, address) = current.as_ref()?;
     Some((fd.upgrade()?, *address))
+}
+
+/// The newest interface's device name, such as "tun0".
+pub(crate) fn current_name() -> io::Result<String> {
+    let (fd, _) = current().ok_or_else(|| io::Error::other("The tunnel closed"))?;
+    // SAFETY: TUNGETIFF fills the request it is given, which is zeroed and lives through the call.
+    unsafe {
+        let mut request: libc::ifreq = std::mem::zeroed();
+        if libc::ioctl(fd.as_raw_fd(), libc::TUNGETIFF as _, &mut request) < 0 { return Err(io::Error::last_os_error()); }
+        Ok(std::ffi::CStr::from_ptr(request.ifr_name.as_ptr()).to_string_lossy().into_owned())
+    }
 }
 
 /// The VPN interface's original descriptor. Engines work on duplicates, so

@@ -124,11 +124,14 @@ pub(crate) fn pinned(provider: &str) -> Result<(String, SocketAddr), String> {
 /// the first to answer is used. A resolver that refuses this exit (REFUSED)
 /// keeps refusing, so that ends the wait at once.
 fn select_dns(resolver: &std::sync::Arc<crate::tunnel_dns::Resolver>) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(15);
     loop {
         crate::attempt::check()?;
+        if resolver.stopped() { return Err("The tunnel closed.".into()); }
         match resolver.select() {
             Ok(status) => {
+                crate::timing("DNS resolver choice", started);
                 let name = status.resolver.map(|id| format!("{id}, ")).unwrap_or_default();
                 return Ok(format!("{name}{}", status.protocol));
             }
@@ -324,11 +327,20 @@ fn openvpn_rounds(
     Err(format!("{last} {}", dns_advice(&last)))
 }
 
-/// Checks that an encrypted resolver answers through a new tunnel; the
-/// error says why the VPN disconnects instead of using unencrypted DNS.
-fn verify_dns(resolver: &Option<std::sync::Arc<crate::tunnel_dns::Resolver>>) -> Result<(), String> {
-    let Some(resolver) = resolver else { return Ok(()) };
-    select_dns(resolver).map(|_| ()).map_err(|error| format!("{error} {}", dns_advice(&error)))
+/// Checks a new tunnel: that traffic leaves it where it should (`egress`) and, beside that,
+/// that an encrypted resolver answers through it. A DNS error says why the VPN disconnects
+/// instead of using unencrypted DNS. After an error the caller stops the resolver, which
+/// ends a search still running.
+pub(crate) fn verify<T>(resolver: Option<&std::sync::Arc<crate::tunnel_dns::Resolver>>, egress: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let dns = resolver.cloned().map(|resolver| {
+        let source = crate::attempt::source();
+        std::thread::spawn(move || crate::attempt::scoped(source, || select_dns(&resolver)))
+    });
+    let egress = egress()?;
+    if let Some(dns) = dns {
+        dns.join().map_err(|_| "The DNS check failed.")?.map_err(|error| format!("{error} {}", dns_advice(&error)))?;
+    }
+    Ok(egress)
 }
 
 /// The desktop's prefix for a connection routed through Warp MASQUE. Only VPN Gate has it here.
@@ -367,7 +379,6 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
             crate::attempt::check()?;
             let interface = crate::masque::interface(encrypted)?.establish(guard)?;
             let session = crate::masque::start(mode, &interface)?;
-            if let Err(error) = verify_dns(&session.resolver) { session.stop(); return Err(error); }
             let exit = Some(session.exit.clone());
             Ok(active(Engine::Masque(session), Some(interface), exit, None, "MASQUE tunnel egress verified.".into()))
         }
@@ -385,7 +396,6 @@ fn start_once(provider: &str, value: &str) -> Result<Active, String> {
             crate::attempt::check()?;
             let interface = profile.interface(session_name, encrypted)?.establish(guard)?;
             let session = crate::wireguard::start(crate::wireguard::Provider::from_id(provider).ok_or("Unknown WireGuard provider")?, profile, mode, &interface, protocol == "stealth")?;
-            if let Err(error) = verify_dns(&session.resolver) { session.stop(); return Err(error); }
             let exit = Some(session.exit.clone());
             Ok(active(Engine::WireGuard(session), Some(interface), exit, None, "GotaTun WireGuard tunnel egress verified.".into()))
         }
@@ -400,6 +410,7 @@ fn take_active() -> Option<Active> { lock(&ACTIVE).take() }
 pub(crate) fn connect(provider: &str, value: &str) -> String {
     crate::attempt::reset();
     let _busy = lock(&BUSY);
+    let started = Instant::now();
     // Switching providers: the old tunnel's interface stays until the new
     // one replaces it, or until the kill switch's blocking interface does.
     if let Some(previous) = take_active() { previous.stop(); }
@@ -420,6 +431,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
                 return failure("OpenVPN stopped during activation.");
             }
             let message = active.message.clone();
+            crate::timing("The whole connect", started);
             crate::log::info(&message);
             *lock(&ACTIVE) = Some(active);
             crate::tailnet::start();

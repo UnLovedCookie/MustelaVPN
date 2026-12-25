@@ -103,7 +103,9 @@ pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String
         let sink = Arc::new(FdSink::new(interface.duplicate().map_err(|e| e.to_string())?));
         Some(Resolver::start(mode, sink, usize::from(connect_ip::MTU))?)
     } else { None };
+    let started = std::time::Instant::now();
     let (runtime, tunnel) = connect(open())?;
+    crate::timing("MASQUE tunnel", started);
     let fd = interface.duplicate().map_err(|e| e.to_string())?;
     crate::tun::set_nonblocking(fd.as_raw_fd(), true).map_err(|e| e.to_string())?;
     // SAFETY: the AsyncFd owns this OwnedFd, which stays open and is the same
@@ -113,9 +115,11 @@ pub(crate) fn start(mode: &str, interface: &Interface) -> Result<Session, String
     let app = App { fd, resolver: resolver.clone(), network: network.clone() };
     let tunnel = crate::connect_ip::session::Session::start(runtime, tunnel, app);
     let mut session = Session { tunnel, network, resolver, exit: Default::default() };
-    let verified = crate::egress::trace_with_retry()
-        .and_then(|trace| if crate::wireguard_profile::confirms_egress(crate::wireguard_profile::Provider::Warp, &trace) { Ok(trace) }
-            else { Err("WARP egress verification failed.".into()) });
+    let verified = crate::controller::verify(session.resolver.as_ref(), || {
+        let trace = crate::egress::trace_with_retry()?;
+        if crate::wireguard_profile::confirms_egress(crate::wireguard_profile::Provider::Warp, &trace) { Ok(trace) }
+        else { Err("WARP egress verification failed.".into()) }
+    });
     match verified {
         Ok(trace) => {
             session.exit = crate::egress::location(&trace);

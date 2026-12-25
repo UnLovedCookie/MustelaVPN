@@ -2,6 +2,7 @@
 pub(crate) mod dnscrypt;
 pub(crate) mod transport;
 use crate::dns::transport::{ProtocolKind, Resolver, Upstream, RESOLVERS};
+use tokio_util::sync::CancellationToken;
 use futures::{stream::FuturesUnordered, StreamExt};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, UdpSocket};
@@ -396,6 +397,8 @@ pub struct Forwarder {
     /// they refused its queries.
     excluded: Mutex<Vec<&'static str>>,
     generation: AtomicU64,
+    /// Ends the comparison under way, which goes on after its first answer.
+    comparing: Mutex<CancellationToken>,
     stats: Arc<Stats>,
     last_error: Arc<Mutex<Option<Instant>>>,
 }
@@ -457,6 +460,8 @@ impl Forwarder {
         let protocol_choice = transport.protocol;
         // A single protocol with HTTP/2 fallback hedges its first query too.
         let fixed_fallback = matches!(transport.protocol, ProtocolChoice::Fixed(_, true)).then_some(ProtocolKind::H2);
+        let ended = CancellationToken::new();
+        std::mem::replace(&mut *self.comparing.lock().unwrap(), ended.clone()).cancel();
         std::thread::spawn(move || {
             let deadline = tokio::time::Instant::now() + if benchmark { BENCHMARK_BUDGET } else { Duration::from_secs(10) };
             let mut measured: Vec<(Arc<Upstream>, f64)> = Vec::new();
@@ -483,9 +488,9 @@ impl Forwarder {
                     }
                 }).collect();
                 drop(sender);
-                let _ = tokio::time::timeout_at(deadline, async {
+                let _ = tokio::time::timeout_at(deadline, ended.run_until_cancelled(async {
                     while let Some(result) = pending.next().await { measured.extend(result); }
-                }).await;
+                })).await;
             });
             // Unfinished pairs were dropped with their connections.
             let Ok(first) = wait_installed.recv() else { return };
@@ -548,7 +553,9 @@ impl Forwarder {
     pub(crate) fn status(&self) -> Option<UpstreamStatus> {
         self.selection.read().unwrap().as_ref().map(Selection::status)
     }
+    /// Forgets the resolver and ends a comparison, so neither opens connections once the tunnel closes.
     pub fn clear(&self) {
+        self.comparing.lock().unwrap().cancel();
         *self.selection.write().unwrap() = None;
         self.excluded.lock().unwrap().clear();
     }
@@ -556,7 +563,7 @@ impl Forwarder {
     /// tunnel hands it the packets addressed to its resolver.
     pub(crate) fn new() -> Self {
         Self { selection: Arc::new(RwLock::new(None)), excluded: Mutex::new(Vec::new()), generation: AtomicU64::new(0),
-            stats: Arc::new(Stats::default()), last_error: Arc::new(Mutex::new(None)) }
+            comparing: Default::default(), stats: Arc::new(Stats::default()), last_error: Arc::new(Mutex::new(None)) }
     }
     /// Answers one query through the selected resolver: its reply, a
     /// SERVFAIL when the resolver fails, or `None` when the selection changed
@@ -877,7 +884,7 @@ mod tests {
                 if let Err(error) = cold.and(warm) { failures.push(format!("{} {}: {error}", resolver.id, protocol.id())); }
             }
         }
-        let forwarder = Forwarder { selection: Arc::default(), excluded: Mutex::new(Vec::new()), generation: AtomicU64::new(0), stats: Arc::default(), last_error: Arc::default() };
+        let forwarder = Forwarder::new();
         let modes: &[&str] = if only.is_some() { &[] } else { &["auto-auto", "quad9-auto", "adguard-auto", "auto_ads-dnscrypt"] };
         for mode in modes.iter().copied() {
             let start = Instant::now();

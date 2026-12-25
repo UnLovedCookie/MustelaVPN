@@ -535,6 +535,9 @@ pub(crate) async fn connect(identity: &Identity, socket: std::net::UdpSocket) ->
     transport.keep_alive_interval(Some(KEEP_ALIVE))
         .max_idle_timeout(Some(IDLE.try_into().expect("idle timeout fits")))
         .initial_mtu(INITIAL_MTU)
+        // Many phones refuse a batch of packets, and quinn drops the refused one: each lost the start
+        // of the exit check and cost 0.24 s (Android 15 emulator, 2026-12-25).
+        .enable_segmentation_offload(cfg!(not(target_os = "android")))
         .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls(identity)?).map_err(|error| error.to_string())?));
     client.transport_config(Arc::new(transport));

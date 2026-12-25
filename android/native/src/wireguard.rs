@@ -169,7 +169,9 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
         }
     };
     let tunnel = Tunnel { device, link, peer, endpoints: crate::wireguard_profile::endpoints(provider, profile.endpoint) };
+    let started = Instant::now();
     let connected = runtime.block_on(tunnel.connect());
+    crate::timing("WireGuard handshake", started);
     let phone = Arc::new(Phone::default());
     let tunnel = Kept::start(&runtime, tunnel, phone.clone());
     let mut session = Session { runtime, tunnel, phone, resolver, exit: Default::default() };
@@ -183,10 +185,11 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
             crate::timing("Proton local-agent sign-in", started);
             crate::proton::start_refresh(crate::sys::TUNNEL_DEVICE);
         }
-        let trace = crate::egress::trace_with_retry()?;
-        if !crate::wireguard_profile::confirms_egress(provider, &trace) {
-            return Err("Could not verify egress through the WireGuard tunnel.".into());
-        }
+        let trace = crate::controller::verify(session.resolver.as_ref(), || {
+            let trace = crate::egress::trace_with_retry()?;
+            if crate::wireguard_profile::confirms_egress(provider, &trace) { Ok(trace) }
+            else { Err("Could not verify egress through the WireGuard tunnel.".into()) }
+        })?;
         if provider == Provider::Proton && !encrypted { crate::proton::check_dns(crate::sys::TUNNEL_DEVICE)?; }
         Ok(trace)
     }) {

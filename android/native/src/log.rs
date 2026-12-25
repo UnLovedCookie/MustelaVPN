@@ -26,6 +26,21 @@ pub(crate) fn recent() -> String {
     RECENT.lock().map(|recent| recent.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default()
 }
 
+/// Sends what the shared modules print to stderr, such as Automatic's speed tests, to this
+/// log: Android throws an app's stderr away.
+#[cfg(target_os = "android")]
+pub(crate) fn capture_stderr() {
+    use std::io::BufRead;
+    let Ok((reader, writer)) = std::io::pipe() else { return };
+    // SAFETY: both descriptors are open, and stderr stays open for the life of the process.
+    if unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&writer), libc::STDERR_FILENO) } < 0 { return; }
+    let _ = std::thread::Builder::new().name("mustela-stderr".into()).spawn(move || {
+        for line in std::io::BufReader::new(reader).split(b'\n').map_while(Result::ok) { info(&String::from_utf8_lossy(&line)); }
+    });
+}
+#[cfg(not(target_os = "android"))]
+pub(crate) fn capture_stderr() {}
+
 #[cfg(target_os = "android")]
 fn platform(level: &str, line: &str) {
     #[link(name = "log")]

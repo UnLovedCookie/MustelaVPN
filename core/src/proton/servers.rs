@@ -1,6 +1,7 @@
 //! Choosing a Proton server: which free servers fit a region, skipping ones
 //! that failed, and timing them for Automatic.
 use super::*;
+use crate::auto::handshake_probe::Signin;
 
 /// True when a free logical is online and in the chosen region ("" / "auto"
 /// matches any country).
@@ -134,18 +135,19 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
 }
 
 /// What a test of Proton's tunnels needs: a profile per protocol and the local agent's sign-in.
-pub(super) struct Trial { wireguard: String, stealth: String, agent: std::sync::Arc<rustls::ClientConfig> }
+pub(super) struct Trial { wireguard: String, stealth: String, signin: std::sync::Arc<Signin> }
 
 /// Proton's tunnels, tried in process (see `crate::auto::handshake_probe`): each
 /// one's setup time and speed in ms and Mbit/s, as JSON numbers or "null".
 ///
 /// One after the other on the same server: they use one key, and a server answers only the tunnel
-/// that shook hands last. Only Stealth's TLS connection opens beside WireGuard's test. On two servers at once both get their speed, but then Proton's local
-/// agents ignored the next connect in 6 of 47 tries, for up to 20 s (laptop, 2026-12-25; 0 of 32 before).
+/// that shook hands last. Only Stealth's TLS connection opens beside WireGuard's test. Stealth then needs no
+/// sign-in of its own: a second one often got no answer (8 of 18 tries on the laptop, 2026-12-25).
+/// On two servers at once both get their speed, but then Proton's local agents ignored the next connect in 6 of 47 tries, for up to 20 s (laptop, 2026-12-25; 0 of 32 before).
 fn tunnels(trial: &Trial, protocols: &str) -> [String; 4] {
     let number = |value: Option<f64>| value.map_or_else(|| "null".to_owned(), |value| format!("{value:.1}"));
     let wants = |protocol| protocols.split(',').any(|wanted| wanted == protocol) && crate::wireguard::validate(&trial.wireguard).is_ok();
-    let test = |profile: &str, stealth, turn| crate::auto::handshake_probe::profile(profile, stealth, Some(trial.agent.clone()), turn);
+    let test = |profile: &str, stealth, turn| crate::auto::handshake_probe::profile(profile, stealth, Some(trial.signin.clone()), turn);
     let turn = tokio_util::sync::CancellationToken::new();
     let (wireguard, stealth) = std::thread::scope(|scope| {
         // Gives Stealth its turn even if WireGuard's test panics, or the scope would wait forever.
@@ -173,6 +175,6 @@ pub(super) fn fastest(region: &str, probe: bool) -> Option<(crate::auto::fastest
     let best = crate::auto::fastest::best(&timing_choices(&servers), probe)?;
     let server = &servers[best.index];
     let profile = |stealth| super::config_profile(&guest.secret, server, stealth);
-    let trial = Trial { wireguard: profile(false), stealth: profile(true), agent: agent_tls(&guest).ok()? };
+    let trial = Trial { wireguard: profile(false), stealth: profile(true), signin: Signin::new(agent_tls(&guest).ok()?) };
     Some((best, format!("{} {} load {:.0}%", server.entry, server.country.to_ascii_uppercase(), server.load), server.country.clone(), trial))
 }

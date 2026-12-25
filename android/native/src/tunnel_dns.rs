@@ -89,6 +89,11 @@ impl Resolver {
     /// this exit).
     pub(crate) fn select(self: &Arc<Self>) -> Result<UpstreamStatus, String> {
         let status = self.forwarder.select(DEVICE, &self.mode)?;
+        if self.stopped() {
+            // `stop` ran meanwhile and cleared the resolver before this one was chosen.
+            self.forwarder.clear();
+            return Err("The tunnel closed.".into());
+        }
         let resolver = Arc::downgrade(self);
         let stopped = Arc::clone(&self.stopped);
         let _ = std::thread::Builder::new().name("mustela-dns-health".into()).spawn(move || {
@@ -147,7 +152,7 @@ impl Resolver {
         }
     }
 
-    fn stopped(&self) -> bool { self.stopped.load(Ordering::Acquire) }
+    pub(crate) fn stopped(&self) -> bool { self.stopped.load(Ordering::Acquire) }
 
     /// Queues a query for the workers, or answers SERVFAIL when they are behind
     /// or the phone has no network: waiting queries would delay the first ones after it returns.
