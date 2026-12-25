@@ -524,8 +524,13 @@ impl Upstream {
         let mut endpoint = Endpoint::new(quinn::EndpointConfig::default(), None, UdpSocket::from(udp),
             Arc::new(quinn::TokioRuntime)).map_err(|e| e.to_string())?;
         tls.alpn_protocols = vec![if port == 853 { b"doq".to_vec() } else { b"h3".to_vec() }];
-        endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(
-            QuicClientConfig::try_from(tls).map_err(|e| e.to_string())?)));
+        let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).map_err(|e| e.to_string())?));
+        // Android refuses a batch of packets for the tunnel's interface, and quinn drops the refused one.
+        // Queries are too small to gain from batches anywhere.
+        let mut transport = quinn::TransportConfig::default();
+        transport.enable_segmentation_offload(false);
+        client.transport_config(Arc::new(transport));
+        endpoint.set_default_client_config(client);
         let conn = endpoint.connect(peer, host).map_err(|e| e.to_string())?
             .await.map_err(|e| e.to_string())?;
         if port == 853 {
