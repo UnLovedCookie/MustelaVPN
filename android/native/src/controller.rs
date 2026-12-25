@@ -239,7 +239,7 @@ fn start_auto(value: &str) -> Result<Active, String> {
     for _ in 0..4 {
         crate::attempt::check()?;
         let request = if skip.is_empty() { protocol.to_owned() } else { format!("{protocol} skip={}", skip.join(",")) };
-        let pick = match crate::auto::pick(region, &request, &|_, _| None) {
+        let pick = match crate::auto::pick(region, &request) {
             Ok(pick) => crate::json::parse(&pick)?,
             Err(error) => return Err(if last.is_empty() { error } else { last }),
         };

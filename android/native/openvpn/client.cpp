@@ -11,6 +11,7 @@
 // thread makes after connect() returns.
 #define OPENVPN_CORE_API_VISIBILITY_HIDDEN
 #include <client/ovpncli.cpp>
+#include "../../../service/openvpn3_speed.hpp"
 
 #include <atomic>
 #include <cstdlib>

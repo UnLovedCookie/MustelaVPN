@@ -48,15 +48,15 @@ fn timing(message: &str) -> Option<Result<String, String>> {
         else if let Some(args) = message.strip_prefix(crate::vpngate::ANSWERING) { crate::vpngate::service_answering(args) }
         else if message == crate::auto::HANDSHAKE_REQUEST { crate::auto::handshake_probe::service_warp() }
         else if message == crate::auto::MASQUE_REQUEST { crate::auto::masque_speed::service() }
-        else if message == crate::auto::tunnel_speed::SYSTEM_REQUEST { crate::auto::tunnel_speed::service_system() }
+        else if let Some(args) = message.strip_prefix(crate::auto::openvpn_speed::REQUEST) { crate::auto::openvpn_speed::service(args) }
         else { return None })
 }
 
 /// Whether `handle` knows this request.
 #[allow(dead_code)] // Android has no socket to sort requests from.
 pub(crate) fn answers(message: &str) -> bool {
-    [crate::proton::FASTEST, crate::windscribe::FASTEST, crate::vpngate::ANSWERING].iter().any(|prefix| message.starts_with(prefix))
-        || [crate::auto::HANDSHAKE_REQUEST, crate::auto::MASQUE_REQUEST, crate::auto::tunnel_speed::SYSTEM_REQUEST].contains(&message)
+    [crate::proton::FASTEST, crate::windscribe::FASTEST, crate::vpngate::ANSWERING, crate::auto::openvpn_speed::REQUEST].iter().any(|prefix| message.starts_with(prefix))
+        || [crate::auto::HANDSHAKE_REQUEST, crate::auto::MASQUE_REQUEST].contains(&message)
         || is_download(message)
 }
 

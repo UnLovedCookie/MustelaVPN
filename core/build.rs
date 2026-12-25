@@ -15,9 +15,22 @@
 //! include directories and the prefix, so the whole service has one TLS library.
 use std::{env, fs, path::{Path, PathBuf}, process::Command};
 
+/// Links OpenVPN 3 into the core's own tests, for the ignored one in `auto/openvpn_speed.rs`.
+/// The file is the one CMake writes for the service (see service/build.rs).
+fn link_openvpn3_test() {
+    println!("cargo::rustc-check-cfg=cfg(openvpn3)");
+    println!("cargo:rerun-if-env-changed=MUSTELA_OPENVPN3_TEST_LINK");
+    let Ok(file) = env::var("MUSTELA_OPENVPN3_TEST_LINK") else { return };
+    for argument in fs::read_to_string(&file).unwrap_or_else(|error| panic!("{file}: {error}")).lines().map(str::trim).filter(|line| !line.is_empty()) {
+        println!("cargo:rustc-link-arg={argument}");
+    }
+    println!("cargo:rustc-cfg=openvpn3");
+}
+
 pub fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=MUSTELA_AWSLC_FLAGS");
+    link_openvpn3_test();
     // aws-lc-sys (links = "aws_lc_<version>") exports its headers' directory.
     let (key, include) = env::vars().find(|(key, _)| key.starts_with("DEP_AWS_LC_") && key.ends_with("_INCLUDE"))
         .expect("aws-lc-sys exported no include directory");
