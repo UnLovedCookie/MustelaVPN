@@ -1,5 +1,5 @@
 # Include overlays for OpenVPN 3 Core on Linux.
-# OpenVPN 3 Core 3.11.8 predates upstream's OpenSSL 4 support (28469efe3).
+# OpenVPN 3 Core 3.11.9 predates upstream's OpenSSL 4 support (28469efe3).
 # Use an include overlay so the downloaded or locally supplied source stays intact.
 set(OPENVPN3_OVERLAY_DIR "${CMAKE_CURRENT_BINARY_DIR}/openvpn3-overlay")
 # Backport OpenVPN 3 Core e4c0ae73 (Linux 6.16+ ovpn netlink interface).
