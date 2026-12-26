@@ -524,7 +524,7 @@ fn refuse_dead_ipv6(uuid: String, iface: &'static str) {
             Ok(_) => {
                 session.routes.rules.push(["-6", "route", "del", "unreachable", "default", "table", TABLE]
                     .iter().map(|word| word.to_string()).collect());
-                eprintln!("Mustela VPN WireGuard: this Proton server carries no IPv6, so IPv6 is refused in the tunnel");
+                eprintln!("Mustela VPN WireGuard: this server carries no IPv6, so IPv6 is refused in the tunnel");
             }
             Err(error) => eprintln!("Mustela VPN WireGuard: could not refuse IPv6 on a server without it: {error}"),
         }

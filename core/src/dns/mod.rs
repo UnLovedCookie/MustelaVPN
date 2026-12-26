@@ -453,7 +453,7 @@ impl Forwarder {
         // A cancelled comparison means the tunnel closed.
         let closed = self.comparing.lock().unwrap().is_cancelled();
         if closed || error == NO_CANDIDATES || transport.protocol == ProtocolChoice::Automatic { return result; }
-        crate::diagnostic("WARN", &format!("{error}. Trying the other encrypted DNS protocols."));
+        crate::diagnostic("WARN", &format!("{}. Trying the other encrypted DNS protocols.", error.trim_end_matches('.')));
         self.compare(device, &transport, ProtocolChoice::Automatic, excluded, generation, ipv6)
     }
 
