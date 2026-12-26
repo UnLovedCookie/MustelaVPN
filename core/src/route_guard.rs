@@ -14,6 +14,7 @@ const TABLE: &str = "42425";
 const PRIORITY: &str = "11028";
 /// After every tunnel's own rules, so it takes effect when they go, whatever ended the tunnel.
 const CLOSED_PRIORITY: &str = "11029";
+const CLOSED_KEPT: usize = 8;
 static HELD: AtomicBool = AtomicBool::new(false);
 
 /// Runs one `ip` process for several commands.
@@ -68,11 +69,17 @@ pub(crate) fn recover() {
 }
 
 /// Refuses packets from the running tunnel's IPv6 addresses once it has closed. Connections that used it
-/// send their unacknowledged data again, which the kernel stops by itself for IPv4 only. The rules stay
-/// until the next tunnel's replace them.
+/// send their unacknowledged data again, which the kernel stops by itself for IPv4 only. The rules of
+/// earlier tunnels stay, as their connections may still be open, up to `CLOSED_KEPT`.
 pub(crate) fn refuse_when_closed(addresses: impl IntoIterator<Item = Ipv6Addr>) -> Result<(), String> {
-    forget_closed();
-    let commands: String = addresses.into_iter().map(|address| format!("rule add priority {CLOSED_PRIORITY} from {address} prohibit\n")).collect();
+    let rules = checked(&System, "ip", &["-6", "rule", "show", "priority", CLOSED_PRIORITY], 4)?;
+    // Oldest first, as the kernel lists them.
+    let kept: Vec<Ipv6Addr> = rules.lines().filter_map(|rule| rule.split_whitespace().skip_while(|word| *word != "from").nth(1)?.parse().ok()).collect();
+    let new: Vec<_> = addresses.into_iter().filter(|address| !kept.contains(address)).collect();
+    let rule = |action: &str, address: &Ipv6Addr| format!("rule {action} priority {CLOSED_PRIORITY} from {address} prohibit\n");
+    let excess = (kept.len() + new.len()).saturating_sub(CLOSED_KEPT);
+    let commands: String = kept.iter().take(excess).map(|address| rule("del", address)).chain(new.iter().map(|address| rule("add", address))).collect();
+    if commands.is_empty() { return Ok(()); }
     batch("-6", &commands)
 }
 
@@ -123,6 +130,12 @@ mod tests {
         release();
         ip("link del vpn").unwrap();
         assert!(ip(from_tunnel).is_err(), "the tunnel's address must not leave another way");
+        // The next tunnel keeps the rule; many more push it out.
+        let rules = || ip("-6 rule show priority 11029").unwrap().lines().count();
+        refuse_when_closed(["fd11::2".parse().unwrap()]).unwrap();
+        assert!(rules() == 2 && ip(from_tunnel).is_err());
+        for last in 1..=20 { refuse_when_closed([Ipv6Addr::new(0xfd12, 0, 0, 0, 0, 0, 0, last)]).unwrap(); }
+        assert!(rules() == CLOSED_KEPT && ip(from_tunnel).is_ok());
         assert!(ip("-6 route get 2001:db8::1").unwrap().contains("dev lan "));
         forget_closed();
         assert!(!ip("-6 rule show").unwrap().contains(CLOSED_PRIORITY));
