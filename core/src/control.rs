@@ -45,7 +45,7 @@ pub(crate) fn fetch_https(resource: &str) -> Result<String, String> {
 
 fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     let cancellable = crate::attempt::source() == crate::attempt::DESKTOP
-        && ["wireguard ", "openvpn ", "masque ", "warp-enroll", crate::warp::RECOVER, "https ", "riseup-prepare", "wireguard-endpoint ",
+        && ["wireguard ", "openvpn ", "masque ", "warp-enroll", crate::warp::RECOVER, "https ", "riseup-prepare", crate::riseup_servers::state::REQUEST, "wireguard-endpoint ",
             "wireguard-layer ", "masque-layer ", crate::masque::ENDPOINT_REQUEST, "openvpn-vpngate ", "proton-enroll ", crate::wireguard::WINDSCRIBE_ENROLL, crate::vpngate::RESOURCE, crate::vpngate::ANSWERING, crate::auto::SERVICE_PICK]
             .iter().any(|prefix| message.starts_with(prefix));
     if cancellable && crate::attempt::cancelled() {
@@ -119,6 +119,10 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                 Ok(mut stream) => {
                     if stop.load(Ordering::Relaxed) { break; }
                     let Some(request) = stream.request_from(&uid, MAX_REQUEST) else { continue; };
+                    if let Some(reply) = request.as_deref().and_then(crate::store::handle) {
+                        stream.reply(reply.unwrap_or_else(|error| error).as_bytes());
+                        continue;
+                    }
                     if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix("release-download ")) {
                         let args = args.to_owned();
                         thread::spawn(move || {

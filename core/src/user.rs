@@ -1,42 +1,10 @@
-//! Private storage primitives and the desktop user’s application data path.
+//! Private storage primitives.
 use crate::sys;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard, TryLockError};
 
-#[cfg(all(unix, not(target_os = "android")))]
-fn home() -> Result<PathBuf, String> {
-    let p = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is not set")?;
-    if !p.is_absolute() { return Err("HOME must be an absolute path".into()); }
-    Ok(p)
-}
-#[cfg(all(unix, not(target_os = "android")))]
-fn base(variable: &str, fallback: &str) -> Result<PathBuf, String> {
-    match std::env::var_os(variable).filter(|v| !v.is_empty()) {
-        Some(v) => {
-            let p = PathBuf::from(v);
-            if !p.is_absolute() { return Err(format!("{variable} must be absolute")); }
-            Ok(p)
-        }
-        None => Ok(home()?.join(fallback)),
-    }
-}
-#[cfg(all(unix, not(target_os = "android")))]
-fn data_root() -> Result<PathBuf, String> { base("XDG_DATA_HOME", ".local/share") }
-/// The app's private storage on Android.
-#[cfg(target_os = "android")]
-fn data_root() -> Result<PathBuf, String> { sys::data_root() }
-/// %LOCALAPPDATA% holds per-user application data on Windows.
-#[cfg(windows)]
-fn data_root() -> Result<PathBuf, String> {
-    let root = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or("LOCALAPPDATA is not set")?;
-    if !root.is_absolute() { return Err("LOCALAPPDATA must be an absolute path".into()); }
-    Ok(root)
-}
-pub fn data_dir() -> Result<PathBuf, String> {
-    // Windows keeps the desktop log in the same folder (ui/src/diagnostics.rs).
-    Ok(data_root()?.join(if cfg!(windows) { "MustelaVPN" } else { "mustela" }))
-}
 pub fn private_dir(path: &Path) -> Result<(), String> {
     fs::create_dir_all(path).map_err(|e| e.to_string())?;
     let m = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
@@ -65,7 +33,12 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String
     let _ = fs::remove_file(temporary);
     result
 }
-pub fn lock() -> Result<File, String> {
-    let directory = data_dir()?; private_dir(&directory)?;
-    sys::lock_file(&directory.join("control.lock"))
+/// Lets one connect or setup run at a time.
+pub fn lock() -> Result<MutexGuard<'static, ()>, String> {
+    static OPERATION: Mutex<()> = Mutex::new(());
+    match OPERATION.try_lock() {
+        Err(TryLockError::WouldBlock) => Err("Another app operation is in progress.".into()),
+        Err(TryLockError::Poisoned(lock)) => Ok(lock.into_inner()),
+        Ok(lock) => Ok(lock),
+    }
 }

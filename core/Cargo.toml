@@ -47,6 +47,10 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 p256 = { version = "0.14", default-features = false, features = ["arithmetic", "pem"] }
 x509-cert = { version = "0.3", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# The app's group (sys/app_group.rs). Already part of the crates above.
+rustix = { version = "1", default-features = false, features = ["std", "process", "thread"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",

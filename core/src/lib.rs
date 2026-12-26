@@ -5,13 +5,17 @@ mod control_http;
 mod json;
 use json::{failure, object, quote, success};
 mod dns;
-/// The desktop user's private data folder, where the app keeps its settings, log and
-/// downloads. It is created if needed, and refused if it isn't this user's own.
-pub fn data_directory() -> Option<std::path::PathBuf> {
-    user::data_dir().ok().filter(|directory| user::private_dir(directory).is_ok())
-}
-/// Opens a file in that folder, such as the log, to append to.
+/// Opens a file of the user's own, such as the log, to append to. Refuses a link.
 pub fn append_private_file(path: &std::path::Path) -> std::io::Result<std::fs::File> { sys::append_private_file(path) }
+/// Prepares the app's process. Call it first, while the process has one thread.
+pub fn start_app() { #[cfg(unix)] sys::app_group::drop_rights(); }
+/// Whether this is the installed app, the only one that may use the service. On Windows the service alone checks that.
+pub fn is_installed_app() -> bool {
+    #[cfg(unix)] { sys::app_group::is_installed_app() }
+    #[cfg(windows)] { true }
+}
+/// The installed app.
+#[cfg(unix)] pub use sys::app_group::APP;
 /// Whether this process has root or administrator rights.
 pub fn is_admin() -> bool { sys::is_admin() }
 /// A country's English name from its 2-letter code; the code itself when unknown.
@@ -36,6 +40,7 @@ pub mod design;
 pub mod map;
 mod control;
 mod service_api;
+pub mod store;
 use service_api::with_ok;
 mod kill_switch;
 mod masque;
@@ -58,7 +63,7 @@ mod wireguard_watch;
 pub mod signing;
 mod release;
 mod update;
-pub use update::{service_current, service_version};
+pub use update::service_version;
 mod warp;
 mod proton;
 mod windscribe;
@@ -142,7 +147,7 @@ static LOGGER: std::sync::OnceLock<fn(&str, &str)> = std::sync::OnceLock::new();
 /// Windows, which cannot tell). The desktop app uses it to connect when an internet connection comes up (Auto connect).
 pub fn online() -> bool { cfg!(windows) || sys::network_id().is_some() }
 
-/// Sends the core's diagnostics to `logger` (the desktop's app.log) instead of standard error.
+/// Sends the core's diagnostics to `logger` (the desktop's log) instead of standard error.
 pub fn set_logger(logger: fn(&str, &str)) { let _ = LOGGER.set(logger); }
 
 pub(crate) fn diagnostic(level: &str, message: &str) {

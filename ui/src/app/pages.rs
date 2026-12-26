@@ -371,7 +371,7 @@ impl App {
         Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, ROW))
     }
 
-    /// Whether a switch is on. The service keeps the kill switch and Tor, settings.ini the rest.
+    /// Whether a switch is on. The service acts on the kill switch and Tor itself.
     pub(crate) fn on(&self, id: &str) -> bool {
         match id { KILL_SWITCH => self.offline_lock, TOR_SETUP => self.tor_setup, _ => self.settings.on(id) }
     }

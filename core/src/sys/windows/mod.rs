@@ -2,7 +2,7 @@
 //!
 //! Service state that Linux keeps in /run and /usr/local/mustela lives in
 //! %ProgramData%\MustelaVPN, which the service restricts to SYSTEM and
-//! administrators for writing. Desktop state lives in %LOCALAPPDATA%\MustelaVPN.
+//! administrators for writing. The app's settings are in its `app` folder (store.rs).
 pub(crate) mod adapter;
 pub(crate) mod dns;
 pub(crate) mod ipc;
@@ -16,7 +16,7 @@ pub(crate) mod wfp;
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
-use std::os::windows::io::{AsRawHandle, AsRawSocket};
+use std::os::windows::io::AsRawSocket;
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, SetNamedSecurityInfoW, SE_FILE_OBJECT,
@@ -24,7 +24,6 @@ use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, SetNam
 use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, GetTokenInformation,
     TokenElevation, TokenUser, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, ACL, PSID};
-use windows_sys::Win32::Storage::FileSystem::{LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 /// An owned Win32 handle.
@@ -151,11 +150,10 @@ pub(crate) fn interface_exists(name: &str) -> bool { net::interface_exists(name)
 /// Removes a tunnel adapter that no running tunnel owns. True when one was removed.
 pub(crate) fn remove_stale_tunnel(name: &str) -> Result<bool, String> { adapter::remove_wintun(name) }
 
-// %LOCALAPPDATA% is private to the signed-in user, so files need no extra mode.
+// A user's own folders are private in Windows, so files there need no extra mode.
 pub(crate) fn owned_by_user(_: &Metadata) -> bool { true }
 pub(crate) fn shared_writable(_: &Metadata) -> bool { false }
-/// Service credential directories are closed to users; desktop directories
-/// in %LOCALAPPDATA% are already private.
+/// Closes the service's credential directories to users.
 pub(crate) fn restrict_dir(path: &Path) -> Result<(), String> {
     if path.starts_with(state_dir()) && is_local_system() { apply_sddl(path, PRIVATE_SDDL) } else { Ok(()) }
 }
@@ -167,15 +165,6 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<File> { OpenOptions
 pub(crate) fn append_private_file(path: &Path) -> io::Result<File> { OpenOptions::new().append(true).create(true).open(path) }
 /// Windows files have no mode; their folder's permissions apply.
 pub(crate) fn set_mode(_: &Path, _: u32) -> io::Result<()> { Ok(()) }
-pub(crate) fn lock_file(path: &Path) -> Result<File, String> {
-    let file = OpenOptions::new().create(true).read(true).write(true).open(path).map_err(|e| e.to_string())?;
-    let mut overlapped = unsafe { std::mem::zeroed() };
-    if unsafe { LockFileEx(file.as_raw_handle(), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &mut overlapped) } == 0 {
-        return Err("Another app operation is in progress.".into());
-    }
-    Ok(file)
-}
-
 /// Windows names its time zones differently and ships no zone table, so
 /// Automatic server choice falls back to timing and provider hints there.
 pub(crate) fn time_zone() -> Option<String> { None }

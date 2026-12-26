@@ -1,9 +1,9 @@
 #!/bin/bash
 # Installs, updates, rolls back and removes the real service, as the desktop user of a
 # disposable computer with systemd and sudo. CI runs it for every pull request.
-#   service_install.sh PACKAGE OLD_PACKAGE   (OLD_PACKAGE is 1.18.1, which has a shell installer)
+#   service_install.sh PACKAGE TEST_APP   (TEST_APP is the app built with the test-requests feature)
 set -euo pipefail
-package=$(realpath "$1") old=$(realpath "$2")
+package=$(realpath "$1") test_app=$(realpath "$2")
 repository=$(realpath "$(dirname "$0")/..")
 installed=/usr/local/mustela
 marker=$installed/state/install-test
@@ -18,13 +18,12 @@ trap finish EXIT
 step() { step=$1; echo "==> $1"; }
 process() { systemctl show -P MainPID mustela.service; }
 table() { sudo nft list table inet mustela_killswitch >/dev/null 2>&1; }
-mkdir "$work/new" "$work/old"
+mkdir "$work/new"
 tar -xzf "$package" -C "$work/new"
-tar -xzf "$old" -C "$work/old"
 
 # Updates as the running service does, with a package that it downloaded.
 self_update() {
-    local before cached=/run/mustela-updates/MustelaService-v99.0.0-x86_64.tar.gz
+    local before cached=/run/mustela-updates/MustelaVPN-v99.0.0-linux-x64.tar.gz
     before=$(process)
     sudo install -D -m 0600 "$package" "$cached"
     sudo $installed/mustela-service --apply-service-update "$cached"
@@ -35,11 +34,13 @@ self_update() {
     done
     [[ $(process) != "$before" ]]
     cmp $installed/mustela-service "$work/new/mustela-service"
+    cmp $installed/mustela "$work/new/mustela"
+    [[ -g $installed/mustela ]]
     [[ $(sudo cat $marker) == kept && $(cat $installed/owner) == "$(id -u)" ]]
 }
 removed() {
-    [[ ! -e $installed && ! -L /etc/systemd/system/mustela.service && -z $(compgen -G '/run/mustela-*' | grep -v install.lock) ]]
-    if systemctl is-active --quiet mustela || table; then return 1; fi
+    [[ ! -e $installed && ! -L /etc/systemd/system/mustela.service && ! -L /usr/local/share/applications/mustela.desktop && -z $(find /run -maxdepth 1 -name 'mustela-*' ! -name '*install.lock') ]]
+    if systemctl is-active --quiet mustela || table || getent group mustela-vpn; then return 1; fi
     getent hosts github.com >/dev/null
 }
 kill_switch_on() {
@@ -49,14 +50,34 @@ kill_switch_on() {
     return 1
 }
 
-step 'Installing the old release'
-sudo "$work/old/install-service" "$old" "$work/old/mustela.service" "$(id -u)" disconnect
+step 'Installing'
+cp -r "$work/new" "$work/test"
+cp "$test_app" "$work/test/mustela"
+sudo "$work/test/mustela-service" --install-service "$(id -u)" keep
 echo kept | sudo tee $marker >/dev/null
-step 'Updating it to this build'
-self_update
+[[ $(stat -c '%a %U %G' $installed/mustela) == '2755 root mustela-vpn' && $(getent group mustela-vpn) == *: ]]
+grep -qx "Exec=$installed/mustela" /usr/local/share/applications/mustela.desktop
+
+step 'Only the installed app may use the service'
+answered() { "$@" --request windscribe_waiting | tee -a "$work/answers" | grep -q '"ok":true'; }
+cp $installed/mustela "$work/copy"
+answered $installed/mustela
+# The kernel gives the group to the installed file, but not to a copy of it, in a process
+# that may not gain rights, or under a debugger.
+if answered "$work/copy"; then exit 1; fi
+if answered setpriv --no-new-privs $installed/mustela; then exit 1; fi
+if command -v strace >/dev/null && answered strace -f -qq -o /dev/null $installed/mustela; then exit 1; fi
+# Neither its environment nor its memory lets another program in.
+printf 'int x;' | cc -shared -x c -o "$work/other.so" -
+LD_DEBUG=files LD_PRELOAD=$work/other.so $installed/mustela --request windscribe_waiting 2>&1 | tee "$work/preload" | grep -q '"ok":true'
+if grep -q other.so "$work/preload"; then exit 1; fi
+# Another program of this user, straight to the socket.
+[[ -z $(curl -s --max-time 5 --http0.9 --unix-socket /run/mustela-firewall.sock http://service/) ]]
+sudo journalctl -b -u mustela --no-pager | grep -q "refused a request from user $(id -u), group $(id -g),"
+
 step 'Updating this build to itself'
 self_update
-sudo test ! -e $installed/install-service -a ! -e $installed/state/update
+sudo test ! -e $installed/state/update
 
 step 'Rolling back when the new version does not start'
 sudo mkdir /etc/systemd/system/mustela.service.d
@@ -69,12 +90,9 @@ grep -q 'The previous installation was restored' "$work/log"
 [[ $(sudo cat $marker) == kept ]] && systemctl is-active mustela
 sudo rm -r /etc/systemd/system/mustela.service.d
 
-step 'Uninstalling with the kill switch on, as the AppImage does'
+step 'Uninstalling with the kill switch on'
 kill_switch_on
-mkdir "$work/packaging"
-cp "$repository/packaging/uninstall.sh" "$work/packaging/"
-gzip -dc "$package" > "$work/service.tar"
-sh "$work/packaging/uninstall.sh"
+sh "$work/new/uninstall.sh"
 removed
 
 step 'Uninstalling a service that cannot run'

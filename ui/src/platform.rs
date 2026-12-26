@@ -1,7 +1,7 @@
 //! Desktop integration that differs between Linux and Windows: login items,
-//! the AppImage service installer and update installers.
+//! the lock that keeps the app to one copy, and restarting into an update.
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub fn current_exe() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mustela"))
@@ -14,13 +14,30 @@ pub fn wayland_window() -> bool {
     cfg!(not(windows)) && std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
-/// The AppImage this process runs from, if any.
-pub fn app_image() -> String { std::env::var("APPIMAGE").unwrap_or_default() }
+/// Held while the app runs, so that it runs once per user.
+#[cfg(unix)]
+pub struct Instance { _name: std::os::unix::net::UnixListener }
+/// None while another copy runs. The name belongs to no file, and is free again once its owner ends.
+#[cfg(unix)]
+pub fn instance() -> Option<Instance> {
+    use std::os::{linux::net::SocketAddrExt, unix::net::{SocketAddr, UnixListener}};
+    let name = SocketAddr::from_abstract_name(format!("mustela-vpn-{}", rustix::process::getuid().as_raw())).ok()?;
+    UnixListener::bind_addr(&name).ok().map(|name| Instance { _name: name })
+}
 
-/// The file a login item starts: the AppImage itself, not its unpacked copy.
-fn launcher() -> PathBuf {
-    let image = app_image();
-    if image.is_empty() { current_exe() } else { PathBuf::from(image) }
+#[cfg(windows)]
+pub struct Instance(windows_sys::Win32::Foundation::HANDLE);
+#[cfg(windows)]
+impl Drop for Instance { fn drop(&mut self) { unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) }; } }
+#[cfg(windows)]
+pub fn instance() -> Option<Instance> {
+    use windows_sys::Win32::{Foundation::{GetLastError, ERROR_ALREADY_EXISTS}, System::Threading::CreateMutexW};
+    let name = registry::wide(r"Local\MustelaVPN.app");
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+    let first = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+    if mutex.is_null() { return None; }
+    let instance = Instance(mutex);
+    first.then_some(instance)
 }
 
 #[cfg(windows)]
@@ -58,7 +75,7 @@ mod registry {
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
-fn login_command() -> String { format!("\"{}\" --tray", launcher().display()) }
+fn login_command() -> String { format!("\"{}\" --tray", current_exe().display()) }
 
 #[cfg(windows)]
 pub fn starts_at_login() -> bool {
@@ -107,36 +124,39 @@ pub fn desktop_exec(executable: &str) -> Option<String> {
 pub fn set_start_at_login(enabled: bool) -> bool {
     let Some(path) = login_entry() else { return false };
     if !enabled { return !path.exists() || fs::remove_file(&path).is_ok(); }
-    let Some(exec) = desktop_exec(&launcher().to_string_lossy()) else { return false };
+    let Some(exec) = desktop_exec(&current_exe().to_string_lossy()) else { return false };
     let Some(parent) = path.parent() else { return false };
     if fs::create_dir_all(parent).is_err() { return false; }
     let content = format!("[Desktop Entry]\nType=Application\nName=Mustela VPN\nExec={exec}\n");
     mustela_core::atomic::write(&path, content).is_ok()
 }
 
-/// Copies a downloaded update into place.
-#[cfg(not(windows))]
-pub fn save_update(source: &Path, destination: &Path, mode: Option<u32>) -> bool {
-    fs::read(source).and_then(|bytes| mustela_core::atomic::write_with_mode(destination, bytes, mode)).is_ok()
-}
-
-#[cfg(not(windows))]
-fn file_mode(path: &Path) -> Option<u32> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).ok().map(|m| m.permissions().mode() & 0o7777)
-}
-
 /// Tells a new copy that it was started by an update.
 pub const UPDATED: &str = "--update-service";
 #[cfg(windows)]
 pub const FINISH_UPDATE: &str = "--finish-update";
-/// The release asset that updates this app.
-pub const UPDATE_PACKAGE: &str = if cfg!(windows) { "windows" } else { "appimage" };
+
+/// Has the service install `release`, which replaces this program too.
+fn start_update(release: &str) -> Result<(), String> {
+    let reply = crate::app::invoke("start_update", release, "");
+    if reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) { return Ok(()); }
+    Err(reply.get("message").and_then(|v| v.as_str()).unwrap_or("The service did not start the installer.").to_owned())
+}
+
+/// Waits until the service of `version` runs. False if it doesn't within three minutes.
+fn wait_for_service(version: &str) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    while std::time::Instant::now() < deadline {
+        if mustela_core::service_version().as_deref() == Some(version) { return true; }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    false
+}
 
 /// Has the service run the installer, which needs no administrator prompt there. This program's files are
 /// replaced meanwhile, so a copy outside the installation waits and starts the new version with `args`.
 #[cfg(windows)]
-pub fn install_update(release: &str, _package: &Path, args: &[&str]) -> Result<(), String> {
+pub fn install_update(release: &str, args: &[&str]) -> Result<(), String> {
     let text = |error: std::io::Error| format!("Could not prepare the restart: {error}");
     let exe = std::env::current_exe().map_err(text)?;
     let folder = update_folder().ok_or("The data directory is unavailable.")?;
@@ -150,15 +170,12 @@ pub fn install_update(release: &str, _package: &Path, args: &[&str]) -> Result<(
             fs::copy(file.path(), folder.join(name)).map_err(text)?;
         }
     }
-    let reply = crate::app::invoke("start_update", release, "");
-    if !reply.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
-        return Err(reply.get("message").and_then(|v| v.as_str()).unwrap_or("The service did not start the installer.").to_owned());
-    }
+    start_update(release)?;
     std::process::Command::new(helper).args([FINISH_UPDATE, &release[1..]]).arg(exe).args(args).spawn().map(drop).map_err(text)
 }
 
 #[cfg(windows)]
-fn update_folder() -> Option<PathBuf> { Some(mustela_core::data_directory()?.join("update")) }
+fn update_folder() -> Option<PathBuf> { std::env::var_os("LOCALAPPDATA").map(|folder| PathBuf::from(folder).join("MustelaVPN")) }
 
 /// Removes the copy that finished the last update.
 #[cfg(windows)]
@@ -168,58 +185,19 @@ pub fn clean_up_update() { if let Some(folder) = update_folder() { let _ = fs::r
 /// If the installer fails, this starts the old one again.
 #[cfg(windows)]
 pub fn finish_update(version: &str, exe: &str, args: &[String]) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-    while mustela_core::service_version().as_deref() != Some(version) && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+    wait_for_service(version);
     std::process::Command::new(exe).args(args).spawn().is_ok()
 }
 
-/// Replaces the AppImage and starts it with `args`. The new copy then updates the service.
+/// Has the service replace itself and this program, then starts the new one with `args`.
 #[cfg(not(windows))]
-pub fn install_update(_release: &str, package: &Path, args: &[&str]) -> Result<(), String> {
+pub fn install_update(release: &str, args: &[&str]) -> Result<(), String> {
     use std::process::Stdio;
-    let image = fs::canonicalize(app_image()).map_err(|_| "The installed AppImage could not be found.")?;
-    if !save_update(package, &image, file_mode(&image)) { return Err(format!("{} could not be replaced.", image.display())); }
-    host_command(&image).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+    start_update(release)?;
+    if !wait_for_service(&release[1..]) { return Err("The service did not come back in the new version. Its log tells why: journalctl -u mustela-service-update".into()); }
+    std::process::Command::new(mustela_core::APP).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
         .spawn().map(drop).map_err(|error| format!("Quit and reopen Mustela VPN to finish. {error}"))
 }
-
-/// A command that runs with the host's environment, not the AppImage runtime's.
-#[cfg(not(windows))]
-fn host_command(program: &Path) -> std::process::Command {
-    let mut command = std::process::Command::new(program);
-    for name in ["LD_LIBRARY_PATH", "LD_PRELOAD", "APPIMAGE", "APPDIR", "TARGET_APPIMAGE", "MUSTELA_APPIMAGE",
-        "APPIMAGE_EXTRACT_AND_RUN", "OWD", "ARGV0"] {
-        command.env_remove(name);
-    }
-    command
-}
-
-/// Runs the AppImage's service installer with the host's environment and
-/// returns its combined output on failure.
-#[cfg(not(windows))]
-pub fn install_app_image() -> Result<(), String> {
-    use std::process::Stdio;
-    let launcher = PathBuf::from(std::env::var_os("APPDIR").unwrap_or_default()).join("AppRun");
-    let mut command = host_command(&launcher);
-    command.args(["--install-gui", "--disconnect"]);
-    command.env("APPIMAGE", app_image());
-    let output = command.stdin(Stdio::null()).output()
-        .map_err(|e| format!("Couldn’t start installation: {e}"))?;
-    if output.status.success() { return Ok(()); }
-    // Standard output only tells the steps.
-    let message = String::from_utf8_lossy(&output.stderr);
-    let message = message.trim();
-    if message.is_empty() {
-        return Err("Installation was cancelled or administrator authorization was unavailable.".into());
-    }
-    let start = message.char_indices().rev().nth(1199).map_or(0, |(i, _)| i);
-    Err(message[start..].to_owned())
-}
-
-#[cfg(not(windows))]
-pub const INSTALLED_SERVICE: &str = "/usr/local/mustela/mustela-service";
 
 #[cfg(all(test, not(windows)))]
 mod tests {

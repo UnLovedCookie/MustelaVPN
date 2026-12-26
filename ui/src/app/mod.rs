@@ -1,7 +1,7 @@
 //! The Mustela VPN window. It holds no VPN logic: every action goes through
 //! `invoke()`, which calls the Rust core in-process.
 use crate::burrow::{Burrow, Cut, Glow, Pulse, DEN};
-use crate::diagnostics::{info, warn};
+use crate::diagnostics::{self, info, warn};
 use crate::settings::Settings;
 use crate::theme::{self, Icon, Images, Palette};
 use crate::tray::{self, Tray};
@@ -11,7 +11,6 @@ use crate::platform;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, Id, Rect, Sense, Stroke, Ui, ViewportCommand};
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -136,7 +135,6 @@ pub struct App {
     ctx: egui::Context,
     smoke: bool,
     settings: Settings,
-    log_path: Option<PathBuf>,
     palette: Palette,
     images: Images,
     burrow: Burrow,
@@ -306,7 +304,7 @@ fn parse_version(text: &str) -> Option<[u64; 3]> {
 }
 
 impl App {
-    pub fn new(ctx: &egui::Context, settings: Settings, log_path: Option<PathBuf>, tray: Option<Tray>, visible: bool, smoke: bool) -> Self {
+    pub fn new(ctx: &egui::Context, settings: Settings, tray: Option<Tray>, visible: bool, smoke: bool) -> Self {
         let (palette, images) = prepare_context(ctx);
         let waker = Waker::default();
         waker.set_context(Some(ctx.clone()));
@@ -318,7 +316,6 @@ impl App {
         let mut app = Self {
             ctx: ctx.clone(),
             smoke,
-            log_path,
             palette,
             images,
             burrow: Burrow::load(ctx),
@@ -412,7 +409,7 @@ impl App {
             // Before the two settings were split, Auto connect owned the login item.
             // The item can be removed outside the app: then the setting is off.
             let start = app.settings.flag(START_AT_LOGIN, app.settings.on(AUTO_CONNECT)) && platform::starts_at_login();
-            // Keep the login item pointing at this copy, for example after the AppImage moved.
+            // Keep the login item pointing at this copy.
             platform::set_start_at_login(start);
             app.settings.set_flag(START_AT_LOGIN, start);
             let now = Instant::now();
@@ -487,12 +484,8 @@ mod tests {
 
     #[test]
     fn old_doh3_with_fallbacks_becomes_the_automatic_protocol_once() {
-        let dir = std::env::temp_dir().join(format!("mustela-dns-migrate-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let open = |text: &str| {
-            let path = dir.join("settings.ini");
-            std::fs::write(&path, text).unwrap();
-            let mut settings = Settings::open(path);
+            let mut settings = Settings::unsaved(text);
             migrate_dns_protocol(&mut settings);
             settings
         };
@@ -505,6 +498,5 @@ mod tests {
         assert_eq!(open("[General]\ndnsMode=doq\n").string("dnsMode"), Some("doq"));
         // A DoH3 choice made after the migration stays DoH3.
         assert_eq!(open("[General]\ndnsMode=h3\ndnsSettings=2\n").string("dnsMode"), Some("h3"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

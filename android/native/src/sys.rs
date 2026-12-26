@@ -40,7 +40,6 @@ pub(crate) fn path(path: &str) -> PathBuf {
     root().join(path.trim_start_matches('/'))
 }
 
-/// `user::data_dir()` appends "mustela" to this, as on Linux.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn data_root() -> Result<PathBuf, String> { Ok(root().join("data")) }
 

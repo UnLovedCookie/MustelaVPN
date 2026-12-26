@@ -2,8 +2,8 @@
 Type=Application
 Name=Mustela VPN
 Comment=VPN and encrypted DNS
-Exec=mustela
-Icon=mustela
+Exec=/usr/local/mustela/mustela
+Icon=/usr/local/mustela/mustela.png
 Terminal=false
 Categories=Network;
 StartupNotify=true

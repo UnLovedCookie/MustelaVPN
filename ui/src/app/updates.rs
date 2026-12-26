@@ -16,8 +16,7 @@ fn newer(release: &str) -> Option<String> {
 
 /// The release an earlier run found but could not install yet.
 pub(super) fn ready(settings: &Settings) -> Option<String> {
-    let installed = cfg!(windows) || !platform::app_image().is_empty();
-    settings.string(READY).filter(|_| installed).and_then(newer)
+    settings.string(READY).and_then(newer)
 }
 
 impl App {
@@ -53,13 +52,6 @@ impl App {
                 if manual { app.tell("Up to date", "You’re running the latest version of Mustela VPN."); }
                 return;
             };
-            #[cfg(not(windows))]
-            if platform::app_image().is_empty() {
-                // Built from source: there is no AppImage to replace.
-                app.updates_label = "Update available".into();
-                if manual { app.offer_download(release); }
-                return;
-            }
             app.set_update_ready(Some(release.clone()));
             if manual && app.can_update(false) { app.install_update(release, true, false); }
             else { app.install_ready_update(false); }
@@ -95,7 +87,7 @@ impl App {
         self.updates_label = "Downloading…".into();
         info(&format!("Downloading Mustela VPN {release}"));
         let tag = release.clone();
-        self.background(move || invoke("download_update", &tag, platform::UPDATE_PACKAGE), move |app, reply| {
+        self.background(move || invoke("download_update", &tag, ""), move |app, reply| {
             if !flag(&reply, "ok") { return app.update_failed(&text(&reply, "message"), manual, connect); }
             // A connection made during the download is not cut: the update waits again.
             if !app.can_update(manual) {
@@ -108,8 +100,8 @@ impl App {
             let mut args = vec![platform::UPDATED];
             if !app.window_visible { args.push("--tray"); }
             if connect || app.vpn_state == "connected" { args.push("--connect"); }
-            let path = PathBuf::from(text(&reply, "path"));
-            app.background(move || match platform::install_update(&release, &path, &args) {
+            app.settings.finish();
+            app.background(move || match platform::install_update(&release, &args) {
                 Ok(()) => Object::new(),
                 Err(message) => Object::from_iter([("message".to_owned(), message.into())]),
             }, move |app, reply| {
@@ -127,44 +119,6 @@ impl App {
         if manual { self.error(&message); } else { warn(&message); }
     }
 
-    #[cfg(not(windows))]
-    fn offer_download(&mut self, release: String) {
-        let body = format!("Mustela VPN {} is available. You have {VERSION}.\n\nDownload it now?", &release[1..]);
-        self.prompt("Update available", &body, Some("Download"), "Cancel", move |app, accepted| {
-            if accepted { app.download_app_image(release); }
-        });
-    }
-
-    #[cfg(not(windows))]
-    fn download_app_image(&mut self, release: String) {
-        let filename = format!("MustelaVPN-{release}-x86_64.AppImage");
-        let (sender, waker) = (self.jobs.0.clone(), self.waker.clone());
-        std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new().set_title("Save Mustela VPN update").set_file_name(&filename)
-                .add_filter("AppImage", &["AppImage"]);
-            if let Some(home) = std::env::var_os("HOME") { dialog = dialog.set_directory(PathBuf::from(home).join("Downloads")); }
-            let destination = dialog.save_file();
-            let _ = sender.send(Box::new(move |app: &mut App| {
-                if let Some(destination) = destination { app.download_to(release, destination); }
-            }));
-            waker.wake();
-        });
-    }
-
-    #[cfg(not(windows))]
-    fn download_to(&mut self, release: String, destination: PathBuf) {
-        self.updates_enabled = false;
-        self.updates_label = "Downloading…".into();
-        self.background(move || invoke("download_update", &release, platform::UPDATE_PACKAGE), move |app, reply| {
-            app.set_update_ready(None);
-            if !flag(&reply, "ok") { app.error(&text(&reply, "message")); return; }
-            if !platform::save_update(&PathBuf::from(text(&reply, "path")), &destination, Some(0o700)) {
-                app.error(&format!("Could not save the update to {}.", destination.display()));
-                return;
-            }
-            app.tell("Update ready", &format!("Open the AppImage to install or update the system service.\n\n{}", destination.display()));
-        });
-    }
 }
 
 #[cfg(test)]

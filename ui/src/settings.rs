@@ -1,19 +1,56 @@
-//! settings.ini in the data directory. The format matches the [General]
-//! section that earlier builds wrote, so existing settings carry over.
+//! The desktop's settings, which the service keeps so that no other program can change them
+//! (core/src/store.rs). The format is an INI file's [General] section.
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::PathBuf;
+use std::sync::mpsc::{channel, Sender};
+use std::time::{Duration, Instant};
+
+const NAME: &str = "settings";
 
 pub struct Settings {
-    path: PathBuf,
     values: BTreeMap<String, String>,
+    /// Takes the text to save. None in tests.
+    saver: Option<Sender<Job>>,
 }
 
+enum Job { Save(String), Done(Sender<()>) }
+
 impl Settings {
-    pub fn open(path: PathBuf) -> Self {
-        let values = fs::read_to_string(&path).map(|text| parse(&text)).unwrap_or_default();
-        Self { path, values }
+    /// Loads the settings, waiting up to `patience` for the service, which may still be starting.
+    /// Without them the app must not go on, or it would replace them with its defaults.
+    pub fn load(patience: Duration) -> Result<Self, String> {
+        let deadline = Instant::now() + patience;
+        let text = loop {
+            match mustela_core::store::load(NAME) {
+                Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(250)),
+                result => break result?,
+            }
+        };
+        let (saver, jobs) = channel();
+        // The service answers in order, and a connect takes seconds, so the window doesn't wait for it.
+        std::thread::spawn(move || {
+            while let Ok(first) = jobs.recv() {
+                let (mut latest, mut waiting) = (None, Vec::new());
+                for job in std::iter::once(first).chain(std::iter::from_fn(|| jobs.try_recv().ok())) {
+                    match job { Job::Save(text) => latest = Some(text), Job::Done(sender) => waiting.push(sender) }
+                }
+                if let Some(Err(error)) = latest.map(|text| mustela_core::store::save(NAME, &text)) {
+                    crate::diagnostics::warn(&format!("Could not save the settings: {error}"));
+                }
+                for sender in waiting { let _ = sender.send(()); }
+            }
+        });
+        Ok(Self { values: parse(&text), saver: Some(saver) })
     }
+
+    /// Settings that are never saved, for tests.
+    pub fn unsaved(text: &str) -> Self { Self { values: parse(text), saver: None } }
+
+    /// Waits until every change is saved. Call it before the process ends or is replaced.
+    pub fn finish(&self) {
+        let (sender, done) = channel();
+        if self.saver.as_ref().is_some_and(|saver| saver.send(Job::Done(sender)).is_ok()) { let _ = done.recv_timeout(Duration::from_secs(20)); }
+    }
+
     pub fn string(&self, key: &str) -> Option<&str> { self.values.get(key).map(String::as_str) }
     pub fn text(&self, key: &str, default: &str) -> String { self.string(key).unwrap_or(default).to_owned() }
     pub fn flag(&self, key: &str, default: bool) -> bool {
@@ -32,11 +69,11 @@ impl Settings {
         if self.values.remove(key).is_some() { self.save(); }
     }
 
-    /// Writes a temporary file and renames it over settings.ini.
-    pub fn save(&self) -> bool {
+    fn save(&self) {
+        let Some(saver) = &self.saver else { return };
         let mut text = String::from("[General]\n");
         for (key, value) in &self.values { text.push_str(&format!("{key}={}\n", encode(value))); }
-        mustela_core::atomic::write(&self.path, text).is_ok()
+        let _ = saver.send(Job::Save(text));
     }
 }
 
@@ -98,7 +135,7 @@ mod tests {
     #[test]
     fn saved_switches_win_over_their_defaults() {
         use mustela_core::switches::*;
-        let settings = Settings { path: PathBuf::new(), values: parse("[General]\nautoConnect=true\nautoUpdate=false\nwindscribeDaily=true\n") };
+        let settings = Settings::unsaved("[General]\nautoConnect=true\nautoUpdate=false\nwindscribeDaily=true\n");
         assert!(settings.on(AUTO_CONNECT) && !settings.on(AUTO_UPDATE) && settings.on(DAILY_ACCOUNTS));
         assert!(settings.on(CLOSE_TO_TRAY) && !settings.on(START_AT_LOGIN));
     }

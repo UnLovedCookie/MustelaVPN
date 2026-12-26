@@ -185,7 +185,7 @@ pub(crate) mod ipc {
 
     pub(crate) struct Client(UnixStream);
     impl Client {
-        pub(crate) fn connect() -> io::Result<Self> { UnixStream::connect(SOCKET).map(Self) }
+        pub(crate) fn connect() -> io::Result<Self> { super::super::app_group::with_group(|| UnixStream::connect(SOCKET)).map(Self) }
         /// Sends one request and half-closes, so the service sees its end.
         pub(crate) fn send(&mut self, message: &[u8]) -> io::Result<()> {
             self.0.set_read_timeout(Some(Duration::from_millis(100)))?;
@@ -197,11 +197,13 @@ pub(crate) mod ipc {
         pub(crate) fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> { self.0.read(buffer) }
     }
 
-    pub(crate) struct Listener(UnixListener);
-    pub(crate) struct Connection(pub(super) UnixStream);
+    /// The socket, and the group its callers must have (`app_group.rs`).
+    pub(crate) struct Listener(UnixListener, u32);
+    pub(crate) struct Connection { pub(super) stream: UnixStream, pub(super) group: u32 }
 
     impl Listener {
         pub(crate) fn bind(_owner: &str) -> Result<Self, String> {
+            let group = super::super::app_group::required().map_err(|error| format!("No app may use the service: {error}"))?;
             match fs::remove_file(SOCKET) {
                 Ok(()) => {},
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {},
@@ -209,9 +211,9 @@ pub(crate) mod ipc {
             }
             let listener = UnixListener::bind(SOCKET).map_err(|e| e.to_string())?;
             set_mode(Path::new(SOCKET), 0o666).map_err(|e| e.to_string())?;
-            Ok(Self(listener))
+            Ok(Self(listener, group))
         }
-        pub(crate) fn accept(&self) -> io::Result<Connection> { self.0.accept().map(|(stream, _)| Connection(stream)) }
+        pub(crate) fn accept(&self) -> io::Result<Connection> { self.0.accept().map(|(stream, _)| Connection { stream, group: self.1 }) }
     }
     impl Drop for Listener { fn drop(&mut self) { let _ = fs::remove_file(SOCKET); } }
 
@@ -219,33 +221,38 @@ pub(crate) mod ipc {
     pub(crate) fn wake() { let _ = UnixStream::connect(SOCKET); }
 
     impl Connection {
-        /// Linux SO_PEERCRED provides the UID assigned by the kernel.
-        fn peer(&self) -> Option<String> {
+        /// The user and group that the caller had when it connected, from the kernel (SO_PEERCRED).
+        fn peer(&self) -> Option<(String, u32)> {
             #[repr(C)]
             struct Credentials { pid: i32, uid: u32, gid: u32 }
             extern "C" { fn getsockopt(fd: i32, level: i32, name: i32,
                 value: *mut Credentials, length: *mut u32) -> i32; }
             let mut credentials = Credentials { pid: 0, uid: 0, gid: 0 };
             let mut size = std::mem::size_of::<Credentials>() as u32;
-            let rc = unsafe { getsockopt(self.0.as_raw_fd(), 1, 17, &mut credentials, &mut size) };
-            (rc == 0 && size as usize == std::mem::size_of::<Credentials>()).then(|| credentials.uid.to_string())
+            let rc = unsafe { getsockopt(self.stream.as_raw_fd(), 1, 17, &mut credentials, &mut size) };
+            (rc == 0 && size as usize == std::mem::size_of::<Credentials>()).then(|| (credentials.uid.to_string(), credentials.gid))
         }
-        /// The request, or None when someone other than `owner` sent it. The peer is checked before
+        /// The request, or None when anything but the installed app, run by `owner`, sent it. The peer is checked before
         /// anything is read: the socket is open to every local user, and one who sends slowly would
         /// otherwise hold up the owner's requests. The inner None is a malformed request.
         pub(crate) fn request_from(&mut self, owner: &str, limit: u64) -> Option<Option<String>> {
-            (self.peer().as_deref() == Some(owner)).then(|| self.read_request(limit))
+            let (user, group) = self.peer()?;
+            if user != owner || group != self.group {
+                eprintln!("Mustela VPN: refused a request from user {user}, group {group}, which is not the installed app");
+                return None;
+            }
+            Some(self.read_request(limit))
         }
         fn read_request(&mut self, limit: u64) -> Option<String> {
-            self.0.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
-            self.0.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
+            self.stream.set_read_timeout(Some(Duration::from_secs(2))).ok()?;
+            self.stream.set_write_timeout(Some(Duration::from_secs(2))).ok()?;
             let mut message = String::new();
-            ((&mut self.0).take(limit + 1).read_to_string(&mut message).is_ok() && message.len() as u64 <= limit)
+            ((&mut self.stream).take(limit + 1).read_to_string(&mut message).is_ok() && message.len() as u64 <= limit)
                 .then_some(message)
         }
         /// The cancellation source for requests handled on this connection.
-        pub(crate) fn source(&self) -> std::ffi::c_int { self.0.as_raw_fd() }
-        pub(crate) fn reply(mut self, response: &[u8]) { let _ = self.0.write_all(response); }
+        pub(crate) fn source(&self) -> std::ffi::c_int { self.stream.as_raw_fd() }
+        pub(crate) fn reply(mut self, response: &[u8]) { let _ = self.stream.write_all(response); }
     }
 
     pub(crate) use super::hung_up as abandoned;
@@ -320,14 +327,19 @@ mod tests {
     #[test]
     fn only_the_owner_is_read() {
         use std::{io::Write, os::unix::net::UnixStream, time::{Duration, Instant}};
+        let connection = |stream, group| super::ipc::Connection { stream, group };
+        let group = rustix::process::getegid().as_raw();
         let (_silent, service) = UnixStream::pair().unwrap();
         let started = Instant::now();
-        assert_eq!(super::ipc::Connection(service).request_from("not-a-user", 64), None);
+        assert_eq!(connection(service, group).request_from("not-a-user", 64), None);
         assert!(started.elapsed() < Duration::from_secs(1));
         let (mut client, service) = UnixStream::pair().unwrap();
         client.write_all(b"sync").unwrap();
         drop(client);
-        assert_eq!(super::ipc::Connection(service).request_from(&super::user_id(), 64), Some(Some("sync".into())));
+        assert_eq!(connection(service, group).request_from(&super::user_id(), 64), Some(Some("sync".into())));
+        // The right user, but without the installed app's group.
+        let (_client, service) = UnixStream::pair().unwrap();
+        assert_eq!(connection(service, group + 1).request_from(&super::user_id(), 64), None);
     }
 
     #[test]

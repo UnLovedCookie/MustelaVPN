@@ -33,7 +33,7 @@ fn drain<R: Read>(mut stream: R) -> String {
 
 impl Runner for System {
     fn run(&self, program: &str, args: &[&str], timeout: u64) -> Result<Reply, String> {
-        if !["nmcli", "nft", "ip", "curl", "systemctl", "ping", "resolvectl", "powershell", "systemd-run", "journalctl", "tar"].contains(&program) {
+        if !["nmcli", "nft", "ip", "curl", "systemctl", "ping", "resolvectl", "powershell", "systemd-run", "systemd-sysusers", "groupdel", "journalctl", "tar"].contains(&program) {
             return Err("Unsupported system program".into());
         }
         let cancellable = matches!(program, "curl" | "ping");

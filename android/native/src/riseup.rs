@@ -23,7 +23,7 @@ pub(crate) fn prepare_credentials() -> Result<std::path::PathBuf, String> {
 fn fetch_directory() -> Result<String, String> { crate::control_http::control_get("riseup-gateways") }
 
 /// Riseup's gateway directory, cached as on the desktop (riseup_servers/state.rs).
-fn directory() -> Result<String, String> { state::directory(&fetch_directory, fetch_directory) }
+pub(crate) fn directory() -> Result<String, String> { state::directory(&fetch_directory, fetch_directory) }
 
 /// Automatic's view of Riseup (core/src/auto/): its fastest gateway and its countries.
 pub(crate) fn fastest(country: &str, protocol: &str, probe: bool)
@@ -47,7 +47,8 @@ fn ranked(region: &str, protocol: &str) -> Result<Vec<(Gateway, Option<f64>)>, S
     Ok(state::rank(list, &tcp, crate::auto::fastest::can_probe(false)))
 }
 
-pub(crate) use state::{forget_tried, location, record_dns, remember_gateway};
+pub(crate) use state::{forget_tried, record_dns, remember_gateway};
+pub(crate) fn location(gateway: std::net::Ipv4Addr) -> Option<(String, String)> { state::location(&directory().ok()?, gateway) }
 
 /// The OpenVPN 3 profile: the desktop's parts (openvpn_profile.rs), with
 /// Android's tun builder and IPv6 blocked, as OpenVPN tunnels here carry none.
