@@ -1,6 +1,6 @@
 //! Hands Tailscale's IP packets to the app as they are.
 //!
-//! ts_runtime ends in a TCP/IP stack of its own. Android already has one, so the app
+//! ts_runtime ends in a TCP/IP stack of its own. The system already has one, so the app
 //! needs only the packets; the original's raw sockets do give them out, but hold 4 KB,
 //! which drops most of a fast download. This crate has the few items ts_runtime uses
 //! (its netstack_actor.rs), with two queues in place of the stack.

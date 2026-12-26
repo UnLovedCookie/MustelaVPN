@@ -423,7 +423,33 @@ fn navigation(h: &mut Harness) -> Result<(), String> {
     let back = h.placed("back")[0].center();
     h.click(back);
     check(!h.app.map_open && h.app.tab == 0, "Back did not return to Home")?;
-    Ok(())
+    tailscale(h, tab(3.0))
+}
+
+/// The Tailscale page: its rows in each state, and the way there and back.
+fn tailscale(h: &mut Harness, settings: Pos2) -> Result<(), String> {
+    h.click(settings);
+    let row = h.placed("Tailscale")[0].center();
+    h.click(row);
+    check(h.app.tailscale_open, "Tailscale did not open its page")?;
+    let window = Rect::from_min_size(Pos2::ZERO, egui::vec2(WIDTH, HEIGHT));
+    for (state, rows) in [("off", 5), ("waiting", 7), ("connecting", 6), ("sign_in", 7), ("connected", 7), ("failed", 8)] {
+        h.app.tailscale = serde_json::json!({"ok": true, "state": state, "default_name": "mustela"}).as_object().unwrap().clone();
+        h.frames(2);
+        let placed: Vec<Rect> = h.app.placed.iter().map(|(_, _, rect)| *rect).collect();
+        check(placed.len() == rows + 1, &format!("{} rows while {state}", placed.len() - 1))?;
+        check(placed.iter().all(|rect| window.shrink(15.5).contains_rect(*rect)), &format!("the Tailscale page does not fit while {state}"))?;
+    }
+    // What is typed is asked for in a prompt. Escape closes that first, then the page.
+    let name = h.placed("Device name")[0].center();
+    h.click(name);
+    for open in [true, false] {
+        let key = Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        h.events.push(key);
+        h.frames(2);
+        check(h.app.tailscale_open == open, "Escape did not go back one step")?;
+    }
+    check(h.app.tab == 3 && h.placed("switch").len() > 2, "Back did not return to Settings")
 }
 
 pub fn run() -> ExitCode {

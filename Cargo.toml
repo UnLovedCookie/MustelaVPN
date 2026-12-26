@@ -4,6 +4,12 @@ members = ["core", "ui", "service"]
 default-members = ["core"]
 resolver = "2"
 
+[patch.crates-io]
+# Hides the computer's addresses from the tailnet.
+ts_netmon = { path = "core/tailscale/netmon" }
+# Hands over plain IP packets.
+ts_netstack_smoltcp = { path = "core/tailscale/pipe" }
+
 [profile.release]
 opt-level = "s"
 # Whole-program optimization removes a third of both executables.

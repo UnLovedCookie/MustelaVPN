@@ -61,7 +61,7 @@ impl Host for App {
     }
     async fn write(&self, packet: &[u8]) -> io::Result<()> { write(&self.fd, packet).await }
     /// Queries for the tunnel's resolver are answered here, and the tailnet's packets go to it.
-    fn intercept(&self, packet: &[u8]) -> bool { crate::tailnet::intercept(packet) || self.resolver.as_ref().is_some_and(|resolver| resolver.intercept(packet)) }
+    fn intercept(&self, packet: &[u8]) -> bool { crate::tailnet_link::intercept(packet) || self.resolver.as_ref().is_some_and(|resolver| resolver.intercept(packet)) }
     async fn network_returned(&self) { self.network.notified().await; }
     async fn roam(&self) -> String { changed(&self.network).await }
 }

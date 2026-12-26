@@ -1,0 +1,15 @@
+# Stands in for the network stack inside Tailscale's Rust client (ts_runtime), under its
+# name; [patch.crates-io] in the desktop's and Android's Cargo.toml puts it in place.
+# Keep the version equal to ts_runtime's.
+[package]
+name = "ts_netstack_smoltcp"
+version = "0.8.1"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[features]
+tokio = []
+
+[dependencies]
+tokio = { version = "1", features = ["sync"] }

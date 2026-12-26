@@ -1,0 +1,14 @@
+# Stands in for the network monitor of Tailscale's Rust client (ts_runtime), under its
+# name; [patch.crates-io] in the desktop's and Android's Cargo.toml puts it in place.
+# Keep the version equal to ts_runtime's.
+[package]
+name = "ts_netmon"
+version = "0.8.1"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+futures-util = { version = "0.3", default-features = false }
+ipnet = { version = "2.12", default-features = false }
+smallvec = "1.15"

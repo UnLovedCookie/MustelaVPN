@@ -583,6 +583,8 @@ impl Forwarder {
     /// meanwhile (the reply belongs to an old tunnel, so the client retries).
     pub(crate) fn answer(&self, query: &[u8], created: Instant) -> Option<Vec<u8>> {
         self.stats.queries.fetch_add(1, Ordering::Relaxed);
+        // Tailscale's devices are known here; their names stay inside.
+        if let Some(reply) = crate::tailnet::answer(query) { return Some(reply); }
         if created.elapsed() > MAX_WAIT {
             self.stats.errors.fetch_add(1, Ordering::Relaxed);
             return None;

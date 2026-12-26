@@ -176,6 +176,12 @@ impl Routes {
         Ok(())
     }
 
+    /// Sends `networks` to the interface, except the marked packets of a tunnel, whose server may be in one.
+    pub(crate) fn add_networks(&mut self, interface: &str, networks: &[ipnetwork::Ipv4Network]) -> Result<(), String> {
+        self.claim("-4", interface, &[])?;
+        networks.iter().try_for_each(|network| self.rule("-4", &["fwmark", "0/0xffffffff", "to", &network.to_string()]))
+    }
+
     /// Stops routing `addresses` into the entry layer.
     pub(crate) fn remove_layer(&mut self, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
         let targets: Vec<String> = addresses.iter().map(|address| format!("{address}/32")).collect();

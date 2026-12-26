@@ -36,9 +36,10 @@ fn wait_for_change(limit: Duration) {
     if let Ok((mut guard, _)) = wake.wait_timeout_while(guard, limit, |changed| !*changed) { *guard = false; }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Selection { uuid: String, device: &'static str, mode: String, link: u32 }
+pub(crate) struct Selection { pub(crate) uuid: String, device: &'static str, mode: String, link: u32 }
 
-fn selected() -> Option<Selection> {
+/// The tunnel that carries the computer's traffic.
+pub(crate) fn tunnel() -> Option<Selection> {
     // An entry layer carries only the next VPN, whose session owns DNS.
     let wireguard = crate::gota::active().filter(|_| !crate::gota::layered()).map(|(provider, uuid, mode)| {
         Selection { uuid, mode, device: provider.interface(), link: 0 }
@@ -47,8 +48,11 @@ fn selected() -> Option<Selection> {
         Selection { uuid, mode, device: crate::masque::DEVICE, link: 0 }
     })).or_else(|| crate::openvpn::active().map(|(uuid, mode)| {
         Selection { uuid, mode, device: crate::riseup::IFACE, link: crate::openvpn::link() }
-    })).filter(|choice| choice.mode != "default" && crate::tunnel_has_ipv4_route(choice.device))
+    })).filter(|choice| crate::tunnel_has_ipv4_route(choice.device))
 }
+
+/// The tunnel, when it uses encrypted DNS.
+fn selected() -> Option<Selection> { tunnel().filter(|choice| choice.mode != "default") }
 #[cfg(unix)]
 fn reload(r:&System) -> Result<(),String> {
     static HUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -302,7 +306,18 @@ fn activate(_:&System, choice:&Selection, resolver:&dns::Forwarder) -> Result<dn
     result
 }
 
+/// Lets apps use the short names of Tailscale's devices: the resolver adds `domain` to them and asks the forwarder.
+#[cfg(unix)]
+fn set_search_domain(device: &str, domain: Option<&str>) -> Result<(), String> {
+    let mut args = vec!["domain", device, "~."];
+    args.extend(domain);
+    checked(&System, "resolvectl", &args, 5).map(drop)
+}
+#[cfg(windows)]
+use crate::sys::net::set_search_domain;
+
 fn stop_tunnels() -> Result<(), String> {
+    let _tailscale = crate::tailnet_link::hold();
     let wireguard = crate::gota::stop();
     let openvpn = crate::openvpn::stop();
     let masque = crate::masque::stop();
@@ -336,7 +351,7 @@ pub fn recover_network() -> Result<(), String> {
     crate::route_guard::recover();
     #[cfg(windows)]
     if let Err(error) = crate::sys::dns::remove_old_rule() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
-    let links = remove_orphan_link(crate::TUNNEL).and(remove_orphan_link(crate::LAYER_TUNNEL));
+    let links = remove_orphan_link(crate::TUNNEL).and(remove_orphan_link(crate::LAYER_TUNNEL)).and(crate::tailnet_link::recover());
     let tunnels = stop_tunnels();
     #[cfg(unix)]
     let dns = cleanup_resolved(true);
@@ -366,7 +381,7 @@ pub fn serve() -> Result<(),String> {
         // connect would find the name taken. No tunnel runs yet, so any
         // Wintun adapter with the tunnel's name is stale.
         // Wintun renames a stale adapter aside when a tunnel needs its name.
-        let names = [crate::TUNNEL, crate::LAYER_TUNNEL].into_iter().flat_map(|tunnel|
+        let names = [crate::TUNNEL, crate::LAYER_TUNNEL, crate::TAILNET_TUNNEL].into_iter().flat_map(|tunnel|
             std::iter::once(tunnel.to_owned()).chain((1..=3).map(move |n| format!("{tunnel} {n}"))));
         for name in names {
             match crate::sys::remove_stale_tunnel(&name) {
@@ -385,17 +400,20 @@ pub fn serve() -> Result<(),String> {
         crate::nft::load_modules(&r);
         crate::firewall_watch::start();
     }
+    crate::tailnet_link::load();
     let firewall=crate::control::start(&STOP)?;
     fs::write(crate::sys::path(VERSION),env!("CARGO_PKG_VERSION")).map_err(|e|e.to_string())?;
     let result=(|| {
         let mut active: Option<Selection>=None;
         let mut published = None;
+        let mut search_domain: Option<String> = None;
         let mut reselected: Option<Instant> = None;
         let mut previous_error=String::new();
         let mut reported_queries=0;
         let mut last_report=Instant::now();
         while !STOP.load(Ordering::Relaxed) {
             crate::openvpn::reap()?;
+            crate::tailnet_link::sync();
             let requested=selected();
             if active!=requested {
                 if let Err(error) = cleanup() {
@@ -409,6 +427,7 @@ pub fn serve() -> Result<(),String> {
                 if let Some(resolver) = &resolver { resolver.clear(); }
                 active=None;
                 published = None;
+                search_domain = None;
                 reselected = None;
                 if let Some(choice)=requested {
                     let setup = (|| {
@@ -458,6 +477,11 @@ pub fn serve() -> Result<(),String> {
                 if published != Some(upstream) && publish_status(choice, upstream).is_ok() {
                     published = Some(upstream);
                 }
+            }
+            let domain = crate::tailnet::domain();
+            if let Some(choice) = active.as_ref().filter(|_| domain != search_domain) {
+                if let Err(error) = set_search_domain(choice.device, domain.as_deref()) { eprintln!("Mustela VPN DNS: could not set Tailscale's domain: {error}"); }
+                search_domain = domain;
             }
             if last_report.elapsed() >= Duration::from_secs(30) {
                 crate::control_http::tor::release_idle();
