@@ -454,8 +454,12 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     if let Err(error) = setup {
         #[cfg(windows)]
         let _ = crate::sys::dns::clear();
+        #[cfg(windows)]
         drop(routes);
         runtime.block_on(tunnel.device.stop());
+        // On Linux after the adapter, as in `stop`.
+        #[cfg(unix)]
+        drop(routes);
         return Err(error);
     }
     let tunnel = Kept::start(&runtime, tunnel, Service { server: endpoint.ip() });
@@ -477,6 +481,7 @@ pub fn stop() -> Result<(), String> {
     #[cfg(unix)]
     let _ = layered;
     if let Some(session) = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?.take() {
+        #[cfg(windows)]
         drop(session.routes);
         #[cfg(windows)]
         if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
@@ -484,6 +489,10 @@ pub fn stop() -> Result<(), String> {
             let _ = tokio::time::timeout(Duration::from_secs(5), session.tunnel.stop()).await;
         });
         session.runtime.shutdown_timeout(Duration::from_secs(1));
+        // Linux: only now. While the adapter's address exists, connections that used the tunnel
+        // would go on outside it; once it is gone, the kernel refuses their packets.
+        #[cfg(unix)]
+        drop(session.routes);
         let _ = fs::remove_file(crate::sys::path(SILENT));
         #[cfg(windows)]
         drop(session.adapter);

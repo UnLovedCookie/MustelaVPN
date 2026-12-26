@@ -91,6 +91,13 @@ mod tests {
         nft(&["flush", "ruleset"]);
         thread::sleep(Duration::from_millis(500));
         assert_eq!(nft(&["list", "ruleset"]), armed);
+        // Mustela's own removal must not count as another program's.
+        for _ in 0..10 {
+            crate::ipv6::sync(&crate::System, &[]).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert!(!nft(&["list", "ruleset"]).contains("mustela_ipv6"));
+            crate::ipv6::sync(&crate::System, &["test".into()]).unwrap();
+        }
         crate::ipv6::sync(&crate::System, &[]).unwrap();
         crate::kill_switch::apply(&crate::System, "release").unwrap();
         thread::sleep(Duration::from_millis(500));
