@@ -69,9 +69,14 @@ pub(crate) fn sync(_: &System, uuids: &[String]) -> Result<(), String> {
     confirm(uuids)
 }
 #[cfg(unix)]
+static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(unix)]
 pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
-    static UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _update = UPDATE.lock().map_err(|_| "IPv6 firewall update lock failed")?;
+    apply(r, uuids)
+}
+#[cfg(unix)]
+fn apply(r: &System, uuids: &[String]) -> Result<(), String> {
     if uuids.is_empty() && crate::openvpn::ipv6_lease() { return Ok(()); }
     let blocked = !uuids.is_empty();
     let present = installed(r)?;
@@ -94,9 +99,11 @@ pub(crate) fn sync(r: &System, uuids: &[String]) -> Result<(), String> {
 /// Puts the block back if another program removed it while a session needs it.
 #[cfg(unix)]
 pub(crate) fn repair() -> Result<(), String> {
+    // Before reading the sessions: a disconnect may be removing the block, and then none is left.
+    let _update = UPDATE.lock().map_err(|_| "IPv6 firewall update lock failed")?;
     let ids = fs::read_to_string(crate::sys::path(STATUS)).unwrap_or_default();
     if ids.is_empty() { return Ok(()); }
-    sync(&System, &ids.lines().map(String::from).collect::<Vec<_>>())
+    apply(&System, &ids.lines().map(String::from).collect::<Vec<_>>())
 }
 pub(crate) fn confirmed(uuid: &str) -> bool {
     fs::read_to_string(crate::sys::path(STATUS)).is_ok_and(|data| data.lines().any(|line| line == uuid))

@@ -9,7 +9,7 @@ use widgets::{ARROW, INNER, INSET, OUTER};
 const EDGE: f32 = 16.0;
 const GAP: f32 = 12.0;
 /// The height of a button, a provider or a setting, and of an option under the providers.
-const ROW: f32 = 48.0;
+pub(super) const ROW: f32 = 48.0;
 const OPTION: f32 = 34.0;
 /// The space around a notice, which leaves the ferret's circle clear.
 const NOTICE_EDGE: f32 = 8.0;
@@ -39,7 +39,9 @@ impl App {
         if self.modals.is_empty() && title_bar::move_window(ui, window, "window-drag") { self.drag_release = true; }
         // The Region screen comes in from the right and pushes the pages and their tabs out to the left.
         let map = widgets::tween(ui.ctx(), Id::unique("map-open"), if self.map_open { 1.0 } else { 0.0 }, 0.5);
-        let pushed = vec2((window.width() + map::LEAD) * map, 0.0);
+        // The Tailscale page does the same, as if it were the page after Settings.
+        let tailscale = widgets::tween(ui.ctx(), Id::unique("tailscale-open"), if self.tailscale_open { 1.0 } else { 0.0 }, 0.5);
+        let pushed = vec2((window.width() + map::LEAD) * map + window.width() * tailscale, 0.0);
         let bar = tab_bar(window);
         let position = self.page_position(ui, bar);
         // The burrows run on behind every page and Region, where they drift along with the map.
@@ -50,8 +52,9 @@ impl App {
         let glow = Glow { pulse, loud: if self.map_open { 1.1 } else { 1.0 }, color: self.mark(ui.ctx(), &view) };
         let cut = Cut { window, radius: title_bar::ROUNDED };
         self.burrow.draw(ui, &cut, [burrows(0.2), burrows(0.1)], glow, &palette);
-        if map < 1.0 { self.draw_pages(ui, window.translate(-pushed), position, &view); }
+        if map < 1.0 && tailscale < 1.0 { self.draw_pages(ui, window.translate(-pushed), position, &view); }
         if map > 0.0 { self.map_screen(ui, window.translate(vec2(window.width() + map::LEAD, 0.0) - pushed), &cut, &camera, &view); }
+        if tailscale > 0.0 { self.tailscale_screen(ui, window.translate(vec2(window.width(), 0.0) - pushed)); }
         let minimize = !(self.settings.on(CLOSE_TO_TRAY) && self.tray.is_some());
         let tab = self.dragged_to().map_or(self.tab, |to| to.round() as usize);
         // A notice slides in at the top as the window's buttons slide out above it.
@@ -363,25 +366,47 @@ impl App {
         if let Some(url) = policy { self.policy_option(ui, row, url); }
     }
 
-    /// A settings card with `rows` rows, `down` from the top. Returns its first row and moves `down` past it.
-    fn settings_card(&self, ui: &Ui, page: Rect, down: &mut f32, rows: usize) -> Rect {
-        let card = Rect::from_min_size(pos2(page.min.x, page.min.y + *down), vec2(page.width(), ROW * rows as f32 + 2.0 * INSET));
+    /// A settings card with `rows` rows of `height`, `down` from the top. Returns its first row and moves `down` past it.
+    pub(super) fn settings_card(&self, ui: &Ui, page: Rect, down: &mut f32, rows: usize, height: f32) -> Rect {
+        let card = Rect::from_min_size(pos2(page.min.x, page.min.y + *down), vec2(page.width(), height * rows as f32 + 2.0 * INSET));
         ui.painter().rect_filled(card, OUTER, self.palette.surface);
         *down += card.height() + GAP;
-        Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, ROW))
+        Rect::from_min_size(card.min + vec2(INSET, INSET), vec2(card.width() - 2.0 * INSET, height))
     }
 
-    /// Whether a switch is on. The service keeps the kill switch and Tor, settings.ini the rest.
+    /// A row that opens something, with a `value` on the right. Moves `row` down. True when clicked.
+    pub(super) fn link(&mut self, ui: &Ui, row: &mut Rect, name: &'static str, value: &str, tip: &str) -> bool {
+        let palette = self.palette;
+        let rect = self.place(*row, name);
+        *row = row.translate(vec2(0.0, row.height()));
+        let response = widgets::row(ui, rect, Id::unique(("link", name)), true, &palette);
+        let clicked = response.clicked();
+        if !tip.is_empty() { response.on_hover_text(tip); }
+        let name = widgets::label(ui, rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, name, theme::semibold(15.0), palette.text, 1.0);
+        let arrow = rect.right_center() - vec2(16.0 + ARROW / 2.0, 0.0);
+        theme::paint_icon(ui.painter(), Icon::Right, arrow, ARROW, palette.muted);
+        let right = arrow - vec2(ARROW / 2.0 + 8.0, 0.0);
+        widgets::short_label(ui, right, Align2::RIGHT_CENTER, value, theme::regular(theme::REGULAR), palette.muted, right.x - name.max.x - 12.0);
+        clicked
+    }
+
+    /// Whether a switch is on. The service keeps the kill switch, Tor and Tailscale, settings.ini the rest.
     pub(crate) fn on(&self, id: &str) -> bool {
-        match id { KILL_SWITCH => self.offline_lock, TOR_SETUP => self.tor_setup, _ => self.settings.on(id) }
+        match id {
+            KILL_SWITCH => self.offline_lock,
+            TOR_SETUP => self.tor_setup,
+            TAILSCALE | TAILSCALE_BLOCK => self.tailscale_on(id),
+            _ => self.settings.on(id),
+        }
     }
 
     /// Turns a switch on or off, and does what that takes beyond saving it.
-    fn flip(&mut self, id: &str) {
+    pub(super) fn flip(&mut self, id: &'static str) {
         let on = !self.on(id);
         match id {
             KILL_SWITCH => return self.run(if on { "lock_on" } else { "lock_off" }, "", ""),
             TOR_SETUP => return self.run(if on { "tor_setup_on" } else { "tor_setup_off" }, "", ""),
+            TAILSCALE | TAILSCALE_BLOCK => return self.set_tailscale(if id == TAILSCALE { TAILSCALE } else { TAILSCALE_BLOCK }, if on { "on" } else { "off" }),
             START_AT_LOGIN if !self.smoke && !platform::set_start_at_login(on) => return self.error("Could not update the Mustela VPN login item."),
             AUTO_CONNECT if !on => self.cancel_auto_connect(),
             AUTO_UPDATE if on => { self.update_checked = None; self.update_tick_at = Some(Instant::now()); }
@@ -391,7 +416,7 @@ impl App {
     }
 
     /// A setting's row, with its summary under its name. Moves `row` down. True when clicked.
-    fn switch(&mut self, ui: &Ui, row: &mut Rect, switch: &'static Switch, enabled: bool) -> bool {
+    pub(super) fn switch(&mut self, ui: &Ui, row: &mut Rect, switch: &'static Switch, enabled: bool) -> bool {
         let (palette, on) = (self.palette, self.on(switch.id));
         let rect = self.place(*row, "switch");
         *row = row.translate(vec2(0.0, row.height()));
@@ -410,19 +435,22 @@ impl App {
 
     fn settings_page(&mut self, ui: &mut Ui, page: Rect, view: &View) {
         let palette = self.palette;
+        // One card of switches and one of links. The rows share the page, which has no room for more cards.
+        let switches: Vec<_> = switches::CARDS.into_iter().flatten().collect();
+        const LINKS: usize = 3;
+        let height = ((page.height() - GAP - 4.0 * INSET) / (switches.len() + LINKS) as f32).floor().min(ROW);
         let mut down = 0.0;
-        for card in switches::CARDS {
-            let mut row = self.settings_card(ui, page, &mut down, card.len());
-            for switch in card {
-                let enabled = match switch.id { KILL_SWITCH => view.offline_lock_enabled, TOR_SETUP => view.tor_enabled, _ => true };
-                if self.switch(ui, &mut row, switch, enabled) { self.flip(switch.id); }
-            }
+        let mut row = self.settings_card(ui, page, &mut down, switches.len(), height);
+        for switch in switches {
+            let enabled = match switch.id { KILL_SWITCH => view.offline_lock_enabled, TOR_SETUP => view.tor_enabled, _ => true };
+            if self.switch(ui, &mut row, switch, enabled) { self.flip(switch.id); }
         }
-        let row = self.settings_card(ui, page, &mut down, 2);
-        if widgets::row(ui, row, Id::unique("log"), true, &palette).clicked() { self.open_logs(); }
-        widgets::label(ui, row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "Diagnostic log", theme::semibold(15.0), palette.text, 1.0);
-        theme::paint_icon(ui.painter(), Icon::Right, row.right_center() - vec2(16.0 + ARROW / 2.0, 0.0), ARROW, palette.muted);
-        let row = self.place(row.translate(vec2(0.0, ROW)), "version");
+        let mut row = self.settings_card(ui, page, &mut down, LINKS, height);
+        self.refresh_tailscale();
+        let (state, _) = self.tailscale_state();
+        if self.link(ui, &mut row, "Tailscale", state, "Reach your Tailscale devices through the VPN.") { self.menu = None; self.tailscale_open = true; }
+        if self.link(ui, &mut row, "Diagnostic log", "", "") { self.open_logs(); }
+        let row = self.place(row, "version");
         widgets::label(ui, row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, &format!("Version {VERSION}"), theme::regular(theme::REGULAR), palette.muted, 1.0);
         let font = theme::semibold(theme::REGULAR);
         let button = row.with_min_x(row.max.x - widgets::text_width(ui, &self.updates_label, font.clone()) - 24.0);

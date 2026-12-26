@@ -176,6 +176,12 @@ impl Routes {
         Ok(())
     }
 
+    /// Sends `networks` to the interface, except the marked packets of a tunnel, whose server may be in one.
+    pub(crate) fn add_networks(&mut self, interface: &str, networks: &[ipnetwork::Ipv4Network]) -> Result<(), String> {
+        self.claim("-4", interface, &[])?;
+        networks.iter().try_for_each(|network| self.rule("-4", &["fwmark", "0/0xffffffff", "to", &network.to_string()]))
+    }
+
     /// Stops routing `addresses` into the entry layer.
     pub(crate) fn remove_layer(&mut self, addresses: &[std::net::Ipv4Addr]) -> Result<(), String> {
         let targets: Vec<String> = addresses.iter().map(|address| format!("{address}/32")).collect();
@@ -376,6 +382,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         {
         let device_mtu = widen.unwrap_or(mtu).to_string();
         checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &device_mtu, "up"], 4)?;
+        let own_ipv6: Vec<_> = addresses.iter().filter_map(|address| match address.ip() { IpAddr::V6(ip) => Some(ip), IpAddr::V4(_) => None }).collect();
         for addr in addresses {
             let ipv6 = addr.is_ipv6();
             let text = addr.to_string();
@@ -399,6 +406,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
                 } else if widen.is_some() { (&held, &held) } else { (&[], &[]) };
                 routes.add("-4", iface, v4)?;
                 routes.add("-6", iface, v6)?;
+                crate::route_guard::refuse_when_closed(own_ipv6)?;
             }
         }
         if mode == "default" && layer.is_none() {
@@ -448,8 +456,12 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
     if let Err(error) = setup {
         #[cfg(windows)]
         let _ = crate::sys::dns::clear();
+        #[cfg(windows)]
         drop(routes);
         runtime.block_on(tunnel.device.stop());
+        // On Linux after the adapter, as in `stop`.
+        #[cfg(unix)]
+        drop(routes);
         return Err(error);
     }
     let tunnel = Kept::start(&runtime, tunnel, Service { server: endpoint.ip() });
@@ -471,6 +483,7 @@ pub fn stop() -> Result<(), String> {
     #[cfg(unix)]
     let _ = layered;
     if let Some(session) = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?.take() {
+        #[cfg(windows)]
         drop(session.routes);
         #[cfg(windows)]
         if let Err(error) = crate::sys::dns::clear() { eprintln!("Mustela VPN DNS policy cleanup: {error}"); }
@@ -478,6 +491,10 @@ pub fn stop() -> Result<(), String> {
             let _ = tokio::time::timeout(Duration::from_secs(5), session.tunnel.stop()).await;
         });
         session.runtime.shutdown_timeout(Duration::from_secs(1));
+        // Linux: only now. While the adapter's address exists, connections that used the tunnel
+        // would go on outside it; once it is gone, the kernel refuses their packets.
+        #[cfg(unix)]
+        drop(session.routes);
         let _ = fs::remove_file(crate::sys::path(SILENT));
         #[cfg(windows)]
         drop(session.adapter);

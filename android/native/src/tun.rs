@@ -215,7 +215,7 @@ impl IpRecv for Tun {
             };
             if read == 0 { return Err(io::Error::from(io::ErrorKind::UnexpectedEof)); }
             packet.truncate(read);
-            if crate::tailnet::intercept(&packet) { continue; }
+            if crate::tailnet_link::intercept(&packet) { continue; }
             if let Some(resolver) = &self.resolver {
                 if resolver.intercept(&packet) { continue; }
             }

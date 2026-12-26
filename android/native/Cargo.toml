@@ -55,7 +55,7 @@ x509-cert = { version = "0.3", default-features = false }
 # The userspace TCP/IP stack that speed-tests a tunnel in process (`tunnel_speed`).
 smoltcp = { version = "0.14", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "assembler-max-segment-count-32"] }
 
-# Tailscale's own Rust client. tailnet.rs exchanges IP packets with it through tailnet-pipe/ (see [patch.crates-io]).
+# Tailscale's own Rust client. See core/src/tailnet.rs, and [patch.crates-io] for what replaces parts of it.
 serde_json = "1"
 url = "2"
 ts_control = "0.8.1"
@@ -69,7 +69,10 @@ aws-lc-sys = "0.48"
 brotli-decompressor = "6"
 
 [patch.crates-io]
-ts_netstack_smoltcp = { path = "tailnet-pipe" }
+# Hides the device's addresses from the tailnet.
+ts_netmon = { path = "../../core/tailscale/netmon" }
+# Hands over plain IP packets.
+ts_netstack_smoltcp = { path = "../../core/tailscale/pipe" }
 
 [build-dependencies]
 cc = "1"

@@ -77,7 +77,8 @@ fn configure(identity: &crate::connect_ip::Identity, name: &str, layer: bool) ->
     checked(&System, "ip", &["link", "set", "dev", name, "up"], 4)?;
     if layer { return Ok(()); }
     for family in ["-4", "-6"] { crate::route_guard::prepare(family, &[])?; }
-    hold_routes(name, Some(crate::connect_ip::MTU))
+    hold_routes(name, Some(crate::connect_ip::MTU))?;
+    crate::route_guard::refuse_when_closed([identity.ipv6])
 }
 
 /// Adds or replaces the full tunnel's half-default routes, held at `limit`

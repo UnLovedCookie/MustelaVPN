@@ -74,6 +74,10 @@ mod vpngate;
 mod vpngate_connect;
 mod sys;
 mod riseup_servers;
+/// Android builds these packets. Here only Tailscale reads one.
+#[allow(dead_code)] mod packet;
+mod tailnet;
+mod tailnet_link;
 pub mod riseup;
 use std::time::{Duration, Instant};
 
@@ -87,6 +91,8 @@ pub const TUNNEL: &str = "MustelaVPN";
 pub const LAYER_TUNNEL: &str = "mustela1";
 #[cfg(windows)]
 pub const LAYER_TUNNEL: &str = "MustelaVPN-Entry";
+/// Tailscale's adapter, beside the tunnel's (tailnet_link.rs).
+pub(crate) const TAILNET_TUNNEL: &str = if cfg!(windows) { "MustelaVPN-Tailscale" } else { "mustela-ts" };
 const SHORT: u64 = 5;
 const DNS_PRIVATE: &str = "Mustela VPN disconnected so your DNS lookups stay private. Try again, or choose another region.";
 /// The release version, shared by the desktop app and the service.

@@ -5,7 +5,7 @@ impl App {
     pub(super) fn draw_modal(&mut self, ctx: &egui::Context) {
         let palette = self.palette;
         let Some(modal) = self.modals.front() else { return };
-        let (id, progress) = (modal.id, modal.progress);
+        let (id, progress, secret) = (modal.id, modal.progress, modal.secret);
         let (title, body, action, decline) = (modal.title.clone(), modal.body.clone(), modal.action.clone(), modal.decline.clone());
         let art = modal.art.clone();
         let mut input = modal.input.clone();
@@ -22,9 +22,9 @@ impl App {
                 });
             }
             if let Some(value) = input.as_mut() {
-                let field = ui.add(egui::TextEdit::singleline(value).background_color(palette.ground).desired_width(f32::INFINITY).margin(vec2(12.0, 8.0)).font(egui::TextStyle::Monospace));
+                let field = ui.add(egui::TextEdit::singleline(value).password(secret).background_color(palette.ground).desired_width(f32::INFINITY).margin(vec2(12.0, 8.0)).font(egui::TextStyle::Monospace));
                 if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { answer = Some(true); }
-                else if !field.has_focus() && art.is_some() && value.is_empty() { field.request_focus(); }
+                else if !field.has_focus() && value.is_empty() { field.request_focus(); }
             }
             if progress {
                 widgets::busy_bar(ui, &palette);

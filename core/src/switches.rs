@@ -11,7 +11,6 @@ pub const START_AT_LOGIN: &str = "startAtLogin";
 pub const AUTO_UPDATE: &str = "autoUpdate";
 #[cfg(not(target_os = "android"))]
 pub const CLOSE_TO_TRAY: &str = "closeToTray";
-/// Android only: elsewhere the Tailscale app runs beside the VPN.
 pub const TAILSCALE: &str = "tailscale";
 pub const TAILSCALE_BLOCK: &str = "tailscaleBlockIncoming";
 pub const DAILY_ACCOUNTS: &str = "windscribeDaily";
@@ -58,16 +57,15 @@ pub const CARDS: [&[Switch]; 2] = [
     ],
 ];
 
-/// The switches on Android's Tailscale page.
-#[cfg(target_os = "android")]
+/// The switches on the Tailscale page.
 pub const TAILSCALE_PAGE: &[Switch] = &[
     Switch { id: TAILSCALE, title: "Tailscale", summary: "Reach your devices through the VPN", default: false,
-        note: "Reach your Tailscale devices while the VPN is on. Tailscale runs inside the VPN, so it sees the VPN's address and not yours. Turn off the Tailscale app: Android allows one VPN at a time." },
+        note: either("Reach your Tailscale devices while the VPN is on. Tailscale runs inside the VPN, so it sees the VPN's address and not yours. Disconnect the Tailscale app: both cannot run at once.",
+            "Reach your Tailscale devices while the VPN is on. Tailscale runs inside the VPN, so it sees the VPN's address and not yours. Turn off the Tailscale app: Android allows one VPN at a time.") },
     Switch { id: TAILSCALE_BLOCK, title: "Block incoming", summary: "", default: false,
-        note: "Your Tailscale devices cannot start a connection to this phone. Connections you start still work." },
+        note: either("Your Tailscale devices cannot start a connection to this computer. Connections you start still work.",
+            "Your Tailscale devices cannot start a connection to this phone. Connections you start still work.") },
 ];
-#[cfg(not(target_os = "android"))]
-pub const TAILSCALE_PAGE: &[Switch] = &[];
 
 /// The switches on Windscribe's page.
 pub const WINDSCRIBE: &[Switch] = &[
