@@ -53,6 +53,7 @@ Each provider has three settings, all **Automatic** by default: **VPN region**, 
 - **Use Tor relays** sends everything Mustela fetches itself, updates included, through Tor. Where a network blocks Tor, it switches to a WebTunnel bridge by itself, which looks like an ordinary HTTPS website. Windscribe's API refuses Tor, so those requests go direct.
 - **Automatic DNS** (default) tests resolvers through the VPN and uses the first that works. Choose **Ad Blocking**, **Malware Filtering** or **Unfiltered**, or pick a provider yourself: Quad9, AdGuard, Control D, Cloudflare 1.1.1.1, or the VPN's own resolver. If a resolver stops answering or starts refusing queries, Mustela switches without a reconnect.
 - **Automatic DNS protocol** uses DoH3 and falls back to DoH2 within 0.9 s, so a UDP-blocking network adds almost no delay. DoQ is available where supported. A protocol you choose yourself gives way to the same provider's other encrypted ones when the VPN server blocks it. DNS sockets are bound to the tunnel.
+- **Only Mustela controls the VPN.** Its service refuses every other program, even one running as you, and keeps the app's settings where only administrators can change them. [What that does and doesn't stop](docs/INSTALL.md#who-may-use-the-service).
 - **IPv6** works on the dual-stack transports. Riseup sessions block non-loopback IPv6 while connected.
 
 ## Install
@@ -69,7 +70,7 @@ curl -fsSL https://mustelavpn.pages.dev/install.sh | sh
 irm https://mustelavpn.pages.dev/install.ps1 | iex
 ```
 
-Both commands download the latest release from [GitHub Releases](../../releases), check that a Mustela VPN release key signed it, and install nothing otherwise. Linux asks for your password once to install the system service. Windows asks for administrator approval. Run the command again to update or repair.
+Both commands download the latest release from [GitHub Releases](../../releases), check that a Mustela VPN release key signed it, and install nothing otherwise. Linux asks for your password to install the app and its system service in `/usr/local/mustela`, where only administrators can change them. Windows asks for administrator approval. Run the command again to update or repair.
 
 To pick a version, use `... | sh -s -- --version v1.18.2` on Linux, or set `$env:MUSTELA_VERSION = 'v1.18.2'` first on Windows. Releases from v1.15.0 on are signed.
 
@@ -77,7 +78,7 @@ To pick a version, use `... | sh -s -- --version v1.18.2` on Linux, or set `$env
 
 <a href="obtainium://add/https://github.com/UnLovedCookie/MustelaVPN"><img src="https://raw.githubusercontent.com/ImranR98/Obtainium/main/assets/graphics/badge_obtainium.png" alt="Get it on Obtainium" height="54"></a>
 
-**Manual install:** download `MustelaVPN-v1.18.2-x86_64.AppImage` (Linux) or `MustelaVPN-v1.18.2-windows-x64.exe` (Windows) from [Releases](../../releases). `chmod +x` the AppImage and open it.
+**Manual install:** download the `linux-x64.tar.gz` or `windows-x64.exe` file from [Releases](../../releases). On Windows, open it. On Linux, see [docs/INSTALL.md](docs/INSTALL.md#linux).
 
 **Uninstall:**
 
@@ -95,14 +96,14 @@ Requirements, building from source, the Windows design, the Android app, updates
 
 - **Kernel offload:** Riseup OpenVPN uses the Linux `ovpn` driver (Linux 6.16+), so encryption runs on every CPU core. Check with `ip -d link show dev mustela0` and look for `ovpn mode p2p`. VPN Gate can't use it.
 - **Wayland tray:** Wayland can't hide a window, so sending Mustela to the tray closes the window and the app keeps running. Click the tray icon to reopen it.
-- **Logs:** open them from the tray, or run `journalctl -b -u mustela.service --no-pager`. On Windows, see `%ProgramData%\MustelaVPN\service.log`.
+- **Logs:** open them from the tray. They stay in memory unless you turn on saving there, which writes `mustela.log` in your home folder. For the service, run `journalctl -b -u mustela.service --no-pager`. On Windows, see `%ProgramData%\MustelaVPN\service.log`.
 - **Cloudflare enrollment** uses an undocumented API and may break if Cloudflare changes it.
 
 ## Development
 
 ```sh
 ./build.sh --test
-./build/mustela
+./build.sh --install
 ```
 
 `core/` is the Rust controller, `ui/` the egui desktop app, `service/` the privileged service with its OpenVPN 3 adapter, and `packaging/` the build and installer files. WireGuard runs on [GotaTun](https://github.com/mullvad/gotatun), WARP MASQUE on Mustela's own HTTP/3 CONNECT-IP client on quinn, and Riseup and VPN Gate on [OpenVPN 3 Core](https://github.com/OpenVPN/openvpn3). See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).

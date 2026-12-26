@@ -1,5 +1,5 @@
 //! Riseup gateway discovery and OpenVPN credentials.
-use crate::{checked, user, Runner, State};
+use crate::{user, Runner, State};
 use crate::riseup_servers::directory::*;
 pub use crate::riseup_servers::directory::valid_region;
 pub(crate) use crate::riseup_servers::directory::public_ipv4;
@@ -57,7 +57,7 @@ pub(crate) fn location() -> Option<(String,String)> {
     if crate::openvpn::provider().as_deref()!=Some("riseup") { return None; }
     let mut cache=CACHE.lock().ok()?;
     if let Some((key,place))=cache.as_ref() { if *key==uuid { return Some(place.clone()); } }
-    let place=crate::riseup_servers::state::location(crate::openvpn::connected_gateway(&uuid)?)?;
+    let place=crate::riseup_servers::state::location(&gateway_directory().ok()?, crate::openvpn::connected_gateway(&uuid)?)?;
     *cache=Some((uuid,place.clone()));
     Some(place)
 }
@@ -69,7 +69,7 @@ fn offload<R:Runner>(r:&R)->String {
     let cache=CACHE.get_or_init(||Mutex::new(None));
     let key=fs::read_to_string(format!("/sys/class/net/{IFACE}/ifindex")).unwrap_or_default();
     if let Some(text)=cached(cache,&key,300) {return text;}
-    let text=match checked(r,"ip", &["-d","link","show",IFACE],5) {
+    let text=match crate::checked(r,"ip", &["-d","link","show",IFACE],5) {
         Ok(s) if s.contains("ovpn mode")=>"OpenVPN · Kernel offload",
         Ok(_)=>"OpenVPN · Userspace tunnel", Err(_)=>"OpenVPN",
     }.to_string();
@@ -83,28 +83,10 @@ use crate::riseup_servers::state::rank;
 /// Automatic times over UDP (see `crate::auto::udp_probe`).
 pub(crate) fn fastest(country:&str, protocol:&str, probe:bool)
     -> Result<Option<(crate::auto::fastest::Best,String,String,std::net::SocketAddr)>,String> {
-    crate::riseup_servers::state::fastest(&gateway_directory(&crate::System)?, country, protocol, probe)
+    crate::riseup_servers::state::fastest(&gateway_directory()?, country, protocol, probe)
 }
 /// The countries Riseup has gateways in, as lowercase ISO codes.
-pub(crate) fn countries() -> Result<Vec<String>,String> { crate::riseup_servers::state::countries(&gateway_directory(&crate::System)?) }
-fn download<R: Runner>(r: &R, resource: &str) -> Result<String, String> {
-    let url = crate::control_http::control_url(resource).ok_or("Unknown Riseup endpoint.")?;
-    // The service fetches it while the kill switch blocks traffic, and over Tor
-    // whenever the Tor setting is on.
-    if crate::kill_switch::offline_armed() || (crate::control::available() && crate::kill_switch::tor_setup_enabled()) {
-        return crate::control::fetch_https(resource).map_err(|e|format!("Riseup HTTPS {url}: {e}"));
-    }
-    let fetch=|| checked(r, "curl", &["--disable", "--ipv4", "--noproxy", "*", "--fail", "--silent", "--show-error",
-        "--proto", "=https", "--tlsv1.2", "--connect-timeout", "5", "--max-time", "25",
-        "--max-filesize", "65536", url], 28);
-    match fetch() {
-        Err(e) if e.contains("Resolving timed out") || e.contains("Could not resolve host")=>{
-            crate::diagnostic("WARN",&format!("Riseup HTTPS {url}: DNS lookup failed; retrying once."));
-            fetch()
-        }
-        result=>result
-    }.map_err(|e|format!("Riseup HTTPS {url}: {e}"))
-}
+pub(crate) fn countries() -> Result<Vec<String>,String> { crate::riseup_servers::state::countries(&gateway_directory()?) }
 pub(crate) fn credential_directory() -> std::path::PathBuf {
     crate::sys::path("/usr/local/mustela/state/riseup")
 }
@@ -116,23 +98,27 @@ pub(crate) fn prepare_credentials() -> Result<std::path::PathBuf, String> {
     Ok(dir)
 }
 
-/// Riseup's gateway directory (riseup_servers/state.rs), downloaded with `r`.
-fn gateway_directory<R:Runner>(r:&R) -> Result<String,String> {
-    crate::riseup_servers::state::directory(&|| download(r,"riseup-gateways"), || download(&crate::System,"riseup-gateways"))
+/// Riseup's gateway directory, from the service.
+fn gateway_directory() -> Result<String,String> { crate::control::read_service_data(crate::riseup_servers::state::REQUEST) }
+
+/// Service side of `gateway_directory`.
+pub(crate) fn directory() -> Result<String,String> {
+    fn fetch() -> Result<String,String> { crate::control_http::control_get("riseup-gateways") }
+    crate::riseup_servers::state::directory(&fetch, fetch)
 }
 
-pub(crate) fn regions<R:Runner>(r:&R, protocol:&str) -> Result<String,String> {
+pub(crate) fn regions(protocol:&str) -> Result<String,String> {
     if !matches!(protocol,"udp"|"tcp") { return Err("Unknown Riseup protocol.".into()); }
-    crate::riseup_servers::state::regions(&gateway_directory(r)?, protocol)
+    crate::riseup_servers::state::regions(&gateway_directory()?, protocol)
 }
 
 /// Gateways in connect order, each with its measured round trip.
 type Ranked=Vec<(Gateway,Option<f64>)>;
 
-fn prepare_gateways<R:Runner+Sync>(r:&R,region:&str,protocol:&str,layered:bool)->Result<Ranked,String> {
+fn prepare_gateways(region:&str,protocol:&str,layered:bool)->Result<Ranked,String> {
     static ORDER:OnceLock<Mutex<Option<Memo<Ranked>>>>=OnceLock::new();
     let network=network_key();
-    let metadata=gateway_directory(r)?;
+    let metadata=gateway_directory()?;
     let mut hash=std::collections::hash_map::DefaultHasher::new(); metadata.hash(&mut hash);
     let order_key=format!("{region}/{protocol}/{network}/{}",hash.finish());
     let order=ORDER.get_or_init(||Mutex::new(None));
@@ -167,14 +153,14 @@ pub(crate) fn record_dns(uuid: &str, worked: bool) -> bool {
 
 pub(crate) use crate::riseup_servers::state::forget_tried;
 
-pub(crate) fn connect<R: Runner + Sync>(r: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
+pub(crate) fn connect<R: Runner + Sync>(_: &R, region: &str, protocol: &str, mode: Option<&str>, guard: bool,
     entry: Option<crate::layer::Entry>) -> Result<(String, String), String> {
     if !valid_region(region) { return Err("Unknown Riseup region".into()); }
     let _lock = user::lock()?;
     let source = crate::attempt::source();
     let mut ranked=std::thread::scope(|scope| {
         let certificates=scope.spawn(||crate::attempt::scoped(source, || crate::control::request("riseup-prepare")));
-        let list=prepare_gateways(r,region,protocol,entry.is_some());
+        let list=prepare_gateways(region,protocol,entry.is_some());
         certificates.join().map_err(|_|"Credential preparation failed".to_string())??;
         list
     })?;

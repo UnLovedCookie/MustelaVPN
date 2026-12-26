@@ -65,6 +65,16 @@ add_custom_command(
     VERBATIM)
 add_custom_target(mustela ALL DEPENDS "${DESKTOP_OUTPUT}" "${SERVICE_OUTPUT}")
 
+# The app with `--request ACTION`, for tests/service_install.sh: build/mustela-test-app.
+add_custom_target(test_app
+    ${CARGO_JOBSERVER}
+    COMMAND ${CARGO_ENV} "MUSTELA_OPENVPN3_LINK=${OPENVPN3_LINK_FILE}" "${CARGO_EXECUTABLE}" build ${CARGO_ARGS}
+            -p mustela-ui -p mustela-service --features mustela-ui/test-requests
+    COMMAND "${CMAKE_COMMAND}" -E copy "${RUST_TARGET_DIR}/release/mustela${CMAKE_EXECUTABLE_SUFFIX}"
+            "${CMAKE_BINARY_DIR}/mustela-test-app${CMAKE_EXECUTABLE_SUFFIX}"
+    DEPENDS mustela
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" VERBATIM)
+
 # Unit tests with the release build's profile, settings and target folder, so
 # they reuse its compiled dependencies: cmake --build build --target rust_tests
 # (core) or desktop_tests (desktop). Release mode turns off debug assertions.

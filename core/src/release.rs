@@ -20,9 +20,7 @@ pub(crate) fn asset_name(tag: &str, kind: &str) -> Result<String, String> {
     if !valid_tag(tag) { return Err("Invalid Mustela VPN release version.".into()); }
     match kind {
         #[cfg(unix)]
-        "appimage" => Ok(format!("MustelaVPN-{tag}-x86_64.AppImage")),
-        #[cfg(unix)]
-        "service" => Ok(format!("MustelaService-{tag}-x86_64.tar.gz")),
+        "linux" => Ok(format!("MustelaVPN-{tag}-linux-x64.tar.gz")),
         #[cfg(unix)]
         "apk" => Ok(format!("MustelaVPN-{tag}-android-arm64.apk")),
         #[cfg(windows)]
@@ -143,14 +141,14 @@ mod tests {
     fn keeps_only_the_downloads_of_one_release() {
         let cache = std::env::temp_dir().join(format!("mustela-release-cache-{}", std::process::id()));
         fs::create_dir_all(&cache).unwrap();
-        for name in ["MustelaVPN-v1.2.0-x86_64.AppImage", "MustelaService-v1.2.0-x86_64.tar.gz", "MustelaVPN-v1.1.0-x86_64.AppImage", ".partial"] {
+        for name in ["MustelaVPN-v1.2.0-linux-x64.tar.gz", "MustelaVPN-v1.1.0-linux-x64.tar.gz", ".partial"] {
             fs::write(cache.join(name), "").unwrap();
         }
         remove_others(&cache, "v1.2.0");
         let mut left: Vec<_> = fs::read_dir(&cache).unwrap().map(|file| file.unwrap().file_name()).collect();
         left.sort();
         fs::remove_dir_all(&cache).unwrap();
-        assert_eq!(left, ["MustelaService-v1.2.0-x86_64.tar.gz", "MustelaVPN-v1.2.0-x86_64.AppImage"]);
+        assert_eq!(left, ["MustelaVPN-v1.2.0-linux-x64.tar.gz"]);
     }
 
     #[test]
@@ -164,7 +162,7 @@ mod tests {
 
     #[test]
     fn reads_the_version_from_the_signed_file_names() {
-        assert_eq!(latest_tag("MustelaVPN-v1.15.0-x86_64.AppImage AAAA==\nMustelaVPN-1.15.0-windows-x64.exe BBBB==\n"), Some("v1.15.0"));
+        assert_eq!(latest_tag("MustelaVPN-v1.15.0-linux-x64.tar.gz AAAA==\nMustelaVPN-1.15.0-windows-x64.exe BBBB==\n"), Some("v1.15.0"));
         assert_eq!(latest_tag("Not Found"), None);
     }
 

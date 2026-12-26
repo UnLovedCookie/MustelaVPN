@@ -1,12 +1,12 @@
 //! Riseup state that the desktop (riseup.rs) and the Android app
-//! (android/native/src/riseup.rs) keep alike, in the user's data folder:
-//! the OpenVPN credentials, the gateway directory, the gateways where
+//! (android/native/src/riseup.rs) keep alike: in `data_dir` the OpenVPN
+//! credentials and the gateway directory, and in `store` the gateways where
 //! encrypted DNS worked, the gateway that last worked with the kill switch
 //! on, and from those the order to try gateways in. Parsing is in
 //! riseup_servers/directory.rs; each app adds only how it fetches and connects.
 use crate::riseup_servers::directory::{current, gateways, now, order_by_dns, parse_verdicts, prefer_saved_gateway,
     tcp_port_rank, valid_region, Gateway};
-use crate::user;
+use crate::{store, user};
 use std::fs;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -17,10 +17,9 @@ use std::time::{Duration, Instant};
 /// Most OpenVPN remotes in one profile; the desktop service refuses more.
 pub(crate) const MAX_ENDPOINTS: usize = 96;
 
-/// The user's Riseup folder, created private; the service's own (it runs with no home folder)
-/// when Automatic's comparison runs there.
+/// The folder of the service, or of the Android app, created private. The desktop cannot read it.
 pub(crate) fn data_dir() -> Result<PathBuf, String> {
-    let dir = user::data_dir().map_or_else(|_| crate::sys::path("/usr/local/mustela/state/riseup"), |dir| dir.join("riseup"));
+    let dir = crate::sys::path("/usr/local/mustela/state/riseup");
     user::private_dir(&dir)?;
     Ok(dir)
 }
@@ -78,6 +77,9 @@ fn renew_later(dir: PathBuf, old: Vec<(&'static str, &'static str, Validate)>, f
         }
     });
 }
+
+/// The request for the directory, which the service keeps.
+pub(crate) const REQUEST: &str = "riseup-directory";
 
 /// A directory download: the text, checked to list gateways, or why not.
 pub(crate) type Fetch<'a> = &'a dyn Fn() -> Result<String, String>;
@@ -201,22 +203,19 @@ pub(crate) fn regions(text: &str, protocol: &str) -> Result<String, String> {
     Ok(crate::object(&[("ok", "true".into()), ("regions", format!("[{rows}]"))]))
 }
 
-/// The saved directory's name for a gateway's location, such as "Paris", and its country's code.
-pub(crate) fn location(gateway: Ipv4Addr) -> Option<(String, String)> {
-    let text = fs::read_to_string(user::data_dir().ok()?.join("riseup").join("gateways.json")).ok()?;
-    ["udp", "tcp"].iter().find_map(|protocol| gateways(&text, "auto", protocol).ok()?
+/// The name that the directory `text` has for a gateway's location, such as "Paris", and its country's code.
+pub(crate) fn location(text: &str, gateway: Ipv4Addr) -> Option<(String, String)> {
+    ["udp", "tcp"].iter().find_map(|protocol| gateways(text, "auto", protocol).ok()?
         .into_iter().find(|entry| entry.ip == gateway)).map(|entry| (entry.label, entry.country))
 }
 
-fn gateway_hint(dir: &Path, region: &str, mode: &str) -> PathBuf {
-    dir.join(format!("last-udp-{region}-{mode}"))
-}
+fn gateway_hint(region: &str, mode: &str) -> String { format!("riseup-last-udp-{region}-{mode}") }
 
 /// Remembers a UDP gateway that worked, tried first next time with the kill
 /// switch on, when gateways cannot be timed.
 pub(crate) fn remember_gateway(gateway: Ipv4Addr, region: &str, protocol: &str, mode: &str) {
     if protocol != "udp" || !valid_region(region) || (mode != "default" && !crate::dns::valid_mode(mode)) { return; }
-    if let Err(error) = data_dir().and_then(|dir| user::write_private(&gateway_hint(&dir, region, mode), gateway.to_string().as_bytes())) {
+    if let Err(error) = store::save(&gateway_hint(region, mode), &gateway.to_string()) {
         crate::diagnostic("WARN", &format!("Could not save the working Riseup gateway: {error}"));
     }
 }
@@ -227,14 +226,13 @@ pub(crate) fn remember_gateway(gateway: Ipv4Addr, region: &str, protocol: &str, 
 // marked bad: refusals come and go, and a saved refusal kept gateways out
 // long after they worked again. It only moves to the back while this connect
 // retries on other gateways.
-const VERDICTS: &str = "dns-verdicts";
+const VERDICTS: &str = "riseup-dns-verdicts";
 static GOOD_CACHE: Mutex<Option<Vec<(Ipv4Addr, u64)>>> = Mutex::new(None);
 static TRIED: Mutex<Vec<Ipv4Addr>> = Mutex::new(Vec::new());
 
 fn with_good<T>(change: impl FnOnce(&mut Vec<(Ipv4Addr, u64)>) -> T) -> Option<T> {
-    let path = user::data_dir().ok()?.join("riseup").join(VERDICTS);
     let mut cache = GOOD_CACHE.lock().ok()?;
-    let list = cache.get_or_insert_with(|| parse_verdicts(&fs::read_to_string(&path).unwrap_or_default(), now()));
+    let list = cache.get_or_insert_with(|| parse_verdicts(&store::load(VERDICTS).unwrap_or_default(), now()));
     // The apps run for days, so expire entries in memory as well.
     let at = now();
     list.retain(|(_, when)| current(*when, at));
@@ -255,7 +253,7 @@ pub(crate) fn record_dns(gateway: Ipv4Addr, worked: bool) -> bool {
         if worked { list.push((gateway, now())); }
         if worked || known {
             let text: String = list.iter().map(|(ip, when)| format!("{ip} good {when}\n")).collect();
-            if let Err(error) = data_dir().and_then(|dir| user::write_private(&dir.join(VERDICTS), text.as_bytes())) {
+            if let Err(error) = store::save(VERDICTS, &text) {
                 crate::diagnostic("WARN", &format!("Could not save Riseup DNS results: {error}"));
             }
         }
@@ -281,7 +279,7 @@ pub(crate) fn endpoints(ranked: &mut [(Gateway, Option<f64>)], region: &str, pro
     let mut endpoints: Vec<SocketAddr> = (0..port_count).flat_map(|index| ranked.iter()
         .filter_map(move |(gateway, _)| gateway.ports.get(index).map(|port| SocketAddr::from((gateway.ip, *port))))).collect();
     if guard {
-        let saved = data_dir().ok().and_then(|dir| fs::read_to_string(gateway_hint(&dir, region, mode)).ok())
+        let saved = store::load(&gateway_hint(region, mode)).ok()
             .and_then(|value| value.trim().parse().ok());
         prefer_saved_gateway(&mut endpoints, saved);
     }

@@ -3,16 +3,16 @@
 Details moved out of the README. Quick install commands are in the [README](../README.md#install).
 
 
-## Linux: AppImage
+## Linux
 
-Download the prebuilt x86-64 AppImage from [GitHub Releases](https://github.com/UnLovedCookie/MustelaVPN/releases), mark it executable, and open it. Approve the desktop authorization prompt to install the system service bundled in the AppImage. The AppImage stays where you saved it. CachyOS Package Installer or your preferred desktop integration tool can register and manage it.
+The [quick install](../README.md#install) command downloads `MustelaVPN-<version>-linux-x64.tar.gz` from [GitHub Releases](https://github.com/UnLovedCookie/MustelaVPN/releases), checks its signature and runs its installer. To do it by hand, as your desktop user:
 
 ```sh
-chmod +x MustelaVPN-v1.18.2-x86_64.AppImage
-./MustelaVPN-v1.18.2-x86_64.AppImage
+mkdir mustela && tar -xzf MustelaVPN-*-linux-x64.tar.gz -C mustela
+sudo mustela/mustela-service --install-service "$(id -u)" disconnect
 ```
 
-The desktop setup uses Polkit and a running authentication agent. A terminal alternative is to run the AppImage with `--install`. The service installer can run offline. The host needs systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils, and curl. With FUSE, the desktop runs from a private disk cache and releases the AppImage mount after launch. If FUSE is unavailable, run with `APPIMAGE_EXTRACT_AND_RUN=1`.
+This puts the app and its service in the root-owned `/usr/local/mustela`, and adds `mustela.service` and a menu entry. Both are installed, updated and removed together. The installer works offline. The computer needs an x86-64 CPU, systemd 252 or newer, systemd-resolved, nftables, iproute2, iputils and curl.
 
 ## Linux: build from source
 
@@ -23,7 +23,7 @@ sudo pacman -S --needed base-devel rust cmake pkgconf curl asio jsoncpp libnl nf
 ./build.sh --install
 ```
 
-Run the installer as your desktop user. It builds Mustela VPN, asks for administrator access to install `mustela.service`, and adds a launcher to your application menu. The desktop app runs as your user. The headless `mustela-service` executable lives in the root-owned `/usr/local/mustela` directory. The service authorizes privileged requests from the installing account.
+Run the installer as your desktop user. It builds Mustela VPN and asks for administrator access to install it as a release is installed. A copy started from `build/` cannot use the service, so install it to try it.
 
 For other distributions, use systemd 252 or newer with `systemd-resolved` running. The source build needs CMake 3.20+, a C++20 compiler (for the OpenVPN 3 client), Rust 1.95+, standalone Asio, JsonCpp, libnl-genl, and `patch`. Runtime networking uses nftables, iproute2, iputils, and curl for VPN egress checks.
 
@@ -45,11 +45,10 @@ How the Windows build maps the Linux design:
 | OpenVPN 3 with the Linux `ovpn` driver | OpenVPN 3 Core on a Wintun adapter that the service creates; the client sets its routes with `netsh` |
 | systemd-resolved `~.` domain | DNS servers on the tunnel adapter, and a filter that blocks port 53 outside the tunnel while connected |
 | systemd unit as root | Windows service running as LocalSystem |
-| Unix socket with `SO_PEERCRED` | Named pipe; the service checks the caller's user SID and the desktop checks that the server runs as LocalSystem |
+| Unix socket; `SO_PEERCRED` shows the caller's user and the app's own group | Named pipe; the service checks the caller's user SID and that its program is the installed `mustela.exe`, and the desktop checks that the server runs as LocalSystem |
 | `/run`, `/usr/local/mustela` | `%ProgramData%\MustelaVPN`, writable only by SYSTEM and administrators |
-| `~/.local/share/mustela` | `%LOCALAPPDATA%\MustelaVPN` |
 
-Service logs go to `%ProgramData%\MustelaVPN\service.log`. The desktop log is `%LOCALAPPDATA%\MustelaVPN\app.log`. An enabled kill switch also blocks traffic while Windows starts, before the service runs, and stays on if the service fails to start. Turning it off or uninstalling Mustela VPN removes the block. If neither works, set the `Mustela VPN` service to **Disabled** in Windows Services and restart: Windows then skips the block.
+Service logs go to `%ProgramData%\MustelaVPN\service.log`. The app's log is in **Diagnostic log**, and in `%USERPROFILE%\mustela.log` if you turn on saving there. An enabled kill switch also blocks traffic while Windows starts, before the service runs, and stays on if the service fails to start. Turning it off or uninstalling Mustela VPN removes the block. If neither works, set the `Mustela VPN` service to **Disabled** in Windows Services and restart: Windows then skips the block.
 
 To build from source, install Visual Studio 2022 with C++, Rust 1.95+, CMake 3.20+ and vcpkg. Install OpenVPN 3's dependencies with `vcpkg install asio jsoncpp tap-windows6 --triplet x64-windows-static-md`, then run `cmake -S . -B build -DCMAKE_TOOLCHAIN_FILE=<vcpkg>/scripts/buildsystems/vcpkg.cmake -DVCPKG_TARGET_TRIPLET=x64-windows-static-md` and `cmake --build build --config Release`. See the `windows` job in `.github/workflows/build.yml` for staging `wintun.dll` and the Inno Setup installer in `packaging/windows`.
 
@@ -75,7 +74,7 @@ To build it yourself, install JDK 17, the Android SDK with platform 37.0, Build 
 
 ## Update or uninstall
 
-On Linux, **Check for updates** verifies the new AppImage and replaces the running AppImage at its existing path. When running a source build, choose where to save the AppImage. Automatic checks are on by default. You can also update through your package manager. The updated app then updates its system service.
+**Check for updates** has the service download the new release, check its signature and replace both the app and itself, without a password. The app then restarts. Automatic updates are on by default. Running the install command again also updates.
 
 Update checks and downloads use Tor while **Use Tor relays** is on, and otherwise the VPN when connected or a direct connection. While disconnected with the kill switch enabled, the service opens the firewall only for them.
 
@@ -87,9 +86,7 @@ On Windows, updates install without a question once 1.17.0 or later is installed
 curl -fsSL https://mustelavpn.pages.dev/install.sh | sh -s -- --uninstall
 ```
 
-From a source checkout, run `./build.sh --uninstall`. Both commands close Mustela VPN, stop the service, restore DNS and firewall settings, and remove app data. The quick-installed AppImage is removed along with its launcher entry. Add `--audit` after `--uninstall` to list the installed paths without removing them. The service removes itself; if it is damaged, the uninstaller does it. If the service refuses, for example because of a file it doesn't know, add `--force` instead.
-
-For a standalone AppImage, run it with `--uninstall --remove-appimage` to remove the downloaded file too. If a package manager manages your AppImage and desktop entry, remove those through that package manager.
+From a source checkout, run `./build.sh --uninstall`. Both commands close Mustela VPN, stop the service, restore DNS and firewall settings, and remove the app, its menu and login entries, its settings and a saved log. Add `--audit` after `--uninstall` to list the installed paths without removing them. The service removes itself; if it is damaged, the uninstaller does it. If the service refuses, for example because of a file it doesn't know, add `--force` instead.
 
 **Windows** (in PowerShell):
 
@@ -101,9 +98,20 @@ If you downloaded the script, run `.\install.ps1 -Uninstall`. Both commands open
 
 ## Linux storage
 
-| Directory | Contents |
+| Path | Contents |
 | --- | --- |
-| `$XDG_DATA_HOME/mustela` (usually `~/.local/share/mustela`) | Desktop settings, logs, public provider cache and the extracted AppImage cache |
-| `/usr/local/mustela` | Service executable, libraries and unit. The root-only `state/` directory holds WARP WireGuard and MASQUE identities, Proton profiles, the Windscribe account hash and WireGuard key, Riseup credentials, Tor state and firewall preferences. |
+| `/usr/local/mustela` | The app, the service, its libraries and unit. The root-only `state/` directory holds WARP WireGuard and MASQUE identities, Proton profiles, the Windscribe account hash and WireGuard key, Riseup credentials, Tor state and firewall preferences. `state/app/` holds the app's settings. |
+| `/usr/local/share/applications/mustela.desktop` | The menu entry |
+| `~/.config/autostart/mustela-login.desktop` | Only with **Start at login** on |
+| `~/mustela.log`, `~/mustela.log.1` | The app's log, at most 1 MiB each, only with saving turned on in **Diagnostic log** |
 
 systemd links to the service unit. Sockets, status and the active DNS configuration live under `/run` until reboot.
+
+## Who may use the service
+
+The service answers only the installed app, run by the account that installed it. The app's settings, such as the kill switch and DNS choices, go through the service too, so other programs cannot edit them.
+
+- **Linux:** the app file has the set-group-ID bit of `mustela-vpn`, a group with no members. The kernel gives that group to the installed file only, and not when it runs under a debugger or with `no_new_privs`. The service checks it on every connection. The app holds the group only while it opens a connection, passes it to no child, and clears its environment of anything that could load code.
+- **Windows:** the service looks up the calling process and accepts only the `mustela.exe` beside it in Program Files.
+
+This does not stop a program that already runs as you from operating the app's own window or tray menu, or from closing the app (the VPN and kill switch stay on). On Windows, such a program can also inject code into the app. An administrator can do anything.

@@ -55,6 +55,10 @@ ts_keys = { version = "0.8.1", features = ["serde"] }
 ts_netstack_smoltcp = "0.8.1"
 ts_runtime = "0.8.1"
 
+[target.'cfg(unix)'.dependencies]
+# The app's group (sys/app_group.rs). Already part of the crates above.
+rustix = { version = "1", default-features = false, features = ["std", "process", "thread"] }
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101", features = [
     "Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_System_Console", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",

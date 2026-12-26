@@ -62,9 +62,6 @@ jobs:
       - name: Install build dependencies
         run: |
           packages=(ccache libasio-dev libjsoncpp-dev libnl-genl-3-dev)
-          if [[ $CARGO_PROFILE_RELEASE_LTO == fat ]]; then
-            packages+=(appstream squashfs-tools zsync)
-          fi
           # Hosted images often have usable indexes. Refresh on a miss.
           if ! sudo apt-get install -y --no-install-recommends "${packages[@]}"; then
             sudo apt-get -o Acquire::Retries=3 update
@@ -79,30 +76,21 @@ jobs:
             echo '::error::The desktop links the service (Tor). See IN_PROCESS in core/src/control.rs.'
             exit 1
           fi
-      - name: Install, update and uninstall the service
-        # From 1.18.1, the last release with a shell installer, to this build.
+      - name: Package it
+        run: sh packaging/package.sh
+      - name: Install, update and uninstall it
         if: github.event_name == 'pull_request'
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: |
-          old=MustelaService-v1.18.1-x86_64.tar.gz
-          curl -fsSL --retry 3 -O "https://github.com/UnLovedCookie/MustelaVPN/releases/download/v1.18.1/$old"
-          echo "b10440d08588eaafad56b9fe01d98be48a072560177ab855c83c440637e8e8a1  $old" | sha256sum -c
-          sh packaging/appimage/package.sh --service-only
-          bash tests/service_install.sh dist/MustelaService-*.tar.gz "$old"
-      - name: Package the AppImage
-        if: matrix.lto == 'fat'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: sh packaging/appimage/package.sh --package-only
-      - name: Upload AppImage
+          cmake --build build --target test_app
+          bash tests/service_install.sh dist/MustelaVPN-*-linux-x64.tar.gz build/mustela-test-app
+      - name: Upload the package
         if: matrix.lto == 'fat'
         uses: actions/upload-artifact@v7
         with:
           compression-level: 0
-          name: mustela-appimage
-          path: |
-            dist/MustelaVPN-*.AppImage*
-            dist/MustelaService-*.tar.gz*
+          name: mustela-linux-x64
+          path: dist/MustelaVPN-*-linux-x64.tar.gz*
           if-no-files-found: error
   android:
     # The Android app (android/) for arm64 phones, signed with the debug key
@@ -321,6 +309,9 @@ jobs:
           Start-Process $setup '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
           Get-Process mustela -ErrorAction SilentlyContinue | Stop-Process -Force
           $owner = Get-Content "$state\mustela-firewall-owner"
+          # The app saves its log only when this is on.
+          New-Item -ItemType Directory -Force "$state\app" | Out-Null
+          Set-Content "$state\app\settings" "[General]`nsaveLog=true"
           $before = (Get-CimInstance Win32_Service -Filter "Name='MustelaVPN'").ProcessId
           # The installer must put this file back.
           Remove-Item "$app\wintun.dll"
@@ -336,9 +327,9 @@ jobs:
           }
           Unregister-ScheduledTask update -Confirm:$false
           $updated = $i -lt 120
-          $asSystem = Test-Path "$env:windir\System32\config\systemprofile\AppData\Local\MustelaVPN\app.log"
+          $asSystem = Test-Path "$env:windir\System32\config\systemprofile\mustela.log"
           # The runner may have no OpenGL for the window, so the app's own log shows that it started.
-          $log = "$env:LOCALAPPDATA\MustelaVPN\app.log"
+          $log = "$env:USERPROFILE\mustela.log"
           Remove-Item $log -ErrorAction SilentlyContinue
           Start-Process stage\mustela.exe "--finish-update $version `"$app\mustela.exe`" --update-service --tray"
           for ($i = 0; $i -lt 20 -and -not $restarted; $i++) {
@@ -379,7 +370,7 @@ jobs:
           path: packaging/windows/Output/*.exe
   publish-release:
     needs: [linux, windows, android]
-    # Every release carries the AppImage, the Windows installer and the arm64 APK.
+    # Every release carries the Linux package, the Windows installer and the arm64 APK.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.repository.id == 1485278473
     runs-on: ubuntu-24.04
     permissions:
@@ -387,7 +378,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: mustela-appimage
+          name: mustela-linux-x64
           path: dist
       - uses: actions/download-artifact@v8
         with:
@@ -404,14 +395,13 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          images=(MustelaVPN-v*-x86_64.AppImage)
-          [[ ${#images[@]} == 1 && -f ${images[0]} ]]
-          image=${images[0]}
-          tag=${image#MustelaVPN-}
-          tag=${tag%-x86_64.AppImage}
+          packages=(MustelaVPN-v*-linux-x64.tar.gz)
+          [[ ${#packages[@]} == 1 && -f ${packages[0]} ]]
+          package=${packages[0]}
+          tag=${package#MustelaVPN-}
+          tag=${tag%-linux-x64.tar.gz}
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          service=MustelaService-$tag-x86_64.tar.gz
-          sha256sum -c "$image.sha256" "$service.sha256"
+          sha256sum -c "$package.sha256"
           # The Windows app updates itself from this asset, matched by name.
           installer="MustelaVPN-${tag#v}-windows-x64.exe"
           mv "windows/$installer" .
@@ -420,11 +410,11 @@ jobs:
           apk="MustelaVPN-$tag-android-arm64.apk"
           mv android/MustelaVPN-android-arm64.apk "$apk"
           sha256sum "$apk" > "$apk.sha256"
-          zsync=()
-          if [[ -f $image.zsync ]]; then zsync=("$image.zsync"); fi
-          assets=("$image" "$image.sha256" "${zsync[@]}" "$service" "$service.sha256" "$installer" "$installer.sha256" "$apk" "$apk.sha256")
+          assets=("$package" "$package.sha256" "$installer" "$installer.sha256" "$apk" "$apk.sha256")
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Attach whatever an earlier run of this version left out.
+            # Attach whatever an earlier run for this commit left out. A later commit's files are not that release's.
+            released=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)
+            [[ $released == "$GITHUB_SHA" ]] || exit 0
             present=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
             missing=()
             for asset in "${assets[@]}"; do grep -Fxq "$asset" <<<"$present" || missing+=("$asset"); done

@@ -803,7 +803,7 @@ mod tests {
         let signatures = super::control_get("release-mustela").unwrap();
         let tag = crate::release::latest_tag(&signatures).unwrap();
         println!("{tag} after {:?}", start.elapsed());
-        let name = format!("MustelaVPN-{tag}-x86_64.AppImage");
+        let name = format!("MustelaVPN-{tag}-linux-x64.tar.gz");
         let mut update = Update(Vec::new());
         super::download(&crate::release::url(tag, &name), &mut update, 150_000_000).unwrap();
         println!("{} bytes after {:?}", update.0.len(), start.elapsed());

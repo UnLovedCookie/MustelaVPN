@@ -390,7 +390,7 @@ impl App {
         clicked
     }
 
-    /// Whether a switch is on. The service keeps the kill switch, Tor and Tailscale, settings.ini the rest.
+    /// Whether a switch is on. The service keeps the kill switch, Tor and Tailscale, the app's own settings the rest.
     pub(crate) fn on(&self, id: &str) -> bool {
         match id {
             KILL_SWITCH => self.offline_lock,

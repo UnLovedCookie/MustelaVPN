@@ -235,8 +235,8 @@ pub(crate) fn enable_lock<R:Runner>(r:&R)->Result<String,String>{
         // Inside an entry layer, the recorded rule admits the layer's server instead.
         if masque::active().is_some() && !layer::layered() {crate::control::request(&format!("live-masque {device}"))?;}
         else {
-            let rule=std::fs::read_to_string(user::data_dir()?.join(format!("{device}.firewall")))
-                .map_err(|_|"Reconnect once with this version to record the tunnel endpoints.")?;
+            let rule=store::load(kill_switch::RULE)?;
+            if rule.is_empty() { return Err("Reconnect once with this version to record the tunnel endpoints.".into()); }
             crate::control::request(&format!("live {rule}"))?;
         }
     } else {
@@ -266,13 +266,9 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "lock_off" => kill_switch::set_lock(false).map(|_|success("Firewall updated.")),
         "snapshot" => return snapshot(runner),
         "check_updates" => return check_updates(),
-        "download_update" => return match update::download(arg1, arg2) {
-            Ok(path) => object(&[("ok", "true".into()), ("path", quote(&path.to_string_lossy()))]),
-            Err(error) => failure(&error),
-        },
+        "download_update" => update::download(arg1).map(|_| success("")),
         "start_update" => crate::control::request(&format!("service-update {arg1}")).map(|_| success("")),
-        "service_update" => update::update_service_to_desktop().map(|message| success(&message)),
-        "riseup_regions" => riseup::regions(runner, arg1),
+        "riseup_regions" => riseup::regions(arg1),
         "vpngate_regions" => vpngate::regions(),
         "auto_regions" => auto::regions(),
         // The service runs the comparison with the offline kill switch open to it.

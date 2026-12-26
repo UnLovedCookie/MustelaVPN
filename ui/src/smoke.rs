@@ -454,13 +454,10 @@ fn tailscale(h: &mut Harness, settings: Pos2) -> Result<(), String> {
 
 pub fn run() -> ExitCode {
     ANIMATE.store(false, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("mustela-smoke-{}", std::process::id()));
-    if std::fs::create_dir_all(&dir).is_err() { return ExitCode::FAILURE; }
     let ctx = egui::Context::default();
-    let app = App::new(&ctx, Settings::open(dir.join("settings.ini")), None, None, true, true);
+    let app = App::new(&ctx, Settings::unsaved(""), None, true, true);
     let mut harness = Harness { ctx, app, time: 0.0, events: Vec::new() };
     let result = scenario(&mut harness);
-    let _ = std::fs::remove_dir_all(&dir);
     match result {
         Ok(()) => { println!("Fixed-window page layout smoke passed"); ExitCode::SUCCESS }
         Err(message) => { eprintln!("Smoke test failed: {message}"); ExitCode::FAILURE }

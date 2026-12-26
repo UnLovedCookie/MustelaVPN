@@ -44,10 +44,13 @@ pub(crate) fn probes_blocked() -> bool { armed() && !(offline_armed() && sys::is
 pub(crate) fn armed() -> bool { crate::sys::path(ARMED).exists() }
 pub(crate) fn offline_armed() -> bool { fs::read_to_string(crate::sys::path(ARMED)).as_deref().ok() == Some("offline") }
 
+/// Saved for turning the kill switch on later in the connection.
+pub(crate) const RULE: &str = "firewall-rule";
+
 pub(crate) fn prepare(device: &str, protocol: &str, endpoints: &[SocketAddr], guard: bool) -> Result<(), String> {
     let mut message = format!("arm {device} {protocol}");
     for endpoint in endpoints { message.push_str(&format!(" {endpoint}")); }
-    crate::user::write_private(&crate::user::data_dir()?.join(format!("{device}.firewall")),message.as_bytes())?;
+    crate::store::save(RULE, &message)?;
     if guard {crate::control::request(&message)} else {Ok(())}
 }
 

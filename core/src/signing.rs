@@ -53,7 +53,7 @@ mod tests {
         let (key, spare, other) = (generate().unwrap(), generate().unwrap(), generate().unwrap());
         let public = [public_key(&key).unwrap(), public_key(&spare).unwrap()];
         let keys = public.each_ref().map(String::as_str);
-        let (name, digest) = ("MustelaVPN-v1.2.0-x86_64.AppImage", "ab".repeat(32));
+        let (name, digest) = ("MustelaVPN-v1.2.0-linux-x64.tar.gz", "ab".repeat(32));
         let signed = |key: &[u8]| format!("other.txt AAAA\n{}\n", sign(key, name, &digest).unwrap());
         assert!(verify_with(&keys, &signed(&key), name, &digest).is_ok());
         assert!(verify_with(&keys, &signed(&key), name, &digest.to_uppercase()).is_ok());
@@ -62,7 +62,7 @@ mod tests {
         assert!(verify_with(&keys, &signed(&key), name, &"cd".repeat(32)).is_err());
         // An old release's signature moved to a newer file name.
         let renamed = signed(&key).replace("v1.2.0", "v9.0.0");
-        assert!(verify_with(&keys, &renamed, "MustelaVPN-v9.0.0-x86_64.AppImage", &digest).is_err());
+        assert!(verify_with(&keys, &renamed, "MustelaVPN-v9.0.0-linux-x64.tar.gz", &digest).is_err());
         assert!(verify_with(&keys, "", name, &digest).is_err());
         assert!(verify_with(&[], &signed(&key), name, &digest).is_err());
     }

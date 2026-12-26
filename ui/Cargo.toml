@@ -10,6 +10,10 @@ build = "build.rs"
 name = "mustela"
 path = "src/main.rs"
 
+[features]
+# `mustela --request ACTION [ARG] [ARG]` for tests on a computer. Never in a release.
+test-requests = []
+
 [dependencies]
 mustela-core = { path = "../core" }
 eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
@@ -19,16 +23,14 @@ open = "5"
 
 [target.'cfg(unix)'.dependencies]
 ksni = { version = "0.4", default-features = false, features = ["tokio", "blocking"] }
-rfd = { version = "0.18", default-features = false, features = ["xdg-portal", "pollster"] }
-# Keeps the tray icon's D-Bus name across a restart. All three are already part of the crates above.
-rustix = { version = "1", default-features = false, features = ["std", "stdio"] }
+# Keep the tray icon's D-Bus name and the log across a restart. All three are already part of the crates above.
+rustix = { version = "1", default-features = false, features = ["std", "stdio", "fs", "process"] }
 tokio = { version = "1", default-features = false, features = ["net", "rt"] }
 zbus = { version = "6", default-features = false, features = ["tokio"] }
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = { version = "0.29", default-features = false }
-rfd = { version = "0.18", default-features = false }
-windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Threading", "Win32_Security"] }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

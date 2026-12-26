@@ -1,15 +1,15 @@
-//! Installs and removes the Linux system service.
+//! Installs and removes Mustela VPN on Linux: the app and the system service, side by side.
 //!
 //! `mustela-service --install-service UID keep|disconnect` installs the copy it is
-//! run from, with the `lib` folder beside it, for the desktop user UID. It keeps the
+//! run from, with the app and the `lib` folder beside it, for the desktop user UID. It keeps the
 //! service's state, and puts the previous installation back if the new one doesn't
 //! start. `keep` refuses to cut a connection that is up. `--uninstall-service`
 //! undoes it. The Windows counterpart is `sys/windows/service.rs`.
-use super::{lock_file, owned_by_user, set_mode, shared_writable, O_NOFOLLOW};
+use super::{app_group, lock_file, owned_by_user, set_mode, shared_writable, O_NOFOLLOW};
 use crate::{checked, Runner, System};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{symlink, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{chown, symlink, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -22,9 +22,12 @@ const EXEC_START: &str = "ExecStart=/usr/local/mustela/mustela-service --dns-rou
 const NAME: &str = "mustela.service";
 /// Also taken by the shell installer of 1.18.1 and earlier.
 const LOCK: &str = "/run/mustela-dns-install.lock";
+/// The app's menu entry, a link like the unit.
+const ENTRY: &str = "/usr/local/share/applications/mustela.desktop";
+const ENTRY_TEXT: &str = include_str!("../../../packaging/mustela.desktop");
 /// What the installation holds, then what only earlier versions put there.
 /// Anything else stops the installer, which replaces the whole folder.
-const CONTENTS: [&str; 8] = ["mustela-service", "lib", "mustela.service", "owner", "state",
+const CONTENTS: [&str; 11] = ["mustela-service", "mustela", "lib", "mustela.service", "mustela.desktop", "mustela.png", "owner", "state",
     "install-service", "MustelaVPN.AppImage", "app"];
 /// Where a running service unpacks its next version, inside `state`: the one folder of
 /// the installation that its sandbox lets it write.
@@ -70,30 +73,32 @@ impl Root {
         let _lock = lock_file(&self.at(LOCK))?;
         self.check()?;
 
-        println!("Copying the service from {}", package.display());
+        let group = self.app_group(runner)?;
+
+        println!("Copying the app and the service from {}", package.display());
         let stage = Stage(self.at(&format!("/usr/local/.mustela-install.{}", crate::sys::random_uuid()?)));
         super::create_private_dir(&stage.0).map_err(|error| failed("create", &stage.0, error))?;
         let new = stage.0.join("new");
-        let program = new.join("mustela-service");
+        let (program, app) = (new.join("mustela-service"), new.join("mustela"));
         fs::create_dir(&new).and_then(|()| set_mode(&new, 0o755)).map_err(|error| failed("create", &new, error))?;
         copy_file(&package.join("mustela-service"), &program, 0o755)?;
+        copy_file(&package.join("mustela"), &app, 0o755)?;
+        copy_file(&package.join("mustela.png"), &new.join("mustela.png"), 0o644)?;
         let libraries = package.join("lib");
         if exists(&libraries) { copy_tree(&libraries, &new.join("lib"), false, None)?; }
-        for (name, text) in [("mustela.service", UNIT_TEXT), ("owner", &format!("{owner}\n"))] {
+        for (name, text) in [(NAME, UNIT_TEXT), ("mustela.desktop", ENTRY_TEXT), ("owner", &format!("{owner}\n"))] {
             let path = new.join(name);
             fs::write(&path, text).and_then(|()| set_mode(&path, 0o644)).map_err(|error| failed("write", &path, error))?;
         }
-        // Also shows that its libraries load on this system.
-        let version = Command::new(&program).arg("--version").env_remove("LD_LIBRARY_PATH").output()
-            .map_err(|error| format!("The Mustela VPN service cannot run on this system: {error}"))?;
-        if !version.status.success() {
-            return Err(format!("The Mustela VPN service cannot run on this system: {}", String::from_utf8_lossy(&version.stderr).trim()));
-        }
+        let version = version_of(&program)?;
+        if version_of(&app)? != version { return Err("The app and the service in this package are of different versions.".into()); }
+        // Only now, as changing the group clears the set-group-ID bit.
+        chown(&app, None, Some(group)).and_then(|()| set_mode(&app, app_group::MODE)).map_err(|error| failed("change", &app, error))?;
 
         let was_active = active(runner, NAME);
         if was_active {
             if approval == "keep" && self.at("/sys/class/net").join(crate::TUNNEL).exists() {
-                return Err("The VPN is connected. Disconnect it or approve disconnecting when opening the new AppImage.".into());
+                return Err("The VPN is connected. Disconnect it or approve disconnecting before installing.".into());
             }
             println!("Stopping the previous service");
             stop(runner, "stop")?;
@@ -104,14 +109,14 @@ impl Root {
             return Err(format!("Could not copy the service data. {error}"));
         }
 
-        println!("Installing {} in {DIRECTORY}", String::from_utf8_lossy(&version.stdout).trim());
+        println!("Installing Mustela VPN {version} in {DIRECTORY}");
         // Versions before the unit was a link wrote the file itself.
         let unit = self.at(UNIT);
         let unit_file = if unit.is_symlink() { None } else { fs::read(&unit).ok() };
         let had_unit = exists(&unit);
         let Err(error) = self.replace(runner, &new, &stage.0.join("previous")) else {
             println!("The service is running");
-            return Ok(());
+            return self.link_entry();
         };
         eprintln!("{error} Its last messages:");
         if let Ok(log) = runner.run("journalctl", &["--unit", NAME, "--lines", "20", "--no-pager", "--output", "cat"], crate::SHORT) {
@@ -158,6 +163,19 @@ impl Root {
         if ours { Ok(()) } else { Err(format!("This is not Mustela VPN's service: {}", unit.display())) }
     }
 
+    /// The group that only the installed app gets (`app_group.rs`), created if it isn't there.
+    fn app_group<R: Runner>(&self, runner: &R) -> Result<u32, String> {
+        checked(runner, "systemd-sysusers", &["--inline", &format!("g {} -", app_group::NAME)], crate::SHORT)?;
+        let groups = self.at("/etc/group");
+        let groups = fs::read_to_string(&groups).map_err(|error| failed("read", &groups, error))?;
+        let fields = groups.lines().map(|line| line.split(':').collect::<Vec<_>>()).find(|fields| fields[0] == app_group::NAME);
+        match fields.as_deref() {
+            Some([_, _, id, ""]) => id.parse().ok().filter(|id| *id != 0).ok_or_else(|| format!("Invalid ID of the group {}: {id}", app_group::NAME)),
+            Some(_) => Err(format!("The group {} has members, who could all control the VPN. Remove them first.", app_group::NAME)),
+            None => Err(format!("The group {} was not created.", app_group::NAME)),
+        }
+    }
+
     fn copy_state(&self, new: &Path) -> Result<(), String> {
         let state = self.at(DIRECTORY).join("state");
         if !exists(&state) { return super::create_private_dir(new).map_err(|error| failed("create", new, error)); }
@@ -195,6 +213,14 @@ impl Root {
         symlink(self.at(DIRECTORY).join(NAME), &unit).map_err(|error| failed("create", &unit, error))
     }
 
+    fn link_entry(&self) -> Result<(), String> {
+        let entry = self.at(ENTRY);
+        let folder = entry.parent().expect("a file's path");
+        fs::create_dir_all(folder).map_err(|error| failed("create", folder, error))?;
+        remove(&entry)?;
+        symlink(self.at(DIRECTORY).join("mustela.desktop"), &entry).map_err(|error| failed("create", &entry, error))
+    }
+
     /// Starts the installed service, now and at boot, and waits until it reports its version.
     fn start<R: Runner>(&self, runner: &R) -> Result<(), String> {
         let (unit, version) = (self.at(UNIT), self.at(crate::routing_service::VERSION));
@@ -223,15 +249,26 @@ impl Root {
         }
         println!("Restoring DNS, routes and firewall settings");
         recover_network()?;
-        println!("Removing {DIRECTORY} and {UNIT}");
+        println!("Removing {DIRECTORY}, {UNIT} and {ENTRY}");
         remove(&unit)?;
+        remove(&self.at(ENTRY))?;
         for path in fs::read_dir(self.at("/run")).into_iter().flatten().flatten().map(|entry| entry.path()) {
             let ours = path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("mustela-"));
             if ours && path != self.at(LOCK) { remove(&path)?; }
         }
         remove(&directory)?;
+        // Missing after an old version, and harmless if it stays.
+        let _ = runner.run("groupdel", &[app_group::NAME], crate::SHORT);
         checked(runner, "systemctl", &["daemon-reload"], SYSTEMD).map(drop)
     }
+}
+
+/// What `program --version` prints, which also shows that its libraries load on this system.
+fn version_of(program: &Path) -> Result<String, String> {
+    let failed = |reason: String| format!("{} cannot run on this system: {reason}", program.file_name().unwrap_or_default().to_string_lossy());
+    let output = Command::new(program).arg("--version").env_remove("LD_LIBRARY_PATH").output().map_err(|error| failed(error.to_string()))?;
+    if !output.status.success() { return Err(failed(String::from_utf8_lossy(&output.stderr).trim().to_owned())); }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn failed(action: &str, path: &Path, error: io::Error) -> String { format!("Could not {action} {}: {error}", path.display()) }
@@ -323,7 +360,8 @@ mod tests {
         let package = root.at(&format!("/tmp/{version}"));
         fs::create_dir_all(package.join("lib")).unwrap();
         fs::write(package.join("lib/libx.so"), version).unwrap();
-        fs::write(package.join("mustela-service"), format!("#!/bin/sh\necho {version}\n")).unwrap();
+        for program in ["mustela-service", "mustela"] { fs::write(package.join(program), format!("#!/bin/sh\necho {version}\n")).unwrap(); }
+        fs::write(package.join("mustela.png"), "").unwrap();
         package
     }
 
@@ -335,11 +373,15 @@ mod tests {
         let stage = Stage(std::env::temp_dir().join(format!("mustela-service-{}", std::process::id())));
         let root = Root(stage.0.clone());
         for path in ["/usr/local", "/etc/systemd/system", "/run", "/sys/class/net"] { fs::create_dir_all(root.at(path)).unwrap(); }
+        // Only root can give a file to a group it isn't in.
+        let group = match rustix::process::getegid().as_raw() { 0 => 4242, group => group };
+        let groups = |members: &str| fs::write(root.at("/etc/group"), format!("root:x:0:\nmustela-vpn:!:{group}:{members}\n")).unwrap();
+        groups("");
         for path in ["/usr/local", "/etc/systemd", "/etc/systemd/system"] { set_mode(&root.at(path), 0o755).unwrap(); }
         let systemd = Systemd { root: &root, running: Cell::new(false), broken: RefCell::new("2.0.0"), calls: RefCell::default() };
         let install = |version: &str, approval: &str| root.install(&systemd, &package(&root, version), "1000", approval);
         let (directory, unit) = (root.at(DIRECTORY), root.at(UNIT));
-        let mode = |path: &str| fs::metadata(directory.join(path)).unwrap().permissions().mode() & 0o777;
+        let mode = |path: &str| fs::metadata(directory.join(path)).unwrap().permissions().mode() & 0o7777;
 
         // A version that doesn't start leaves nothing behind.
         assert_eq!(install("2.0.0", "keep").unwrap_err(), "The Mustela VPN service could not start.");
@@ -349,6 +391,14 @@ mod tests {
         assert_eq!(fs::read_link(&unit).unwrap(), directory.join(NAME));
         assert_eq!(fs::read_to_string(directory.join("owner")).unwrap(), "1000\n");
         assert_eq!([mode("mustela-service"), mode("lib"), mode("lib/libx.so"), mode("owner"), mode("state")], [0o755, 0o755, 0o644, 0o644, 0o700]);
+
+        // Only the app gets the group, and the menu finds it.
+        let app = fs::metadata(directory.join("mustela")).unwrap();
+        assert_eq!((mode("mustela"), std::os::unix::fs::MetadataExt::gid(&app)), (app_group::MODE, group));
+        assert_eq!(fs::read_to_string(root.at(ENTRY)).unwrap(), ENTRY_TEXT);
+        groups("someone");
+        assert!(install("1.1.0", "disconnect").unwrap_err().contains("has members"));
+        groups("");
 
         // An update keeps the state, but not the folder it was unpacked in.
         fs::create_dir_all(directory.join("state/tor")).unwrap();
@@ -388,15 +438,18 @@ mod tests {
         assert_eq!(root.uninstall(&systemd, || Err("no".into())).unwrap_err(), "no");
         assert!(exists(&directory) && !exists(&directory.join("state/block-offline")));
         root.uninstall(&systemd, || Ok(())).unwrap();
-        assert!(!exists(&directory) && !exists(&unit) && !systemd.running.get());
+        assert!(!exists(&directory) && !exists(&unit) && !exists(&root.at(ENTRY)) && !systemd.running.get());
         let mut left: Vec<_> = fs::read_dir(root.at("/run")).unwrap().map(|entry| entry.unwrap().file_name()).collect();
         left.sort();
         assert_eq!(left, ["mustela-dns-install.lock", "other"]);
-        assert_eq!(fs::read_dir(root.at("/usr/local")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(root.at("/usr/local")).unwrap().count(), 1, "only the share folder is left");
         // Again, with nothing installed.
         root.uninstall(&systemd, || Ok(())).unwrap();
     }
 
     #[test]
-    fn the_packaged_unit_is_recognized() { assert!(UNIT_TEXT.lines().any(|line| line == EXEC_START)); }
+    fn the_packaged_files_name_the_installed_ones() {
+        assert!(UNIT_TEXT.lines().any(|line| line == EXEC_START));
+        assert!(ENTRY_TEXT.contains(&format!("\nExec={}\nIcon={DIRECTORY}/mustela.png\n", app_group::APP)));
+    }
 }

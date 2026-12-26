@@ -5,23 +5,8 @@ use super::*;
 impl App {
 
     pub(super) fn open_logs(&mut self) {
-        let contents = self.log_path.as_ref().ok_or_else(|| "no log file".to_owned()).and_then(|path| {
-            use std::io::{Read, Seek, SeekFrom};
-            let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-            const TAIL: u64 = 256 * 1024;
-            let size = file.metadata().map(|m| m.len()).unwrap_or(0);
-            let mut skip_line = false;
-            if size > TAIL { file.seek(SeekFrom::Start(size - TAIL)).map_err(|e| e.to_string())?; skip_line = true; }
-            let mut bytes = Vec::new();
-            file.take(TAIL).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            let mut text = String::from_utf8_lossy(&bytes).into_owned();
-            if skip_line { text = text.split_once('\n').map(|(_, rest)| rest.to_owned()).unwrap_or_default(); }
-            Ok(text)
-        });
-        match contents {
-            Ok(text) => { self.logs = Some(text); self.show_window(); }
-            Err(e) => self.error(&format!("Could not read the application log: {e}")),
-        }
+        self.logs = Some(diagnostics::text());
+        self.show_window();
     }
 
     pub(super) fn show_window(&mut self) {
@@ -49,6 +34,9 @@ impl App {
         self.quitting = true;
         if self.windowless { self.waker.wake(); } else { self.ctx.send_viewport_cmd(ViewportCommand::Close); }
     }
+
+    /// Saves what is still unsaved, before the process ends or is replaced.
+    pub fn finish(&self) { self.settings.finish(); }
 
     pub fn window_wanted(&self) -> bool { self.window_visible }
     /// Nothing is in flight that restarting the app would cut short.

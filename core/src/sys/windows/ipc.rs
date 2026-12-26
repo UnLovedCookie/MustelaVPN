@@ -2,7 +2,9 @@
 //!
 //! Each request is one pipe message and each reply is one message. The
 //! service identifies the caller by impersonating it and reading its token's
-//! user SID, the Windows counterpart of SO_PEERCRED. The desktop only talks
+//! user SID, the Windows counterpart of SO_PEERCRED, and checks that its
+//! program is the `mustela.exe` beside the service, in a folder that only
+//! administrators can change. The desktop only talks
 //! to a pipe owned by LocalSystem, so another process cannot squat the name
 //! to collect requests: only SYSTEM (or an administrator, who could replace
 //! the service anyway) can create a pipe with that owner. The server process
@@ -10,6 +12,7 @@
 use super::{token_sid, Handle};
 use std::ffi::c_int;
 use std::io;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW,
@@ -18,7 +21,8 @@ use windows_sys::Win32::Security::{RevertToSelf, OWNER_SECURITY_INFORMATION, PSE
     SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::*;
 use windows_sys::Win32::System::Pipes::*;
-use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenProcess, OpenThreadToken, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
 
 const NAME: &str = r"\\.\pipe\MustelaVPN.service";
 const LOCAL_SYSTEM: &str = "S-1-5-18";
@@ -187,11 +191,29 @@ impl Connection {
         if !opened { return None; }
         token_sid(Handle(token).0)
     }
-    /// The request, or None when someone other than `owner` sent it. Windows can impersonate a caller only
+    /// The caller's program file.
+    fn program(&self) -> Option<PathBuf> {
+        let mut process = 0;
+        if unsafe { GetNamedPipeClientProcessId(self.0 .0, &mut process) } == 0 { return None; }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process) };
+        if process.is_null() { return None; }
+        let process = Handle(process);
+        let mut path = [0u16; 1024];
+        let mut length = path.len() as u32;
+        (unsafe { QueryFullProcessImageNameW(process.0, PROCESS_NAME_WIN32, path.as_mut_ptr(), &mut length) } != 0)
+            .then(|| PathBuf::from(String::from_utf16_lossy(&path[..length as usize])))
+    }
+    /// The request, or None when anything but the installed app, run by `owner`, sent it. Windows can impersonate a caller only
     /// after reading from it. The inner None is a malformed request.
     pub(crate) fn request_from(&mut self, owner: &str, limit: u64) -> Option<Option<String>> {
         let request = self.read_request(limit);
-        (self.peer().as_deref() == Some(owner)).then_some(request)
+        let (user, program) = (self.peer(), self.program());
+        // Canonical, as one of the two paths can have a short name in it.
+        let app = std::env::current_exe().and_then(|service| service.with_file_name("mustela.exe").canonicalize()).ok();
+        let installed = app.is_some() && program.as_ref().and_then(|program| program.canonicalize().ok()) == app;
+        if installed && user.as_deref() == Some(owner) { return Some(request); }
+        eprintln!("Mustela VPN: refused a request from {program:?}, user {user:?}, which is not the installed app");
+        None
     }
     fn read_request(&mut self, limit: u64) -> Option<String> {
         let message = read_message(self.0 .0, limit as usize, Instant::now() + Duration::from_secs(2)).ok()?;

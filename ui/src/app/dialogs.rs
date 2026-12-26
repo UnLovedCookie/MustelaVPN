@@ -46,7 +46,8 @@ impl App {
     pub(super) fn draw_logs(&mut self, ctx: &egui::Context) {
         let Some(contents) = self.logs.as_ref() else { return };
         let palette = self.palette;
-        let mut close = false;
+        let (mut close, mut save) = (false, self.settings.on(diagnostics::SAVE));
+        let was_saving = save;
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("mustela-logs"),
             title_bar::viewport("Mustela VPN logs", [720.0, 440.0]).with_resizable(true).with_min_inner_size([360.0, 240.0]),
             |ui, _| {
@@ -55,6 +56,13 @@ impl App {
                 title_bar::move_window(ui, window, "window-drag");
                 let card = window.shrink(16.0).with_min_y(window.min.y + 48.0);
                 widgets::label(ui, pos2(card.min.x, window.min.y + 26.0), Align2::LEFT_CENTER, "Diagnostic log", theme::semibold(15.0), palette.text, 1.0);
+                // Left of the close button.
+                let row = Rect::from_min_max(pos2(card.max.x - 200.0, window.min.y + 8.0), pos2(card.max.x - 32.0, window.min.y + 44.0));
+                let hint = diagnostics::path().map(|path| format!("Also write the log to {}.", path.display())).unwrap_or_default();
+                if widgets::row(ui, row, Id::unique("save-log"), true, &palette).on_hover_text(hint).clicked() { save = !save; }
+                widgets::label(ui, row.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, "Save to file", theme::regular(theme::REGULAR), palette.text, 1.0);
+                let track = Rect::from_center_size(row.right_center() - vec2(12.0 + 21.0, 0.0), vec2(42.0, 24.0));
+                widgets::paint_switch(ui.painter(), track, widgets::tween(ui.ctx(), Id::unique("save-log-slide"), if save { 1.0 } else { 0.0 }, 0.2), true, &palette);
                 ui.painter().rect_filled(card, widgets::OUTER, palette.surface);
                 ui.scope_builder(egui::UiBuilder::new().max_rect(card.shrink(12.0)), |ui| {
                     egui::ScrollArea::both().stick_to_bottom(true).auto_shrink(false).show(ui, |ui| {
@@ -65,6 +73,12 @@ impl App {
                 title_bar::buttons(ui, window, true, false, &palette);
                 if ui.input(|i| i.viewport().close_requested()) { close = true; }
             });
+        if save != was_saving {
+            match diagnostics::save_to_file(save) {
+                Ok(()) => self.settings.set_flag(diagnostics::SAVE, save),
+                Err(error) => self.error(&format!("Could not save the log: {error}")),
+            }
+        }
         if close { self.logs = None; }
     }
 }

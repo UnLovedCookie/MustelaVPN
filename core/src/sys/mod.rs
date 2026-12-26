@@ -5,6 +5,7 @@
 //! paths, identities, sockets and service IPC onto Win32 equivalents.
 mod limits;
 pub(crate) use limits::*;
+#[cfg(unix)] pub(crate) mod app_group;
 #[cfg(unix)] pub(crate) mod netlink;
 #[cfg(unix)] pub(crate) mod service;
 #[cfg(unix)] mod unix;

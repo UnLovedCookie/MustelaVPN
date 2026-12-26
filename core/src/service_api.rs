@@ -6,7 +6,7 @@
 //! new provider feature written once is available to both.
 
 pub(crate) fn is_download(message: &str) -> bool {
-    message.starts_with("https ") || message == crate::proton::REGIONS || message == crate::vpngate::RESOURCE
+    message.starts_with("https ") || message == crate::proton::REGIONS || message == crate::riseup_servers::state::REQUEST || message == crate::vpngate::RESOURCE
         || windscribe_account_request(message)
 }
 
@@ -34,6 +34,9 @@ pub(crate) fn download(message: &str) -> Result<String, String> {
     if windscribe_account_request(message) { return windscribe_account(message); }
     if message == crate::proton::REGIONS {
         return crate::proton::regions().map(|regions| format!("data\n{regions}"));
+    }
+    if message == crate::riseup_servers::state::REQUEST {
+        return crate::riseup::directory().map(|directory| format!("data\n{directory}"));
     }
     if message == crate::vpngate::RESOURCE {
         return crate::vpngate::service_summary().map(|summary| format!("data\n{summary}"));

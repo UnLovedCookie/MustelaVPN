@@ -54,6 +54,7 @@ mod controller;
 mod egress;
 mod gota;
 mod kill_switch;
+mod store;
 mod log;
 mod masque;
 mod masque_entry;

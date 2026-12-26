@@ -1,7 +1,0 @@
-set(service "${CMAKE_INSTALL_PREFIX}/mustela/mustela-service")
-file(READ "@CMAKE_CURRENT_SOURCE_DIR@/packaging/mustela.service" unit)
-string(REPLACE "/usr/local/mustela/mustela-service" "${service}" unit "${unit}")
-set(unit_dir "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/lib/systemd/system")
-file(MAKE_DIRECTORY "${unit_dir}")
-file(WRITE "${unit_dir}/mustela.service" "${unit}")
-file(CHMOD "${unit_dir}/mustela.service" PERMISSIONS OWNER_READ OWNER_WRITE GROUP_READ WORLD_READ)
