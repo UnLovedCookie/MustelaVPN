@@ -101,14 +101,15 @@ fn provider_of(resolver: &str) -> &str { resolver.split_once('_').map_or(resolve
 /// provider share its servers, so only the first eligible one of each
 /// provider is timed. Through Proton Stealth (a TCP tunnel) the Automatic
 /// protocol only considers TCP protocols: QUIC handshakes stall over TCP.
-fn candidates(transport: &Transport, excluded: &[&str], over_stealth: bool) -> Vec<(Resolver, ProtocolKind)> {
+/// `protocol` is the chosen one, or Automatic once that one got no answer.
+fn candidates(transport: &Transport, protocol: ProtocolChoice, excluded: &[&str], over_stealth: bool) -> Vec<(Resolver, ProtocolKind)> {
     let mut providers = Vec::new();
     let mut pairs = Vec::new();
     for resolver in RESOLVERS.iter().filter(|resolver| transport.compatible(resolver)) {
         let provider = resolver.provider();
         if providers.contains(&provider) || excluded.iter().any(|id| provider_of(id) == provider) { continue; }
         providers.push(provider);
-        match transport.protocol {
+        match protocol {
             ProtocolChoice::Fixed(protocol, _) => pairs.push((*resolver, protocol)),
             ProtocolChoice::Automatic => pairs.extend(ProtocolKind::ALL.into_iter()
                 .filter(|protocol| resolver.supports(*protocol) && !(over_stealth && protocol.udp()))
@@ -442,14 +443,27 @@ impl Forwarder {
         result.map(|status| (refusing, status))
     }
 
+    /// Compares the pairs `mode` allows (see `compare`). Some VPN servers block one
+    /// protocol, as Windscribe's do DoH3. A chosen protocol that gets no answer gives
+    /// way to the same resolvers' other encrypted ones, instead of ending the connection.
+    fn select_from(&self, device: &'static str, mode: &str, excluded: &[&str], generation: u64, ipv6: bool) -> Result<UpstreamStatus, String> {
+        let transport = transport(mode).ok_or("Invalid DNS mode.")?;
+        let result = self.compare(device, &transport, transport.protocol, excluded, generation, ipv6);
+        let Err(error) = &result else { return result };
+        // A cancelled comparison means the tunnel closed.
+        let closed = self.comparing.lock().unwrap().is_cancelled();
+        if closed || error == NO_CANDIDATES || transport.protocol == ProtocolChoice::Automatic { return result; }
+        crate::diagnostic("WARN", &format!("{}. Trying the other encrypted DNS protocols.", error.trim_end_matches('.')));
+        self.compare(device, &transport, ProtocolChoice::Automatic, excluded, generation, ipv6)
+    }
+
     /// Benchmarks the eligible (resolver, protocol) pairs through the tunnel.
     /// The first pair to answer is installed at once, so DNS works while the
     /// rest are timed; the fastest pair then replaces it, keeping its warmed
     /// connection, unless the selection changed in the meantime.
     /// `ipv6`: whether the tunnel carries IPv6 (OpenVPN tunnels here do not).
-    fn select_from(&self, device: &'static str, mode: &str, excluded: &[&str], generation: u64, ipv6: bool) -> Result<UpstreamStatus, String> {
-        let transport = transport(mode).ok_or("Invalid DNS mode.")?;
-        let pairs = candidates(&transport, excluded, crate::gota::over_stealth());
+    fn compare(&self, device: &'static str, transport: &Transport, protocol: ProtocolChoice, excluded: &[&str], generation: u64, ipv6: bool) -> Result<UpstreamStatus, String> {
+        let pairs = candidates(transport, protocol, excluded, crate::gota::over_stealth());
         if pairs.is_empty() { return Err(NO_CANDIDATES.into()); }
         let automatic = matches!(transport.resolver, ResolverChoice::Automatic(_));
         let benchmark = pairs.len() > 1;
@@ -457,9 +471,8 @@ impl Forwarder {
         let (sender, events) = std::sync::mpsc::channel();
         let (installed, wait_installed) = std::sync::mpsc::channel::<Arc<Upstream>>();
         let selection = Arc::clone(&self.selection);
-        let protocol_choice = transport.protocol;
         // A single protocol with HTTP/2 fallback hedges its first query too.
-        let fixed_fallback = matches!(transport.protocol, ProtocolChoice::Fixed(_, true)).then_some(ProtocolKind::H2);
+        let fixed_fallback = matches!(protocol, ProtocolChoice::Fixed(_, true)).then_some(ProtocolKind::H2);
         let ended = CancellationToken::new();
         std::mem::replace(&mut *self.comparing.lock().unwrap(), ended.clone()).cancel();
         std::thread::spawn(move || {
@@ -502,7 +515,7 @@ impl Forwarder {
             let unchanged = current.as_ref().is_some_and(|current| current.generation == generation && Arc::ptr_eq(&current.upstream, &first));
             if !unchanged { return; }
             if !Arc::ptr_eq(best, &first) {
-                if protocol_choice == ProtocolChoice::Automatic { best.set_alternate(alternate_for(best, &measured)); }
+                if protocol == ProtocolChoice::Automatic { best.set_alternate(alternate_for(best, &measured)); }
                 *current = Some(Selection {
                     upstream: Arc::clone(best),
                     device,
@@ -522,7 +535,7 @@ impl Forwarder {
                 Err(_) => return Err(format!("Encrypted DNS probe on {device} failed: {}", errors.join("; "))),
             }
         };
-        let alternate = match transport.protocol {
+        let alternate = match protocol {
             ProtocolChoice::Automatic => alternate_for(&first, &[]),
             ProtocolChoice::Fixed(_, fallback) => fallback.then_some(ProtocolKind::H2),
         };
@@ -768,8 +781,12 @@ mod tests {
 
     #[test]
     fn automatic_protocol_benchmarks_each_provider_once_per_protocol() {
-        let pairs = |mode, excluded: &[&str], stealth| candidates(&transport(mode).unwrap(), excluded, stealth).into_iter()
+        let named = |pairs: Vec<(Resolver, ProtocolKind)>| pairs.into_iter()
             .map(|(resolver, protocol)| format!("{} {}", resolver.id, protocol.id())).collect::<Vec<_>>();
+        let pairs = |mode, excluded: &[&str], stealth| {
+            let transport = transport(mode).unwrap();
+            named(candidates(&transport, transport.protocol, excluded, stealth))
+        };
         assert_eq!(pairs("auto-auto", &[], false), [
             "quad9 h3", "quad9 h2", "quad9 dot", "quad9 doq", "quad9 dnscrypt",
             "adguard h3", "adguard h2", "adguard dot", "adguard doq", "adguard dnscrypt",
@@ -780,6 +797,10 @@ mod tests {
         assert_eq!(pairs("cloudflare-auto", &[], false), ["cloudflare h3", "cloudflare h2", "cloudflare dot"]);
         assert_eq!(pairs("quad9-auto", &[], true), ["quad9 h2", "quad9 dot"], "TCP protocols only over Stealth");
         assert_eq!(pairs("quad9-h3", &[], true), ["quad9 h3"], "a chosen protocol is kept");
+        // Once it got no answer, only resolvers that offer it are asked over the others, so the status stays valid.
+        let others = |mode, stealth| named(candidates(&transport(mode).unwrap(), ProtocolChoice::Automatic, &[], stealth));
+        assert_eq!(others("quad9-h3", true), ["quad9 h2", "quad9 dot"]);
+        assert_eq!(others("auto_malware-doq", true), ["quad9 h2", "quad9 dot", "controld_malware h2", "controld_malware dot"]);
         // A refusing resolver takes its provider's other configurations with it.
         assert_eq!(pairs("auto_unfiltered-h2", &["controld"], false), ["quad9_unfiltered h2", "adguard_unfiltered h2", "cloudflare h2"]);
         assert_eq!(pairs("auto_ads-h2", &["controld_ads"], false), ["adguard h2"]);
@@ -811,6 +832,15 @@ mod tests {
         *health.last_answer.lock().unwrap() -= STALL_TIME;
         for _ in 1..STALL_FAILURES { health.failed(); }
         assert!(!health.stalled(), "fewer failures than the limit");
+    }
+
+    #[test] fn a_chosen_protocol_without_an_answer_gives_way_to_the_others() {
+        // Nothing answers on an interface that does not exist, so both rounds report their protocols.
+        let forwarder = Forwarder::new();
+        let error = forwarder.select_from("mustela-none", "quad9-h3", &[], 1, false).err().unwrap();
+        assert!(error.contains("quad9 over h2") && error.contains("quad9 over dot"), "{error}");
+        let error = forwarder.select_from("mustela-none", "quad9-auto", &[], 1, false).err().unwrap();
+        assert_eq!(error.matches("quad9 over h3").count(), 1, "Automatic has nothing else to try: {error}");
     }
 
     #[test] fn a_burst_of_refusals_marks_the_resolver_as_refusing() {
