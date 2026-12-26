@@ -197,11 +197,6 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                                 return crate::wireguard::pinned_profile(provider,false)
                                     .map(|(_,endpoint)| format!("data\n{endpoint}{stealth}"));
                             }
-                            if let Some(payload)=message.strip_prefix("wireguard-import ") {
-                                let (id,profile)=payload.split_once(' ').ok_or("Missing WireGuard profile")?;
-                                let provider=crate::wireguard::Provider::from_id(id).ok_or("Unknown WireGuard provider")?;
-                                return crate::wireguard::service_import(provider,profile).map(|()| String::from("ok"));
-                            }
                             if message=="riseup-prepare" {
                                 return crate::riseup::prepare_credentials().map(|_| String::from("ok"));
                             }

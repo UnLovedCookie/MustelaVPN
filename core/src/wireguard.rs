@@ -30,7 +30,9 @@ pub(crate) fn refresh_profile_status() -> Result<(), String> {
     fs::write(crate::sys::path(PROFILES), status).map_err(|error| error.to_string())
 }
 
-pub(crate) fn service_import(provider: Provider, config: &str) -> Result<(), String> {
+/// Only the service's own enrollment saves a profile: no request carries one, because another app
+/// running as the user could then send the VPN's traffic to its own server.
+fn save_profile(provider: Provider, config: &str) -> Result<(), String> {
     let config=validate(config)?;
     user::write_private(&provider.service_profile(),config.as_bytes())?;
     refresh_profile_status()
@@ -39,7 +41,7 @@ pub(crate) fn service_import(provider: Provider, config: &str) -> Result<(), Str
 fn read_profile(path: &std::path::Path) -> Result<String,String> {
     let file=fs::File::open(path).map_err(|error| error.to_string())?;
     if !file.metadata().map_err(|error| error.to_string())?.is_file() {
-        return Err("Select a regular WireGuard configuration file.".into());
+        return Err("The saved WireGuard profile is not a regular file.".into());
     }
     let mut config=String::new();
     file.take(16385).read_to_string(&mut config).map_err(|_| "Cannot read WireGuard configuration")?;
@@ -49,16 +51,6 @@ fn read_profile(path: &std::path::Path) -> Result<String,String> {
 fn profile_ready(provider: Provider) -> bool {
     crate::control::available() && fs::read_to_string(crate::sys::path(PROFILES))
         .is_ok_and(|status| status.lines().any(|id| id==provider.id()))
-}
-
-pub(crate) fn import(provider: Provider, path: &str) -> Result<String, String> {
-    let _lock=user::lock()?;
-    if !fs::metadata(path).is_ok_and(|meta| meta.is_file()) {
-        return Err("Select a regular WireGuard configuration file.".into());
-    }
-    let config=read_profile(std::path::Path::new(path))?;
-    crate::control::request(&format!("wireguard-import {} {config}",provider.id()))?;
-    Ok("WireGuard profile saved in the system service.".into())
 }
 
 /// Enroll after the user accepts the provider's terms in the GUI.
@@ -109,8 +101,7 @@ pub(crate) fn register_warp_ahead() {
             || (crate::kill_switch::armed() && !crate::kill_switch::offline_armed())
     }
     let profile = Provider::Warp.service_profile();
-    // An imported profile keeps its key.
-    let used = fs::read_to_string(&profile).is_ok_and(|text| crate::warp::managed(&text));
+    let used = profile.is_file();
     if used {
         crate::warp::register_ahead(profile, false, busy, || crate::warp::enroll(&service_directory(Provider::Warp)));
     }
@@ -170,7 +161,7 @@ pub(crate) fn service_enroll_proton(request: &str) -> Result<(), String> {
     }
     // A guest profile is short-lived, so each enrollment fetches a fresh one.
     let (config, country) = crate::proton::enroll(region,stealth,another)?;
-    service_import(Provider::Proton,&config)?;
+    save_profile(Provider::Proton,&config)?;
     save_country(Provider::Proton, &country)?;
     set_stealth(Provider::Proton, stealth)?;
     refresh_profile_status()
@@ -202,7 +193,7 @@ pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String>
     }
     match crate::windscribe::routed(|| crate::windscribe::enroll(region, ask))? {
         crate::windscribe::Enrollment::Profile(config, country) => {
-            service_import(Provider::Windscribe, &config)?;
+            save_profile(Provider::Windscribe, &config)?;
             save_country(Provider::Windscribe, &country)?;
             Ok("ok".into())
         }
@@ -338,7 +329,7 @@ fn probe_cloudflare<R: Runner>(r: &R, provider: Provider, device: &str) -> Resul
     let _ = fs::remove_file(crate::sys::path(EXIT));
     let trace = checked(r, "curl", &args, 5)?;
     if confirms_egress(provider, &trace) { let (country, center) = crate::wireguard_profile::trace_location(&trace); save_exit(device, country, center); Ok(()) }
-    else { Err("Could not verify egress through the imported WireGuard tunnel.".into()) }
+    else { Err("Could not verify egress through the WireGuard tunnel.".into()) }
 }
 
 /// Egress check that passes when any of several non-Cloudflare sites answers
@@ -413,12 +404,14 @@ pub(crate) fn pinned_profile(provider: Provider, reuse_endpoint: bool) -> Result
     use std::net::SocketAddr;
     // Resolve the new endpoint before installing any firewall or layer rules.
     // GotaTun's second read must use the exact same registration.
-    if provider == Provider::Warp && !reuse_endpoint && !key_current(&provider.service_profile())
+    if provider == Provider::Warp && !reuse_endpoint
         && !crate::sys::interface_exists(crate::TUNNEL) && !crate::sys::interface_exists(crate::LAYER_TUNNEL) {
         let profile = fs::read_to_string(provider.service_profile()).map_err(|e| e.to_string())?;
-        if crate::warp::managed(&profile) {
+        // Up to 1.18.1 any app of the user could save a profile here, so one the service did not register is not kept.
+        let ours = crate::warp::managed(&profile);
+        if !ours || !key_current(&provider.service_profile()) {
             crate::attempt::check()?;
-            crate::warp::keep_old(true, || save_warp(&service_directory(provider)))?;
+            crate::warp::keep_old(ours, || save_warp(&service_directory(provider)))?;
         }
     }
     let config=read_profile(&provider.service_profile())?;
@@ -523,7 +516,7 @@ mod tests {
         assert!(!confirms_egress(Provider::Proton, "ip=invalid\n"));
     }
     #[test]
-    fn import_rejects_hooks_and_split_ipv4() {
+    fn profiles_reject_hooks_and_split_ipv4() {
         let base="[Interface]\nPrivateKey = dummy\nAddress = 192.0.2.4/32, 2001:db8::4/128\n[Peer]\nPublicKey = dummy\nEndpoint = example.com:2408\nAllowedIPs = 0.0.0.0/0, ::/0\n";
         assert!(validate(base).is_ok());
         assert!(validate(&base.replace("0.0.0.0/0","192.0.2.0/24")).is_err());

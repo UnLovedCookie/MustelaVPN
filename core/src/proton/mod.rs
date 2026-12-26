@@ -139,7 +139,7 @@ fn check(reply: crate::control_http::Reply, limit: usize) -> Result<String, Stri
             Err("Proton has turned off guest access for now. Try again later or sign in on protonvpn.com.".into()),
         // Code 9001 (usually HTTP 422) is a human-verification challenge.
         Some(9001.0) =>
-            Err("Proton asked for human verification, which Mustela cannot complete automatically. Import a profile from your Proton account instead.".into()),
+            Err("Proton asked for human verification, which Mustela cannot complete. Choose another provider, or try again later.".into()),
         // Code 5003: Proton no longer accepts APP_VERSION.
         Some(5003.0) =>
             Err("Proton no longer accepts this Mustela version for guest access. Update Mustela VPN.".into()),

@@ -161,14 +161,6 @@ impl App {
         let response = ui.interact(rect, Id::unique("ferret"), if view.power_enabled { Sense::click() } else { Sense::hover() })
             .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(view.power_name);
         if response.clicked() { self.toggle_vpn(false); }
-        if view.wireguard_setup_visible {
-            let enabled = view.wireguard_setup_enabled;
-            let mut choose = false;
-            response.context_menu(|ui| {
-                if ui.add_enabled(enabled, egui::Button::new("WireGuard setup…")).clicked() { choose = true; ui.close(); }
-            });
-            if choose { self.choose_wireguard_profile(); }
-        }
         // Under the pointer it rests a little larger.
         let rest = 1.0 + 0.06 * widgets::tween(ui.ctx(), Id::unique("ferret-hover"), if response.hovered() { 1.0 } else { 0.0 }, 0.2);
         let painter = ui.painter();

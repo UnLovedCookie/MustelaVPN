@@ -128,8 +128,6 @@ pub struct View {
     pub dns_editable: bool,
     pub custom_dns: bool,
     pub protocol_enabled: bool,
-    pub wireguard_setup_visible: bool,
-    pub wireguard_setup_enabled: bool,
     pub tray_action: &'static str,
     pub interval: Duration,
 }
@@ -242,7 +240,8 @@ pub struct App {
     tor_setup: bool,
     /// Whether the network was up at the last poll, to see a connection come up.
     was_online: bool,
-    choosing_profile: bool,
+    /// A question is open whose answer decides the next connection step.
+    asking: bool,
     enrolling_warp: bool,
     tcp_fallback: bool,
     masque_fallback: bool,
@@ -398,7 +397,7 @@ impl App {
             offline_lock: false,
             tor_setup: true,
             was_online: mustela_core::online(),
-            choosing_profile: false,
+            asking: false,
             enrolling_warp: false,
             tcp_fallback: false,
             masque_fallback: false,
@@ -475,7 +474,7 @@ impl App {
     }
 
     pub(super) fn refresh_connection(&mut self) {
-        if self.operation_busy || self.choosing_profile || self.vpn_state != "connected" || self.active_provider.is_empty() { return; }
+        if self.operation_busy || self.asking || self.vpn_state != "connected" || self.active_provider.is_empty() { return; }
         if self.provider() == self.active_provider && self.connection_options() == self.active_options { return; }
         self.restart_after_disconnect = true;
         self.request_vpn(true);

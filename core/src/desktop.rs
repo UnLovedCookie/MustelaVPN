@@ -296,8 +296,6 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "windscribe_captcha" => crate::control::read_service_data(&format!("{}{}", windscribe::CAPTCHA, arg1.trim())).map(|data| with_ok(&data)),
         // The service holds the Tor state, so it fetches the list.
         "proton_regions" => crate::control::read_service_data(proton::REGIONS),
-        "wireguard_import" => wireguard::Provider::from_id(arg1).ok_or_else(||"Unknown WireGuard provider".to_string())
-            .and_then(|provider| wireguard::import(provider, arg2)).map(|s|success(&s)),
         "connect" => {
             let was_idle = openvpn::active().is_none() && gota::active().is_none() && masque::active().is_none() && !masque::layered();
             let result = attempt::scoped(attempt::DESKTOP, || warp::connect(
