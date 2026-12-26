@@ -807,7 +807,7 @@ mod tests {
         let mut update = Update(Vec::new());
         super::download(&crate::release::url(tag, &name), &mut update, 150_000_000).unwrap();
         println!("{} bytes after {:?}", update.0.len(), start.elapsed());
-        let digest: String = ring::digest::digest(&ring::digest::SHA256, &update.0).as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        let digest: String = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &update.0).as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
         crate::signing::verify(&signatures, &name, &digest).unwrap();
     }
 

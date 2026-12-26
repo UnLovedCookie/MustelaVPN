@@ -6,6 +6,7 @@
 mod limits;
 pub(crate) use limits::*;
 #[cfg(unix)] pub(crate) mod netlink;
+#[cfg(unix)] pub(crate) mod service;
 #[cfg(unix)] mod unix;
 #[cfg(unix)] pub(crate) use unix::*;
 #[cfg(windows)] mod windows;

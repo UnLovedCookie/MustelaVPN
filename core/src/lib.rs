@@ -238,7 +238,9 @@ pub fn run_service() -> i32 {
             #[cfg(windows)]
             Some("--install-service") if args.len()==2 && admin =>
                 sys::service::install(&args[1], &sys::path(crate::control::OWNER_FILE)).map(|_|"Mustela VPN service installed.".into()),
-            #[cfg(windows)]
+            #[cfg(unix)]
+            Some("--install-service") if args.len()==3 && admin =>
+                sys::service::install(&args[1], &args[2]).map(|_|"Mustela VPN service installed.".into()),
             Some("--uninstall-service") if args.len()==1 && admin => sys::service::uninstall().map(|_|String::new()),
             _ => Err("Invalid internal application mode".into()),
         };

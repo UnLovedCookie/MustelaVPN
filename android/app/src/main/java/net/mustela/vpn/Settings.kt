@@ -91,6 +91,8 @@ class Settings(context: Context) {
             val cards = table.getJSONArray("cards")
             (0 until cards.length()).map { cards.getJSONArray(it).objects() }
         }
+        /** The Tailscale page's switches. */
+        val tailscale by lazy { table.getJSONArray("tailscale").objects() }
     }
 
     /** Up to 1.13.0 each provider's protocol was saved in its own way: once, bring those choices over. */

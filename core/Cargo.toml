@@ -10,7 +10,7 @@ license = "MIT"
 base64 = "0.23"
 curve25519-dalek = { version = "5", default-features = false, features = ["alloc"] }
 sha2 = "0.11"
-gotatun = { version = "=0.11.0", default-features = false, features = ["ring", "device", "tun"] }
+gotatun = { version = "=0.11.0", default-features = false, features = ["aws-lc-rs", "device", "tun"] }
 ipnetwork = "0.21.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util"] }
 arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "static-sqlite", "bridge-client"] }
@@ -36,7 +36,7 @@ brotli-decompressor = "6"
 chacha20 = { version = "0.10", features = ["xchacha"] }
 salsa20 = "0.11"
 poly1305 = "0.9"
-ring = "0.17"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 # The WARP MASQUE tunnel device. GotaTun uses the same crate.
 tun = { version = "0.8.17", default-features = false, features = ["async"] }

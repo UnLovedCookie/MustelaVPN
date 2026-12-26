@@ -2490,6 +2490,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "201cd9256c20175934cda02b6414dde8bd1443a94ba199511b472cc4b3738f69"
 dependencies = [
+ "aws-lc-rs",
  "ring",
  "x25519-dalek",
 ]
@@ -3647,6 +3648,7 @@ version = "1.18.2"
 dependencies = [
  "arti-client",
  "async-trait",
+ "aws-lc-rs",
  "aws-lc-sys",
  "base64 0.23.1",
  "brotli-decompressor",
@@ -3670,7 +3672,6 @@ dependencies = [
  "poly1305",
  "quinn",
  "rcgen",
- "ring",
  "rustls",
  "salsa20",
  "sec1 0.8.1",

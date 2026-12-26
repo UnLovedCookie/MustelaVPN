@@ -1,7 +1,7 @@
 //! Release signatures. The private key is kept off GitHub, so a release that someone else publishes there
 //! is refused. `core/examples/release-sign.rs` makes keys and signs; the updater (`update.rs`) checks.
 use base64::{engine::general_purpose::STANDARD, Engine};
-use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
+use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 
 /// The release asset with one `<file name> <signature>` line per signed file.
 pub const ASSET: &str = "SIGNATURES";
@@ -28,7 +28,7 @@ fn verify_with(keys: &[&str], signatures: &str, name: &str, sha256: &str) -> Res
 
 /// A new private key (PKCS #8).
 pub fn generate() -> Result<Vec<u8>, String> {
-    Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).map(|key| key.as_ref().to_vec())
+    Ed25519KeyPair::generate_pkcs8(&aws_lc_rs::rand::SystemRandom::new()).map(|key| key.as_ref().to_vec())
         .map_err(|_| "Could not generate a key.".into())
 }
 

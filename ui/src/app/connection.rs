@@ -103,7 +103,7 @@ impl App {
         self.operation_busy = true;
         self.generation += 1;
         self.notice = None;
-        info(&format!("Request: {action} {a} {}", if action == "wireguard_import" { "" } else { b }));
+        info(&format!("Request: {action} {a} {b}"));
         // The smoke test shows states and must not touch the real connection.
         if self.smoke { return; }
         let started = Instant::now();
@@ -136,11 +136,11 @@ impl App {
             if action == "windscribe_enroll" && message == "Windscribe has no available WireGuard key slots."
                 && !self.auto() && !b.starts_with("replace-oldest") && self.provider() == "windscribe" {
                 let region = a.to_owned();
-                self.choosing_profile = true;
+                self.asking = true;
                 self.prompt("Windscribe key limit",
                     "Windscribe needs a free slot for a new WireGuard key. Replacing the oldest key could disconnect another device on this account.",
                     Some("Replace oldest key"), "Cancel", move |app, replace| {
-                        app.choosing_profile = false;
+                        app.asking = false;
                         if replace && app.provider() == "windscribe" && !app.operation_busy {
                             app.enrolling_warp = true;
                             app.windscribe_enroll(&region, "replace-oldest");
@@ -178,7 +178,7 @@ impl App {
                 self.windscribe_answer(flag(&reply, "signup"), reply);
                 return;
             }
-            if action.ends_with("_enroll") || (action == "wireguard_import" && a == "warp") {
+            if action.ends_with("_enroll") {
                 self.toggle_vpn(true);
                 return;
             }
@@ -238,11 +238,6 @@ impl App {
                 }
             }
         }
-        if action == "wireguard_import" && ok && !self.active_provider.is_empty() {
-            self.active_options.clear();
-            if a != self.active_provider { self.latest.insert(a.into(), state_object("disconnected")); }
-            self.queue_refresh();
-        }
         self.poll();
     }
 
@@ -269,12 +264,12 @@ impl App {
                 // Automatic already compared WARP, so it moves on to TCP without asking.
                 if !self.auto() && !self.settings.flag("riseupUdpAsked", false) {
                     self.settings.set_flag("riseupUdpAsked", true);
-                    self.choosing_profile = true;
+                    self.asking = true;
                     let message = message.to_owned();
                     self.prompt("UDP is blocked",
                         "This network blocks the UDP connection to Riseup VPN. Use Cloudflare WARP with MASQUE instead? It's faster and more secure.",
                         Some("Use Cloudflare MASQUE"), "Keep Riseup", move |app, masque| {
-                            app.choosing_profile = false;
+                            app.asking = false;
                             if masque {
                                 app.select_provider("warp");
                                 app.set_protocol(choice(providers::protocols("warp"), Some("masque")));
@@ -353,22 +348,6 @@ impl App {
         true
     }
 
-    pub(super) fn choose_wireguard_profile(&mut self) {
-        if self.operation_busy || self.choosing_profile || !self.using_wireguard() || self.active_transition() { return; }
-        self.choosing_profile = true;
-        let provider = self.selected_provider.clone();
-        let title = format!("{} setup", provider_title(&provider));
-        let (sender, waker) = (self.jobs.0.clone(), self.waker.clone());
-        std::thread::spawn(move || {
-            let path = rfd::FileDialog::new().set_title(title).add_filter("WireGuard profiles", &["conf"]).pick_file();
-            let _ = sender.send(Box::new(move |app: &mut App| {
-                app.choosing_profile = false;
-                if let Some(path) = path { app.run("wireguard_import", &provider, &path.to_string_lossy()); }
-            }));
-            waker.wake();
-        });
-    }
-
     pub(super) fn request_vpn(&mut self, down: bool) {
         self.intent = if down { Intent::Disconnect } else { Intent::Connect };
         self.dns_setup = DnsSetup::Pending;
@@ -384,7 +363,7 @@ impl App {
             invoke("cancel_connect", "", "");
             return;
         }
-        if self.operation_busy || self.choosing_profile || (!profile_saved && !self.view().power_enabled) { return; }
+        if self.operation_busy || self.asking || (!profile_saved && !self.view().power_enabled) { return; }
         self.auto_connect_pending = false;
         // After a setup step this is still the same connect.
         if !profile_saved { self.auto_connecting = false; }
@@ -412,11 +391,9 @@ impl App {
             self.start_windscribe(false);
             return;
         }
-        if !down && self.using_wireguard() && self.vpn_state == "needs_setup" && !profile_saved {
-            if self.provider() == "warp" {
-                self.enrolling_warp = true;
-                self.run("warp_enroll", "", "");
-            } else { self.set_tab(1); }
+        if !down && self.provider() == "warp" && self.vpn_state == "needs_setup" && !profile_saved {
+            self.enrolling_warp = true;
+            self.run("warp_enroll", "", "");
             return;
         }
         self.request_vpn(down);

@@ -22,7 +22,7 @@ path = "src/lib.rs"
 base64 = "0.23"
 curve25519-dalek = { version = "5", default-features = false, features = ["alloc"] }
 sha2 = "0.11"
-gotatun = { version = "=0.11.0", default-features = false, features = ["ring", "device"] }
+gotatun = { version = "=0.11.0", default-features = false, features = ["aws-lc-rs", "device"] }
 ipnetwork = "0.21.1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "macros", "sync", "io-util"] }
 arti-client = { version = "0.49", default-features = false, features = ["tokio", "rustls", "static-sqlite", "bridge-client"] }
@@ -42,7 +42,7 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sec1 = { version = "0.8", default-features = false, features = ["der"] }
 socket2 = { version = "0.6", features = ["all"] }
-ring = "0.17"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
 chacha20 = { version = "0.10", features = ["xchacha"] }
 salsa20 = "0.11"
 poly1305 = "0.9"
@@ -57,6 +57,7 @@ smoltcp = { version = "0.14", default-features = false, features = ["std", "medi
 
 # Tailscale's own Rust client. tailnet.rs exchanges IP packets with it through tailnet-pipe/ (see [patch.crates-io]).
 serde_json = "1"
+url = "2"
 ts_control = "0.8.1"
 ts_keys = { version = "0.8.1", features = ["serde"] }
 ts_netstack_smoltcp = "0.8.1"

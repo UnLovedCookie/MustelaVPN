@@ -127,8 +127,8 @@ fn credentials(device: &Json) -> Result<(&str, &str), String> {
     }
     Ok((id, token))
 }
-// Stored only in the service's private profile. Validation strips comments
-// on import and before GotaTun reads it, so imported profiles cannot opt in.
+// Stored only in the service's private profile. Validation strips comments, so
+// a profile imported by an earlier version cannot carry it.
 const REGISTRATION: &str = "# mustela-warp ";
 
 fn managed_profile(config: String, device: &Json) -> Result<String, String> {

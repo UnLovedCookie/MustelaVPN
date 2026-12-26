@@ -79,6 +79,16 @@ jobs:
             echo '::error::The desktop links the service (Tor). See IN_PROCESS in core/src/control.rs.'
             exit 1
           fi
+      - name: Install, update and uninstall the service
+        # From 1.18.1, the last release with a shell installer, to this build.
+        if: github.event_name == 'pull_request'
+        timeout-minutes: 5
+        run: |
+          old=MustelaService-v1.18.1-x86_64.tar.gz
+          curl -fsSL --retry 3 -O "https://github.com/UnLovedCookie/MustelaVPN/releases/download/v1.18.1/$old"
+          echo "b10440d08588eaafad56b9fe01d98be48a072560177ab855c83c440637e8e8a1  $old" | sha256sum -c
+          sh packaging/appimage/package.sh --service-only
+          bash tests/service_install.sh dist/MustelaService-*.tar.gz "$old"
       - name: Package the AppImage
         if: matrix.lto == 'fat'
         env:

@@ -87,7 +87,7 @@ On Windows, updates install without a question once 1.17.0 or later is installed
 curl -fsSL https://mustelavpn.pages.dev/install.sh | sh -s -- --uninstall
 ```
 
-From a source checkout, run `./build.sh --uninstall`. Both commands close Mustela VPN, stop the service, restore DNS and firewall settings, and remove app data. The quick-installed AppImage is removed along with its launcher entry. Add `--audit` after `--uninstall` to list the installed paths without removing them.
+From a source checkout, run `./build.sh --uninstall`. Both commands close Mustela VPN, stop the service, restore DNS and firewall settings, and remove app data. The quick-installed AppImage is removed along with its launcher entry. Add `--audit` after `--uninstall` to list the installed paths without removing them. The service removes itself; if it is damaged, the uninstaller does it. If the service refuses, for example because of a file it doesn't know, add `--force` instead.
 
 For a standalone AppImage, run it with `--uninstall --remove-appimage` to remove the downloaded file too. If a package manager manages your AppImage and desktop entry, remove those through that package manager.
 
