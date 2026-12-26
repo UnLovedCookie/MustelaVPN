@@ -10,18 +10,15 @@ case ${1-} in
             --disconnect) approval=disconnect;;
             *) echo 'Unknown service installation option.' >&2; exit 1;;
         esac
-        # Root cannot read the user's FUSE mount. Stage the files with the
-        # desktop user's permissions before invoking the installer.
+        # Root cannot read the user's FUSE mount, so unpack the service first. It installs itself.
         scratch=$(mktemp -d)
         trap 'rm -rf -- "$scratch"' EXIT
-        install -m 0700 "$share/packaging/dns-routing-install.sh" "$scratch/install-service"
-        install -m 0600 "$share/packaging/mustela.service" "$scratch/mustela.service"
-        (umask 077; gzip -1 < "$share/service.tar" > "$scratch/service.tar.gz")
+        tar -xf "$share/service.tar" -C "$scratch"
         if [ "$1" = --install-gui ]; then
             command -v pkexec >/dev/null 2>&1 || { echo 'Install Polkit to authorize service setup from the desktop.' >&2; exit 1; }
-            pkexec --disable-internal-agent "$scratch/install-service" "$scratch/service.tar.gz" "$approval"
+            pkexec --disable-internal-agent "$scratch/mustela-service" --install-service "$(id -u)" "$approval"
         else
-            sudo "$scratch/install-service" "$scratch/service.tar.gz" "$scratch/mustela.service" "$(id -u)" "$approval"
+            sudo "$scratch/mustela-service" --install-service "$(id -u)" "$approval"
         fi
         exit
         ;;
