@@ -412,7 +412,9 @@ jobs:
           sha256sum "$apk" > "$apk.sha256"
           assets=("$package" "$package.sha256" "$installer" "$installer.sha256" "$apk" "$apk.sha256")
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            # Attach whatever an earlier run of this version left out.
+            # Attach whatever an earlier run for this commit left out. A later commit's files are not that release's.
+            released=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)
+            [[ $released == "$GITHUB_SHA" ]] || exit 0
             present=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
             missing=()
             for asset in "${assets[@]}"; do grep -Fxq "$asset" <<<"$present" || missing+=("$asset"); done

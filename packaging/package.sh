@@ -20,7 +20,7 @@ if grep '=> not found' "$work/app" "$work/service"; then
 fi
 # The app runs with a group of its own, so the loader ignores $ORIGIN there. It must need only
 # what every system has; it loads the desktop's own OpenGL, X11 and Wayland libraries at run time.
-awk '$2 == "=>" && $1 !~ /^(libc|libm|libdl|libpthread|librt|libgcc_s)\.so/ {print; found=1} END {exit found}' "$work/app" ||
+awk '$2 == "=>" && $1 !~ /^(libc|libm|libdl|libpthread|librt|libgcc_s)\.so|ld-linux/ {print; found=1} END {exit found}' "$work/app" ||
     { echo 'Error: the app needs a library that may be missing on other systems.' >&2; exit 1; }
 awk '$2 == "=>" && $3 ~ /^\// {print $1, $3}' "$work/service" | sort -u | while read -r name path; do
     case $name in
