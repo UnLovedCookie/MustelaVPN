@@ -382,6 +382,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         {
         let device_mtu = widen.unwrap_or(mtu).to_string();
         checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &device_mtu, "up"], 4)?;
+        let own_ipv6: Vec<_> = addresses.iter().filter_map(|address| match address.ip() { IpAddr::V6(ip) => Some(ip), IpAddr::V4(_) => None }).collect();
         for addr in addresses {
             let ipv6 = addr.is_ipv6();
             let text = addr.to_string();
@@ -405,6 +406,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
                 } else if widen.is_some() { (&held, &held) } else { (&[], &[]) };
                 routes.add("-4", iface, v4)?;
                 routes.add("-6", iface, v6)?;
+                crate::route_guard::refuse_when_closed(own_ipv6)?;
             }
         }
         if mode == "default" && layer.is_none() {

@@ -147,7 +147,7 @@ systemctl disable --now mustela.service
 {
     nft delete table inet mustela_killswitch
     nft delete table ip6 mustela_ipv6
-    for priority in 11025 11026 11027 11028; do
+    for priority in 11025 11026 11027 11028 11029; do
         for family in -4 -6; do
             while ip "$family" rule del priority "$priority"; do :; done
         done
