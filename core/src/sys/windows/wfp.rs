@@ -324,7 +324,7 @@ const LOCAL: [&str; 9] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.
 /// tunnel, and local addresses other than DNS servers are reached outside it.
 /// The filters belong to a dynamic session: they disappear when this value is
 /// dropped or the service exits for any reason.
-pub(crate) struct TunnelGuard(#[allow(dead_code)] Engine);
+pub(crate) struct TunnelGuard(Engine);
 // The engine handle is not tied to a thread.
 unsafe impl Send for TunnelGuard {}
 
@@ -344,6 +344,12 @@ impl TunnelGuard {
         ensure_sublayer(&engine, TUNNEL)?;
         add_all(&engine, TUNNEL, UNTIL_REBOOT, &LAYERS[..2], &rules, &app)?;
         Ok(Self(engine))
+    }
+
+    /// Lets other apps use another adapter too.
+    pub(crate) fn permit(&self, adapter: &str) -> Result<(), String> {
+        let id = luid(adapter).ok_or_else(|| format!("Tunnel adapter {adapter} is missing."))?;
+        add_all(&self.0, TUNNEL, UNTIL_REBOOT, &LAYERS[..2], &[permit(15, vec![Condition::Interface(unsafe { id.Value })])], &AppId::current()?)
     }
 }
 

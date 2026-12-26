@@ -3,7 +3,7 @@
 //! `burrow.bin`, little-endian: the columns and rows of the grids, then for the near layer and the deep one its
 //! outlines (how many, then each one's point count and points in 1/16 points), the triangles that fill them (how many,
 //! then three point indices each), and a grid of how far each 6-point cell is from the ferret along the tunnels, in
-//! steps of 8 points. 255 is no tunnel. The strip is four pages wide, with Home at 0.
+//! steps of 9 points. 255 is no tunnel. The strip is five pages wide: Home at 0, and the Tailscale page after Settings.
 use crate::theme::Palette;
 use crate::widgets;
 use eframe::egui::{self, epaint::Vertex, pos2, vec2, Color32, Mesh, Pos2, Rect, Vec2};
@@ -12,7 +12,7 @@ const FILE: &[u8] = include_bytes!("../assets/burrow.bin");
 /// A grid cell's size, and how far the grid reaches above the page.
 const CELL: f32 = 6.0;
 const OVER: f32 = 48.0;
-const STEP: f32 = 8.0;
+const STEP: f32 = 9.0;
 /// The middle of the ferret's den, where the tunnels meet.
 pub const DEN: Vec2 = vec2(200.0, 142.0);
 /// How fast a pulse runs, in points per second, how long it is, and how often one comes while connecting.

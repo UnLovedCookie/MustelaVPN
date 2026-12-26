@@ -21,7 +21,7 @@ pub(super) struct TabDrag { from: f32, to: Option<f32> }
 impl App {
     /// Follows swipes and drags along the tab bar, and returns the page position: 1.5 is halfway from the second page to the third.
     pub(super) fn page_position(&mut self, ui: &Ui, bar: Rect) -> f32 {
-        if self.modals.is_empty() && !self.map_open {
+        if self.modals.is_empty() && !self.map_open && !self.tailscale_open {
             self.drag_tabs(ui, bar);
             if self.menu.is_none() { self.scroll_pages(ui); }
         } else { self.swipe = Swipe::default(); self.tab_drag = None; }
@@ -68,7 +68,7 @@ impl App {
 
     pub(super) fn set_tab(&mut self, index: usize) {
         self.menu = None;
-        self.map_open = false;
+        (self.map_open, self.tailscale_open) = (false, false);
         if index == self.tab { return; }
         self.tab = index;
         if index == 1 { self.refresh_regions(); }

@@ -45,7 +45,10 @@ pub(crate) fn install(owner: &str, approval: &str) -> Result<(), String> {
 }
 
 pub(crate) fn uninstall() -> Result<(), String> {
-    Root::default().uninstall(&System, crate::routing_service::recover_network)
+    Root::default().uninstall(&System, || {
+        crate::route_guard::forget_closed();
+        crate::routing_service::recover_network()
+    })
 }
 
 /// The file system that is changed: `/`, or a temporary folder in tests.

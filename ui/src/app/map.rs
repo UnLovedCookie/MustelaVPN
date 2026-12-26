@@ -156,12 +156,17 @@ impl App {
         draw_veil(ui, screen, cut, &palette);
         draw_map(ui, screen, cut.window, camera, &palette);
         self.region_list(ui, screen, view);
-        let back = Rect::from_min_size(screen.min + vec2(16.0, 16.0), vec2(32.0, 32.0));
+        if self.back(ui, screen) { self.map_open = false; }
+    }
+
+    /// The arrow in the top left corner of a screen beside the pages. True when it, or Escape, goes back.
+    pub(super) fn back(&mut self, ui: &Ui, screen: Rect) -> bool {
+        let palette = self.palette;
+        let back = self.place(Rect::from_min_size(screen.min + vec2(16.0, 16.0), vec2(32.0, 32.0)), "back");
         let response = widgets::press(ui, back, Id::unique("back"), true, &palette);
         ui.painter().rect_filled(back, widgets::INNER, theme::mix(palette.surface, palette.menu, widgets::lit(ui, &response)));
         theme::paint_icon(ui.painter(), Icon::Back, back.center(), 22.0, palette.text);
-        self.place(back, "back");
-        if response.clicked() || (self.modals.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape))) { self.map_open = false; }
+        response.clicked() || (self.modals.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)))
     }
 
     /// The regions, spread from top to bottom, or scrolling where there are too many.

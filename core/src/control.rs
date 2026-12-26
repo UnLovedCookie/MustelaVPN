@@ -150,6 +150,15 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         });
                         continue;
                     }
+                    // Beside other requests too: a change waits for the client to stop.
+                    if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::tailnet_link::REQUEST)) {
+                        let args = args.to_owned();
+                        thread::spawn(move || {
+                            let reply = crate::tailnet_link::request(&args).map(|status| format!("data\n{status}")).unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
                     // Automatic's whole comparison, with the offline kill switch open to its probes.
                     if let Some(args) = request.as_deref().and_then(|message| message.strip_prefix(crate::auto::SERVICE_PICK)) {
                         let args = args.to_owned();
@@ -259,6 +268,8 @@ pub(crate) fn stop(handle: thread::JoinHandle<()>) {
 /// Starts or stops a tunnel or an entry layer; None for any other request.
 fn tunnel_request(message: &str) -> Option<Result<(), String>> {
     let (name, args) = message.split_once(' ').unwrap_or((message, ""));
+    // Tailscale runs inside the tunnel, so it stops first and stays off until the tunnel is gone.
+    let _tailscale = name.ends_with("-stop").then(crate::tailnet_link::hold);
     Some(match name {
         "wireguard" => crate::gota::start(args),
         "wireguard-layer" => crate::gota::start_layer(args),

@@ -4,7 +4,7 @@
 //! has no socket marks, so the tunnel receives the two half-default routes in
 //! each family and the VPN endpoint keeps a host route through the physical
 //! network that carried it before the tunnel came up.
-use ipnetwork::IpNetwork;
+use ipnetwork::{IpNetwork, Ipv4Network};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR};
@@ -142,6 +142,20 @@ pub(crate) fn skip_duplicate_address_detection(alias: &str) -> Result<(), String
     Ok(())
 }
 
+fn address_row(interface: NET_LUID_LH, address: IpAddr) -> MIB_UNICASTIPADDRESS_ROW {
+    let mut row = MIB_UNICASTIPADDRESS_ROW::default();
+    unsafe { InitializeUnicastIpAddressEntry(&mut row) };
+    row.InterfaceLuid = interface;
+    row.Address = sockaddr(address);
+    row
+}
+
+pub(crate) fn remove_address(alias: &str, address: Ipv4Addr) -> Result<(), String> {
+    let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
+    let code = unsafe { DeleteUnicastIpAddressEntry(&address_row(tunnel, address.into())) };
+    if code == ERROR_NOT_FOUND { Ok(()) } else { check(code, "Removing a tunnel address") }
+}
+
 /// Sets the MTU and a preferred metric, then adds the tunnel addresses.
 pub(crate) fn configure(alias: &str, mtu: u16, addresses: &[IpNetwork]) -> Result<(), String> {
     let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
@@ -151,7 +165,8 @@ pub(crate) fn configure(alias: &str, mtu: u16, addresses: &[IpNetwork]) -> Resul
         row.Family = family;
         row.InterfaceLuid = tunnel;
         check(unsafe { GetIpInterfaceEntry(&mut row) }, "Reading the tunnel interface")?;
-        row.NlMtu = mtu.into();
+        // Windows refuses less for IPv6.
+        row.NlMtu = if family == AF_INET6 { mtu.max(1280) } else { mtu }.into();
         row.UseAutomaticMetric = 0;
         row.Metric = 0;
         // Windows rejects SetIpInterfaceEntry for IPv4 with a site prefix.
@@ -159,10 +174,7 @@ pub(crate) fn configure(alias: &str, mtu: u16, addresses: &[IpNetwork]) -> Resul
         check(unsafe { SetIpInterfaceEntry(&mut row) }, "Configuring the tunnel interface")?;
     }
     for network in addresses {
-        let mut row = MIB_UNICASTIPADDRESS_ROW::default();
-        unsafe { InitializeUnicastIpAddressEntry(&mut row) };
-        row.InterfaceLuid = tunnel;
-        row.Address = sockaddr(network.ip());
+        let mut row = address_row(tunnel, network.ip());
         row.OnLinkPrefixLength = network.prefix();
         row.DadState = IpDadStatePreferred;
         let code = unsafe { CreateUnicastIpAddressEntry(&row) };
@@ -228,11 +240,14 @@ impl Routes {
     /// carries another VPN. With metric 0 on a metric-0 adapter these host
     /// routes win over the ones the next VPN adds through the physical network.
     pub(crate) fn tunnel_only(&mut self, alias: &str, addresses: &[Ipv4Addr]) -> Result<(), String> {
+        let hosts: Vec<_> = addresses.iter().map(|address| (*address).into()).collect();
+        self.networks(alias, &hosts)
+    }
+
+    /// Sends `networks` through the adapter.
+    pub(crate) fn networks(&mut self, alias: &str, networks: &[Ipv4Network]) -> Result<(), String> {
         let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
-        for address in addresses {
-            self.add(route_row(tunnel, IpAddr::V4(*address), 32, None))?;
-        }
-        Ok(())
+        networks.iter().try_for_each(|network| self.add(route_row(tunnel, network.ip().into(), network.prefix(), None)))
     }
 
     /// Stops routing `addresses` into the entry layer.
@@ -306,6 +321,18 @@ pub(crate) fn set_dns(alias: &str, servers: &[IpAddr]) -> Result<(), String> {
         check(code, "Setting tunnel DNS servers")?;
     }
     Ok(())
+}
+
+/// What Windows adds to a name without a dot when it looks it up on the adapter.
+pub(crate) fn set_search_domain(alias: &str, domain: Option<&str>) -> Result<(), String> {
+    let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
+    let mut guid = GUID::default();
+    check(unsafe { ConvertInterfaceLuidToGuid(&tunnel, &mut guid) }, "Reading the tunnel adapter GUID")?;
+    let mut domain = wide(domain.unwrap_or_default());
+    let settings = DNS_INTERFACE_SETTINGS {
+        Version: DNS_INTERFACE_SETTINGS_VERSION1, Flags: DNS_SETTING_DOMAIN as u64, Domain: domain.as_mut_ptr(), ..Default::default()
+    };
+    check(unsafe { SetInterfaceDnsSettings(guid, &settings) }, "Setting the tunnel's DNS domain")
 }
 
 #[cfg(test)]

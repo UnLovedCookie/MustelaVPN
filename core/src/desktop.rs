@@ -290,6 +290,11 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "windscribe_waiting" => crate::control::read_service_data(windscribe::WAITING).map(|data| with_ok(&data)),
         "windscribe_signup" => crate::control::read_service_data(windscribe::SIGNUP).map(|data| with_ok(&data)),
         "windscribe_captcha" => crate::control::read_service_data(&format!("{}{}", windscribe::CAPTCHA, arg1.trim())).map(|data| with_ok(&data)),
+        // Reads Tailscale's status, or with an option's id and value changes it first (tailnet_link.rs).
+        "tailscale" => {
+            let change = if arg1.is_empty() { String::new() } else { format!(" {arg1} {arg2}") };
+            crate::control::read_service_data(&format!("{}{change}", tailnet_link::REQUEST)).map(|status| with_ok(&status))
+        }
         // The service holds the Tor state, so it fetches the list.
         "proton_regions" => crate::control::read_service_data(proton::REGIONS),
         "connect" => {

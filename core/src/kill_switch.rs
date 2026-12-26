@@ -175,8 +175,10 @@ mod windows {
         let endpoints: Vec<_> = endpoints.iter()
             .flat_map(|address| transports.iter().map(|tcp| Endpoint { address: *address, tcp: *tcp })).collect();
         // A layered VPN uses both adapters; only the entry layer's server is reached directly.
-        let tunnels: &[&str] = if protocol == "layer" { &[device, crate::LAYER_TUNNEL] } else { &[device] };
-        wfp::block_except_tunnel(tunnels, &endpoints)
+        // Tailscale's leads only to the client in the service, whose own packets take the tunnel.
+        let mut tunnels = vec![device, crate::TAILNET_TUNNEL];
+        if protocol == "layer" { tunnels.push(crate::LAYER_TUNNEL); }
+        wfp::block_except_tunnel(&tunnels, &endpoints)
     }
     pub(super) fn arm(_: &str, device: &str, protocol: &str, endpoints: &[SocketAddr]) -> Result<(), String> {
         apply(device, protocol, endpoints)?;
@@ -185,6 +187,7 @@ mod windows {
     }
     /// Adds the tunnel adapter to an armed kill switch after the adapter appears.
     pub(crate) fn refresh_tunnel() -> Result<(), String> {
+        let _update = super::firewall_update();
         let rule = ARMED_RULE.lock().map_err(|_| "Firewall state unavailable")?.clone();
         match rule { Some((device, protocol, endpoints)) => apply(&device, &protocol, &endpoints), None => Ok(()) }
     }
@@ -263,11 +266,14 @@ fn exists<R: Runner>(r: &R) -> Result<bool, String> {
 fn rules(device: &str, protocol: &str, endpoints: &[SocketAddr]) -> String {
     // A layered VPN uses both adapters; only the entry layer's server is reached directly.
     let layer = if protocol == "layer" { format!("        oifname \"{}\" accept;\n", crate::LAYER_TUNNEL) } else { String::new() };
+    // Tailscale's adapter leads only to the client in the service, whose own packets take the tunnel.
+    let tailnet = crate::TAILNET_TUNNEL;
     let mut script = format!(r#"table inet {TABLE} {{
     comment "{COMMENT}";
     chain outbound {{ type filter hook output priority filter; policy drop;
         oifname "lo" accept;
         oifname "{device}" accept;
+        oifname "{tailnet}" accept;
 {layer}        {DHCP}
 "#);
     use std::fmt::Write as _;

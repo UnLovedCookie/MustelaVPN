@@ -4,12 +4,17 @@
 //! CVE-2024-3661). A policy rule ahead of the main table prevents that, as
 //! `gota.rs` does for WireGuard. Two things still follow the main table: private
 //! addresses, so the local network stays reachable, and the VPN's own servers.
+//!
+//! It also stops what open connections send from a tunnel's IPv6 addresses once it is gone.
 use crate::{checked, System};
-use std::{io::Write, net::Ipv4Addr, process::{Command, Stdio}, sync::atomic::{AtomicBool, Ordering}};
+use std::{io::Write, net::{Ipv4Addr, Ipv6Addr}, process::{Command, Stdio}, sync::atomic::{AtomicBool, Ordering}};
 
 const TABLE: &str = "42425";
 /// After both entry layers' rules, which carry the next VPN's servers.
 const PRIORITY: &str = "11028";
+/// After every tunnel's own rules, so it takes effect when they go, whatever ended the tunnel.
+const CLOSED_PRIORITY: &str = "11029";
+const CLOSED_KEPT: usize = 8;
 static HELD: AtomicBool = AtomicBool::new(false);
 
 /// Runs one `ip` process for several commands.
@@ -63,6 +68,24 @@ pub(crate) fn recover() {
     }
 }
 
+/// Refuses packets from the running tunnel's IPv6 addresses once it has closed. Connections that used it
+/// send their unacknowledged data again, which the kernel stops by itself for IPv4 only. The rules of
+/// earlier tunnels stay, as their connections may still be open, up to `CLOSED_KEPT`.
+pub(crate) fn refuse_when_closed(addresses: impl IntoIterator<Item = Ipv6Addr>) -> Result<(), String> {
+    let rules = checked(&System, "ip", &["-6", "rule", "show", "priority", CLOSED_PRIORITY], 4)?;
+    // Oldest first, as the kernel lists them.
+    let kept: Vec<Ipv6Addr> = rules.lines().filter_map(|rule| rule.split_whitespace().skip_while(|word| *word != "from").nth(1)?.parse().ok()).collect();
+    let new: Vec<_> = addresses.into_iter().filter(|address| !kept.contains(address)).collect();
+    let rule = |action: &str, address: &Ipv6Addr| format!("rule {action} priority {CLOSED_PRIORITY} from {address} prohibit\n");
+    let excess = (kept.len() + new.len()).saturating_sub(CLOSED_KEPT);
+    let commands: String = kept.iter().take(excess).map(|address| rule("del", address)).chain(new.iter().map(|address| rule("add", address))).collect();
+    if commands.is_empty() { return Ok(()); }
+    batch("-6", &commands)
+}
+
+/// Removes those rules, for an uninstall.
+pub(crate) fn forget_closed() { crate::gota::remove_rules("-6", CLOSED_PRIORITY); }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,5 +113,31 @@ mod tests {
         assert!(!ip("rule show").contains(PRIORITY));
         prepare("-4", &[]).unwrap();
         release();
+    }
+
+    /// Needs IPv6. Run it like the one above: `unshare -n <test binary> --ignored closed_tunnel`.
+    #[test]
+    #[ignore]
+    fn a_closed_tunnel_sends_nothing_over_ipv6() {
+        let ip = |args: &str| checked(&System, "ip", &args.split(' ').collect::<Vec<_>>(), 4);
+        for command in ["tuntap add lan mode tun", "tuntap add vpn mode tun", "link set lan up", "link set vpn up",
+            "-6 address add fd09::2/64 dev lan nodad", "-6 address add fd10::2/128 dev vpn nodad", "-6 route add default dev lan"] { ip(command).unwrap(); }
+        let from_tunnel = "-6 route get 2001:db8::1 from fd10::2";
+        prepare("-6", &[]).unwrap();
+        carry("-6", "vpn", None).unwrap();
+        for _ in 0..2 { refuse_when_closed(["fd10::2".parse().unwrap()]).unwrap(); }
+        assert!(ip(from_tunnel).unwrap().contains("dev vpn "));
+        release();
+        ip("link del vpn").unwrap();
+        assert!(ip(from_tunnel).is_err(), "the tunnel's address must not leave another way");
+        // The next tunnel keeps the rule; many more push it out.
+        let rules = || ip("-6 rule show priority 11029").unwrap().lines().count();
+        refuse_when_closed(["fd11::2".parse().unwrap()]).unwrap();
+        assert!(rules() == 2 && ip(from_tunnel).is_err());
+        for last in 1..=20 { refuse_when_closed([Ipv6Addr::new(0xfd12, 0, 0, 0, 0, 0, 0, last)]).unwrap(); }
+        assert!(rules() == CLOSED_KEPT && ip(from_tunnel).is_ok());
+        assert!(ip("-6 route get 2001:db8::1").unwrap().contains("dev lan "));
+        forget_closed();
+        assert!(!ip("-6 rule show").unwrap().contains(CLOSED_PRIORITY));
     }
 }

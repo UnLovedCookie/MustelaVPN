@@ -8,7 +8,7 @@
 //! makes the DNS client reread the hosts file, and all lookups wait for
 //! seconds when it holds a large blocklist. Adapter resolvers do not.
 use super::{net, wfp::TunnelGuard};
-use crate::{checked, System, TUNNEL};
+use crate::{checked, System, TAILNET_TUNNEL, TUNNEL};
 use std::{net::IpAddr, sync::Mutex};
 
 static GUARD: Mutex<Option<TunnelGuard>> = Mutex::new(None);
@@ -18,8 +18,15 @@ pub(crate) fn route_all(servers: &[IpAddr]) -> Result<(), String> {
     if servers.is_empty() { return Err("No DNS servers to apply.".into()); }
     let mut guard = GUARD.lock().map_err(|_| "DNS filter state unavailable")?;
     // Filters name the adapter, which is new for every connection.
-    *guard = Some(TunnelGuard::new(TUNNEL)?);
+    let new = TunnelGuard::new(TUNNEL)?;
+    if net::interface_exists(TAILNET_TUNNEL) { new.permit(TAILNET_TUNNEL)?; }
+    *guard = Some(new);
     net::set_dns(TUNNEL, servers).inspect_err(|_| *guard = None)
+}
+
+/// Lets other apps use `adapter` too while `route_all` keeps them in the tunnel.
+pub(crate) fn permit(adapter: &str) -> Result<(), String> {
+    GUARD.lock().map_err(|_| "DNS filter state unavailable")?.as_ref().map_or(Ok(()), |guard| guard.permit(adapter))
 }
 
 /// The resolvers applied by `route_all`, also when asked by the desktop app.

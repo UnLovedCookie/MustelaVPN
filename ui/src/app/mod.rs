@@ -20,6 +20,7 @@ mod dialogs;
 mod map;
 mod pager;
 mod pages;
+mod tailscale;
 pub mod title_bar;
 mod updates;
 mod view;
@@ -99,6 +100,8 @@ pub struct Modal {
     art: Option<String>,
     /// A one-line text field and its value; the answer reads it from `App::modal_text`.
     input: Option<String>,
+    /// The field hides what is typed.
+    secret: bool,
 }
 
 /// What the window shows for the current state, derived on every frame.
@@ -165,6 +168,12 @@ pub struct App {
     pub(crate) menu: Option<&'static str>,
     /// The Region screen covers the window.
     pub(crate) map_open: bool,
+    /// The Tailscale page is open, to the right of Settings.
+    pub(crate) tailscale_open: bool,
+    /// Its status and options from the service, when they were last asked for, and whether an answer is due.
+    pub(crate) tailscale: Object,
+    tailscale_checked: Option<Instant>,
+    tailscale_checking: bool,
     swipe: pager::Swipe,
     tab_drag: Option<pager::TabDrag>,
     regions: map::Glide,
@@ -250,7 +259,7 @@ pub struct App {
 
 use mustela_core::providers::{self, dns_title, privacy_policy, provider_title, connected_summary, AUTO, DEFAULT_DNS_PROVIDER, DNS_PROTOCOLS};
 pub use mustela_core::providers::route_summary;
-use mustela_core::switches::{self, Switch, AUTO_CONNECT, AUTO_UPDATE, CLOSE_TO_TRAY, DAILY_ACCOUNTS, KILL_SWITCH, START_AT_LOGIN, TOR_SETUP};
+use mustela_core::switches::{self, Switch, AUTO_CONNECT, AUTO_UPDATE, CLOSE_TO_TRAY, DAILY_ACCOUNTS, KILL_SWITCH, START_AT_LOGIN, TAILSCALE, TAILSCALE_BLOCK, TOR_SETUP};
 
 
 /// Builds before 1.5 saved "DoH3" plus a separate "Enable Fallbacks" switch
@@ -339,6 +348,10 @@ impl App {
             tab: 0,
             menu: None,
             map_open: false,
+            tailscale_open: false,
+            tailscale: Object::new(),
+            tailscale_checked: None,
+            tailscale_checking: false,
             swipe: Default::default(),
             tab_drag: None,
             regions: Default::default(),
@@ -443,7 +456,7 @@ impl App {
     pub(super) fn prompt(&mut self, title: &str, body: &str, action: Option<&str>, decline: &str, answer: impl FnOnce(&mut App, bool) + 'static) -> u64 {
         self.next_modal += 1;
         self.modals.push_back(Modal { title: title.into(), body: body.into(), action: action.map(Into::into),
-            decline: decline.into(), progress: false, answer: Some(Box::new(answer)), id: self.next_modal, art: None, input: None });
+            decline: decline.into(), progress: false, answer: Some(Box::new(answer)), id: self.next_modal, art: None, input: None, secret: false });
         self.ctx.request_repaint();
         self.next_modal
     }
@@ -454,7 +467,7 @@ impl App {
         answer: impl FnOnce(&mut App, Option<String>) + 'static) {
         self.next_modal += 1;
         self.modals.push_back(Modal { title: title.into(), body: body.into(), action: Some(action.into()), decline: "Cancel".into(),
-            progress: false, id: self.next_modal, art: art.map(Into::into), input: Some(value.into()),
+            progress: false, id: self.next_modal, art: art.map(Into::into), input: Some(value.into()), secret: false,
             answer: Some(Box::new(move |app: &mut App, accepted: bool| {
                 let text = app.modal_text.take();
                 answer(app, if accepted { text } else { None });
