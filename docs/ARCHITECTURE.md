@@ -162,6 +162,6 @@ Stopping the exit stops its entry layer too, and DNS follows the exit's session.
 
 - **Adapter**: `mustela-ts`, or `MustelaVPN-Tailscale` on Windows, with an MTU of 1200. It exists only while Tailscale runs. The kill switch lets it through.
 - **Routes**: 100.64.0.0/10 and the user's home networks. On Linux, policy rules at priority 11025 (table 42424), ahead of the tunnels' own (11026 to 11028), and only for packets without a mark, so the tunnels' own packets are never taken.
-- **Start and stop**: the service loop compares the tunnel in use with the one Tailscale runs over (`sync`). Every request that stops a tunnel stops Tailscale first (`hold`), so it never falls back to the open network. When a tunnel dies by itself, the loop sees it within about a second.
+- **Start and stop**: the service loop compares the tunnel in use with the one Tailscale runs over (`sync`). It starts Tailscale only once the tunnel's DNS works, and stops it before that DNS changes, so its lookups never reach the network's own server. Every request that stops a tunnel stops Tailscale first (`hold`), so it never falls back to the open network. When a tunnel dies by itself, the loop sees it within about a second.
 - **Names**: the encrypted DNS forwarder answers the network's device names itself.
 - **State**: keys, options and the switches are in `/usr/local/mustela/state/tailscale/`, readable by the service only. The desktop changes them with the `tailscale` request and never reads them; an auth key is used once and not logged.

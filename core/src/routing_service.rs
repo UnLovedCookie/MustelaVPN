@@ -53,6 +53,9 @@ pub(crate) fn tunnel() -> Option<Selection> {
 
 /// The tunnel, when it uses encrypted DNS.
 fn selected() -> Option<Selection> { tunnel().filter(|choice| choice.mode != "default") }
+/// Whether lookups go through the tunnel. The VPN's own DNS is set before the tunnel counts as up,
+/// encrypted DNS by the service loop after that.
+fn dns_ready(tunnel: &Selection, encrypted: Option<&Selection>) -> bool { tunnel.mode == "default" || encrypted == Some(tunnel) }
 #[cfg(unix)]
 fn reload(r:&System) -> Result<(),String> {
     static HUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -413,9 +416,10 @@ pub fn serve() -> Result<(),String> {
         let mut last_report=Instant::now();
         while !STOP.load(Ordering::Relaxed) {
             crate::openvpn::reap()?;
-            crate::tailnet_link::sync();
             let requested=selected();
             if active!=requested {
+                // Without DNS its lookups would reach the network's own server.
+                crate::tailnet_link::withdraw();
                 if let Err(error) = cleanup() {
                     if cfg!(unix) { return Err(error); }
                     // Windows: stopping here would leave the app without its
@@ -457,6 +461,7 @@ pub fn serve() -> Result<(),String> {
                     }
                 }
             }
+            crate::tailnet_link::sync(tunnel().filter(|choice| dns_ready(choice, active.as_ref())));
             // Automatic DNS compares resolvers again when its pick stops
             // answering or keeps refusing, instead of failing lookups until a
             // reconnect. Not once the tunnel is gone: the next pass tears
@@ -511,6 +516,14 @@ pub fn serve() -> Result<(),String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tailscale_waits_for_the_tunnels_dns() {
+        let tunnel = |mode: &str| Selection { uuid: "a".into(), mode: mode.into(), device: crate::TUNNEL, link: 0 };
+        assert!(dns_ready(&tunnel("default"), None));
+        assert!(!dns_ready(&tunnel("auto-auto"), None));
+        assert!(!dns_ready(&tunnel("quad9-auto"), Some(&tunnel("auto-auto"))));
+        assert!(dns_ready(&tunnel("auto-auto"), Some(&tunnel("auto-auto"))));
+    }
     #[test]
     fn identifies_our_catch_all_without_accepting_other_default_routes() {
         assert_eq!(catch_all_links("Global: ~.\nLink 10 (mustela0): ~.", "mustela0"), Ok(true));

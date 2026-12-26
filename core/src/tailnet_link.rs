@@ -5,8 +5,9 @@
 //! The adapter is there from the start. Until the client is connected, packets for the
 //! tailnet stop at it instead of going to the provider.
 //!
-//! The service loop calls [`sync`], which follows the tunnel and the switch. A request that
+//! The service loop calls [`sync`], which follows the tunnel, its DNS and the switch. A request that
 //! stops the tunnel calls [`hold`] first, so that the client never runs without one.
+use crate::routing_service::Selection;
 use crate::sys::transport::{open_tun, Tun};
 use crate::{switches, tailnet::{self, Change}, TAILNET_TUNNEL};
 use ipnetwork::Ipv4Network;
@@ -36,8 +37,10 @@ const OFFICIAL: &str = if cfg!(windows) { "Tailscale" } else { "tailscale0" };
 /// The request that reads the status, or with an id and a value changes something.
 pub(crate) const REQUEST: &str = "tailscale";
 
-/// The tunnel (its connection's id) that the client was started in.
-static CARRIER: Mutex<Option<String>> = Mutex::new(None);
+/// The tunnel that the client was started in.
+static CARRIER: Mutex<Option<Selection>> = Mutex::new(None);
+/// The tunnel in use, once its DNS works.
+static READY: Mutex<Option<Selection>> = Mutex::new(None);
 
 pub(crate) struct Link {
     /// Dropped first: its routes lead to the adapter.
@@ -94,8 +97,9 @@ pub(crate) fn load() {
     tailnet::block_incoming(marker(switches::TAILSCALE_BLOCK).is_file());
 }
 
-/// Starts or stops the client when the tunnel or the switch changed, without waiting for it.
-pub(crate) fn sync() {
+/// Starts or stops the client when the switch or `ready`, the tunnel once its DNS works, changed. Does not wait for it.
+pub(crate) fn sync(ready: Option<Selection>) {
+    *READY.lock().unwrap_or_else(PoisonError::into_inner) = ready;
     let changed = match CARRIER.try_lock() {
         Ok(carrier) => *carrier != wanted(),
         Err(TryLockError::Poisoned(_)) => true,
@@ -105,9 +109,17 @@ pub(crate) fn sync() {
     if changed { std::thread::spawn(settle); }
 }
 
-fn wanted() -> Option<String> {
+/// Stops the client until the next `sync`, before the tunnel's DNS goes.
+pub(crate) fn withdraw() {
+    READY.lock().unwrap_or_else(PoisonError::into_inner).take();
+    drop(hold());
+}
+
+/// The tunnel to run over. It may have changed since `sync`.
+fn wanted() -> Option<Selection> {
     if !tailnet::enabled() { return None; }
-    crate::routing_service::tunnel().map(|tunnel| tunnel.uuid)
+    let ready = READY.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+    (crate::routing_service::tunnel().as_ref() == Some(&ready)).then_some(ready)
 }
 
 fn settle() {
@@ -120,7 +132,7 @@ fn settle() {
 }
 
 /// Stops the client, and keeps it stopped until the guard is dropped.
-pub(crate) fn hold() -> MutexGuard<'static, Option<String>> {
+pub(crate) fn hold() -> MutexGuard<'static, Option<Selection>> {
     let mut carrier = CARRIER.lock().unwrap_or_else(PoisonError::into_inner);
     if carrier.take().is_some() { tailnet::stop(); }
     carrier

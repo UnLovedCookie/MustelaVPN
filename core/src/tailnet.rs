@@ -57,6 +57,9 @@ struct Client {
     runtime: ActorRef<Runtime>,
     /// What device names end in, such as "tail1234.ts.net".
     domain: Option<String>,
+    /// This device, which is not among its own peers.
+    name: String,
+    address: Ipv4Addr,
 }
 
 /// What the client needs after an option changed.
@@ -328,7 +331,8 @@ async fn run(link: &Link) -> Result<std::convert::Infallible, String> {
     let address = node.tailnet_address.ipv4.addr();
     lock(&AUTH_KEY).take();
     let (channel,) = client.ask(GetChannel).await.map_err(|error| error.to_string())?;
-    *lock(&CLIENT) = Some(Client { handle: tokio::runtime::Handle::current(), runtime: client.clone(), domain: node.tailnet.map(|domain| domain.to_ascii_lowercase()) });
+    *lock(&CLIENT) = Some(Client { handle: tokio::runtime::Handle::current(), runtime: client.clone(), domain: node.tailnet.map(|domain| domain.to_ascii_lowercase()),
+        name: node.hostname.to_ascii_lowercase(), address });
     link.connected(address)?;
     *lock(&STATE) = State::Connected(address);
     crate::diagnostic("INFO", "Tailscale is connected through the VPN.");
@@ -429,11 +433,12 @@ pub(crate) fn answer(query: &[u8]) -> Option<Vec<u8>> {
     let end = crate::dns::question_end(query)?;
     let name = name(&query[12..end - 4])?;
     let client = lock(&CLIENT).clone()?;
-    let inside = match name.split_once('.') {
-        None => !name.is_empty(),
-        Some((_, domain)) => client.domain.as_deref() == Some(domain) || domain.ends_with(".ts.net"),
+    let (device, inside) = match name.split_once('.') {
+        None => (name.as_str(), true),
+        Some((device, domain)) => (device, client.domain.as_deref() == Some(domain)),
     };
-    if !inside { return None; }
+    if inside && device == client.name { return Some(reply(query, end, client.address)); }
+    if name.is_empty() || !(inside || name.ends_with(".ts.net")) { return None; }
     let peer = client.handle.block_on(async { tokio::time::timeout(Duration::from_secs(2), client.runtime.ask(PeerByName { name })).await }).ok()?.ok()??;
     Some(reply(query, end, peer.tailnet_address.ipv4.addr()))
 }
