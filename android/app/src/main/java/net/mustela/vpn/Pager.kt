@@ -78,11 +78,13 @@ class Pager(context: Context, private val moved: (Float) -> Unit, private val tu
         }
         velocity?.addMovement(event)
         when (event.actionMasked) {
-            MotionEvent.ACTION_MOVE -> {
+            // The last stretch of a quick swipe can come with the finger's release.
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 val across = abs(event.x - downX)
-                if (!dragging && across > slop && across > abs(event.y - downY)) {
+                if (!dragging && event.actionMasked == MotionEvent.ACTION_MOVE && across > slop && across > abs(event.y - downY)) {
                     dragging = true
-                    heldPosition = position.value; heldX = event.x
+                    // From where the finger went down: a busy phone can report most of a swipe as its first move.
+                    heldPosition = position.value; heldX = downX + if (event.x > downX) slop else -slop
                     parent.requestDisallowInterceptTouchEvent(true)
                 }
                 if (dragging) {
@@ -90,9 +92,9 @@ class Pager(context: Context, private val moved: (Float) -> Unit, private val tu
                     val inside = to.coerceIn(0f, childCount - 1f)
                     // Past the first and last page they only give a little.
                     position.snap(inside + (to - inside) / 4)
+                    if (event.actionMasked != MotionEvent.ACTION_MOVE) { dragging = false; settle(event) }
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (dragging) { dragging = false; settle(event) }
         }
     }
 

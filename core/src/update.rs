@@ -43,18 +43,24 @@ pub fn service_version() -> Option<String> {
     fs::read_to_string(sys::path(crate::routing_service::VERSION)).ok().map(|text| text.trim().to_owned())
 }
 
+/// Whether the service `version` is this build's or newer. An older desktop, such as one left open
+/// or in the tray while the service was updated, leaves a newer service alone.
+fn current(version: &str) -> bool { version == env!("CARGO_PKG_VERSION") || newer_than_running(&format!("v{version}")) }
+
+/// Whether the running service needs no update from this desktop.
+pub fn service_current() -> bool { service_version().is_some_and(|version| current(&version)) }
+
 /// Desktop side: ask the running service to update itself to this build's
 /// release, then wait until the new service reports its version.
 pub(crate) fn update_service_to_desktop() -> Result<String, String> {
     let running = env!("CARGO_PKG_VERSION");
-    let installed = || service_version().as_deref() == Some(running);
-    if installed() { return Ok("The Mustela VPN service is up to date.".into()); }
+    if service_current() { return Ok("The Mustela VPN service is up to date.".into()); }
     if !crate::control::available() { return Err("The Mustela VPN service is not running.".into()); }
     crate::control::request(&format!("service-update v{running}"))?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
     while std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(500));
-        if installed() { return Ok(format!("Mustela VPN service updated to {running}.")); }
+        if service_current() { return Ok(format!("Mustela VPN service updated to {running}.")); }
     }
     Err("The Mustela VPN service did not come back after its update.".into())
 }
@@ -62,6 +68,12 @@ pub(crate) fn update_service_to_desktop() -> Result<String, String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_service_is_left_alone() {
+        assert!(current(env!("CARGO_PKG_VERSION")) && current("999.0.0"));
+        assert!(!current("0.0.1") && !current(""));
+    }
 
     #[test]
     fn applies_only_packages_from_the_update_cache() {
