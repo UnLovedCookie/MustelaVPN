@@ -58,7 +58,7 @@ mod wireguard_watch;
 pub mod signing;
 mod release;
 mod update;
-pub use update::service_version;
+pub use update::{service_current, service_version};
 mod warp;
 mod proton;
 mod windscribe;

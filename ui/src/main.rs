@@ -77,8 +77,12 @@ fn main() -> std::process::ExitCode {
     #[cfg(windows)]
     platform::clean_up_update();
     #[cfg(not(windows))]
-    if !platform::app_image().is_empty() && mustela_core::service_version().as_deref() != Some(app::VERSION) {
+    if !platform::app_image().is_empty() && !mustela_core::service_current() {
         if let Some(code) = setup_service(restarted, in_tray) { return code; }
+    }
+
+    if let Some(version) = mustela_core::service_version().filter(|version| version != app::VERSION) {
+        diagnostics::warn(&format!("This app is {} and the VPN service is {version}", app::VERSION));
     }
 
     let logo = theme::decode(theme::LOGO);
