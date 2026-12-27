@@ -433,8 +433,9 @@ fn tailscale(h: &mut Harness, settings: Pos2) -> Result<(), String> {
     h.click(row);
     check(h.app.tailscale_open, "Tailscale did not open its page")?;
     let window = Rect::from_min_size(Pos2::ZERO, egui::vec2(WIDTH, HEIGHT));
-    for (state, rows) in [("off", 5), ("waiting", 7), ("connecting", 6), ("sign_in", 7), ("connected", 7), ("failed", 8)] {
+    for (state, rows) in [("off", 5), ("waiting", 7), ("connecting", 6), ("sign_in", 7), ("connected", 8), ("failed", 8)] {
         h.app.tailscale = serde_json::json!({"ok": true, "state": state, "default_name": "mustela"}).as_object().unwrap().clone();
+        if state == "connected" { h.app.tailscale.insert("address".into(), "100.64.0.2".into()); }
         h.frames(2);
         let placed: Vec<Rect> = h.app.placed.iter().map(|(_, _, rect)| *rect).collect();
         check(placed.len() == rows + 1, &format!("{} rows while {state}", placed.len() - 1))?;
