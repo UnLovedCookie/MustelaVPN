@@ -196,4 +196,20 @@ impl eframe::App for Window {
         self.0.borrow_mut().raw_input_hook(ctx, raw_input);
     }
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] { self.0.borrow().clear_color(visuals) }
+    /// On Wayland, quits or goes to the tray before eframe clears the clipboard. KWin gives copied text back to the
+    /// clipboard manager when a program is gone, but not when the program clears the text and stays connected.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let app = self.0.borrow();
+        if !platform::wayland_window() { return; }
+        if app.quitting() {
+            app.finish();
+            info("Application exiting: 0");
+            std::process::exit(0);
+        }
+        // With something in flight, main.rs restarts once that is done.
+        if app.closed_to_tray() && app.idle() {
+            app.finish();
+            crate::restart_in_tray();
+        }
+    }
 }

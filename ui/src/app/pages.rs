@@ -60,7 +60,9 @@ impl App {
         // A notice slides in at the top as the window's buttons slide out above it.
         let notice = widgets::tween(ui.ctx(), Id::unique("notice-shown"), if self.notice.is_some() { 1.0 } else { 0.0 }, 0.28);
         if notice < 1.0 {
-            title_bar::buttons(ui, window.translate(vec2(0.0, -title_bar::CORNER * notice)), tab == 0 && !self.map_open, minimize, &palette);
+            // They always show where the page leaves their corner free.
+            let always = (tab == 0 && !self.map_open) || self.tailscale_open;
+            title_bar::buttons(ui, window.translate(vec2(0.0, -title_bar::CORNER * notice)), always, minimize, &palette);
         }
         if notice > 0.0 { self.draw_notice(ui, window, notice); }
         if !self.modals.is_empty() { title_bar::background(ui, Color32::from_black_alpha(120)); }
