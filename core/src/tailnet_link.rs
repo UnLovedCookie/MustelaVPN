@@ -224,7 +224,7 @@ mod platform {
 
     pub(super) fn replace_address(old: Ipv4Addr, new: Ipv4Addr) -> Result<(), String> {
         net::configure(TAILNET_TUNNEL, MTU, &[host(new)?])?;
-        net::remove_address(TAILNET_TUNNEL, old)
+        net::remove_address(TAILNET_TUNNEL, old.into())
     }
 
     pub(super) fn official_app_connected() -> bool { net::interface_ipv4(OFFICIAL).is_some() }

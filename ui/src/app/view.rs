@@ -154,7 +154,7 @@ impl App {
         };
         let phase = if online { Phase::Online } else if connecting { Phase::Connecting } else { Phase::Idle };
         let can_cancel = self.operation_busy && (self.intent == Intent::Connect || self.enrolling_warp || self.picking) && !self.cancelling;
-        let power_enabled = can_cancel || (!self.operation_busy && (!self.windscribe_busy || self.auto()) && ready && display != "disconnecting");
+        let power_enabled = can_cancel || (!self.operation_busy && (!self.windscribe_busy || self.windscribe_renewing || self.auto()) && ready && display != "disconnecting");
         let power_name = if can_cancel { "Cancel connection" } else if engaged { "Disconnect VPN" } else { "Connect VPN" };
         let system_route = self.system_owns_dns();
         let dns_on = !system_route && flag(&self.dns_state, "running") && flag(&self.dns_state, "selected");

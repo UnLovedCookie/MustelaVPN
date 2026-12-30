@@ -461,6 +461,16 @@ pub fn serve() -> Result<(),String> {
                     }
                 }
             }
+            // The tunnel moved to another account, and so address: what was open from the old one is dead.
+            if crate::gota::take_renewed() {
+                crate::tailnet_link::withdraw();
+                if let (Some(choice), Some(forwarder)) = (active.as_ref(), resolver.as_ref()) {
+                    match forwarder.reselect(choice.device, &choice.mode) {
+                        Ok(_) => eprintln!("Mustela VPN DNS: connected again from the new account"),
+                        Err(error) => eprintln!("Mustela VPN DNS: no resolver answered from the new account: {error}"),
+                    }
+                }
+            }
             crate::tailnet_link::sync(tunnel().filter(|choice| dns_ready(choice, active.as_ref())));
             // Automatic DNS compares resolvers again when its pick stops
             // answering or keeps refusing, instead of failing lookups until a

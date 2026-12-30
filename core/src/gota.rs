@@ -6,13 +6,16 @@ use crate::wireguard_watch::{Host, Kept, Link, Tunnel, Watched, ROUNDS};
 use gotatun::{device::Peer, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
 use ipnetwork::IpNetwork;
-use std::{fs, net::{IpAddr, SocketAddr}, sync::Mutex, time::Duration};
+use std::{fs, net::{IpAddr, SocketAddr}, sync::{atomic::{AtomicBool, Ordering}, Mutex}, time::Duration};
 
 pub(crate) const STATUS: &str = "/run/mustela-wireguard-status";
 /// Present while the WireGuard tunnel is the entry layer of another VPN.
 const LAYER: &str = "/run/mustela-wireguard-layer";
 /// Present while the server does not answer although the internet works: the app then connects anew.
 const SILENT: &str = "/run/mustela-wireguard-silent";
+/// Set by `renew` until the service loop has replaced the connections opened from the old address.
+static RENEWED: AtomicBool = AtomicBool::new(false);
+pub(crate) fn take_renewed() -> bool { RENEWED.swap(false, Ordering::AcqRel) }
 /// An entry layer's MTU, the same as the MASQUE layer's, so an exit VPN fits inside it.
 const LAYER_MTU: u16 = 1280;
 /// Cloudflare addresses the egress probe uses. An entry layer routes them
@@ -73,6 +76,7 @@ struct Session {
     runtime: tokio::runtime::Runtime,
     tunnel: Kept<Transports>,
     routes: Routes,
+    addresses: Vec<IpNetwork>,
     /// The service creates and owns the Windows adapter, so dropping this
     /// removes it even if GotaTun keeps its own handle open a while longer.
     #[cfg(windows)]
@@ -270,18 +274,82 @@ pub(crate) fn layer_addresses(list: &str) -> Result<Vec<std::net::Ipv4Addr>, Str
     Ok(addresses)
 }
 
+/// A profile's server, as GotaTun takes it.
+fn server_peer(profile: &crate::wireguard_profile::Tunnel, endpoint: SocketAddr) -> Peer {
+    let mut peer = Peer::new(PublicKey::from(profile.public_key)).with_endpoint(endpoint)
+        .with_allowed_ips(["0.0.0.0/0".parse::<IpNetwork>().unwrap(), "::/0".parse().unwrap()]);
+    if let Some(psk) = profile.preshared_key { peer = peer.with_preshared_key(psk); }
+    peer.keepalive = profile.keepalive;
+    peer
+}
+
+/// Adds the tunnel's addresses.
+#[cfg(unix)]
+fn add_addresses(iface: &str, addresses: &[IpNetwork]) -> Result<(), String> {
+    for address in addresses {
+        let text = address.to_string();
+        let mut args = vec![if address.is_ipv6() { "-6" } else { "-4" }, "address", "add", &text, "dev", iface];
+        if address.is_ipv6() { args.push("nodad"); }
+        checked(&System, "ip", &args, 4)?;
+    }
+    Ok(())
+}
+#[cfg(unix)]
+fn remove_address(iface: &str, address: &IpNetwork) -> Result<(), String> {
+    checked(&System, "ip", &[if address.is_ipv6() { "-6" } else { "-4" }, "address", "del", &address.to_string(), "dev", iface], 4).map(drop)
+}
+#[cfg(windows)]
+fn remove_address(iface: &str, address: &IpNetwork) -> Result<(), String> { crate::sys::net::remove_address(iface, address.ip()) }
+
+#[cfg(unix)]
+fn ipv6_of(addresses: &[IpNetwork]) -> Vec<std::net::Ipv6Addr> {
+    addresses.iter().filter_map(|address| match address.ip() { IpAddr::V6(ip) => Some(ip), IpAddr::V4(_) => None }).collect()
+}
+
+/// `wireguard-renew <provider>`: moves the running tunnel to the account in the provider's newly
+/// saved profile, for the same server. Adapter, routes, DNS and firewall stay, so nothing leaves outside the VPN.
+pub(crate) fn renew(id: &str) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let provider = Provider::from_id(id).ok_or("Invalid WireGuard provider")?;
+    let iface = provider.interface();
+    let (profile, endpoint) = crate::wireguard::pinned_profile(provider, true)?;
+    let parsed = crate::wireguard_profile::parse(&profile, endpoint)?;
+    let mut active = ACTIVE.lock().map_err(|_| "WireGuard service state unavailable")?;
+    let session = active.as_mut().filter(|_| !layered() && active_status().is_some_and(|(running, _, _)| running == provider))
+        .ok_or("The tunnel to renew is no longer running.")?;
+    let (current, peer) = (session.tunnel.tunnel.peer(), server_peer(&parsed, endpoint));
+    // The firewall and routes admit only the server in use.
+    if current.endpoint != peer.endpoint || current.public_key != peer.public_key { return Err("The new profile is for another server.".into()); }
+    let old: Vec<_> = session.addresses.iter().filter(|address| !parsed.addresses.contains(address)).copied().collect();
+    let new: Vec<_> = parsed.addresses.iter().filter(|address| !session.addresses.contains(address)).copied().collect();
+    session.addresses.extend(&new);
+    #[cfg(unix)]
+    {
+        crate::route_guard::refuse_when_closed(ipv6_of(&new))?;
+        add_addresses(iface, &new)?;
+    }
+    #[cfg(windows)]
+    crate::sys::net::configure(iface, parsed.mtu, &new)?;
+    session.runtime.block_on(session.tunnel.tunnel.renew(StaticSecret::from(parsed.private_key), peer))?;
+    // Apps notice the change of address and open their connections again.
+    for address in &old { remove_address(iface, address)?; }
+    session.addresses = parsed.addresses;
+    let _ = fs::remove_file(crate::sys::path(SILENT));
+    RENEWED.store(true, Ordering::Release);
+    crate::wireguard::verify(&System, provider)?;
+    eprintln!("Mustela VPN WireGuard tunnel {iface} moved to a new {id} account without disconnecting");
+    crate::timing("WireGuard account change", started);
+    Ok(())
+}
+
 fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>) -> Result<(), String> {
     let started = std::time::Instant::now();
     let (profile, _) = crate::wireguard::pinned_profile(provider, true)?;
     let endpoint: SocketAddr = crate::wireguard_profile::field(&profile, "Endpoint").ok_or("Missing endpoint")?.parse()
         .map_err(|_| "WireGuard requires a numeric endpoint.")?;
     let parsed = crate::wireguard_profile::parse(&profile, endpoint)?;
+    let peer = server_peer(&parsed, endpoint);
     let private_key = StaticSecret::from(parsed.private_key);
-    let public_key = PublicKey::from(parsed.public_key);
-    let mut peer = Peer::new(public_key).with_endpoint(endpoint)
-        .with_allowed_ips(["0.0.0.0/0".parse::<IpNetwork>().unwrap(), "::/0".parse().unwrap()]);
-    if let Some(psk) = parsed.preshared_key { peer = peer.with_preshared_key(psk); }
-    peer.keepalive = parsed.keepalive;
     let mtu = parsed.mtu;
     let addresses = parsed.addresses;
     // As an entry layer, use the MASQUE layer's 1280. The exit VPN's own
@@ -361,7 +429,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         let builder = builder.with_fwmark(MARK.parse().unwrap());
         builder.build().await.map_err(|error| format!("Could not start GotaTun: {error}"))
     })?;
-    let tunnel = Tunnel { device, link, peer, endpoints: crate::wireguard::endpoints(provider, endpoint) };
+    let tunnel = Tunnel { device, link, peer: Mutex::new(peer), endpoints: crate::wireguard::endpoints(provider, endpoint) };
     let mut routes = Routes::default();
     let setup = (|| {
         #[cfg(windows)]
@@ -382,14 +450,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         {
         let device_mtu = widen.unwrap_or(mtu).to_string();
         checked(&System, "ip", &["link", "set", "dev", iface, "mtu", &device_mtu, "up"], 4)?;
-        let own_ipv6: Vec<_> = addresses.iter().filter_map(|address| match address.ip() { IpAddr::V6(ip) => Some(ip), IpAddr::V4(_) => None }).collect();
-        for addr in addresses {
-            let ipv6 = addr.is_ipv6();
-            let text = addr.to_string();
-            let mut args = vec![if ipv6 { "-6" } else { "-4" }, "address", "add", &text, "dev", iface];
-            if ipv6 { args.push("nodad"); }
-            checked(&System, "ip", &args, 4)?;
-        }
+        add_addresses(iface, &addresses)?;
         checked(&System, "ip", &["link", "set", "dev", iface, "alias", "Mustela VPN WireGuard (GotaTun)"], 4)?;
         match &layer {
             Some(addresses) => routes.add_layer(iface, addresses)?,
@@ -406,7 +467,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
                 } else if widen.is_some() { (&held, &held) } else { (&[], &[]) };
                 routes.add("-4", iface, v4)?;
                 routes.add("-6", iface, v6)?;
-                crate::route_guard::refuse_when_closed(own_ipv6)?;
+                crate::route_guard::refuse_when_closed(ipv6_of(&addresses))?;
             }
         }
         if mode == "default" && layer.is_none() {
@@ -465,7 +526,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         return Err(error);
     }
     let tunnel = Kept::start(&runtime, tunnel, Service { server: endpoint.ip() });
-    *active = Some(Session {runtime, tunnel, routes, #[cfg(windows)] adapter});
+    *active = Some(Session {runtime, tunnel, routes, addresses, #[cfg(windows)] adapter});
     #[cfg(unix)]
     if matches!(provider, Provider::Proton | Provider::Windscribe) && layer.is_none() {
         if let Some((_, uuid, _)) = active_status() { refuse_dead_ipv6(uuid, iface); }

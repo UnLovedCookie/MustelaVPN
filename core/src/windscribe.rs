@@ -387,6 +387,9 @@ pub(crate) fn signed_in_again(reply: &str) -> Result<bool, String> {
     Ok(matches!(reply.get("rotated"), Some(Json::Bool(true))))
 }
 
+/// Whether the kill switch admits only the running tunnel.
+fn setup_blocked() -> bool { crate::kill_switch::armed() && !crate::kill_switch::offline_armed() }
+
 /// Whether `prepare_later` is at work.
 static PREPARING: AtomicBool = AtomicBool::new(false);
 
@@ -397,7 +400,7 @@ static PREPARING: AtomicBool = AtomicBool::new(false);
 /// page nothing more is asked for a day, restarts included. False when nothing is under way.
 fn prepare_later() -> bool {
     static NOT_BEFORE: Mutex<Option<Instant>> = Mutex::new(None);
-    if captcha_unsolved() || (crate::kill_switch::armed() && !crate::kill_switch::offline_armed()) { return false; }
+    if captcha_unsolved() || setup_blocked() { return false; }
     if NOT_BEFORE.lock().is_ok_and(|at| at.is_some_and(|at| Instant::now() < at)) { return false; }
     if PREPARING.swap(true, Ordering::SeqCst) { return true; }
     std::thread::spawn(|| {
@@ -478,10 +481,9 @@ fn finish(signup: bool, hash: &str, token: &str, solution: &str) -> Result<Strin
     save_account(&Account { hash: hash.to_owned(), session: session.to_owned(), daily_since })?;
     for path in [unconfirmed_path(), captcha_path()] { let _ = fs::remove_file(path); }
     if same.is_none() {
-        // No previous key, registration or server cache follows a new hash.
+        // No previous key, registration or server list follows a new hash. The server in use is kept for `renew`.
         for file in ["wireguard-key", "wireguard-config"] { let _ = fs::remove_file(directory().join(file)); }
         if let Ok(mut list) = LIST.lock() { *list = None; }
-        if let Ok(mut last) = LAST_PICK.lock() { *last = None; }
         if let Ok(mut failed) = FAILED.lock() { failed.clear(); }
     }
     if let Ok(mut status) = STATUS.lock() { *status = parse_status(&data).map(|status| (status, Instant::now())); }
@@ -803,7 +805,7 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
 fn warm(account: &Account) -> bool {
     static WARMING: AtomicBool = AtomicBool::new(false);
     static NOT_BEFORE: Mutex<Option<Instant>> = Mutex::new(None);
-    if crate::kill_switch::armed() && !crate::kill_switch::offline_armed() { return false; }
+    if setup_blocked() { return false; }
     if WARMING.swap(true, Ordering::SeqCst) { return true; }
     if NOT_BEFORE.lock().is_ok_and(|time| time.is_some_and(|time| Instant::now() < time)) {
         WARMING.store(false, Ordering::SeqCst);
@@ -986,7 +988,36 @@ impl Ask {
 
 /// A WireGuard profile for the signed-in account on the fastest free server
 /// in `region` ("auto" for any).
-pub(crate) fn enroll(region: &str, Ask { another, resume, reauthenticated, replace, daily }: Ask) -> Result<Enrollment, String> {
+pub(crate) fn enroll(region: &str, ask: Ask) -> Result<Enrollment, String> { enroll_on(None, region, ask) }
+
+/// While connected: replaces an account that is due and gives the new one's profile for the server in
+/// use, so that the tunnel can move over without closing. The old account may already carry nothing,
+/// so this goes beside the tunnel where the kill switch lets it, and else through it.
+pub(crate) fn renew() -> Result<Enrollment, String> {
+    let host = LAST_PICK.lock().map_err(|_| ERR)?.clone().ok_or("The Windscribe server in use is not known.")?;
+    let exchange = || {
+        // A profile at once: the account changed already, as after a captcha.
+        let reply = match enroll_on(Some(&host), "auto", Ask::default())? { Enrollment::Rotation(reply) => reply, profile => return Ok(profile) };
+        let Ok(rotated) = signed_in_again(&reply) else { return Ok(Enrollment::Rotation(reply)) };
+        enroll_on(Some(&host), "auto", Ask { resume: rotated, reauthenticated: !rotated, ..Ask::default() })
+    };
+    if !setup_blocked() {
+        let mut answered = false;
+        let result = crate::setup_tunnel::alone(HOST, || crate::control_http::session(|| {
+            let result = exchange();
+            answered = !result.as_ref().is_err_and(|error| unreachable(error));
+            result
+        }));
+        match result {
+            Err(error) if !answered => crate::diagnostic("WARN", &format!("Windscribe account change beside the tunnel: {error}")),
+            result => return result,
+        }
+    }
+    routed(exchange)
+}
+
+/// `enroll`, on the server `keep` if one is named.
+fn enroll_on(keep: Option<&str>, region: &str, Ask { another, resume, reauthenticated, replace, daily }: Ask) -> Result<Enrollment, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
     if !crate::auto::fastest::valid_region(region) { return Err("Choose a Windscribe region.".into()); }
     let account = load_account().ok_or("No Windscribe account is saved.")?;
@@ -1019,12 +1050,15 @@ pub(crate) fn enroll(region: &str, Ask { another, resume, reauthenticated, repla
     }
     if let Some(reason) = blocked(&status) { return Err(reason); }
     let list = server_list(&account, false)?;
-    let mut servers = candidates(&list, region);
+    let mut servers = match keep {
+        Some(host) => list.into_iter().filter(|server| server.host == host).collect(),
+        None => candidates(&list, region),
+    };
     if servers.is_empty() {
-        return Err(if region == "auto" { "Windscribe has no server available right now.".into() }
+        return Err(if keep.is_some() { "Windscribe no longer lists the server in use.".into() } else if region == "auto" { "Windscribe has no server available right now.".into() }
             else { "Windscribe has no free server in that region. Choose another region.".into() });
     }
-    let ranked = crate::auto::fastest::order(&timing(&servers), crate::auto::fastest::can_probe(false));
+    let ranked = crate::auto::fastest::order(&timing(&servers), keep.is_none() && crate::auto::fastest::can_probe(false));
     let (index, time) = ranked.first().copied().ok_or(ERR)?;
     let server = servers.swap_remove(index);
     crate::diagnostic("INFO", &format!("Windscribe chose {} ({}, load {:.0}%{}).", server.host, server.country.to_ascii_uppercase(),

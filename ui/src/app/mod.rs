@@ -225,6 +225,8 @@ pub struct App {
     pub(crate) windscribe_busy: bool,
     /// Connect once the account sign-up or sign-in finishes.
     windscribe_connect_after: bool,
+    /// The connected account is being replaced; the VPN stays up meanwhile.
+    pub(crate) windscribe_renewing: bool,
     /// The automatic sign-up already started once this session, so a declined
     /// captcha is not asked again until the user asks.
     windscribe_offered: bool,
@@ -390,6 +392,7 @@ impl App {
             windscribe_checking: false,
             windscribe_busy: false,
             windscribe_connect_after: false,
+            windscribe_renewing: false,
             windscribe_offered: false,
             windscribe_retries: 0,
             modal_text: None,
