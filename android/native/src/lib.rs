@@ -23,6 +23,7 @@
 #[path = "../../../core/src/auto/mod.rs"] mod auto;
 #[path = "../../../core/src/json.rs"] mod json;
 pub(crate) use json::{failure, object, quote, success};
+#[path = "../../../core/src/fair_queue.rs"] mod fair_queue;
 #[path = "../../../core/src/fallback.rs"] mod fallback;
 #[path = "../../../core/src/design.rs"] mod design;
 #[path = "../../../core/src/map.rs"] mod map;

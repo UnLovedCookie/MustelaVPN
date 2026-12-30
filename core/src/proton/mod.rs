@@ -11,6 +11,7 @@
 //! response shapes here follow Proton's open-source clients
 //! (github.com/ProtonVPN) and are exercised by the unit tests below rather
 //! than against the network.
+pub(crate) mod paced;
 pub(crate) mod stealth;
 use crate::{json::{self, Json}, quote};
 use base64::{engine::general_purpose::STANDARD, Engine as _};

@@ -2,6 +2,7 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
+use crate::proton::paced::Paced;
 use crate::wireguard_watch::{Host, Kept, Link, Tunnel, Watched, ROUNDS};
 use gotatun::{device::Peer, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
@@ -27,7 +28,7 @@ const PROBE: [std::net::Ipv4Addr; 2] = crate::wireguard_profile::TRACE_ADDRESSES
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
 /// The outer transport is plain UDP, or Proton Stealth (WireGuard over TLS).
-type Transports = (Watched<crate::proton::stealth::Factory>, TunDevice, TunDevice);
+type Transports = (Watched<crate::proton::stealth::Factory>, TunDevice, Paced<TunDevice>);
 
 /// The desktop learns of a dead path from the server's silence. It keeps trying, and the device and
 /// routes stay, so nothing leaves outside the VPN until the app, told by `SILENT`, connects anew.
@@ -352,10 +353,11 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         if tun.name().map_err(|error| error.to_string())? != iface {
             return Err("GotaTun returned an unexpected interface name".into());
         }
-        let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint) }
+        let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint, Default::default()) }
             else { crate::proton::stealth::Factory::Udp(crate::proton::stealth::Udp::default()) };
+        let paced = Paced::new(tun.clone(), outer.gate());
         let builder = gotatun::device::build().with_udp(Watched(outer, link.clone()));
-        let builder = builder.with_ip(tun).with_private_key(private_key)
+        let builder = builder.with_ip_pair(tun, paced).with_private_key(private_key)
             .with_peer(peer.clone());
         #[cfg(unix)]
         let builder = builder.with_fwmark(MARK.parse().unwrap());

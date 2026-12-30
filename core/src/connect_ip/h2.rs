@@ -9,6 +9,7 @@
 // Unit tests replace the live transport, so only the tests use parts of this.
 #![cfg_attr(test, allow(dead_code))]
 use crate::connect_ip::{put_varint, Identity, Sent, Tunnel, SNI};
+use crate::fair_queue;
 use bytes::{Buf, Bytes, BytesMut};
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,11 +20,11 @@ const URI: &str = "https://cloudflareaccess.com/";
 const DATAGRAM: u64 = 0;
 /// Capsules larger than any IP packet are refused rather than buffered.
 const MAX_CAPSULE: usize = 65_535;
-/// Packets waiting for the TCP connection. Beyond this the newest packet is
-/// dropped, as a congested router would, rather than buffering without end.
+/// Packets from WARP waiting for the device.
 const QUEUE: usize = 1024;
-/// A batch written at once, so small packets share TLS records.
-const BATCH: usize = 64 * 1024;
+/// A batch written at once, so small packets share TLS records. What is in one
+/// can no longer be passed, so it stays small.
+const BATCH: usize = 16 * 1024;
 /// HTTP/2 PING keeps the connection alive and proves it still answers. A
 /// TCP connection on a network that went away only fails after minutes.
 /// Longer on Android, where each ping wakes the radio (see `connect_ip::KEEP_ALIVE`).
@@ -43,7 +44,7 @@ pub(crate) fn other_server(error: &str) -> bool { error.starts_with(TLS_FAILED) 
 
 /// CONNECT-IP over HTTP/2. Its tasks end when it is dropped.
 pub(crate) struct Http2Tunnel {
-    outgoing: mpsc::Sender<Bytes>,
+    outgoing: fair_queue::Sender<Bytes>,
     incoming: Mutex<mpsc::Receiver<Bytes>>,
     /// Cancelled once any part of the connection ends.
     ended: CancellationToken,
@@ -59,10 +60,7 @@ impl Drop for Http2Tunnel {
 impl Http2Tunnel {
     pub(crate) fn send(&self, packet: &[u8]) -> Sent {
         if self.ended.is_cancelled() { return Sent::Closed(CLOSED.into()); }
-        match self.outgoing.try_send(capsule(packet)) {
-            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => Sent::Ok,
-            Err(mpsc::error::TrySendError::Closed(_)) => Sent::Closed(CLOSED.into()),
-        }
+        if self.outgoing.send(fair_queue::flow(packet), packet.len(), capsule(packet)) { Sent::Ok } else { Sent::Closed(CLOSED.into()) }
     }
 
     pub(crate) async fn receive(&self) -> Result<Bytes, String> {
@@ -108,6 +106,7 @@ fn take_capsule(buffer: &mut BytesMut) -> Result<Option<(u64, Bytes)>, String> {
 /// WARP's HTTP/2 endpoint.
 pub(crate) async fn connect(identity: &Identity, tcp: tokio::net::TcpStream) -> Result<Tunnel, String> {
     tcp.set_nodelay(true).map_err(|error| error.to_string())?;
+    crate::sys::limit_unsent(socket2::SockRef::from(&tcp), fair_queue::UNSENT);
     let mut tls = crate::connect_ip::tls(identity)?;
     tls.alpn_protocols = vec![b"h2".to_vec()];
     let name = rustls::pki_types::ServerName::try_from(SNI).map_err(|error| error.to_string())?;
@@ -121,6 +120,7 @@ pub(crate) async fn connect(identity: &Identity, tcp: tokio::net::TcpStream) -> 
     let (client, mut connection) = h2::client::Builder::new()
         .initial_window_size(4 * 1024 * 1024)
         .initial_connection_window_size(8 * 1024 * 1024)
+        .max_send_buffer_size(BATCH)
         .enable_push(false)
         .handshake::<_, Bytes>(stream).await.map_err(|error| format!("WARP HTTP/2 handshake failed: {error}"))?;
     let ended = CancellationToken::new();
@@ -147,15 +147,15 @@ pub(crate) async fn connect(identity: &Identity, tcp: tokio::net::TcpStream) -> 
         Ok(streams) => streams,
         Err(error) => { for task in &tasks { task.abort(); } return Err(error); }
     };
-    let (outgoing, mut queued) = mpsc::channel::<Bytes>(QUEUE);
+    let (outgoing, mut queued) = fair_queue::channel::<Bytes>();
     let (arrived, incoming) = mpsc::channel::<Bytes>(QUEUE);
     // Device to WARP: batch what is queued and write it within the window.
     let done = ended.clone();
     tasks.push(tokio::spawn(async move {
-        while let Some(first) = queued.recv().await {
+        while let Some((_, first)) = queued.recv().await {
             let mut batch = BytesMut::from(first);
             while batch.len() < BATCH {
-                match queued.try_recv() { Ok(more) => batch.extend_from_slice(&more), Err(_) => break }
+                match queued.try_recv() { Some((_, more)) => batch.extend_from_slice(&more), None => break }
             }
             let mut data = batch.freeze();
             while !data.is_empty() {

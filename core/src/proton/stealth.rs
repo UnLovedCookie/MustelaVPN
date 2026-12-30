@@ -15,10 +15,11 @@
 //! Here it is a transport for GotaTun, the WireGuard engine, chosen in place
 //! of the UDP socket. A broken TLS connection is reopened in the background,
 //! and WireGuard's own handshake retries carry the tunnel across.
+use super::paced::Gate;
 use gotatun::packet::{Packet, PacketBufPool};
 use gotatun::udp::socket::UdpSocket;
 use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
-use std::{io, net::SocketAddr, sync::atomic::Ordering, time::Duration};
+use std::{io, net::SocketAddr, sync::{atomic::Ordering, Arc}, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
@@ -156,6 +157,7 @@ async fn connect(server: SocketAddr, fwmark: Option<u32>) -> io::Result<Stream> 
     let tcp = tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(server)).await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Stealth TCP connect timed out"))??;
     tcp.set_nodelay(true)?;
+    crate::sys::limit_unsent(socket2::SockRef::from(&tcp), crate::fair_queue::UNSENT);
     crate::timing("Stealth TCP connect", start);
     let step = std::time::Instant::now();
     let tls = tokio::time::timeout(CONNECT_TIMEOUT, crate::control_http::chrome_tls::connect(tcp, decoy())).await
@@ -188,9 +190,20 @@ fn uplink_from(routes: &str) -> Option<String> {
 /// Why one TLS connection ended.
 enum Ended { Closed, Failed(io::Error) }
 
+/// Packets from the WireGuard engine, which `gate` counts until they are taken.
+struct Outgoing { packets: mpsc::Receiver<Vec<u8>>, gate: Arc<Gate> }
+
+impl Outgoing {
+    async fn recv(&mut self) -> Option<Vec<u8>> {
+        let packet = self.packets.recv().await?;
+        self.gate.taken(packet.len());
+        Some(packet)
+    }
+}
+
 /// Keeps one TLS connection to the server open while the transport is in use,
 /// moving packets between it and the WireGuard engine.
-async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: mpsc::Receiver<Vec<u8>>, incoming: mpsc::Sender<Vec<u8>>) {
+async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: Outgoing, incoming: mpsc::Sender<Vec<u8>>) {
     let mut delay = Duration::from_millis(500);
     loop {
         if incoming.is_closed() { return; }
@@ -289,7 +302,7 @@ async fn pump(server: SocketAddr, fwmark: Option<u32>, mut outgoing: mpsc::Recei
 
 /// Sends WireGuard packets into the Stealth connection.
 #[derive(Clone)]
-pub(crate) struct Sender(mpsc::Sender<Vec<u8>>);
+pub(crate) struct Sender { packets: mpsc::Sender<Vec<u8>>, gate: Arc<Gate> }
 
 /// Receives WireGuard packets from the Stealth connection.
 pub(crate) struct Receiver { packets: mpsc::Receiver<Vec<u8>>, server: SocketAddr }
@@ -297,7 +310,14 @@ pub(crate) struct Receiver { packets: mpsc::Receiver<Vec<u8>>, server: SocketAdd
 /// How the WireGuard engine reaches the server: plain UDP, or Stealth.
 pub(crate) enum Factory {
     Udp(Udp),
-    Stealth(SocketAddr),
+    Stealth(SocketAddr, Arc<Gate>),
+}
+
+impl Factory {
+    /// What holds the device's packets back (see `paced`): Stealth has it, UDP needs none.
+    pub(crate) fn gate(&self) -> Option<Arc<Gate>> {
+        match self { Self::Udp(_) => None, Self::Stealth(_, gate) => Some(gate.clone()) }
+    }
 }
 
 /// The platform's plain UDP transport (`sys::udp::Factory`).
@@ -319,7 +339,7 @@ impl UdpTransportFactory for Factory {
                 crate::sys::grow_udp_buffers(socket2::SockRef::from(&send));
                 Ok((Send::Udp(send), Recv::Udp(receive)))
             }
-            Self::Stealth(server) => {
+            Self::Stealth(server, gate) => {
                 #[cfg(target_os = "linux")]
                 let fwmark = params.fwmark;
                 // Android has no marks, but `mark_socket` keeps a socket out of the VPN there.
@@ -329,8 +349,9 @@ impl UdpTransportFactory for Factory {
                 let fwmark = None;
                 let (outgoing_tx, outgoing_rx) = mpsc::channel(QUEUE);
                 let (incoming_tx, incoming_rx) = mpsc::channel(QUEUE);
-                tokio::spawn(pump(*server, fwmark, outgoing_rx, incoming_tx));
-                Ok((Send::Stealth(Sender(outgoing_tx)), Recv::Stealth(Receiver { packets: incoming_rx, server: *server })))
+                let outgoing = Outgoing { packets: outgoing_rx, gate: gate.clone() };
+                tokio::spawn(pump(*server, fwmark, outgoing, incoming_tx));
+                Ok((Send::Stealth(Sender { packets: outgoing_tx, gate: gate.clone() }), Recv::Stealth(Receiver { packets: incoming_rx, server: *server })))
             }
         }
     }
@@ -343,10 +364,11 @@ impl UdpSend for Send {
         match self {
             Self::Udp(udp) => UdpSend::send_to(udp, packet, destination).await,
             // Like UDP, a packet that finds the queue full is lost; WireGuard retries.
-            Self::Stealth(Sender(queue)) => match queue.try_send(packet.to_vec()) {
-                Err(mpsc::error::TrySendError::Closed(_)) =>
+            Self::Stealth(Sender { packets, gate }) => match packets.try_reserve() {
+                Ok(slot) => { gate.queued(packet.len()); slot.send(packet.to_vec()); Ok(()) }
+                Err(mpsc::error::TrySendError::Closed(())) =>
                     Err(io::Error::new(io::ErrorKind::BrokenPipe, "Stealth connection closed")),
-                _ => Ok(()),
+                Err(mpsc::error::TrySendError::Full(())) => Ok(()),
             },
         }
     }
