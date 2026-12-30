@@ -13,7 +13,7 @@
 //!
 //! Automatic makes the account by itself (`prepare_later`).
 //! Windscribe sometimes asks for a captcha, as text (ASCII art), which only the
-//! user solves. Automatic connects elsewhere while it waits. A free
+//! user solves, on Windscribe's own page. Automatic never asks: it goes on without Windscribe. A free
 //! account's allowance and status come from Windscribe. Managed accounts
 //! are replaced when their data runs out or Windscribe rejects them, and with
 //! Daily Accounts once a day, by a connect. Never replace a disabled
@@ -62,7 +62,7 @@ const REFUSED_FOR: Duration = Duration::from_secs(3600);
 const UNREACHED_FOR: Duration = Duration::from_secs(300);
 /// How long a server that failed is skipped.
 const FAILED_FOR: Duration = Duration::from_secs(15 * 60);
-/// How many seconds Automatic asks for no account after a captcha nobody solved.
+/// How many seconds Automatic leaves Windscribe alone after a captcha nobody solved.
 const CAPTCHA_AGAIN: u64 = 24 * 60 * 60;
 const ERR: &str = "Windscribe returned an invalid reply.";
 /// Starts an error that means the API host could not be reached or would not
@@ -82,8 +82,6 @@ const HASH_REJECTED: &str = "Windscribe did not accept this account hash.";
 const CAPTCHA_EXPIRED: &str = "The captcha expired. Try again.";
 const CAPTCHA_NEEDED: &str = "Windscribe asks for a captcha first.";
 const SIGNED_OUT: &str = "Windscribe signed this account out.";
-/// Whether a captcha waits for the user (see `captcha_waiting`), asked without contacting Windscribe.
-pub(crate) const WAITING: &str = "windscribe-waiting";
 pub(crate) const SIGNUP: &str = "windscribe-signup";
 pub(crate) const CAPTCHA: &str = "windscribe-captcha ";
 
@@ -278,8 +276,7 @@ fn forget_session(bearer: &str) {
 }
 
 /// A sign-in or sign-up waiting for the user to solve its captcha.
-/// `shown` once the app has asked for it to show it.
-struct Pending { shown: bool, rejected: bool, previous: Option<Account>, signup: bool, hash: String, token: String, art: String, at: Instant }
+struct Pending { rejected: bool, previous: Option<Account>, signup: bool, hash: String, token: String, art: String, at: Instant }
 impl Pending {
     /// Whether it is for another account, or Windscribe no longer takes an answer to it.
     fn outdated(&self) -> bool { self.previous != load_account() || self.at.elapsed() >= ANSWER_FOR }
@@ -293,21 +290,10 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 /// pressed right after the sign-up): that carries on with the saved account,
 /// unless its data is used up. A captcha that is already waiting is shown at once: opening
 /// the entry layer can take half a minute, and only the answer needs it.
-pub(crate) fn signup() -> Result<String, String> { shown(captcha_ready().map_or_else(|| routed(sign_up), Ok)) }
+pub(crate) fn signup() -> Result<String, String> { captcha_ready().map_or_else(|| routed(sign_up), Ok) }
 
 /// The waiting captcha, while Windscribe still takes an answer to it.
 fn captcha_ready() -> Option<String> { PENDING.lock().ok()?.as_ref().filter(|pending| !pending.outdated()).map(Pending::reply) }
-
-/// `result`, which the app now shows. A captcha in it is not offered to the user again.
-fn shown(result: Result<String, String>) -> Result<String, String> {
-    if result.is_ok() {
-        if let Some(pending) = PENDING.lock().map_err(|_| ERR)?.as_mut() {
-            pending.shown = true;
-            if let Err(error) = note_captcha(true) { crate::diagnostic("WARN", &format!("Windscribe captcha note: {error}")); }
-        }
-    }
-    result
-}
 
 pub(crate) fn sign_up() -> Result<String, String> {
     let _lock = AUTH.lock().map_err(|_| ERR)?;
@@ -352,8 +338,8 @@ fn begin(signup: bool, hash: &str, rejected: bool) -> Result<String, String> {
         return Err("Windscribe asked for a picture captcha, which Mustela VPN cannot show. Try again in a few minutes.".into());
     }
     crate::diagnostic("INFO", &format!("Windscribe asks for a captcha to {}.", if signup { "make an account" } else { "sign in" }));
-    note_captcha(false)?;
-    let pending = Pending { shown: false, rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned(), art, at: Instant::now() };
+    crate::user::write_private(&captcha_path(), now()?.to_string().as_bytes())?;
+    let pending = Pending { rejected, previous, signup, hash: hash.to_owned(), token: token.to_owned(), art, at: Instant::now() };
     let reply = pending.reply();
     if let Ok(mut slot) = PENDING.lock() { *slot = Some(pending); }
     Ok(reply)
@@ -379,35 +365,22 @@ fn new_account(rejected: bool) -> Result<String, String> {
     }
 }
 
-/// Whether a captcha waits that the user has not seen yet. One from before a restart counts:
-/// `signup` then gets a new one to show.
-pub(crate) fn captcha_waiting() -> bool {
-    PENDING.lock().is_ok_and(|pending| pending.as_ref().map_or_else(|| captcha_note().is_some_and(|(_, shown)| !shown), |pending| !pending.shown))
-}
-
-/// Where the time of Windscribe's last captcha, and whether the user saw it, are kept until an
-/// account is saved, so that a restart neither asks for another one nor forgets to show it.
+/// Where the time of Windscribe's last captcha is kept until an account is saved, so that a restart
+/// does not ask for another one.
 fn captcha_path() -> PathBuf { directory().join("captcha") }
-
-fn note_captcha(shown: bool) -> Result<(), String> {
-    crate::user::write_private(&captcha_path(), format!("{} {}", now()?, if shown { "shown" } else { "waiting" }).as_bytes())
-}
-
-fn captcha_note() -> Option<(u64, bool)> { parse_captcha_note(&fs::read_to_string(captcha_path()).ok()?) }
-
-fn parse_captcha_note(note: &str) -> Option<(u64, bool)> {
-    let (time, state) = note.trim().split_once(' ')?;
-    Some((time.parse().ok()?, state == "shown"))
-}
 
 /// Whether Windscribe asked for a captcha within the last day and nobody has solved it.
 fn captcha_unsolved() -> bool {
-    captcha_note().is_some_and(|(asked, _)| now().is_ok_and(|now| now.abs_diff(asked) < CAPTCHA_AGAIN))
+    fs::read_to_string(captcha_path()).is_ok_and(|note| now().is_ok_and(|now| captcha_recent(&note, now)))
+}
+
+/// Whether the time a captcha note starts with (up to 1.19.0 a word follows it) is less than a day from `now`.
+fn captcha_recent(note: &str, now: u64) -> bool {
+    note.split_whitespace().next().and_then(|time| time.parse().ok()).is_some_and(|asked| now.abs_diff(asked) < CAPTCHA_AGAIN)
 }
 
 /// Whether the sign-in a connect needed made a new account, or why the connect cannot go on
 /// without the user: Windscribe asked for a captcha.
-#[allow(dead_code)] // The desktop reads the reply in its own process.
 pub(crate) fn signed_in_again(reply: &str) -> Result<bool, String> {
     let reply = json::parse(reply)?;
     if reply.get("captcha").is_some() { return Err(CAPTCHA_NEEDED.into()); }
@@ -420,8 +393,8 @@ static PREPARING: AtomicBool = AtomicBool::new(false);
 /// Makes the account Automatic lacks, replaces one that is due, or signs in to the saved one again,
 /// in the background. The comparison that starts it waits a while for it (`service_fastest`); opening
 /// the app never starts it. It goes through a WARP tunnel of its own (`setup_tunnel::alone`). When Windscribe
-/// wants a captcha, it waits (`captcha_waiting`) until the app shows it, and unless
-/// it is solved nothing more is asked for a day, restarts included. False when nothing is under way.
+/// wants a captcha, Automatic does without it, and unless the user solves one on Windscribe's
+/// page nothing more is asked for a day, restarts included. False when nothing is under way.
 fn prepare_later() -> bool {
     static NOT_BEFORE: Mutex<Option<Instant>> = Mutex::new(None);
     if captcha_unsolved() || (crate::kill_switch::armed() && !crate::kill_switch::offline_armed()) { return false; }
@@ -433,11 +406,9 @@ fn prepare_later() -> bool {
         let result = crate::setup_tunnel::alone(HOST, || crate::control_http::session(|| {
             let result = sign_up();
             answered = !result.as_ref().is_err_and(|error| unreachable(error));
-            result?;
+            signed_in_again(&result?)?;
             // The account is ready even if the list has to wait for the next comparison.
-            if !captcha_waiting() {
-                if let Err(error) = regions() { crate::diagnostic("WARN", &format!("Windscribe server list: {error}")); }
-            }
+            if let Err(error) = regions() { crate::diagnostic("WARN", &format!("Windscribe server list: {error}")); }
             Ok(())
         }));
         match result {
@@ -462,9 +433,7 @@ fn captcha_art(sent: &str) -> String {
 }
 
 /// `windscribe-captcha <solution>`: finishes the waiting sign-in or sign-up.
-pub(crate) fn solve(solution: &str) -> Result<String, String> { shown(answer(solution)) }
-
-fn answer(solution: &str) -> Result<String, String> {
+pub(crate) fn solve(solution: &str) -> Result<String, String> {
     let solution = solution.trim();
     if solution.is_empty() || solution.len() > 64 || solution.chars().any(char::is_control) {
         return Err("Type the characters shown in the captcha.".into());
@@ -801,7 +770,7 @@ pub(crate) fn service_fastest(request: &str) -> Result<String, String> {
         };
         if !running || start.elapsed() >= wait {
             eprintln!("Mustela VPN Windscribe: left out of Automatic after {} ms: {}", start.elapsed().as_millis(),
-                if captcha_waiting() { CAPTCHA_NEEDED } else { "its account or server list is not ready" });
+                if captcha_unsolved() { CAPTCHA_NEEDED } else { "its account or server list is not ready" });
             return none();
         }
         std::thread::sleep(Duration::from_millis(25));
@@ -1148,26 +1117,24 @@ mod tests {
 
     #[test]
     fn a_waiting_captcha_is_shown_again_rather_than_signing_up_again() {
-        *PENDING.lock().unwrap() = Some(Pending { shown: false, rejected: false, previous: load_account(), signup: true, hash: new_hash().unwrap(),
+        *PENDING.lock().unwrap() = Some(Pending { rejected: false, previous: load_account(), signup: true, hash: new_hash().unwrap(),
             token: "token".into(), art: "+-+".into(), at: Instant::now() });
         let reply = object(&[("captcha", quote("+-+")), ("signup", "true".into())]);
-        assert!(captcha_waiting());
         // A repeat would need the network, which this reply does not.
         assert_eq!((new_account(false), new_account(true)), (Ok(reply.clone()), Ok(reply.clone())));
         assert_eq!(captcha_ready(), Some(reply));
-        assert!(captcha_waiting(), "nobody has seen it yet");
-        PENDING.lock().unwrap().as_mut().unwrap().shown = true;
-        assert!(!captcha_waiting(), "the app does not show it a second time by itself");
         PENDING.lock().unwrap().as_mut().unwrap().at = Instant::now().checked_sub(ANSWER_FOR).unwrap();
         assert_eq!(captcha_ready(), None, "Windscribe takes no answer to an old one");
         *PENDING.lock().unwrap() = None;
     }
 
     #[test]
-    fn a_captcha_note_tells_whether_the_user_saw_it() {
-        assert_eq!(parse_captcha_note("1766000000 waiting"), Some((1_766_000_000, false)));
-        assert_eq!(parse_captcha_note("1766000000 shown"), Some((1_766_000_000, true)));
-        for note in ["", "1766000000", "x shown"] { assert_eq!(parse_captcha_note(note), None, "{note}"); }
+    fn an_unsolved_captcha_keeps_automatic_away_for_a_day() {
+        for note in ["1766000000", "1766000000 waiting", "1766000000 shown"] {
+            assert!(captcha_recent(note, 1_766_000_000 + CAPTCHA_AGAIN - 1), "{note}");
+            assert!(!captcha_recent(note, 1_766_000_000 + CAPTCHA_AGAIN), "{note}");
+        }
+        for note in ["", "x shown"] { assert!(!captcha_recent(note, 1_766_000_000), "{note}"); }
     }
 
     #[test]

@@ -12,7 +12,6 @@ impl App {
         if (self.window_visible && self.tab == 1 && self.selected_provider == "windscribe") || self.active_provider == "windscribe" {
             self.refresh_windscribe(false);
         }
-        self.windscribe_captcha_check();
         self.polling = true;
         let epoch = self.generation;
         self.background(|| invoke("snapshot", "", ""), move |app, reply| app.snapshot(epoch, reply));
@@ -79,7 +78,6 @@ impl App {
             // An update that waited for the VPN to be off goes first; the restarted app then connects.
             if next == "disconnected" && !self.install_ready_update(true) {
                 self.toggle_vpn(false);
-                self.windscribe_captcha_due = false;
                 self.auto_connecting = self.operation_busy && self.intent == Intent::Connect;
             }
         }
@@ -163,8 +161,7 @@ impl App {
             }
             self.error(&format!("{action}: {message}"));
         } else {
-            // Automatic never holds a connect for a captcha: the next fastest provider takes over,
-            // and `windscribe_captcha_check` shows it afterwards.
+            // Automatic never shows a captcha: the next fastest provider takes over.
             if self.auto() && reply.contains_key("captcha") {
                 info("Windscribe asks for a captcha; Automatic goes on without it");
                 self.intent = Intent::None;
@@ -371,7 +368,6 @@ impl App {
         let down = active(&self.vpn_state) || self.intent == Intent::Connect;
         // Automatic compares the providers again on every connect.
         if !down && self.auto() && !profile_saved {
-            self.windscribe_captcha_due = true;
             self.auto_failed.clear();
             self.intent = Intent::Connect;
             self.pick_automatic();

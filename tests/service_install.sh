@@ -59,7 +59,7 @@ echo kept | sudo tee $marker >/dev/null
 grep -qx "Exec=$installed/mustela" /usr/local/share/applications/mustela.desktop
 
 step 'Only the installed app may use the service'
-answered() { "$@" --request windscribe_waiting | tee -a "$work/answers" | grep -q '"ok":true'; }
+answered() { "$@" --request windscribe_account | tee -a "$work/answers" | grep -q '"ok":true'; }
 cp $installed/mustela "$work/copy"
 answered $installed/mustela
 # The kernel gives the group to the installed file, but not to a copy of it, in a process
@@ -69,7 +69,7 @@ if answered setpriv --no-new-privs $installed/mustela; then exit 1; fi
 if command -v strace >/dev/null && answered strace -f -qq -o /dev/null $installed/mustela; then exit 1; fi
 # Neither its environment nor its memory lets another program in.
 printf 'int x;' | cc -shared -x c -o "$work/other.so" -
-LD_DEBUG=files LD_PRELOAD=$work/other.so $installed/mustela --request windscribe_waiting 2>&1 | tee "$work/preload" | grep -q '"ok":true'
+LD_DEBUG=files LD_PRELOAD=$work/other.so $installed/mustela --request windscribe_account 2>&1 | tee "$work/preload" | grep -q '"ok":true'
 if grep -q other.so "$work/preload"; then exit 1; fi
 # Another program of this user, straight to the socket.
 [[ -z $(curl -s --max-time 5 --http0.9 --unix-socket /run/mustela-firewall.sock http://service/) ]]
