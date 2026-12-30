@@ -6608,8 +6608,6 @@ dependencies = [
 [[package]]
 name = "ts_runtime"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92fa818c20bf8e469031ffa77e5f23a0e3e0cc28e9140a0c9de51492db522476"
 dependencies = [
  "bytes",
  "futures",
@@ -6658,12 +6656,9 @@ checksum = "8e8e726f8d7266776b5be6a6127d20168c4dac9772dbb0533367046edd77c1bc"
 [[package]]
 name = "ts_tls_util"
 version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4465a06a0d2274b3e0cd17f55ffc30441af52a5b0f985fc4ea78302a368432cf"
 dependencies = [
  "tokio",
  "tokio-rustls",
- "tracing",
  "url",
  "webpki-roots",
 ]

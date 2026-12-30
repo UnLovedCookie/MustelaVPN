@@ -73,6 +73,10 @@ brotli-decompressor = "6"
 ts_netmon = { path = "../../core/tailscale/netmon" }
 # Hands over plain IP packets.
 ts_netstack_smoltcp = { path = "../../core/tailscale/pipe" }
+# Finds and leaves direct paths in time.
+ts_runtime = { path = "../../core/tailscale/runtime" }
+# Sends small packets to a relay without delay.
+ts_tls_util = { path = "../../core/tailscale/tls" }
 
 [build-dependencies]
 cc = "1"
