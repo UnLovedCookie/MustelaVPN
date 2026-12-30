@@ -76,8 +76,8 @@ impl App {
         self.windowless = true;
         self.waker.set_context(None);
         while !self.window_visible && !self.quitting && !(until_idle && self.idle()) {
-            self.tick();
             self.waker.wait(self.next_tick);
+            self.tick();
         }
         self.windowless = false;
     }
