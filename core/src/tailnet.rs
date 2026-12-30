@@ -309,6 +309,7 @@ async fn run(link: &Link) -> Result<std::convert::Infallible, String> {
         hostname: Some(if options.name.is_empty() { tailnet_link::NAME.into() } else { options.name }), client_name: Some("Mustela VPN".into()), ..Default::default()
     };
     if !options.server.is_empty() { control.server_url = options.server.parse().map_err(|_| "The control server's address is not valid.")?; }
+    let _ = ts_runtime::ON_PATH_CHANGE.set(|direct| crate::diagnostic("INFO", if direct { "Tailscale reaches a device directly." } else { "Tailscale lost a direct path and uses a relay." }));
     let client = Runtime::spawn(ts_runtime::Config {
         control_config: control,
         auth_key: lock(&AUTH_KEY).clone(),
@@ -538,9 +539,9 @@ mod tests {
     #[test]
     fn the_stand_ins_are_used() {
         for lock in [include_str!("../../Cargo.lock"), include_str!("../../android/native/Cargo.lock")] {
-            let packages: Vec<_> = lock.split("[[package]]").filter(|package| ["ts_netmon", "ts_netstack_smoltcp"]
+            let packages: Vec<_> = lock.split("[[package]]").filter(|package| ["ts_netmon", "ts_netstack_smoltcp", "ts_runtime", "ts_tls_util"]
                 .iter().any(|name| package.contains(&format!("name = \"{name}\"\n")))).collect();
-            assert_eq!(packages.len(), 2);
+            assert_eq!(packages.len(), 4);
             assert!(!packages.iter().any(|package| package.contains("\nsource = ")), "{packages:?}");
         }
     }
