@@ -2,8 +2,6 @@ package net.mustela.vpn
 
 import android.Manifest
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.PointF
@@ -803,7 +801,7 @@ class MainActivity : Activity() {
             })
         }
         prompt(this, theme, getString(R.string.diagnostic_log), "", getString(android.R.string.ok), getString(R.string.copy), log, otherwise = {
-            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Mustela VPN log", text))
+            copy(this, text)
         })
     }
 

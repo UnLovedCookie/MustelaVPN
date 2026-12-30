@@ -24,6 +24,7 @@ import kotlin.math.abs
 class TailscaleScreen(context: Context, private val theme: Theme, switches: List<View>, back: () -> Unit) : LinearLayout(context) {
     private val status = OptionRow(context, theme, context.getString(R.string.status), Icon.RIGHT)
     private val name = option(R.string.tailscale_name, R.string.tailscale_name_note, "name")
+    private val address = OptionRow(context, theme, context.getString(R.string.tailscale_address), Icon.RIGHT)
     private val networks = option(R.string.tailscale_networks, R.string.tailscale_networks_note, "networks")
     private val server = option(R.string.tailscale_server, R.string.tailscale_server_note, "server")
     private val key = option(R.string.tailscale_key, R.string.tailscale_key_note, "key")
@@ -62,7 +63,7 @@ class TailscaleScreen(context: Context, private val theme: Theme, switches: List
             addView(label(context, context.getString(R.string.tailscale), 22f, theme.text, Theme.BOLD).apply { setPadding(dpi(14f), 0, 0, 0) })
         })
         val page = LinearLayout(context).apply { orientation = VERTICAL; setPadding(dpi(16f), dpi(4f), dpi(16f), dpi(16f)) }
-        for (rows in listOf(listOf(switches.first(), status), listOf(name, networks) + switches.drop(1), listOf(server, key, signOut))) {
+        for (rows in listOf(listOf(switches.first(), status), listOf(name, address, networks) + switches.drop(1), listOf(server, key, signOut))) {
             page.addView(card(context, theme).apply { rows.forEach(::addView) }, LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = dpi(12f) })
         }
         addView(ScrollView(context).apply { isVerticalScrollBarEnabled = false; addView(page) }, LayoutParams(MATCH_PARENT, 0, 1f))
@@ -87,6 +88,12 @@ class TailscaleScreen(context: Context, private val theme: Theme, switches: List
         state = context.getString(value)
         status.value = state
         status.visibility = shownIf(phase != "off")
+        address.value = tailscale.optString("address")
+        address.visibility = shownIf(address.value.isNotEmpty())
+        address.setOnClickListener {
+            prompt(context, theme, context.getString(R.string.tailscale_address), detail, context.getString(android.R.string.ok),
+                context.getString(R.string.copy), otherwise = { copy(context, address.value) })
+        }
         val url = tailscale.optString("url")
         status.setOnClickListener {
             if (url.isEmpty()) say(detail)

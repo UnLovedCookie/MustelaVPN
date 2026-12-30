@@ -16,7 +16,7 @@ test-requests = []
 
 [dependencies]
 mustela-core = { path = "../core" }
-eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "clipboard", "x11", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = "1"
 open = "5"

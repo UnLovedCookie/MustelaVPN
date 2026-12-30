@@ -1,6 +1,8 @@
 package net.mustela.vpn
 
 import android.app.Dialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -24,6 +26,9 @@ private fun popup(context: Context, card: View) = Dialog(context, R.style.Popup)
     show()
     card.restoreDefaultFocus()
 }
+
+internal fun copy(context: Context, text: CharSequence) =
+    context.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("Mustela VPN", text))
 
 /** Shows [text], and [body] under it. [accept] runs [accepted]; [other] is a second button beside it. */
 internal fun prompt(context: Context, theme: Theme, title: String, text: String, accept: String, other: String? = null, body: View? = null,

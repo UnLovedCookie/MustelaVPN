@@ -75,9 +75,13 @@ impl App {
             else { self.error("The login server gave no usable sign-in address."); }
         }
 
-        let mut row = self.settings_card(ui, page, &mut down, 3, pages::ROW);
+        let address = text(&self.tailscale, "address");
+        let mut row = self.settings_card(ui, page, &mut down, 3 + usize::from(!address.is_empty()), pages::ROW);
         let name = text(&self.tailscale, "default_name");
         self.tailscale_option(ui, &mut row, "Device name", "name", &name, "What this computer is called in your Tailscale network. Leave it empty for the default.");
+        if !address.is_empty() && self.link(ui, &mut row, "Address", &address, "This computer's address in your Tailscale network.") {
+            self.prompt("Address", &detail, Some("Copy"), "Close", move |app, copy| if copy { app.ctx.copy_text(address) });
+        }
         self.tailscale_option(ui, &mut row, "Home networks", "networks", "None",
             "Networks to reach through one of your devices, such as 192.168.1.0/24. Separate several with commas. The device has to share the network as a subnet route, and you have to approve it in Tailscale.");
         if self.switch(ui, &mut row, block, true) { self.flip(block.id); }
