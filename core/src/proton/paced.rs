@@ -24,6 +24,12 @@ struct Bytes { given: usize, waiting: usize }
 impl Gate {
     fn bytes(&self) -> std::sync::MutexGuard<'_, Bytes> { self.bytes.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) }
 
+    /// A new connection starts empty; what waited for the last one is gone.
+    pub(super) fn reset(&self) {
+        *self.bytes() = Bytes::default();
+        self.room.notify_one();
+    }
+
     fn given(&self, size: usize) { self.bytes().given += size; }
 
     /// WireGuard sent a packet, which waits for the connection.
@@ -41,7 +47,7 @@ impl Gate {
         self.room.notify_one();
     }
 
-    async fn open(&self) {
+    pub(super) async fn open(&self) {
         loop {
             { let bytes = self.bytes(); if bytes.given + bytes.waiting < UNSENT as usize { return; } }
             if tokio::time::timeout(LOST, self.room.notified()).await.is_err() { self.bytes().given = 0; }

@@ -349,6 +349,7 @@ impl UdpTransportFactory for Factory {
                 let fwmark = None;
                 let (outgoing_tx, outgoing_rx) = mpsc::channel(QUEUE);
                 let (incoming_tx, incoming_rx) = mpsc::channel(QUEUE);
+                gate.reset();
                 let outgoing = Outgoing { packets: outgoing_rx, gate: gate.clone() };
                 tokio::spawn(pump(*server, fwmark, outgoing, incoming_tx));
                 Ok((Send::Stealth(Sender { packets: outgoing_tx, gate: gate.clone() }), Recv::Stealth(Receiver { packets: incoming_rx, server: *server })))
@@ -446,6 +447,25 @@ mod tests {
         assert_eq!(super::uplink_from(""), None);
     }
     use super::*;
+
+    /// WireGuard binds again when its server goes silent or the network changes.
+    #[tokio::test]
+    async fn packets_a_replaced_connection_never_sent_do_not_hold_back_the_next() {
+        // A server that accepts but never answers, so the packets stay queued.
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = server.local_addr().unwrap();
+        let mut factory = Factory::Stealth(address, Arc::default());
+        let gate = factory.gate().unwrap();
+        let params = UdpTransportFactoryParams { addr: None, port: 0,
+            #[cfg(target_os = "linux")] fwmark: None };
+        let (send, receive) = factory.bind(&params).await.unwrap();
+        for _ in 0..20 { send.send_to(Packet::from_bytes(data(7, 1, &[0; 1200])[..].into()), address).await.unwrap(); }
+        let open = || tokio::time::timeout(Duration::from_millis(200), gate.open());
+        assert!(open().await.is_err());
+        drop((send, receive));
+        let _next = factory.bind(&params).await.unwrap();
+        assert!(open().await.is_ok());
+    }
 
     /// A WireGuard transport-data packet: type 4, receiver index, counter, payload.
     fn data(index: u32, counter: u64, payload: &[u8]) -> Vec<u8> {
