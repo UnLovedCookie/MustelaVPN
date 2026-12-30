@@ -113,6 +113,7 @@ async fn agent_session(config: Arc<rustls::ClientConfig>, stream: impl tokio::io
         buffer.extend_from_slice(&chunk[..read]);
         if buffer.len() > 64 * 1024 { return Err("The Proton local agent sent too much data.".into()); }
         if agent_ready(&buffer) { return Ok(()); }
+        if let Some(held) = agent_hold(&buffer) { crate::diagnostic("WARN", &format!("Proton's local agent holds this connection back: {held}.")); }
     }
 }
 
@@ -245,6 +246,17 @@ pub(super) fn refresh_session(device: &Device, uid: &str, refresh: &str) -> Resu
 pub(super) fn agent_ready(buffer: &[u8]) -> bool {
     json_objects(buffer).iter().filter_map(|piece| json::parse(piece).ok())
         .any(|message| connected_and_free(message.get("status").unwrap_or(&message)))
+}
+
+/// The newest state other than connected, with Proton's reason (such as 86103, a key in use
+/// elsewhere, or 86111, too many free sessions; localAgent/client.go in ProtonVPN/go-vpn-lib).
+pub(super) fn agent_hold(buffer: &[u8]) -> Option<String> {
+    let message = json::parse(json_objects(buffer).last()?).ok()?;
+    let status = message.get("status").unwrap_or(&message);
+    let state = text(status, "state").ok()?;
+    let reason = status.get("reason").map(|reason| format!(", reason {} {}", number(reason, "code").unwrap_or_default(),
+        text(reason, "description").unwrap_or_default())).unwrap_or_default();
+    Some(format!("{state}{reason}").chars().filter(|c| !c.is_control()).take(200).collect())
 }
 
 /// The complete top-level `{...}` objects in `buffer`, skipping framing bytes
@@ -385,6 +397,15 @@ pub(super) const PROTON_NAME: &[u8] = b"ProtonVPN";
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_jailed_status_names_its_reason() {
+        let hold = |status: &str| super::agent_hold(format!("\0\0\0i{{\"status\": {status}}}").as_bytes());
+        assert_eq!(hold(r#"{"state":"hard-jailed","reason":{"code":86103,"final":true,"description":"Key used"},"features":{"jail":true}}"#).unwrap(),
+            "hard-jailed, reason 86103 Key used");
+        assert_eq!(hold(r#"{"state":"jailed"}"#).unwrap(), "jailed");
+        assert_eq!(super::agent_hold(b"\0\0\0i{\"status\": {"), None);
+    }
+
     #[test]
     fn only_remote_certificate_rejection_retires_the_guest() {
         use rustls::{AlertDescription, Error};

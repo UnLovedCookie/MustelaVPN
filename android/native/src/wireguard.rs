@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-type Transports = (Watched<crate::proton::stealth::Factory>, Tun, Tun);
+type Transports = (Watched<crate::proton::stealth::Factory>, Watched<Tun>, Tun);
 
 /// GotaTun's UDP sockets, excluded from the tunnel they carry. Larger socket
 /// buffers keep bursts at high throughput from being dropped.
@@ -57,8 +57,7 @@ pub(crate) fn pinned_profile(provider: Provider, _: bool) -> Result<(String, Soc
 pub(crate) fn recover_warp() -> Result<bool, String> { Ok(false) }
 
 /// What the app tells a running tunnel, and learns from it.
-#[derive(Default)]
-struct Phone { network: Notify, reconnecting: AtomicBool }
+struct Phone { provider: Provider, network: Notify, reconnecting: AtomicBool }
 
 impl Host for Arc<Phone> {
     fn online(&self) -> bool { !crate::controller::no_network() }
@@ -67,9 +66,12 @@ impl Host for Arc<Phone> {
         self.reconnecting.store(now, Ordering::Release);
         crate::bridge::status_changed();
     }
+    async fn carries(&self, again: bool) -> bool {
+        crate::wireguard_watch::carries(crate::sys::TUNNEL_DEVICE, self.provider, again).await
+    }
     fn give_up(&self, rounds: u32) -> bool {
         if rounds < crate::wireguard_watch::ROUNDS { return false; }
-        crate::controller::tunnel_failed("The WireGuard server stopped answering.");
+        crate::controller::tunnel_failed("The WireGuard server stopped carrying traffic.");
         true
     }
 }
@@ -159,7 +161,8 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
     let device = {
         let _context = runtime.enter();
         Tun::new(fd, profile.mtu, resolver.clone()).map_err(|error| format!("Could not open the VPN interface: {error}"))
-    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(Watched(outer, link.clone())).with_ip(tun)
+    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(Watched(outer, link.clone()))
+        .with_ip_pair(Watched(tun.clone(), link.clone()), tun)
         .with_private_key(profile.private_key).with_peer(peer.clone()).build())
         .map_err(|error| format!("Could not start GotaTun: {error}")));
     let device = match device {
@@ -173,7 +176,7 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
     let started = Instant::now();
     let connected = runtime.block_on(tunnel.connect());
     crate::timing("WireGuard handshake", started);
-    let phone = Arc::new(Phone::default());
+    let phone = Arc::new(Phone { provider, network: Notify::new(), reconnecting: AtomicBool::new(false) });
     let tunnel = Kept::start(&runtime, tunnel, phone.clone());
     let mut session = Session { runtime, tunnel, phone, resolver, exit: Default::default() };
     match connected.and_then(|_| {

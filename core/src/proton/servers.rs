@@ -53,7 +53,7 @@ pub(super) static LAST_PICK: Mutex<Option<std::net::Ipv4Addr>> = Mutex::new(None
 pub(super) const FAILED_FOR: Duration = Duration::from_secs(15 * 60);
 
 /// Marks the server handed out last as failed, so the next pick avoids it.
-pub(super) fn skip_last_pick() {
+pub(crate) fn skip_last_pick() {
     let Some(last) = LAST_PICK.lock().ok().and_then(|mut last| last.take()) else { return };
     if let Ok(mut failed) = FAILED.lock() {
         failed.retain(|(ip, at)| *ip != last && at.elapsed() < FAILED_FOR);

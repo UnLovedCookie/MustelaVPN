@@ -334,8 +334,10 @@ pub(crate) fn apply<R: Runner>(r: &R, message: &str) -> Result<(), String> {
         if !rule.starts_with("arm ") || !crate::tunnel_has_ipv4_route(device) {
             return Err("VPN route changed while enabling the kill switch".into());
         }
+        eprintln!("Mustela VPN: the app turns the kill switch on, with a VPN connected");
         return enable(r, || arm(r, rule));
     }
+    if matches!(message, "lock" | "unlock") { eprintln!("Mustela VPN: the app turns the kill switch {}", if message == "lock" { "on" } else { "off" }); }
     match message {
         "tor-setup-on" => remove_marker(crate::sys::path(TOR_OFF)),
         "tor-setup-off" => fs::write(crate::sys::path(TOR_OFF), "off").map_err(|error| error.to_string()),
