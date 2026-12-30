@@ -358,6 +358,10 @@ impl UdpTransportFactory for Factory {
     }
 }
 
+/// The local port GotaTun is told. It opens a new socket only when its port
+/// changes, and a reconnect asks for port 0, so this is any other one.
+const PORT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 1);
+
 impl UdpSend for Send {
     type SendManyBuf = <UdpSocket as UdpSend>::SendManyBuf;
 
@@ -389,7 +393,7 @@ impl UdpSend for Send {
     }
 
     fn local_addr(&self) -> io::Result<Option<SocketAddr>> {
-        match self { Self::Udp(udp) => UdpSend::local_addr(udp), Self::Stealth(_) => Ok(None) }
+        match self { Self::Udp(udp) => UdpSend::local_addr(udp), Self::Stealth(_) => Ok(Some(PORT)) }
     }
 
     #[cfg(target_os = "linux")]
@@ -447,6 +451,23 @@ mod tests {
         assert_eq!(super::uplink_from(""), None);
     }
     use super::*;
+
+    /// `wireguard_watch` asks for port 0 to reconnect on a new socket.
+    #[tokio::test]
+    async fn asking_for_a_new_socket_opens_a_new_connection() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_wire, deliver, collect) = crate::auto::tunnel_speed::wire();
+        let device = gotatun::device::build().with_udp(Factory::Stealth(server.local_addr().unwrap(), Arc::default()))
+            .with_ip_pair(deliver, collect).with_private_key(gotatun::x25519::StaticSecret::from([1; 32]))
+            .with_peer(gotatun::device::Peer::new([2; 32].into())).build().await.unwrap();
+        let mut connections = Vec::new();
+        for _ in 0..3 {
+            let accepted = tokio::time::timeout(Duration::from_secs(2), server.accept()).await;
+            connections.push(accepted.expect("a new connection").unwrap());
+            device.set_listen_port(0).await.unwrap();
+        }
+        device.stop().await;
+    }
 
     /// WireGuard binds again when its server goes silent or the network changes.
     #[tokio::test]
