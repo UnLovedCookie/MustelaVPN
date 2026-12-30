@@ -2,6 +2,7 @@
 //! same userspace WireGuard the desktop service runs.
 use crate::tunnel_dns::Resolver;
 use crate::tun::{Config, FdSink, Interface, Tun};
+use crate::proton::paced::Paced;
 use crate::wireguard_watch::{Host, Kept, Link, Tunnel, Watched};
 use gotatun::device::Peer;
 use gotatun::udp::socket::{UdpSocket, UdpSocketFactory};
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
-type Transports = (Watched<crate::proton::stealth::Factory>, Watched<Tun>, Tun);
+type Transports = (Watched<crate::proton::stealth::Factory>, Watched<Tun>, Paced<Tun>);
 
 /// GotaTun's UDP sockets, excluded from the tunnel they carry. Larger socket
 /// buffers keep bursts at high throughput from being dropped.
@@ -155,15 +156,17 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
         let sink = Arc::new(FdSink::new(interface.duplicate().map_err(|e| e.to_string())?));
         Some(Resolver::start(mode, sink, usize::from(profile.mtu))?)
     } else { None };
-    let outer = if stealth { crate::proton::stealth::Factory::Stealth(profile.endpoint) }
+    let outer = if stealth { crate::proton::stealth::Factory::Stealth(profile.endpoint, Default::default()) }
         else { crate::proton::stealth::Factory::Udp(ProtectedUdp::default()) };
     let link = Link::new();
     let device = {
         let _context = runtime.enter();
         Tun::new(fd, profile.mtu, resolver.clone()).map_err(|error| format!("Could not open the VPN interface: {error}"))
-    }.and_then(|tun| runtime.block_on(gotatun::device::build().with_udp(Watched(outer, link.clone()))
-        .with_ip_pair(Watched(tun.clone(), link.clone()), tun)
-        .with_private_key(profile.private_key).with_peer(peer.clone()).build())
+    }.and_then(|tun| runtime.block_on(async {
+        let paced = Paced::new(tun.clone(), outer.gate());
+        gotatun::device::build().with_udp(Watched(outer, link.clone())).with_ip_pair(Watched(tun, link.clone()), paced)
+        .with_private_key(profile.private_key).with_peer(peer.clone()).build().await
+    })
         .map_err(|error| format!("Could not start GotaTun: {error}")));
     let device = match device {
         Ok(device) => device,

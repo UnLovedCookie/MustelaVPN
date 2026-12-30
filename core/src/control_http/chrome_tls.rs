@@ -158,7 +158,7 @@ const ANDROID_SIGALGS: &str = concat!(
 );
 const ANDROID_GROUPS: &str = "X25519:P-256:P-384";
 /// Ciphertext waiting for the socket, past which a write waits for it.
-const BACKLOG: usize = 64 * 1024;
+const BACKLOG: usize = 16 * 1024;
 
 /// Which app's handshake a connection copies.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

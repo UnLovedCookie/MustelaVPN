@@ -53,6 +53,7 @@ mod firewall_watch;
 #[cfg_attr(windows, allow(dead_code))]
 mod nft;
 mod connect_ip;
+mod fair_queue;
 mod openvpn;
 mod openvpn_profile;
 pub mod openvpn3_client;
