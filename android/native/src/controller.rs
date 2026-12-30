@@ -599,7 +599,6 @@ pub(crate) fn status() -> String {
     drop(active);
     fields.push(("tailscale", crate::tailnet::status()));
     fields.push(("kill_switch", crate::kill_switch::armed().to_string()));
-    fields.push(("windscribe_captcha", crate::windscribe::captcha_waiting().to_string()));
     fields.push(("tor_setup", crate::kill_switch::tor_setup_enabled().to_string()));
     object(&fields)
 }

@@ -70,8 +70,6 @@ class MainActivity : Activity() {
     private var state = "disconnected"
     /** The app is setting up a provider itself (a Windscribe account or profile). */
     private var busy = false
-    /** The user pressed Connect, so a captcha that Automatic's Windscribe account waits for may be shown. */
-    private var captchaDue = false
     private var tab = 0
         set(value) { field = value; watchBack() }
 
@@ -579,7 +577,6 @@ class MainActivity : Activity() {
         }
         prepare {
             hideNotice()
-            captchaDue = true
             requestVpn { MustelaVpnService.start(this, MustelaVpnService.ACTION_CONNECT) }
         }
     }
@@ -708,31 +705,6 @@ class MainActivity : Activity() {
         then()
     }
 
-    /**
-     * Under Automatic, Windscribe's account is made in the background. When that needs a captcha,
-     * this shows it once the user has pressed Connect and is connected. The answer readies Windscribe for the next connect.
-     */
-    private fun showWaitingCaptcha() {
-        if (!captchaDue || settings.provider != "auto") return
-        captchaDue = false
-        accounts.execute {
-            val reply = JSONObject(Native.request("windscribe_signup", "", ""))
-            main.post { if (!isDestroyed) answerWaitingCaptcha(reply) }
-        }
-    }
-
-    private fun answerWaitingCaptcha(reply: JSONObject) {
-        if (!reply.optBoolean("ok")) { showNotice(reply.optString("message")); return }
-        val captcha = reply.optString("captcha")
-        if (captcha.isEmpty()) { loadRegions(); return }
-        askCaptcha(captcha, reply.optBoolean("signup")) { solution ->
-            accounts.execute {
-                val next = JSONObject(Native.request("windscribe_captcha", solution, ""))
-                main.post { if (!isDestroyed) answerWaitingCaptcha(next) }
-            }
-        }
-    }
-
     private fun askCaptcha(art: String, signup: Boolean, solved: (String) -> Unit) {
         val input = field(this, theme, getString(R.string.windscribe_captcha_title))
         val body = LinearLayout(this).apply {
@@ -841,7 +813,6 @@ class MainActivity : Activity() {
             if (message.isNotEmpty() && message != lastError) showNotice(message)
             lastError = message
         }
-        if (reply.optBoolean("windscribe_captcha") && state == "connected") showWaitingCaptcha()
     }
 
     /** Android only says whether it blocks while this app has an interface up; otherwise the row shows no state. */
