@@ -334,7 +334,7 @@ impl App {
             hide_after_first_frame: !visible && !smoke && !platform::wayland_window(),
             windowless: false,
             closing_window: false,
-            next_tick: Duration::from_secs(1),
+            next_tick: Duration::ZERO,
             waker,
             quitting: false,
             jobs: channel(),
@@ -511,5 +511,15 @@ mod tests {
         assert_eq!(open("[General]\ndnsMode=doq\n").string("dnsMode"), Some("doq"));
         // A DoH3 choice made after the migration stays DoH3.
         assert_eq!(open("[General]\ndnsMode=h3\ndnsSettings=2\n").string("dnsMode"), Some("h3"));
+    }
+
+    #[test]
+    fn without_a_window_the_app_is_done_as_soon_as_it_is_idle() {
+        let mut app = App::new(&egui::Context::default(), Settings::unsaved(""), None, false, true);
+        app.next_tick = Duration::from_secs(5);
+        app.background(|| { std::thread::sleep(Duration::from_millis(50)); Object::new() }, |_, _| {});
+        let started = Instant::now();
+        app.run_windowless(true);
+        assert!(app.idle() && started.elapsed() < Duration::from_secs(1), "Took {:?}", started.elapsed());
     }
 }
