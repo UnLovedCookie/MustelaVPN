@@ -157,10 +157,12 @@ Stopping the exit stops its entry layer too, and DNS follows the exit's session.
 
 ## Tailscale
 
-`core/src/tailnet.rs` runs Tailscale's own Rust client (`ts_runtime`) for both apps. Its sockets are ordinary ones, so they follow the default route into the VPN, and it runs only while a tunnel is up. It also checks and keeps the options of the Tailscale page. Two crates of the client are replaced through `[patch.crates-io]` in both `Cargo.toml` files; their versions must equal the ones `ts_runtime` asks for (a test checks this):
+`core/src/tailnet.rs` runs Tailscale's own Rust client (`ts_runtime`) for both apps. Its sockets are ordinary ones, so they follow the default route into the VPN, and it runs only while a tunnel is up. It also checks and keeps the options of the Tailscale page. Four crates of the client are replaced through `[patch.crates-io]` in both `Cargo.toml` files; their versions must equal the ones `ts_runtime` asks for (a test checks this):
 
 - `core/tailscale/pipe/` stands in for its TCP/IP stack: two queues of whole packets, as the system's own stack does the rest.
 - `core/tailscale/netmon/` stands in for its network monitor and reports nothing, so the computer's local addresses never reach the Tailscale server.
+- `core/tailscale/tls/` stands in for its TLS setup and sends small packets at once (`TCP_NODELAY`). The original holds them until the relay confirms the packet before, up to a round trip.
+- `core/tailscale/runtime/` is `ts_runtime` itself with fixes in `path_discoverer.rs`, marked "Mustela:". A direct path is used as soon as it answers (originally about 5 seconds later) and given up for the relay within 5 to 10 seconds once it stops answering (originally never). The log says when a direct path comes or goes. To update it, follow its `Cargo.toml`.
 
 `tailnet_link.rs` is each app's way for the packets. The desktop's runs in the service, on an adapter of its own:
 

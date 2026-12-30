@@ -1,0 +1,155 @@
+# Tailscale's own ts_runtime 0.8.1 with fixes that upstream lacks, each marked "Mustela:" in
+# src/path_discoverer.rs. To update, copy the new release's src/ and dependencies and put the
+# marked parts back. Once upstream has the fixes, delete this folder and its [patch.crates-io] lines.
+[package]
+edition = "2024"
+rust-version = "1.92.0"
+name = "ts_runtime"
+version = "0.8.1"
+description = "tailscale runtime"
+publish = false
+license = "BSD-3-Clause"
+repository = "https://github.com/tailscale/tailscale-rs"
+
+[features]
+console = ["kameo/console"]
+otel = [
+    "kameo/otel",
+    "kameo/tracing",
+]
+
+[lib]
+name = "ts_runtime"
+path = "src/lib.rs"
+
+[dependencies.bytes]
+version = "1"
+
+[dependencies.futures]
+version = "0.3"
+default-features = false
+
+[dependencies.futures-util]
+version = "0.3"
+default-features = false
+
+[dependencies.ipnet]
+version = "2.12"
+default-features = false
+
+[dependencies.itertools]
+version = "0.15"
+
+[dependencies.kameo]
+version = "0.21"
+
+[dependencies.kameo_actors]
+version = "0.6"
+
+[dependencies.rand]
+version = "0.10"
+
+[dependencies.smallvec]
+version = "1.15"
+
+[dependencies.smol_str]
+version = "0.3"
+
+[dependencies.thiserror]
+version = "2"
+default-features = false
+
+[dependencies.tokio]
+version = "1"
+features = [
+    "rt-multi-thread",
+    "macros",
+]
+default-features = false
+
+[dependencies.tokio-stream]
+version = "0.1"
+features = [
+    "time",
+    "sync",
+]
+default-features = false
+
+[dependencies.tokio-util]
+version = "0.7"
+features = ["rt"]
+default-features = false
+
+[dependencies.tracing]
+version = "0.1"
+features = ["attributes"]
+default-features = false
+
+[dependencies.ts_bart]
+version = "0.8.1"
+
+[dependencies.ts_bart_packetfilter]
+version = "0.8.1"
+
+[dependencies.ts_control]
+version = "0.8.1"
+
+[dependencies.ts_dataplane]
+version = "0.8.1"
+
+[dependencies.ts_derp]
+version = "0.8.1"
+
+[dependencies.ts_disco_protocol]
+version = "0.8.1"
+
+[dependencies.ts_keys]
+version = "0.8.1"
+
+[dependencies.ts_kv_store]
+version = "0.8.1"
+
+[dependencies.ts_kv_store_kameo]
+version = "0.8.1"
+
+[dependencies.ts_netcheck]
+version = "0.8.1"
+
+[dependencies.ts_netmon]
+version = "0.8.1"
+
+[dependencies.ts_netstack_smoltcp]
+version = "0.8.1"
+features = ["tokio"]
+
+[dependencies.ts_packet]
+version = "0.8.1"
+
+[dependencies.ts_packetfilter]
+version = "0.8.1"
+features = ["checking-filter"]
+
+[dependencies.ts_packetfilter_state]
+version = "0.8.1"
+
+[dependencies.ts_transport]
+version = "0.8.1"
+
+[dependencies.ts_tunnel]
+version = "0.8.1"
+
+[dependencies.ts_util]
+version = "0.8.1"
+default-features = false
+
+[dependencies.url]
+version = "2"
+default-features = false
+
+[dependencies.yoke]
+version = "0.8"
+default-features = false
+
+[dependencies.zerocopy]
+version = "0.8"
+features = ["derive"]
