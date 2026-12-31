@@ -203,6 +203,30 @@ pub(crate) fn service_enroll_windscribe(request: &str) -> Result<String, String>
     }
 }
 
+/// The service request behind `renew_windscribe`.
+pub(crate) const WINDSCRIBE_RENEW: &str = "windscribe-renew";
+
+/// Replaces a used-up Windscribe account and moves the running tunnel to the new one, without
+/// disconnecting. Replies with the captcha instead when Windscribe asks for one first.
+pub(crate) fn renew_windscribe() -> Result<String, String> {
+    let reply = crate::control::read_service_data(WINDSCRIBE_RENEW)?;
+    if crate::windscribe::signed_in_again(&reply).is_ok() { crate::control::request("wireguard-renew windscribe")?; }
+    Ok(reply)
+}
+
+/// Makes the account and saves its profile. The tunnel itself changes with `gota::renew`.
+pub(crate) fn service_renew_windscribe() -> Result<String, String> {
+    if !crate::gota::active().is_some_and(|(provider, _, _)| provider == Provider::Windscribe) { return Err("Windscribe is not connected.".into()); }
+    match crate::windscribe::renew()? {
+        crate::windscribe::Enrollment::Profile(config, country) => {
+            save_profile(Provider::Windscribe, &config)?;
+            save_country(Provider::Windscribe, &country)?;
+            Ok("data\n{}".into())
+        }
+        crate::windscribe::Enrollment::Rotation(reply) => Ok(format!("data\n{reply}")),
+    }
+}
+
 /// Keeps, beside the profile, the country of the server it connects to.
 fn save_country(provider: Provider, country: &str) -> Result<(), String> {
     user::write_private(&service_directory(provider).join("country"), country.as_bytes())

@@ -60,10 +60,10 @@ fn exchange(message: &str, expect_data: bool) -> Result<String, String> {
     })?;
     // A release download can take several minutes.
     // A Windscribe account request may try an entry layer after another.
-    let seconds = if windscribe_routed_request(message) || message.starts_with(crate::wireguard::WINDSCRIBE_ENROLL) { 240 }
+    let seconds = if windscribe_routed_request(message) || message.starts_with(crate::wireguard::WINDSCRIBE_ENROLL) || message == crate::wireguard::WINDSCRIBE_RENEW { 240 }
         else if message.starts_with("release-download ") || message.starts_with("service-update ") { 1000 }
         else if message == "sync" || cancellable || message.starts_with("https ")
-        || message.starts_with("wireguard ") || message.starts_with("openvpn ") || message.starts_with("masque ")
+        || message.starts_with("wireguard ") || message.starts_with("wireguard-renew ") || message.starts_with("openvpn ") || message.starts_with("masque ")
         || message.starts_with("wireguard-layer ") || message.starts_with("masque-layer ") || message.starts_with("openvpn-vpngate ") || message == crate::vpngate::RESOURCE
         || message == crate::proton::REGIONS || crate::service_api::windscribe_account_request(message)
         { 90 } else { 16 };
@@ -155,6 +155,14 @@ pub(crate) fn start(stop: &'static AtomicBool) -> Result<Option<thread::JoinHand
                         let args = args.to_owned();
                         thread::spawn(move || {
                             let reply = crate::tailnet_link::request(&args).map(|status| format!("data\n{status}")).unwrap_or_else(|error| error);
+                            stream.reply(reply.as_bytes());
+                        });
+                        continue;
+                    }
+                    // A new account for the running tunnel. Making one can take a while, and a disconnect must not wait for it.
+                    if request.as_deref() == Some(crate::wireguard::WINDSCRIBE_RENEW) {
+                        thread::spawn(move || {
+                            let reply = crate::attempt::scoped(stream.source(), crate::wireguard::service_renew_windscribe).unwrap_or_else(|error| error);
                             stream.reply(reply.as_bytes());
                         });
                         continue;
@@ -272,6 +280,7 @@ fn tunnel_request(message: &str) -> Option<Result<(), String>> {
     let _tailscale = name.ends_with("-stop").then(crate::tailnet_link::hold);
     Some(match name {
         "wireguard" => crate::gota::start(args),
+        "wireguard-renew" => crate::gota::renew(args),
         "wireguard-layer" => crate::gota::start_layer(args),
         "openvpn" => crate::openvpn::start(args),
         "openvpn-vpngate" => crate::openvpn::start_vpngate(args),

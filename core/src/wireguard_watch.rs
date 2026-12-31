@@ -17,12 +17,13 @@
 use gotatun::device::{Device, DeviceTransports, Peer};
 use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::IpSend;
+use gotatun::x25519::StaticSecret;
 use gotatun::udp::{UdpRecv, UdpSend, UdpTransportFactory, UdpTransportFactoryParams};
 use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -288,11 +289,24 @@ pub(crate) trait Host: Send + Sync + 'static {
 pub(crate) struct Tunnel<T: DeviceTransports> {
     pub(crate) device: Device<T>,
     pub(crate) link: Arc<Link>,
-    pub(crate) peer: Peer,
+    /// Changes when the tunnel moves to another key (`renew`).
+    pub(crate) peer: Mutex<Peer>,
     pub(crate) endpoints: Vec<SocketAddr>,
 }
 
 impl<T: DeviceTransports> Tunnel<T> {
+    pub(crate) fn peer(&self) -> Peer { self.peer.lock().unwrap_or_else(PoisonError::into_inner).clone() }
+
+    /// Moves the running tunnel to another key that the same server knows, from a new socket. The
+    /// device stays, so traffic waits inside the VPN for the one handshake this takes.
+    #[allow(dead_code)] // Android starts a second tunnel instead: its interface cannot change address.
+    pub(crate) async fn renew(&self, key: StaticSecret, peer: Peer) -> Result<SocketAddr, String> {
+        *self.peer.lock().unwrap_or_else(PoisonError::into_inner) = peer;
+        // GotaTun opens its socket again for a new key, and may find the old port still taken.
+        self.device.write(async |device| { device.set_private_key(key).await; device.set_listen_port(0) }).await.map_err(|error| error.to_string())?;
+        self.handshake(true).await
+    }
+
     /// The first handshake. Whoever asked for the connection can abandon it.
     pub(crate) async fn connect(&self) -> Result<SocketAddr, String> {
         let cancelled = async {
@@ -308,14 +322,15 @@ impl<T: DeviceTransports> Tunnel<T> {
     /// `wireguard_profile::handshake_attempts`). `again` first drops the session
     /// and moves to a new socket and source port.
     async fn handshake(&self, again: bool) -> Result<SocketAddr, String> {
-        let key = &self.peer.public_key;
+        let peer = self.peer();
+        let key = &peer.public_key;
         if again { self.device.set_listen_port(0).await.map_err(|error| error.to_string())?; }
         let attempts = crate::wireguard_profile::handshake_attempts(&self.endpoints);
         let (tries, mut last) = (attempts.len(), String::new());
         for (index, (endpoint, limit)) in attempts.into_iter().enumerate() {
             if again || index != 0 {
                 // A fresh peer sends the next handshake at once, to the next port or again.
-                let peer = self.peer.clone().with_endpoint(endpoint);
+                let peer = peer.clone().with_endpoint(endpoint);
                 self.device.write(async |device| { device.remove_peer(key).await; device.add_peer(peer) }).await
                     .map_err(|error| error.to_string())?;
             }
@@ -384,7 +399,7 @@ impl<T: DeviceTransports> Tunnel<T> {
 }
 
 /// A tunnel with its watch running.
-pub(crate) struct Kept<T: DeviceTransports> { tunnel: Arc<Tunnel<T>>, watch: tokio::task::JoinHandle<()> }
+pub(crate) struct Kept<T: DeviceTransports> { pub(crate) tunnel: Arc<Tunnel<T>>, watch: tokio::task::JoinHandle<()> }
 
 impl<T: DeviceTransports> Kept<T> {
     pub(crate) fn start(runtime: &tokio::runtime::Runtime, tunnel: Tunnel<T>, host: impl Host) -> Self {
@@ -405,7 +420,7 @@ impl<T: DeviceTransports> Kept<T> {
 mod tests {
     use super::*;
     use crate::auto::tunnel_speed::wire;
-    use gotatun::x25519::{PublicKey, StaticSecret};
+    use gotatun::x25519::PublicKey;
     use std::sync::atomic::{AtomicBool, AtomicU32};
     use tokio::net::UdpSocket;
 
@@ -479,7 +494,7 @@ mod tests {
         let peer = peer(server_key).with_endpoint(endpoints[0]);
         let device = gotatun::device::build().with_udp(Watched(udp(), link.clone())).with_ip_pair(deliver, collect)
             .with_private_key(client).with_peer(peer.clone()).build().await.unwrap();
-        let tunnel = Tunnel { device, link, peer, endpoints: endpoints.clone() };
+        let tunnel = Tunnel { device, link, peer: peer.into(), endpoints: endpoints.clone() };
         assert_eq!(tunnel.connect().await, Ok(endpoints[0]));
 
         let arrives = |mark: u8| {
@@ -506,6 +521,12 @@ mod tests {
         };
         tokio::select! { () = tunnel.keep(&phone) => panic!("gave up"), () = watching => {} }
         assert_eq!(phone.rounds.load(Relaxed), 0);
+
+        // Another account on the same server: the server knows its key, and the device goes on.
+        let (renewed, renewed_key) = key(3);
+        server.write(async |device| { device.remove_peer(&client_key).await; device.add_peer(self::peer(renewed_key)) }).await.unwrap();
+        assert_eq!(tunnel.renew(renewed, tunnel.peer()).await, Ok(endpoints[0]));
+        assert!(within(Duration::from_secs(2), arrives(5)).await);
         tunnel.device.stop().await;
         server.stop().await;
     }
@@ -533,7 +554,7 @@ mod tests {
         let peer = peer(server_key).with_endpoint(endpoint);
         let device = gotatun::device::build().with_udp(Watched(udp(), link.clone())).with_ip_pair(Watched(deliver, link.clone()), collect)
             .with_private_key(client).with_peer(peer.clone()).build().await.unwrap();
-        let tunnel = Tunnel { device, link, peer, endpoints: vec![endpoint] };
+        let tunnel = Tunnel { device, link, peer: Mutex::new(peer), endpoints: vec![endpoint] };
         assert_eq!(tunnel.connect().await, Ok(endpoint));
 
         let desktop = Arc::new(Desktop::default());

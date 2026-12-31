@@ -147,6 +147,20 @@ fn scenario(h: &mut Harness) -> Result<(), String> {
     h.app.intent = Intent::None;
     check(!h.app.view().changing, "settings pages return to full opacity")?;
 
+    // A used-up Windscribe account is replaced without disconnecting. If that fails, the app connects anew.
+    h.app.vpn_state = "connected".into();
+    h.app.active_provider = "windscribe".into();
+    h.app.windscribe = serde_json::json!({"ok": true, "account": true, "signed_in": true, "out_of_data": true, "replace": true}).as_object().cloned().unwrap_or_default();
+    h.app.windscribe_data_check();
+    check(h.app.windscribe_renewing && h.app.intent == Intent::None && h.app.view().power_enabled, "a new account keeps the connection, which can still be ended")?;
+    h.app.windscribe_renewed(serde_json::json!({"ok": true}).as_object().cloned().unwrap_or_default());
+    check(!h.app.windscribe_renewing && h.app.vpn_state == "connected" && h.app.intent == Intent::None, "the new account takes over the connection")?;
+    h.app.windscribe_data_check();
+    h.app.windscribe_renewed(serde_json::json!({"ok": false, "message": "no"}).as_object().cloned().unwrap_or_default());
+    check(h.app.restart_after_disconnect && h.app.intent == Intent::Disconnect, "a failed change connects anew")?;
+    (h.app.restart_after_disconnect, h.app.operation_busy, h.app.intent) = (false, false, Intent::None);
+    h.app.windscribe.clear();
+
     // A server that went silent is left for another one.
     let silent = serde_json::json!({"ok": true, "windscribe": {"ok": true, "state": "connected", "silent": true}});
     h.app.snapshot(h.app.generation, silent.as_object().cloned().unwrap_or_default());

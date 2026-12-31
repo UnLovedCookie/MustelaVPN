@@ -432,6 +432,7 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
             let message = active.message.clone();
             crate::timing("The whole connect", started);
             crate::log::info(&message);
+            if active.provider == "windscribe" { watch_windscribe(active.id); }
             *lock(&ACTIVE) = Some(active);
             crate::tailnet::start();
             success(&message)
@@ -445,6 +446,64 @@ pub(crate) fn connect(provider: &str, value: &str) -> String {
             failure(&error)
         }
     }
+}
+
+/// How often a Windscribe account's data use is checked while connected, if the tunnel carried this many bytes since.
+const DATA_CHECK: (Duration, usize) = (Duration::from_secs(60), 10 << 20);
+
+/// Replaces the account of Windscribe connection `id` once its data is used up, while it stays connected.
+/// Ends with the connection, or when Windscribe wants a captcha, which only the open app can show.
+fn watch_windscribe(mut id: u64) {
+    std::thread::spawn(move || {
+        let mut checked = 0;
+        loop {
+            std::thread::sleep(DATA_CHECK.0);
+            let carried = match lock(&ACTIVE).as_ref() {
+                Some(Active { id: running, engine: Engine::WireGuard(session), .. }) if *running == id => session.traffic(),
+                _ => return,
+            };
+            if carried.saturating_sub(checked) < DATA_CHECK.1 { continue; }
+            checked = carried;
+            if !crate::windscribe::account_summary().is_ok_and(|summary| summary.contains(r#""replace":true"#)) { continue; }
+            match crate::attempt::scoped(crate::attempt::DESKTOP, || renew_windscribe(id)) {
+                Ok(renewed) => (id, checked) = (renewed, 0),
+                Err(error) => { crate::log::warn(&format!("The Windscribe account could not change while connected: {error}")); return; }
+            }
+        }
+    });
+}
+
+/// Makes a new Windscribe account and moves connection `id` to it: a second tunnel starts beside the
+/// old one, whose interface Android keeps until the new one takes its place. Returns the new id.
+fn renew_windscribe(id: u64) -> Result<u64, String> {
+    use crate::windscribe::{renew, Enrollment};
+    let Enrollment::Profile(profile, _) = renew()? else { return Err("Windscribe asks for a captcha first.".into()) };
+    let _busy = lock(&BUSY);
+    let options = lock(&ACTIVE).as_ref().filter(|active| active.id == id).map(|active| active.options.clone()).ok_or("The connection ended.")?;
+    save_profile("windscribe", &profile)?;
+    crate::tailnet::stop();
+    let mut active = match start_once("windscribe", &options) {
+        Ok(active) => active,
+        Err(error) => {
+            // The new interface may have replaced the old one, so the old tunnel cannot go on: the app connects anew.
+            tunnel_failed("The Windscribe account changed.");
+            return Err(error);
+        }
+    };
+    let renewed = active.id;
+    let old = {
+        let mut current = lock(&ACTIVE);
+        if let Some(old) = current.as_ref() { active.since = old.since; }
+        current.replace(active)
+    };
+    if let Some(Active { engine: Engine::WireGuard(session), interface, .. }) = old {
+        session.stop();
+        if let Some(interface) = interface { interface.release(); }
+    }
+    crate::tailnet::start();
+    crate::log::info("The Windscribe account changed without disconnecting.");
+    crate::bridge::status_changed();
+    Ok(renewed)
 }
 
 /// The provider of the active WireGuard tunnel, if that is what is up.

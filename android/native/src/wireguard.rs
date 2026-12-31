@@ -90,6 +90,11 @@ impl Session {
     pub(crate) fn network_changed(&self) { self.phone.network.notify_one(); }
     pub(crate) fn reconnecting(&self) -> bool { self.phone.reconnecting.load(Ordering::Acquire) }
 
+    /// How many bytes the tunnel has carried.
+    pub(crate) fn traffic(&self) -> usize {
+        self.runtime.block_on(self.tunnel.tunnel.device.peers()).iter().map(|peer| peer.stats.tx_bytes + peer.stats.rx_bytes).sum()
+    }
+
     pub(crate) fn stop(self) {
         if let Some(resolver) = self.resolver { resolver.stop(); }
         self.runtime.block_on(async { let _ = tokio::time::timeout(Duration::from_secs(5), self.tunnel.stop()).await; });
@@ -175,7 +180,7 @@ pub(crate) fn start(provider: Provider, profile: Profile, mode: &str, interface:
             return Err(error);
         }
     };
-    let tunnel = Tunnel { device, link, peer, endpoints: crate::wireguard_profile::endpoints(provider, profile.endpoint) };
+    let tunnel = Tunnel { device, link, peer: std::sync::Mutex::new(peer), endpoints: crate::wireguard_profile::endpoints(provider, profile.endpoint) };
     let started = Instant::now();
     let connected = runtime.block_on(tunnel.connect());
     crate::timing("WireGuard handshake", started);

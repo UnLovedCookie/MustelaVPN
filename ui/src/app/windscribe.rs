@@ -47,17 +47,46 @@ impl App {
         });
     }
 
-    /// Renew through normal enrollment after teardown so the replacement
-    /// key, routes and firewall rules are installed together.
-    fn windscribe_data_check(&mut self) {
-        if self.active_provider != "windscribe" || self.operation_busy || self.windscribe_busy
-            || self.intent != Intent::None || self.vpn_state != "connected" { return; }
-        if flag(&self.windscribe, "replace") && self.provider() == "windscribe" {
+    /// Whether Windscribe carries the connection and nothing is changing it.
+    fn windscribe_connected(&self) -> bool {
+        self.active_provider == "windscribe" && !self.operation_busy && self.intent == Intent::None && self.vpn_state == "connected"
+    }
+
+    /// Replaces a used-up account. The service moves the running tunnel to the new one, so the VPN stays connected.
+    pub(crate) fn windscribe_data_check(&mut self) {
+        if !self.windscribe_connected() || self.windscribe_busy { return; }
+        if flag(&self.windscribe, "replace") { self.renew_windscribe(); }
+        else if flag(&self.windscribe, "out_of_data") { self.leave_windscribe(); }
+    }
+
+    fn renew_windscribe(&mut self) {
+        info("Windscribe's account is used up; replacing it while connected");
+        (self.windscribe_busy, self.windscribe_renewing) = (true, true);
+        if self.smoke { return; }
+        self.background(|| invoke("windscribe_renew", "", ""), |app, reply| app.windscribe_renewed(reply));
+    }
+
+    pub(crate) fn windscribe_renewed(&mut self, reply: Object) {
+        // Automatic goes on with another provider instead of asking for a captcha.
+        let captcha = flag(&reply, "ok") && reply.contains_key("captcha");
+        if captcha && !self.auto() && self.windscribe_connected() { self.windscribe_answer(true, reply); return; }
+        (self.windscribe_busy, self.windscribe_renewing) = (false, false);
+        if !self.windscribe_connected() { return; }
+        if captcha { self.leave_windscribe(); return; }
+        if !flag(&reply, "ok") {
+            // Connect anew instead, which also makes the account if it is still missing.
+            warn(&format!("Windscribe's account could not change while connected; reconnecting: {}", text(&reply, "message")));
             self.restart_after_disconnect = true;
             self.request_vpn(true);
             return;
         }
-        if !flag(&self.windscribe, "out_of_data") { return; }
+        info("Windscribe's account was replaced without disconnecting");
+        self.menus_mut("windscribe").expire();
+        self.refresh_windscribe(true);
+    }
+
+    /// Disconnects from an account with no data left. Automatic then connects to another provider.
+    fn leave_windscribe(&mut self) {
         let reason = text(&self.windscribe, "blocked");
         info(&format!("Windscribe data is used up; disconnecting: {reason}"));
         self.error(if reason.is_empty() { WINDSCRIBE_OUT_OF_DATA } else { &reason });
@@ -81,8 +110,7 @@ impl App {
 
     pub(super) fn windscribe_answer(&mut self, signup: bool, reply: Object) {
         if !flag(&reply, "ok") {
-            self.windscribe_busy = false;
-            self.windscribe_connect_after = false;
+            (self.windscribe_busy, self.windscribe_connect_after, self.windscribe_renewing) = (false, false, false);
             self.error(&format!("Windscribe: {}", text(&reply, "message")));
             self.refresh_windscribe(true);
             return;
@@ -97,7 +125,10 @@ impl App {
                 match solution.map(|text| text.trim().to_owned()).filter(|text| !text.is_empty()) {
                     Some(solution) => app.background(move || invoke("windscribe_captcha", &solution, ""),
                         move |app, reply| app.windscribe_answer(signup, reply)),
-                    None => { app.windscribe_busy = false; app.windscribe_connect_after = false; }
+                    None => {
+                        (app.windscribe_busy, app.windscribe_connect_after) = (false, false);
+                        if std::mem::take(&mut app.windscribe_renewing) && app.windscribe_connected() { app.leave_windscribe(); }
+                    }
                 }
             });
             return;
@@ -106,6 +137,10 @@ impl App {
         // The service saved the account. Note that now: until the new summary
         // arrives, the old one would start a second sign-up.
         for field in ["account", "signed_in"] { self.windscribe.insert(field.into(), true.into()); }
+        if self.windscribe_renewing {
+            if self.windscribe_connected() { self.renew_windscribe(); return; }
+            self.windscribe_renewing = false;
+        }
         let connect = std::mem::take(&mut self.windscribe_connect_after);
         self.windscribe_checked = None;
         self.menus_mut("windscribe").expire();
