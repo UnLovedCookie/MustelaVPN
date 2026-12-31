@@ -296,7 +296,14 @@ fn add_addresses(iface: &str, addresses: &[IpNetwork]) -> Result<(), String> {
 }
 #[cfg(unix)]
 fn remove_address(iface: &str, address: &IpNetwork) -> Result<(), String> {
-    checked(&System, "ip", &[if address.is_ipv6() { "-6" } else { "-4" }, "address", "del", &address.to_string(), "dev", iface], 4).map(drop)
+    checked(&System, "ip", &[if address.is_ipv6() { "-6" } else { "-4" }, "address", "del", &address.to_string(), "dev", iface], 4)?;
+    // Linux keeps connections from a removed address open, and they hang until they time out. Closed, apps
+    // open them again at once. (Windows closes them itself.)
+    let source = match address.ip() { IpAddr::V4(ip) => ip.to_string(), IpAddr::V6(ip) => format!("[{ip}]") };
+    if let Err(error) = checked(&System, "ss", &["-K", "-H", "-n", "-t", "-u", "src", &source], 4) {
+        eprintln!("Mustela VPN WireGuard: could not close the connections of the old address: {error}");
+    }
+    Ok(())
 }
 #[cfg(windows)]
 fn remove_address(iface: &str, address: &IpNetwork) -> Result<(), String> { crate::sys::net::remove_address(iface, address.ip()) }
@@ -331,12 +338,15 @@ pub(crate) fn renew(id: &str) -> Result<(), String> {
     #[cfg(windows)]
     crate::sys::net::configure(iface, parsed.mtu, &new)?;
     session.runtime.block_on(session.tunnel.tunnel.renew(StaticSecret::from(parsed.private_key), peer))?;
-    // Apps notice the change of address and open their connections again.
     for address in &old { remove_address(iface, address)?; }
     session.addresses = parsed.addresses;
     let _ = fs::remove_file(crate::sys::path(SILENT));
+    // A disconnect need not wait for the check.
+    drop(active);
     RENEWED.store(true, Ordering::Release);
-    crate::wireguard::verify(&System, provider)?;
+    crate::routing_service::notify_change();
+    // Only the account is new. The routes are as they were, IPv6 perhaps refused (`refuse_dead_ipv6`).
+    crate::wireguard::probe(&System, provider, iface)?;
     eprintln!("Mustela VPN WireGuard tunnel {iface} moved to a new {id} account without disconnecting");
     crate::timing("WireGuard account change", started);
     Ok(())
