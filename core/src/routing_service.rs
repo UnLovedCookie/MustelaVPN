@@ -480,6 +480,7 @@ pub fn serve() -> Result<(),String> {
                 if forwarder.stalled() && crate::sys::interface_exists(choice.device)
                     && reselected.is_none_or(|time| time.elapsed() >= dns::RESELECT_INTERVAL) {
                     reselected = Some(Instant::now());
+                    crate::wireguard_watch::doubt();
                     let winner = |status: dns::UpstreamStatus| format!("{} over {}", status.resolver.unwrap_or("the same resolver"), status.protocol);
                     match forwarder.reselect(choice.device, &choice.mode) {
                         Ok((Some(refusing), upstream)) => eprintln!("Mustela VPN DNS: {refusing} kept refusing queries, now using {}", winner(upstream)),

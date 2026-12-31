@@ -21,7 +21,7 @@ Five providers, no account needed, encrypted DNS and a system-wide kill switch.<
 - 🔒 **Encrypted DNS** (DoH3, DoH2, DoQ) with ad and malware filtering, picked automatically.
 - 🪆 **Layered VPN.** Run one VPN inside another, such as You → Warp MASQUE → Riseup.
 - 🕵️ **Gets through filters.** Automatic protocol fallback, plus Proton Stealth, which looks like ordinary HTTPS.
-- ⚡ **Fast.** Kernel OpenVPN offload on Linux, BBR congestion control, quick connects.
+- ⚡ **Fast.** Kernel OpenVPN offload on Linux, BBR congestion control, quick connects. Games and calls go ahead of uploads when a tunnel has to run over TCP.
 
 ## Providers
 

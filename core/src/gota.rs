@@ -2,6 +2,7 @@
 #[cfg(unix)]
 use crate::checked;
 use crate::{dns, wireguard::Provider, System};
+use crate::proton::paced::Paced;
 use crate::wireguard_watch::{Host, Kept, Link, Tunnel, Watched, ROUNDS};
 use gotatun::{device::Peer, tun::tun_async_device::TunDevice,
     x25519::{PublicKey, StaticSecret}};
@@ -11,7 +12,7 @@ use std::{fs, net::{IpAddr, SocketAddr}, sync::{atomic::{AtomicBool, Ordering}, 
 pub(crate) const STATUS: &str = "/run/mustela-wireguard-status";
 /// Present while the WireGuard tunnel is the entry layer of another VPN.
 const LAYER: &str = "/run/mustela-wireguard-layer";
-/// Present while the server does not answer although the internet works: the app then connects anew.
+/// Present while the server carries nothing although the internet works: the app then connects anew.
 const SILENT: &str = "/run/mustela-wireguard-silent";
 /// Set by `renew` until the service loop has replaced the connections opened from the old address.
 static RENEWED: AtomicBool = AtomicBool::new(false);
@@ -30,13 +31,17 @@ const PROBE: [std::net::Ipv4Addr; 2] = crate::wireguard_profile::TRACE_ADDRESSES
 static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
 
 /// The outer transport is plain UDP, or Proton Stealth (WireGuard over TLS).
-type Transports = (Watched<crate::proton::stealth::Factory>, TunDevice, TunDevice);
+type Transports = (Watched<crate::proton::stealth::Factory>, Watched<TunDevice>, Paced<TunDevice>);
 
 /// The desktop learns of a dead path from the server's silence. It keeps trying, and the device and
 /// routes stay, so nothing leaves outside the VPN until the app, told by `SILENT`, connects anew.
-struct Service { server: IpAddr }
+/// `device` is None for an entry layer, whose routes lead only to the next VPN, which has its own watch.
+struct Service { server: IpAddr, provider: Provider, device: Option<&'static str> }
 impl Host for Service {
     fn reconnecting(&self, now: bool) { if !now { let _ = fs::remove_file(crate::sys::path(SILENT)); } }
+    async fn carries(&self, again: bool) -> bool {
+        match self.device { Some(device) => crate::wireguard_watch::carries(device, self.provider, again).await, None => true }
+    }
     fn give_up(&self, rounds: u32) -> bool {
         if rounds < ROUNDS || silent() { return false; }
         // With the internet itself down no server answers, and this tunnel resumes once it returns.
@@ -45,7 +50,7 @@ impl Host for Service {
             return false;
         }
         match fs::write(crate::sys::path(SILENT), "") {
-            Ok(()) => eprintln!("Mustela VPN WireGuard: the server is silent but the internet works; the app should connect anew"),
+            Ok(()) => eprintln!("Mustela VPN WireGuard: the server carries nothing but the internet works; the app should connect anew"),
             Err(error) => eprintln!("Mustela VPN WireGuard: could not report the silent server: {error}"),
         }
         false
@@ -430,10 +435,11 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         if tun.name().map_err(|error| error.to_string())? != iface {
             return Err("GotaTun returned an unexpected interface name".into());
         }
-        let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint) }
+        let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint, Default::default()) }
             else { crate::proton::stealth::Factory::Udp(crate::proton::stealth::Udp::default()) };
+        let paced = Paced::new(tun.clone(), outer.gate());
         let builder = gotatun::device::build().with_udp(Watched(outer, link.clone()));
-        let builder = builder.with_ip(tun).with_private_key(private_key)
+        let builder = builder.with_ip_pair(Watched(tun, link.clone()), paced).with_private_key(private_key)
             .with_peer(peer.clone());
         #[cfg(unix)]
         let builder = builder.with_fwmark(MARK.parse().unwrap());
@@ -535,7 +541,7 @@ fn launch(provider: Provider, mode: &str, layer: Option<Vec<std::net::Ipv4Addr>>
         drop(routes);
         return Err(error);
     }
-    let tunnel = Kept::start(&runtime, tunnel, Service { server: endpoint.ip() });
+    let tunnel = Kept::start(&runtime, tunnel, Service { server: endpoint.ip(), provider, device: layer.is_none().then_some(iface) });
     *active = Some(Session {runtime, tunnel, routes, addresses, #[cfg(windows)] adapter});
     #[cfg(unix)]
     if matches!(provider, Provider::Proton | Provider::Windscribe) && layer.is_none() {

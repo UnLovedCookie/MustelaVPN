@@ -11,6 +11,7 @@
 //! response shapes here follow Proton's open-source clients
 //! (github.com/ProtonVPN) and are exercised by the unit tests below rather
 //! than against the network.
+pub(crate) mod paced;
 pub(crate) mod stealth;
 use crate::{json::{self, Json}, quote};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -31,7 +32,7 @@ use guest::*;
 use servers::*;
 pub(crate) use agent::{agent_signin, agent_signin_in_process, start_refresh, AGENT_CONNECT};
 pub(crate) use dns_check::check_dns;
-pub(crate) use servers::{service_fastest, FASTEST};
+pub(crate) use servers::{service_fastest, skip_last_pick, FASTEST};
 
 pub(crate) const HOST: &str = "vpn-api.proton.me";
 /// The service request that lists the free-tier regions.

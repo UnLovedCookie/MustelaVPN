@@ -177,6 +177,8 @@ pub(crate) fn mark_socket(_: socket2::SockRef<'_>, _: u32) -> io::Result<()> { O
 /// Windows chooses congestion control per TCP template for the whole system
 /// (`netsh int tcp set supplemental`), not per socket, so sockets keep it.
 pub(crate) fn use_bbr(_: socket2::SockRef<'_>) {}
+/// Windows has no limit on unsent bytes; its send buffer grows with the connection.
+pub(crate) fn limit_unsent(_: socket2::SockRef<'_>, _: u32) {}
 
 /// Server timing (auto/fastest.rs) runs only while no tunnel is up, so its
 /// sockets need nothing to reach the server directly.

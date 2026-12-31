@@ -192,7 +192,7 @@ fn new_peer(public: PublicKey, endpoint: SocketAddr, preshared: Option<[u8; 32]>
 pub(crate) async fn start(private: [u8; 32], public: [u8; 32], preshared: Option<[u8; 32]>, endpoint: SocketAddr, marked: bool, stealth: bool,
     deliver: crate::auto::tunnel_speed::Deliver, collect: crate::auto::tunnel_speed::Collect) -> Option<gotatun::device::Device<(crate::proton::stealth::Factory, crate::auto::tunnel_speed::Deliver, crate::auto::tunnel_speed::Collect)>> {
     let peer = new_peer(PublicKey::from(public), endpoint, preshared)?;
-    let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint) } else { crate::proton::stealth::Factory::Udp(crate::proton::stealth::Udp::default()) };
+    let outer = if stealth { crate::proton::stealth::Factory::Stealth(endpoint, Default::default()) } else { crate::proton::stealth::Factory::Udp(crate::proton::stealth::Udp::default()) };
     let builder = build().with_udp(outer)
         .with_ip_pair(deliver, collect).with_private_key(StaticSecret::from(private)).with_peer(peer);
     // The service's own mark (which needs root) keeps the probe off the VPN's routes

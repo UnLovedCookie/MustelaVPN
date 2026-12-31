@@ -17,6 +17,10 @@ pub(crate) fn random(buffer: &mut [u8]) -> io::Result<()> {
     File::open("/dev/urandom").and_then(|mut rng| rng.read_exact(buffer))
 }
 
+/// Limits what a TCP socket holds beyond what is already on its way, so the
+/// rest can wait where small packets pass large ones. Failure leaves the default.
+pub(crate) fn limit_unsent(socket: socket2::SockRef<'_>, bytes: u32) { let _ = socket.set_tcp_notsent_lowat(bytes); }
+
 pub(crate) fn owned_by_user(metadata: &Metadata) -> bool { metadata.uid() == uid() }
 pub(crate) fn shared_writable(metadata: &Metadata) -> bool { metadata.mode() & 0o022 != 0 }
 pub(crate) fn set_mode(path: &Path, mode: u32) -> io::Result<()> { fs::set_permissions(path, fs::Permissions::from_mode(mode)) }
