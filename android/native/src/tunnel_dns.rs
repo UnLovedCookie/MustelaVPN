@@ -104,6 +104,7 @@ impl Resolver {
                 let Some(resolver) = resolver.upgrade() else { break };
                 if crate::controller::no_network() || !resolver.forwarder.stalled() || compared.is_some_and(|time| time.elapsed() < crate::dns::RESELECT_INTERVAL) { continue; }
                 compared = Some(Instant::now());
+                crate::wireguard_watch::doubt();
                 let name = |status: UpstreamStatus| status.resolver.unwrap_or("the same resolver");
                 match resolver.forwarder.reselect(DEVICE, &resolver.mode) {
                     Ok((Some(refusing), status)) => crate::log::info(&format!(

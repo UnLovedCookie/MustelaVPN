@@ -10,8 +10,10 @@
 //!
 //! A server can also go on answering WireGuard while it drops what the tunnel
 //! carries: Proton does that to a key it holds back ("jailed"), and answers from
-//! the server alone then look like a working tunnel. So `Link` also watches for
-//! packets that came out of the tunnel, and `carries` asks the internet through it.
+//! the server alone then look like a working tunnel. Or it keeps old connections and
+//! lets no new ones through. So `Link` also watches for data that came out of the
+//! tunnel, DNS reports when no lookup is answered (`doubt`), and `carries` then asks
+//! the internet through the tunnel.
 use gotatun::device::{Device, DeviceTransports, Peer};
 use gotatun::packet::{Ip, Packet, PacketBufPool};
 use gotatun::tun::IpSend;
@@ -20,7 +22,7 @@ use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 use tokio::sync::Notify;
 use tokio::time::Instant;
@@ -36,14 +38,15 @@ const QUIET: Duration = Duration::from_secs(30);
 /// Long enough for a phone's radio to wake up and a slow server to answer.
 const WAKE: Duration = Duration::from_secs(3);
 /// How long the tunnel's packets may bring nothing back from the internet, though the server
-/// answers, before `carries` asks. Long enough for a slow site, and asking costs three small packets.
+/// answers, before `carries` asks. Long enough for a slow site, and asking costs three small connections.
 const BARREN: Duration = Duration::from_secs(10);
 /// The least time between two such questions: some programs send without ever getting an answer.
 const REST: Duration = Duration::from_secs(60);
 /// How long the internet gets to answer one.
 const ANSWER: Duration = Duration::from_secs(3);
 /// Who is asked: Cloudflare, Quad9 and Google, as a Proton server may block one of them.
-const INTERNET: [Ipv4Addr; 3] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(9, 9, 9, 9), Ipv4Addr::new(8, 8, 8, 8)];
+const INTERNET: [(&str, Ipv4Addr); 3] = [("one.one.one.one", Ipv4Addr::new(1, 1, 1, 1)),
+    ("dns.quad9.net", Ipv4Addr::new(9, 9, 9, 9)), ("dns.google", Ipv4Addr::new(8, 8, 8, 8))];
 /// Failed rounds of handshakes, over about 20 s, after which the app connects anew: another server
 /// or protocol may work where this one does not.
 pub(crate) const ROUNDS: u32 = 3;
@@ -53,6 +56,15 @@ const MAX_DELAY: Duration = Duration::from_secs(30);
 const KEEPALIVE: usize = 32;
 /// The first byte of a WireGuard packet that carries traffic, rather than a handshake.
 const TRAFFIC: u8 = 4;
+
+/// The running tunnel's link, for `doubt`.
+static CURRENT: Mutex<Weak<Link>> = Mutex::new(Weak::new());
+
+/// DNS gets no answers through the tunnel. Asks the internet at once, though other traffic may still
+/// arrive: a server can keep old connections going and let no new one through.
+pub(crate) fn doubt() {
+    if let Some(link) = CURRENT.lock().ok().and_then(|link| link.upgrade()) { link.doubt(); }
+}
 
 /// Whether the server answers, seen from the packets on the wire, and whether the internet does,
 /// seen from the packets that leave the tunnel.
@@ -112,12 +124,18 @@ impl Link {
         if self.due.load(Relaxed) != 0 { self.due.store(0, Relaxed); }
     }
 
-    /// An IP packet came out of the tunnel. One from a private address is from the VPN server
-    /// itself, such as Proton's resolver, which answers a key that is held back too.
+    /// An IP packet came out of the tunnel. Only data from a public address counts: the VPN server
+    /// itself, such as Proton's resolver, answers a key that is held back too, and a server that
+    /// speeds up TCP can accept a connection on its own, before the website has answered.
     fn delivered(&self, packet: &[u8]) {
         if self.barren.load(Relaxed) == 0 { return; }
         let own = packet[0] >> 4 == 4 && packet.get(12..16).is_some_and(|from| Ipv4Addr::new(from[0], from[1], from[2], from[3]).is_private());
-        if !own { self.barren.store(0, Relaxed); }
+        if !own && has_data(packet) { self.barren.store(0, Relaxed); }
+    }
+
+    fn doubt(&self) {
+        self.barren.store(self.now().max(1), Relaxed);
+        self.sent.notify_one();
     }
 
     /// The internet answered: nothing is overdue, and it is not asked again for a while.
@@ -138,14 +156,35 @@ impl Link {
             };
             let next = self.opened + Duration::from_millis(next);
             if Instant::now() >= next { return trouble; }
-            // The server's own deadline can still begin, and end sooner than this one.
-            if due == 0 { let _ = tokio::time::timeout_at(next, self.sent.notified()).await; }
-            else { tokio::time::sleep_until(next).await; }
+            // The other deadline can still begin, and end sooner than this one.
+            let _ = tokio::time::timeout_at(next, self.sent.notified()).await;
         }
     }
 }
 
-/// Whether the internet answers through the tunnel on `device`: one TCP connection is enough.
+/// Whether an IP packet holds more than TCP's own signals, such as an accepted connection.
+fn has_data(packet: &[u8]) -> bool {
+    let (protocol, start) = match packet[0] >> 4 {
+        4 => (packet.get(9), usize::from(packet[0] & 15) * 4),
+        _ => (packet.get(6), 40),
+    };
+    match protocol {
+        Some(6) => packet.get(start + 12).is_some_and(|offset| packet.len() > start + usize::from(offset >> 4) * 4),
+        Some(17) => true,
+        _ => false,
+    }
+}
+
+/// Connects to `target` through `device` and checks its certificate, which only the real one can send.
+async fn reaches(device: &str, name: &'static str, target: Ipv4Addr) -> io::Result<()> {
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    crate::sys::bind_device(socket2::SockRef::from(&socket), device, false)?;
+    let stream = socket.connect((target, 443).into()).await?;
+    let name = rustls::pki_types::ServerName::try_from(name).map_err(io::Error::other)?;
+    tokio_rustls::TlsConnector::from(crate::control_http::tls()).connect(name, stream).await.map(drop)
+}
+
+/// Whether the internet answers through the tunnel on `device`: one TLS connection is enough.
 /// `again` asks after a reconnect. Proton then also gets a new sign-in to its local agent, which
 /// lifts its hold on the key or logs the reason, and the server is skipped if that did not help.
 pub(crate) async fn carries(device: &'static str, provider: Provider, again: bool) -> bool {
@@ -155,15 +194,20 @@ pub(crate) async fn carries(device: &'static str, provider: Provider, again: boo
     }
     for _ in 0..if again { 2 } else { 1 } {
         let mut answers = tokio::task::JoinSet::new();
-        for target in INTERNET {
-            answers.spawn(async move {
-                let socket = tokio::net::TcpSocket::new_v4()?;
-                crate::sys::bind_device(socket2::SockRef::from(&socket), device, false)?;
-                tokio::time::timeout(ANSWER, socket.connect((target, 443).into())).await?.map(drop)
-            });
+        let started = Instant::now();
+        for (name, target) in INTERNET {
+            answers.spawn(async move { (name, tokio::time::timeout(ANSWER, reaches(device, name, target)).await) });
         }
         while let Some(answer) = answers.join_next().await {
-            if matches!(answer, Ok(Ok(()))) { return true; }
+            match answer {
+                Ok((name, Ok(Ok(())))) => {
+                    crate::diagnostic("INFO", &format!("WireGuard: asked the internet through the tunnel; {name} answered in {} ms.", started.elapsed().as_millis()));
+                    return true;
+                }
+                Ok((name, Ok(Err(error)))) => crate::diagnostic("WARN", &format!("WireGuard: {name} through the tunnel: {error}")),
+                Ok((name, Err(_))) => crate::diagnostic("WARN", &format!("WireGuard: {name} did not answer through the tunnel within {} s.", ANSWER.as_secs())),
+                Err(_) => {}
+            }
         }
     }
     if again && provider == Provider::Proton { crate::proton::skip_last_pick(); }
@@ -345,6 +389,7 @@ pub(crate) struct Kept<T: DeviceTransports> { tunnel: Arc<Tunnel<T>>, watch: tok
 impl<T: DeviceTransports> Kept<T> {
     pub(crate) fn start(runtime: &tokio::runtime::Runtime, tunnel: Tunnel<T>, host: impl Host) -> Self {
         let tunnel = Arc::new(tunnel);
+        if let Ok(mut current) = CURRENT.lock() { *current = Arc::downgrade(&tunnel.link); }
         let kept = tunnel.clone();
         Self { tunnel, watch: runtime.spawn(async move { kept.keep(&host).await }) }
     }
@@ -525,12 +570,28 @@ mod tests {
         link.answered();
         link.delivered(&from([10, 2, 0, 1]));
         assert!(barren().await, "the VPN server's own answers show nothing");
-        link.delivered(&from([1, 1, 1, 1]));
+        // Accepted connections alone may come from the VPN server too; protocol 6 is TCP, 17 UDP.
+        let from_web = |protocol: u8, data: usize| {
+            let mut packet = from([1, 1, 1, 1]);
+            packet[9] = protocol;
+            packet.truncate(20);
+            packet.extend([0, 80, 0, 80, 0, 0, 0, 1, 0, 0, 0, 1, 0x50, 0x12, 0, 0, 0, 0, 0, 0]);
+            packet.extend(vec![1; data]);
+            packet
+        };
+        link.delivered(&from_web(6, 0));
+        assert!(barren().await, "an accepted connection is no data");
+        link.delivered(&from_web(6, 1));
+        assert!(!barren().await);
+        link.sending([&[4; 80][..]].into_iter());
+        link.delivered(&from_web(17, 0));
         assert!(!barren().await);
         link.fruitful();
         link.sending([&[4; 80][..]].into_iter());
         link.answered();
         assert!(!barren().await, "not asked again so soon");
+        link.doubt();
+        assert!(barren().await, "DNS without answers does not wait");
     }
 
     #[tokio::test]

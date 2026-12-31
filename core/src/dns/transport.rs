@@ -471,6 +471,7 @@ impl Upstream {
             match result {
                 Ok(Ok(reply)) => return Ok(reply),
                 Ok(Err(error)) => last = error,
+                Err(_) if !is_refusal(&last) => last = format!("Encrypted DNS over {protocol:?} got no answer in time."),
                 Err(_) => {}
             }
         }
