@@ -150,9 +150,9 @@ fn address_row(interface: NET_LUID_LH, address: IpAddr) -> MIB_UNICASTIPADDRESS_
     row
 }
 
-pub(crate) fn remove_address(alias: &str, address: Ipv4Addr) -> Result<(), String> {
+pub(crate) fn remove_address(alias: &str, address: IpAddr) -> Result<(), String> {
     let tunnel = luid(alias).ok_or_else(|| format!("Tunnel adapter {alias} is missing."))?;
-    let code = unsafe { DeleteUnicastIpAddressEntry(&address_row(tunnel, address.into())) };
+    let code = unsafe { DeleteUnicastIpAddressEntry(&address_row(tunnel, address)) };
     if code == ERROR_NOT_FOUND { Ok(()) } else { check(code, "Removing a tunnel address") }
 }
 

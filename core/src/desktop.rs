@@ -284,6 +284,7 @@ pub fn request<R: Runner + Sync>(runner: &R, action: &str, arg1: &str, arg2: &st
         "warp_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_warp(runner).map(|s|success(&s))),
         "proton_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_proton(runner, arg1, arg2).map(|s|success(&s))),
         "windscribe_enroll" => attempt::scoped(attempt::DESKTOP, || wireguard::enroll_windscribe(runner, arg1, arg2).map(|s|with_ok(&s))),
+        "windscribe_renew" => wireguard::renew_windscribe().map(|reply| with_ok(&reply)),
         // The hashed account and its session live in the service's state.
         "windscribe_account" => crate::control::read_service_data(windscribe::ACCOUNT).map(|data| with_ok(&data)),
         "windscribe_regions" => crate::control::read_service_data(windscribe::REGIONS),
